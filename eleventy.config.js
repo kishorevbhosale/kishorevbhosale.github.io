@@ -35,7 +35,7 @@ export default function (eleventyConfig) {
     widths: [720, 1440, 'auto'],
     failOnError: false,
     htmlOptions: {
-      imgAttributes: { loading: 'lazy', decoding: 'async', sizes: '(min-width: 1024px) 760px, 100vw' },
+      imgAttributes: { alt: '', loading: 'lazy', decoding: 'async', sizes: '(min-width: 1024px) calc(100vw - 340px), 100vw' },
       pictureAttributes: {},
     },
     sharpOptions: { animated: true },
