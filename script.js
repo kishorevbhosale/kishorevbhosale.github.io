@@ -377,6 +377,136 @@
     };
 
     // ============================================
+    // SEO — per-article meta when navigating (SPA)
+    // ============================================
+    const SEOManager = {
+        siteName: 'Tech Preparation Zone',
+        baseUrl: 'https://www.preparationzone.com/',
+        defaultTitle: 'Tech Preparation Zone — Backend Development & System Design Interview Prep',
+        defaultDescription: 'Revise, prepare, and excel in backend development and system design interviews with structured, interview-oriented content.',
+        defaultImage: 'https://www.preparationzone.com/images/tech-banner.jpg',
+
+        upsertMeta: function (selector, attrs) {
+            var el = document.head.querySelector(selector);
+            if (!el) {
+                el = document.createElement('meta');
+                document.head.appendChild(el);
+            }
+            Object.keys(attrs).forEach(function (key) {
+                el.setAttribute(key, attrs[key]);
+            });
+        },
+
+        setCanonical: function (href) {
+            var link = document.getElementById('canonical-link') || document.querySelector('link[rel="canonical"]');
+            if (!link) {
+                link = document.createElement('link');
+                link.rel = 'canonical';
+                link.id = 'canonical-link';
+                document.head.appendChild(link);
+            }
+            link.href = href;
+        },
+
+        parseHeadFragment: function (rawHtml) {
+            if (!rawHtml || !rawHtml.trim()) return null;
+            var headSlice = rawHtml;
+            var bodyStart = rawHtml.search(/<h[1-6]\b|<div\b|<br\b|<section\b|<article\b|<nav\b|<p\b|<ul\b|<ol\b|<table\b|<img\b/i);
+            if (bodyStart > 0) headSlice = rawHtml.substring(0, bodyStart);
+
+            var doc = new DOMParser().parseFromString(
+                '<!DOCTYPE html><html><head>' + headSlice + '</head><body></body></html>',
+                'text/html'
+            );
+            return doc.head;
+        },
+
+        applyFromPageHtml: function (rawHtml, pageUrl) {
+            var head = this.parseHeadFragment(rawHtml);
+            if (!head) {
+                this.resetToHome();
+                return;
+            }
+
+            var titleEl = head.querySelector('title');
+            var title = titleEl && titleEl.textContent ? titleEl.textContent.trim() : '';
+            var descEl = head.querySelector('meta[name="description"]');
+            var description = descEl ? (descEl.getAttribute('content') || '').trim() : '';
+            var ogTitle = head.querySelector('meta[property="og:title"]');
+            var ogDesc = head.querySelector('meta[property="og:description"]');
+            var ogImage = head.querySelector('meta[property="og:image"]');
+
+            document.title = title || this.defaultTitle;
+
+            this.upsertMeta('meta[name="description"]', { name: 'description', content: description || this.defaultDescription });
+            this.upsertMeta('meta[property="og:title"]', { property: 'og:title', content: (ogTitle && ogTitle.getAttribute('content')) || title || this.defaultTitle });
+            this.upsertMeta('meta[property="og:description"]', { property: 'og:description', content: (ogDesc && ogDesc.getAttribute('content')) || description || this.defaultDescription });
+            this.upsertMeta('meta[property="og:image"]', { property: 'og:image', content: (ogImage && ogImage.getAttribute('content')) || this.defaultImage });
+            this.upsertMeta('meta[property="og:type"]', { property: 'og:type', content: 'article' });
+            this.upsertMeta('meta[name="twitter:card"]', { name: 'twitter:card', content: 'summary_large_image' });
+            this.upsertMeta('meta[name="twitter:title"]', { name: 'twitter:title', content: title || this.defaultTitle });
+
+            var hashPath = pageUrl.startsWith('#') ? pageUrl : '#' + pageUrl.replace(/^#/, '');
+            this.setCanonical(this.baseUrl + hashPath);
+            this.upsertMeta('meta[property="og:url"]', { property: 'og:url', content: this.baseUrl + hashPath });
+        },
+
+        resetToHome: function () {
+            document.title = this.defaultTitle;
+            this.upsertMeta('meta[name="description"]', { name: 'description', content: this.defaultDescription });
+            this.upsertMeta('meta[property="og:title"]', { property: 'og:title', content: this.defaultTitle });
+            this.upsertMeta('meta[property="og:description"]', { property: 'og:description', content: this.defaultDescription });
+            this.upsertMeta('meta[property="og:type"]', { property: 'og:type', content: 'website' });
+            this.upsertMeta('meta[property="og:image"]', { property: 'og:image', content: this.defaultImage });
+            this.setCanonical(this.baseUrl);
+            this.upsertMeta('meta[property="og:url"]', { property: 'og:url', content: this.baseUrl });
+        }
+    };
+
+    // ============================================
+    // Reading progress indicator
+    // ============================================
+    const ReadingProgress = {
+        bar: null,
+        ticking: false,
+
+        init: function () {
+            this.bar = document.getElementById('readingProgress');
+            if (!this.bar) return;
+            var self = this;
+            window.addEventListener('scroll', function () {
+                if (!self.ticking) {
+                    self.ticking = true;
+                    requestAnimationFrame(function () {
+                        self.update();
+                        self.ticking = false;
+                    });
+                }
+            }, { passive: true });
+            this.update();
+        },
+
+        update: function () {
+            if (!this.bar) return;
+            var content = document.getElementById('content');
+            if (!content || content.querySelector('.welcome-section')) {
+                this.bar.style.width = '0%';
+                this.bar.setAttribute('aria-valuenow', '0');
+                return;
+            }
+            var rect = content.getBoundingClientRect();
+            var contentTop = rect.top + window.pageYOffset;
+            var contentHeight = content.scrollHeight;
+            var viewport = window.innerHeight;
+            var maxScroll = Math.max(contentHeight - viewport, 1);
+            var scrolled = Math.min(Math.max(window.pageYOffset - contentTop, 0), maxScroll);
+            var pct = Math.round((scrolled / maxScroll) * 100);
+            this.bar.style.width = pct + '%';
+            this.bar.setAttribute('aria-valuenow', String(pct));
+        }
+    };
+
+    // ============================================
     // Breadcrumb Generator
     // ============================================
     const BreadcrumbGenerator = {
@@ -409,7 +539,7 @@
             if (!url) return '';
             var parts = url.replace(/^design\/pages\//, '').replace(/\.html$/, '').split('/');
             var breadcrumbs = '<nav class="breadcrumb-nav" aria-label="Breadcrumb">';
-            breadcrumbs += '<a href="/index.html"><i class="bi bi-house-fill"></i> Home</a>';
+            breadcrumbs += '<a href="index.html"><i class="bi bi-house-fill"></i> Home</a>';
 
             for (var i = 0; i < parts.length; i++) {
                 var part = parts[i];
@@ -496,6 +626,7 @@
                     return response.text();
                 })
                 .then(function (data) {
+                    SEOManager.applyFromPageHtml(data, url);
                     PageLoader.cleanupPageStyles();
                     var extractedContent = PageLoader.extractBodyContent(data);
                     var breadcrumb = BreadcrumbGenerator.generate(url);
@@ -512,12 +643,11 @@
                     PageTransition.finish();
 
                     // Side effects that depend on new DOM being ready
-                    ReadingProgress.init();
                     ReadingTime.calculateReadingTime();
                     CodeCopy.init();
                     BookmarkManager.updateBookmarkButton();
                     ReadingHistory.addToHistory();
-                    ReadingTracker.markRead(url);
+                    ReadingProgress.update();
                 })
                 .catch(function () {
                     // Never expose raw error.message or url in innerHTML — both are untrusted
@@ -542,6 +672,103 @@
 
         cleanupPageStyles: function () {
             document.querySelectorAll('style[data-page-specific]').forEach(function (s) { s.remove(); });
+        },
+
+        prefixCssRuleSelectors: function (css, scope) {
+            var parts = [];
+            var i = 0;
+            while (i < css.length) {
+                if (css[i] === '@') {
+                    var ruleStart = i;
+                    var open = css.indexOf('{', i);
+                    if (open === -1) {
+                        parts.push(css.slice(i));
+                        break;
+                    }
+                    var atRule = css.slice(i, open + 1);
+                    var depth = 1;
+                    var j = open + 1;
+                    while (j < css.length && depth > 0) {
+                        if (css[j] === '{') depth++;
+                        else if (css[j] === '}') depth--;
+                        j++;
+                    }
+                    var inner = css.slice(open + 1, j - 1);
+                    if (/^@(media|supports)/i.test(atRule)) {
+                        parts.push(atRule + PageLoader.prefixCssRuleSelectors(inner, scope) + '}');
+                    } else {
+                        parts.push(css.slice(ruleStart, j));
+                    }
+                    i = j;
+                    continue;
+                }
+                var brace = css.indexOf('{', i);
+                if (brace === -1) {
+                    parts.push(css.slice(i));
+                    break;
+                }
+                var selectors = css.slice(i, brace).trim();
+                var depth = 1;
+                var j = brace + 1;
+                while (j < css.length && depth > 0) {
+                    if (css[j] === '{') depth++;
+                    else if (css[j] === '}') depth--;
+                    j++;
+                }
+                var body = css.slice(brace + 1, j - 1);
+                if (selectors) {
+                    var scoped = selectors.split(',').map(function (sel) {
+                        sel = sel.trim();
+                        if (!sel) return sel;
+                        if (sel === 'from' || sel === 'to' || /^\d+%$/.test(sel)) return sel;
+                        if (sel === scope || sel.indexOf(scope + ' ') === 0) return sel;
+                        if (sel.charAt(0) === '@') return sel;
+                        return scope + ' ' + sel;
+                    }).join(', ');
+                    parts.push(scoped + ' {' + body + '}');
+                } else {
+                    parts.push(css.slice(i, j));
+                }
+                i = j;
+            }
+            return parts.join('');
+        },
+
+        scopePandocCss: function (css) {
+            var scope = '.dsa-practice-embed';
+            css = css.replace(/:root\b/g, scope);
+            css = css.replace(/\bbody\b/g, scope);
+            css = css.replace(
+                /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{[\s\S]*?\.dsa-practice-embed\s*\{([\s\S]*?)\}\s*\}/,
+                '[data-theme="dark"] .dsa-practice-embed {$1}'
+            );
+            return PageLoader.prefixCssRuleSelectors(css, scope);
+        },
+
+        /** Pandoc DSA pages: scope head CSS so it cannot affect site chrome or :root tokens. */
+        adaptEmbeddedPandocPractice: function (pageStyles, bodyContent) {
+            if (!pageStyles || pageStyles.indexOf('--side-w') === -1 || pageStyles.indexOf('#TOC') === -1) {
+                return { pageStyles: pageStyles, bodyContent: bodyContent };
+            }
+            pageStyles = pageStyles.replace(/<style([^>]*)>([\s\S]*?)<\/style>/gi, function (match, attrs, css) {
+                if (/data-page-specific/i.test(attrs)) return match;
+                return '<style' + attrs + ' data-page-specific>' + PageLoader.scopePandocCss(css) + '</style>';
+            });
+            var embedOverride =
+                '<style data-page-specific>' +
+                '.dsa-practice-embed { max-width: 100% !important; padding: 0 0 48px !important; margin: 0 auto !important; }' +
+                '@media (min-width: 1240px) { ' +
+                '.dsa-practice-embed { margin-left: 0 !important; } ' +
+                '.dsa-practice-embed #TOC { position: static !important; width: auto !important; ' +
+                'top: auto !important; left: auto !important; bottom: auto !important; ' +
+                'border-radius: 10px !important; border-width: 1px !important; overflow-y: visible !important; ' +
+                'padding: 16px 18px !important; margin: 0 0 32px !important; } }' +
+                '</style>';
+            pageStyles = pageStyles + embedOverride;
+            if (!/\bdsa-practice-embed\b/.test(bodyContent)) {
+                bodyContent = '<div class="dsa-practice-embed">' + bodyContent + '</div>';
+            }
+            return { pageStyles: pageStyles, bodyContent: bodyContent };
         },
 
         extractBodyContent: function (html) {
@@ -581,7 +808,8 @@
 
                 if (pageStyles) {
                     pageStyles = pageStyles.replace(/<style([^>]*)>/gi, '<style$1 data-page-specific>');
-                    bodyContent = pageStyles + bodyContent;
+                    var adapted = PageLoader.adaptEmbeddedPandocPractice(pageStyles, bodyContent);
+                    bodyContent = adapted.pageStyles + adapted.bodyContent;
                 }
                 return bodyContent;
             }
@@ -591,7 +819,8 @@
                 var cnt = container.innerHTML;
                 if (pageStyles) {
                     pageStyles = pageStyles.replace(/<style([^>]*)>/gi, '<style$1 data-page-specific>');
-                    cnt = pageStyles + cnt;
+                    var adaptedCnt = PageLoader.adaptEmbeddedPandocPractice(pageStyles, cnt);
+                    cnt = adaptedCnt.pageStyles + adaptedCnt.bodyContent;
                 }
                 return cnt;
             }
@@ -612,7 +841,8 @@
 
             if (pageStyles) {
                 pageStyles = pageStyles.replace(/<style([^>]*)>/gi, '<style$1 data-page-specific>');
-                content = pageStyles + content;
+                var adaptedFallback = PageLoader.adaptEmbeddedPandocPractice(pageStyles, content);
+                content = adaptedFallback.pageStyles + adaptedFallback.bodyContent;
             }
             return content;
         },
@@ -643,6 +873,7 @@
             });
 
             document.querySelectorAll('#content table').forEach(function (table) {
+                if (table.closest('.dsa-practice-embed')) return;
                 if (!table.classList.contains('table')) {
                     table.classList.add('table', 'table-bordered', 'table-hover');
                 }
@@ -654,7 +885,12 @@
                 });
             }
 
-            if (typeof Prism !== 'undefined') Prism.highlightAll();
+            if (typeof Prism !== 'undefined') {
+                document.querySelectorAll('#content pre code').forEach(function (block) {
+                    if (block.closest('.dsa-practice-embed')) return;
+                    Prism.highlightElement(block);
+                });
+            }
 
             ShareManager.init();
             PrintManager.init();
@@ -737,6 +973,7 @@
 
             if (content.querySelector('.custom-container')) return;
             if (content.querySelector('.welcome-section')) return;
+            if (content.querySelector('nav#TOC')) return;
 
             var headings = [];
             content.querySelectorAll('h3, h4, h5').forEach(function (h) {
@@ -825,43 +1062,12 @@
         },
 
         addSkipLink: function () {
+            if (document.querySelector('.skip-to-main')) return;
             var skipLink = document.createElement('a');
             skipLink.href = '#content';
             skipLink.className = 'skip-to-main';
             skipLink.textContent = 'Skip to main content';
-            skipLink.style.cssText = 'position:absolute;top:-40px;left:0;background:var(--accent-primary);color:white;padding:8px 16px;text-decoration:none;z-index:10000;border-radius:0 0 6px 0;font-weight:600;font-size:0.875rem;';
-            skipLink.addEventListener('focus', function () { this.style.top = '0'; });
-            skipLink.addEventListener('blur', function () { this.style.top = '-40px'; });
             document.body.insertBefore(skipLink, document.body.firstChild);
-        }
-    };
-
-    // ============================================
-    // Reading Progress
-    // ============================================
-    const ReadingProgress = {
-        progressBar: null,
-        progressBarFill: null,
-
-        init: function () {
-            this.progressBar = document.getElementById('readingProgress');
-            this.progressBarFill = document.querySelector('.reading-progress-bar');
-            if (!this.progressBar || !this.progressBarFill) return;
-            var self = this;
-            window.addEventListener('scroll', function () { self.updateProgress(); }, { passive: true });
-            this.updateProgress();
-        },
-
-        updateProgress: function () {
-            var content = document.getElementById('content');
-            if (!content) return;
-            var contentHeight = content.scrollHeight - window.innerHeight;
-            var scrolled = window.pageYOffset;
-            var progress = Math.min((scrolled / contentHeight) * 100, 100);
-
-            this.progressBarFill.style.width = progress + '%';
-            this.progressBar.setAttribute('aria-valuenow', Math.round(progress));
-            this.progressBar.classList.toggle('show', scrolled > 100);
         }
     };
 
@@ -1137,89 +1343,6 @@
     };
 
     // ============================================
-    // Announcement Banner
-    // ============================================
-    const AnnouncementBanner = {
-        STORAGE_KEY: 'bannerDismissed_v1',
-
-        init: function () {
-            if (localStorage.getItem(this.STORAGE_KEY)) return;
-            var banner = document.getElementById('announcementBanner');
-            var closeBtn = document.getElementById('bannerClose');
-            if (!banner) return;
-
-            banner.classList.add('show');
-            document.body.classList.add('has-banner');
-
-            if (closeBtn) {
-                closeBtn.addEventListener('click', function () {
-                    AnnouncementBanner.hide();
-                });
-            }
-        },
-
-        hide: function () {
-            var banner = document.getElementById('announcementBanner');
-            if (banner) banner.classList.remove('show');
-            document.body.classList.remove('has-banner');
-            localStorage.setItem(this.STORAGE_KEY, '1');
-        }
-    };
-
-    // ============================================
-    // Reading Progress Tracker
-    // ============================================
-    const ReadingTracker = {
-        STORAGE_KEY: 'readArticles',
-
-        getRead: function () {
-            var stored = localStorage.getItem(this.STORAGE_KEY);
-            return stored ? JSON.parse(stored) : [];
-        },
-
-        markRead: function (url) {
-            var read = this.getRead();
-            if (!read.includes(url)) {
-                read.push(url);
-                localStorage.setItem(this.STORAGE_KEY, JSON.stringify(read));
-            }
-            this.updateSidebar();
-        },
-
-        updateSidebar: function () {
-            var read = this.getRead();
-            var allLinks = document.querySelectorAll('.sidebar-link');
-            var total = allLinks.length;
-            var readCount = 0;
-
-            allLinks.forEach(function (link) {
-                var href = link.getAttribute('href') || '';
-                var path = href.includes('#') ? href.split('#').pop() : href;
-                if (read.includes(path)) {
-                    readCount++;
-                    link.classList.add('is-read');
-                    if (!link.querySelector('.read-dot')) {
-                        var dot = document.createElement('span');
-                        dot.className = 'read-dot';
-                        dot.title = 'Completed';
-                        link.appendChild(dot);
-                    }
-                }
-            });
-
-            var counter = document.getElementById('readProgressCounter');
-            var fill = document.getElementById('readProgressFill');
-            if (counter) {
-                var pct = total > 0 ? Math.round((readCount / total) * 100) : 0;
-                counter.innerHTML = readCount + ' of ' + total + ' read &nbsp;<b>' + pct + '%</b>';
-                if (fill) fill.style.width = pct + '%';
-            }
-        },
-
-        init: function () { this.updateSidebar(); }
-    };
-
-    // ============================================
     // Q&A Toggle (Interview Pages)
     // ============================================
     const QAToggle = {
@@ -1302,10 +1425,11 @@
 
         if (!isIndexPage && !window.location.hash) {
             if (currentPath.includes('design/pages/') || currentPath.includes('design\\pages\\')) {
-                var relativePath = currentPath;
+                var relativePath = currentPath.replace(/\\/g, '/');
                 if (relativePath.startsWith('/')) relativePath = relativePath.substring(1);
-                relativePath = relativePath.replace(/\\/g, '/');
-                window.location.replace(window.location.origin + '/index.html#' + relativePath);
+                var depth = relativePath.split('/').length - 1;
+                var ups = depth ? '../'.repeat(depth) : '';
+                window.location.replace(ups + 'index.html#' + relativePath);
                 return;
             }
         }
@@ -1520,7 +1644,6 @@
         SidebarManager.init();
         PageLoader.init();
         AccessibilityManager.init();
-        ReadingProgress.init();
         ReadingTime.init();
         CodeCopy.init();
         BookmarkManager.init();
@@ -1530,15 +1653,17 @@
         ArticleSearch.init();
         KeyboardShortcuts.init();
         ReadingHistory.init();
-        AnnouncementBanner.init();
         StatsCounter.init();
-        ReadingTracker.init();
         LinkPrefetcher.init();
+        ReadingProgress.init();
         PageLoader.initializePageContent();
+
+        if (!window.location.hash) {
+            SEOManager.resetToHome();
+        }
     });
 
     window.loadPage = function (event) { PageLoader.loadPage(event); };
-    window.AnnouncementBanner = AnnouncementBanner;
     window.PageLoader = PageLoader;
     window.SearchManager = SearchManager;
     window.ArticleSearch = ArticleSearch;

@@ -8,7 +8,7 @@
 
 'use strict';
 
-var CACHE_VERSION = 'pz-v3';
+var CACHE_VERSION = 'pz-v4';
 var STATIC_CACHE  = CACHE_VERSION + '-static';
 var PAGES_CACHE   = CACHE_VERSION + '-pages';
 
