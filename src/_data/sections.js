@@ -28,7 +28,7 @@ export default [
           '/dsa/monotonic-stack/',
         ],
       },
-      { title: 'Quick drills', items: ['/dsa/string-drills/', '/dsa/two-pointer-drills/', '/dsa/two-pointers-leetcode/'] },
+      { title: 'Quick drills', items: ['/dsa/string-drills/'] },
     ],
   },
   {
