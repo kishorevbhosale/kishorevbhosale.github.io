@@ -12,7 +12,6 @@ export default [
       'Topic-wise DSA practice ladders for coding interviews — arrays, two pointers, sliding window, binary search, trees, graphs and heaps — with Java solutions.',
     groups: [
       {
-        title: 'Practice ladder',
         items: [
           '/dsa/arrays-and-strings/',
           '/dsa/hashing/',
@@ -26,9 +25,9 @@ export default [
           '/dsa/bfs-and-dfs/',
           '/dsa/heap-and-priority-queue/',
           '/dsa/monotonic-stack/',
+          '/dsa/string-drills/',
         ],
       },
-      { title: 'Quick drills', items: ['/dsa/string-drills/'] },
     ],
   },
   {
