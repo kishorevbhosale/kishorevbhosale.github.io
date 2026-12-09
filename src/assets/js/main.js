@@ -209,7 +209,7 @@ function initArticleActions() {
   revealHash();
 }
 
-/* Scroll: progress bar, TOC spy, back-to-top ------------------------------ */
+/* Scroll: progress bar, back-to-top ------------------------------ */
 function initScroll() {
   const progress = $('[data-reading-progress]');
   const prose = $('[data-prose]');
@@ -241,45 +241,7 @@ function initScroll() {
   update();
 
   const toTop = () => window.scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
-  $$('[data-back-to-top], [data-scroll-top]').forEach((b) => b.addEventListener('click', toTop));
-
-  const spy = $('[data-toc-spy]');
-  if (!spy) return;
-  const links = new Map();
-  $$('a[href^="#"]', spy).forEach((a) => {
-    const target = document.getElementById(decodeURIComponent(a.hash.slice(1)));
-    if (target) links.set(target, a);
-  });
-  if (!links.size) return;
-  const targets = [...links.keys()];
-  let active = null;
-  const setActive = (a) => {
-    if (a === active) return;
-    active?.classList.remove('is-active');
-    active?.removeAttribute('aria-current');
-    active = a;
-    if (!a) return;
-    a.classList.add('is-active');
-    a.setAttribute('aria-current', 'location');
-    const box = spy.closest('.toc-rail');
-    if (box && box.scrollHeight > box.clientHeight) {
-      const top = a.offsetTop - box.clientHeight / 2;
-      box.scrollTo({ top, behavior: 'auto' });
-    }
-  };
-  const observer = new IntersectionObserver(
-    () => {
-      const line = parseFloat(getComputedStyle(root).getPropertyValue('--header-h')) + 40 || 100;
-      let current = null;
-      for (const t of targets) {
-        if (t.getBoundingClientRect().top - line <= 0) current = t;
-        else break;
-      }
-      setActive(links.get(current ?? targets[0]));
-    },
-    { rootMargin: '0px 0px -55% 0px', threshold: [0, 1] }
-  );
-  targets.forEach((t) => observer.observe(t));
+  $$('[data-back-to-top]').forEach((b) => b.addEventListener('click', toTop));
 }
 
 /* DSA task-list progress persistence -------------------------------------- */
