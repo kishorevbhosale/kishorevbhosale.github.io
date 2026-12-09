@@ -11,7 +11,6 @@ export default [
     description:
       'Topic-wise DSA practice ladders for coding interviews — arrays, two pointers, sliding window, binary search, trees, graphs and heaps — with Java solutions.',
     groups: [
-      { title: 'Start here', items: ['/dsa/practice-ladder/'] },
       {
         title: 'Practice ladder',
         items: [
