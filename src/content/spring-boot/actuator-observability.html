@@ -1,0 +1,917 @@
+---
+title: "Spring Boot Actuator & Observability: Health Probes, Micrometer, Tracing, Logs"
+description: "Spring Boot observability for interviews: Actuator endpoints and safe exposure, health indicators and groups, Kubernetes liveness, readiness and startup probes, Micrometer metrics and cardinality, Prometheus, distributed tracing with Micrometer Tracing and OpenTelemetry, structured JSON logging, MDC and runtime log levels."
+heading: "Actuator & Observability: Health, Metrics, Tracing, Logging"
+nav: "Actuator & Observability"
+---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Three pillars:</strong> metrics say <em>something is wrong and how much</em>, traces say <em>where the time goes</em>, logs say <em>what exactly happened</em>; profiles say <em>which code burns CPU/memory</em>.</li>
+    <li><strong>Actuator exposure:</strong> only <code>health</code> is exposed over HTTP by default; add others with <code>management.endpoints.web.exposure.include</code>.</li>
+    <li><strong>Safe exposure:</strong> a separate <code>management.server.port</code> not routed publicly, Spring Security on the rest, never <code>heapdump</code>/<code>env</code> on a public port.</li>
+    <li><strong>Liveness:</strong> "is the process broken?"; failure means Kubernetes <strong>restarts</strong> the container. Never include the database.</li>
+    <li><strong>Readiness:</strong> "can it take traffic now?"; failure removes the pod from Service endpoints <strong>without restart</strong>.</li>
+    <li><strong>Startup probe:</strong> protects a slow-starting JVM from liveness kills.</li>
+    <li><strong>Availability states:</strong> <code>LivenessState.CORRECT/BROKEN</code>, <code>ReadinessState.ACCEPTING_TRAFFIC/REFUSING_TRAFFIC</code>, changed with <code>AvailabilityChangeEvent.publish</code>.</li>
+    <li><strong>Micrometer:</strong> "SLF4J for metrics": a vendor-neutral facade over Prometheus, CloudWatch, Datadog, OTLP and more.</li>
+    <li><strong>Meter types:</strong> <code>Counter</code> (only goes up), <code>Gauge</code> (current value), <code>Timer</code> (count, total, max, histogram), <code>DistributionSummary</code> (sizes, amounts), <code>LongTaskTimer</code> (in-flight jobs).</li>
+    <li><strong>Cardinality explosion:</strong> never tag with unbounded values (user id, order id, raw URL); each tag combination is a new time series.</li>
+    <li><strong>Observation API (Boot 3):</strong> instrument once with <code>Observation</code> or <code>@Observed</code>, get metrics and trace spans.</li>
+    <li><strong>Tracing:</strong> Micrometer Tracing (replaces Spring Cloud Sleuth) with the OpenTelemetry or Brave bridge; W3C <code>traceparent</code> header; default sampling 10%.</li>
+    <li><strong>Trace ids in logs:</strong> Boot puts <code>traceId</code>/<code>spanId</code> in the MDC and, from 3.2, in the default log pattern.</li>
+    <li><strong>Structured logging (Boot 3.4+):</strong> <code>logging.structured.format.console=ecs|logstash|gelf</code> for JSON logs.</li>
+    <li><strong>Runtime log level:</strong> <code>POST /actuator/loggers/{name}</code> with <code>{"configuredLevel":"DEBUG"}</code>, no restart.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="three-pillars">
+  <h2>Observability: the three pillars (plus profiles and events)</h2>
+  <p><strong>Observability</strong> is the ability to explain what a running system is doing from the outside, using the signals it emits, without deploying new code. Monitoring tells you <em>that</em> something is wrong; observability lets you find out <em>why</em>.</p>
+  <table>
+    <thead>
+      <tr><th>Signal</th><th>Question it answers</th><th>Spring Boot tooling</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Metrics</strong></td><td>Is something wrong? How much, since when?</td><td>Micrometer to Prometheus, CloudWatch, Datadog</td></tr>
+      <tr><td><strong>Traces</strong></td><td>Where is the time spent across services?</td><td>Micrometer Tracing (OTel bridge), OTLP export to Tempo, Jaeger, X-Ray</td></tr>
+      <tr><td><strong>Logs</strong></td><td>What exactly happened in this request?</td><td>SLF4J + Logback, structured JSON, trace ids in the MDC</td></tr>
+      <tr><td>Profiles</td><td>Which code burns CPU or allocates memory?</td><td>JFR, async-profiler, continuous profilers such as Pyroscope</td></tr>
+      <tr><td>Events</td><td>What changed? (deploys, config changes, scaling)</td><td>Deployment annotations on dashboards; most incidents follow a change</td></tr>
+    </tbody>
+  </table>
+  <p>Spring Boot's building blocks:</p>
+  <ul>
+    <li><strong>Actuator</strong> (<code>spring-boot-starter-actuator</code>): management endpoints, health, and the auto-configuration of Micrometer and tracing.</li>
+    <li><strong>Micrometer Observation API:</strong> one instrumentation point (<code>Observation</code>) produces a timer metric <em>and</em> a trace span. Spring MVC, WebFlux, <code>RestClient</code>, <code>WebClient</code>, Kafka and RabbitMQ are instrumented this way.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> when asked "how do you monitor a Spring Boot service?", answer by pillar and by tool, then say how they link: "metrics alert me, an exemplar or the trace id takes me to the slow trace, and the same trace id filters the logs."</div>
+</div>
+
+<hr>
+
+<div id="actuator-endpoints">
+  <h2>Actuator endpoints and safe exposure</h2>
+  <p>Add <code>spring-boot-starter-actuator</code>. Endpoints are served under <code>/actuator</code> and can be <strong>available</strong> (enabled, with access allowed) and <strong>exposed</strong> (reachable over HTTP or JMX). Only <code>health</code> is exposed over HTTP by default.</p>
+  <pre>management:
+  server:
+    port: 8081                    # separate management port: not routed by the public load balancer
+  endpoints:
+    web:
+      base-path: /actuator
+      exposure:
+        include: health,info,metrics,prometheus,loggers   # never "*" on a reachable port
+        exclude: heapdump,env                             # exclude wins over include
+  endpoint:
+    health:
+      show-details: when-authorized   # never (default) | when-authorized | always
+      probes:
+        enabled: true                 # auto-enabled when running on Kubernetes
+  info:
+    env.enabled: true                 # expose info.* properties
+    git.mode: full</pre>
+
+  <h3>The endpoints</h3>
+  <table>
+    <thead>
+      <tr><th>Endpoint</th><th>Purpose</th><th>Sensitivity</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>health</code></td><td>UP/DOWN plus components; probe groups</td><td>Low (hide details)</td></tr>
+      <tr><td><code>info</code></td><td>Build, git, Java, OS and custom <code>info.*</code> data</td><td>Low</td></tr>
+      <tr><td><code>metrics</code></td><td>Browse Micrometer meters: <code>/actuator/metrics/http.server.requests?tag=uri:/orders</code></td><td>Medium</td></tr>
+      <tr><td><code>prometheus</code></td><td>Scrape endpoint in Prometheus text format</td><td>Medium</td></tr>
+      <tr><td><code>loggers</code></td><td>Read and <strong>change log levels at runtime</strong> (POST)</td><td>High</td></tr>
+      <tr><td><code>env</code>, <code>configprops</code></td><td>Resolved properties and <code>@ConfigurationProperties</code> beans; values masked by default since Boot 3</td><td>High</td></tr>
+      <tr><td><code>beans</code>, <code>conditions</code>, <code>mappings</code></td><td>Bean graph, auto-configuration report, request mappings</td><td>Medium</td></tr>
+      <tr><td><code>threaddump</code></td><td>Thread dump (JSON or text)</td><td>High</td></tr>
+      <tr><td><code>heapdump</code></td><td>Full heap dump file: <strong>contains secrets, tokens, PII</strong>, and pauses the JVM</td><td>Critical</td></tr>
+      <tr><td><code>startup</code></td><td>Startup step timings (needs <code>BufferingApplicationStartup</code>)</td><td>Low</td></tr>
+      <tr><td><code>httpexchanges</code></td><td>Recent request/response exchanges (needs an <code>HttpExchangeRepository</code> bean; renamed from <code>httptrace</code> in Boot 3)</td><td>Medium</td></tr>
+      <tr><td><code>scheduledtasks</code>, <code>caches</code>, <code>flyway</code>, <code>sbom</code></td><td>Scheduled jobs, cache managers, migrations, software bill of materials</td><td>Medium</td></tr>
+      <tr><td><code>shutdown</code></td><td>Graceful shutdown via POST; disabled by default</td><td>Critical</td></tr>
+    </tbody>
+  </table>
+  <pre>// startup endpoint: record startup steps in memory
+public static void main(String[] args) {
+    SpringApplication app = new SpringApplication(OrderServiceApplication.class);
+    app.setApplicationStartup(new BufferingApplicationStartup(2048));
+    app.run(args);
+}
+
+// httpexchanges endpoint: in-memory repository, fine for debugging, not for auditing
+@Bean
+HttpExchangeRepository httpExchangeRepository() {
+    return new InMemoryHttpExchangeRepository();
+}</pre>
+
+  <h3>Exposure and access rules</h3>
+  <ul>
+    <li><strong>Exposure:</strong> <code>management.endpoints.web.exposure.include</code> / <code>exclude</code> (and the same under <code>jmx</code>). <code>exclude</code> takes precedence.</li>
+    <li><strong>Access (Boot 3.4+):</strong> <code>management.endpoint.&lt;id&gt;.access</code> = <code>none</code> | <code>read-only</code> | <code>unrestricted</code>, with a default in <code>management.endpoints.access.default</code>. It replaces the older <code>management.endpoint.&lt;id&gt;.enabled</code>. With <code>read-only</code>, <code>GET /actuator/loggers</code> works but <code>POST</code> does not.</li>
+    <li><strong>Separate management port:</strong> <code>management.server.port=8081</code> runs Actuator on its own connector. Do not route it through the public Ingress or ALB; let Prometheus and the kubelet reach it inside the cluster. <code>management.server.port=-1</code> disables HTTP endpoints entirely.</li>
+    <li><strong>Secure the rest:</strong> with Spring Security on the classpath, Actuator endpoints are protected by your filter chain. Use <code>EndpointRequest.toAnyEndpoint()</code> to build an Actuator-specific chain that permits <code>health</code>/<code>info</code> and requires an operations role for everything else; the chain is shown in <a href="/spring-boot/spring-security/#headers-actuator">Spring Security: Actuator security</a>.</li>
+    <li><strong>Sanitization:</strong> <code>env</code> and <code>configprops</code> mask every value by default since Boot 3.0. <code>management.endpoint.env.show-values</code> (and <code>configprops.show-values</code>) = <code>never</code> (default) | <code>when-authorized</code> | <code>always</code>. Keep <code>never</code> or <code>when-authorized</code> in production.</li>
+  </ul>
+  <h3>The info endpoint</h3>
+  <ul>
+    <li><strong>Build info:</strong> add the <code>build-info</code> goal of <code>spring-boot-maven-plugin</code> (writes <code>META-INF/build-info.properties</code>): version, artifact, build time.</li>
+    <li><strong>Git info:</strong> <code>git-commit-id-maven-plugin</code> generates <code>git.properties</code>; Boot exposes branch and commit (<code>git.mode=full</code> for everything).</li>
+    <li><strong>Custom:</strong> <code>info.app.owner=payments-team</code> with <code>management.info.env.enabled=true</code>, or an <code>InfoContributor</code> bean.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> a real-world breach pattern is a publicly reachable <code>/actuator/heapdump</code> or <code>/actuator/env</code>: attackers download the heap, extract cloud keys, DB passwords and session tokens, and pivot. Expose only <code>health</code> publicly; put everything else on the management port behind authentication and network policy.</div>
+</div>
+
+<hr>
+
+<div id="health-probes">
+  <h2>Health indicators, groups and Kubernetes probes</h2>
+  <h3>How health works</h3>
+  <ul>
+    <li><strong>Health indicators</strong> (<code>HealthIndicator</code>, or <code>ReactiveHealthIndicator</code> in WebFlux) are auto-registered for what is on the classpath: <code>db</code>, <code>redis</code>, <code>diskSpace</code>, <code>ping</code>, <code>rabbit</code>, <code>mongo</code>, <code>elasticsearch</code>, <code>mail</code> and more. Disable one with <code>management.health.&lt;name&gt;.enabled=false</code>.</li>
+    <li><strong>Aggregation:</strong> the overall status is the worst component status in the order <code>DOWN</code>, <code>OUT_OF_SERVICE</code>, <code>UP</code>, <code>UNKNOWN</code>.</li>
+    <li><strong>HTTP status:</strong> <code>UP</code> returns 200; <code>DOWN</code> and <code>OUT_OF_SERVICE</code> return <strong>503</strong>, which is what load balancers and probes react to.</li>
+    <li><strong>Details:</strong> <code>show-details</code> and <code>show-components</code> control whether callers see component data; anonymous callers get only the status with <code>when-authorized</code>.</li>
+  </ul>
+
+  <h3>Custom health indicator</h3>
+  <p>The bean name minus the <code>HealthIndicator</code> suffix becomes the component name (<code>paymentGateway</code> below).</p>
+  <pre>@Component
+class PaymentGatewayHealthIndicator implements HealthIndicator {
+    private final PaymentGatewayClient gateway;
+
+    PaymentGatewayHealthIndicator(PaymentGatewayClient gateway) { this.gateway = gateway; }
+
+    @Override
+    public Health health() {
+        try {
+            Duration latency = gateway.ping(Duration.ofMillis(500));     // short timeout: probes call this often
+            return Health.up().withDetail("latencyMs", latency.toMillis()).build();
+        } catch (Exception e) {
+            return Health.down(e).withDetail("reason", "ping failed").build();
+        }
+    }
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> a health check that calls a slow dependency without a timeout makes <code>/actuator/health</code> itself slow; the probe times out and Kubernetes treats the pod as failed. Keep checks cheap and bounded, and keep shared dependencies out of probe groups.</div>
+
+  <h3>Health groups</h3>
+  <p>A <strong>health group</strong> is a named subset of indicators with its own path and settings. Boot creates <code>liveness</code> and <code>readiness</code> groups when probes are enabled, served at <code>/actuator/health/liveness</code> and <code>/actuator/health/readiness</code>.</p>
+  <pre>management:
+  endpoint:
+    health:
+      group:
+        liveness:
+          include: livenessState              # default: the process' own state only
+        readiness:
+          include: readinessState, localCache # add only instance-local conditions
+        deep:                                 # for dashboards and humans, not probes
+          include: db, redis, paymentGateway
+          show-details: when-authorized</pre>
+
+  <h3>Liveness vs readiness</h3>
+  <table>
+    <thead>
+      <tr><th></th><th>Liveness <code>/actuator/health/liveness</code></th><th>Readiness <code>/actuator/health/readiness</code></th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Question</td><td>Is the process broken beyond repair?</td><td>Can it serve traffic <strong>right now</strong>?</td></tr>
+      <tr><td>On failure</td><td>Kubernetes <strong>restarts</strong> the container</td><td>Pod <strong>removed from Service endpoints</strong>; no restart</td></tr>
+      <tr><td>Include external deps (DB)?</td><td><strong>Never</strong>: a DB outage restarts every pod in a loop</td><td>Usually no for <strong>shared</strong> deps either: all pods go unready at once, which is a total outage</td></tr>
+      <tr><td>Boot state</td><td><code>LivenessState.CORRECT</code> / <code>BROKEN</code></td><td><code>ReadinessState.ACCEPTING_TRAFFIC</code> / <code>REFUSING_TRAFFIC</code></td></tr>
+      <tr><td>Typical use</td><td>Deadlock or corrupted internal state the app cannot recover from</td><td>Startup warm-up, draining during shutdown, local overload</td></tr>
+    </tbody>
+  </table>
+  <p>The general Kubernetes probe concepts (probe types, timings, the kubelet's role) are on <a href="/microservices/liveness-and-readiness-probes/">Liveness and readiness probes</a>. What is specific to Spring Boot is below.</p>
+
+  <h3>Availability states and the application lifecycle</h3>
+  <ul>
+    <li><strong>Liveness</strong> becomes <code>CORRECT</code> once the context has refreshed.</li>
+    <li><strong>Readiness</strong> becomes <code>ACCEPTING_TRAFFIC</code> only after <code>ApplicationRunner</code>s and <code>CommandLineRunner</code>s have finished, so warming a cache in a runner keeps the pod out of the load balancer until it is done.</li>
+    <li>When graceful shutdown starts, readiness changes to <code>REFUSING_TRAFFIC</code>; the full SIGTERM, preStop and drain sequence is in <a href="/spring-boot/production-readiness/#graceful-shutdown">Production readiness: graceful shutdown</a>.</li>
+    <li>Read the current state through the <code>ApplicationAvailability</code> bean; change it by publishing an <code>AvailabilityChangeEvent</code>.</li>
+  </ul>
+  <pre>@Component
+class ReindexJob {
+    private final ApplicationEventPublisher events;
+    private final ApplicationAvailability availability;
+
+    ReindexJob(ApplicationEventPublisher events, ApplicationAvailability availability) {
+        this.events = events;
+        this.availability = availability;
+    }
+
+    void rebuildLocalIndex() {
+        AvailabilityChangeEvent.publish(events, this, ReadinessState.REFUSING_TRAFFIC);   // drain this pod
+        try {
+            index.rebuild();
+        } finally {
+            AvailabilityChangeEvent.publish(events, this, ReadinessState.ACCEPTING_TRAFFIC);
+        }
+    }
+
+    void onCorruptedState(Exception e) {
+        AvailabilityChangeEvent.publish(events, this, LivenessState.BROKEN);              // ask for a restart
+    }
+}
+
+// React to changes (e.g. stop consuming from a queue while not ready)
+@EventListener
+void onReadiness(AvailabilityChangeEvent&lt;ReadinessState&gt; event) {
+    if (event.getState() == ReadinessState.REFUSING_TRAFFIC) consumer.pause();
+}</pre>
+
+  <h3>Kubernetes probe configuration</h3>
+  <pre>livenessProbe:
+  httpGet: { path: /actuator/health/liveness, port: 8081 }
+  periodSeconds: 10
+  failureThreshold: 3
+readinessProbe:
+  httpGet: { path: /actuator/health/readiness, port: 8081 }
+  periodSeconds: 5
+  failureThreshold: 3
+startupProbe:                     # liveness and readiness wait until this succeeds
+  httpGet: { path: /actuator/health/liveness, port: 8081 }
+  periodSeconds: 5
+  failureThreshold: 30            # up to 150 s to start before Kubernetes gives up</pre>
+  <ul>
+    <li><strong>Startup probe:</strong> without it, a JVM that takes 60 s to start (Flyway migrations, cache loading) is killed by the liveness probe before it is up, which gives <code>CrashLoopBackOff</code>.</li>
+    <li><strong>Management port caveat:</strong> probes on port 8081 test the management connector, not the main one. Setting <code>management.endpoint.health.probes.add-additional-paths=true</code> also serves the groups on the main port as <code>/livez</code> and <code>/readyz</code>, so the probe checks the connector that serves real traffic.</li>
+    <li><strong>On AWS</strong>, point the ALB target group health check at <code>/actuator/health/readiness</code> on the right port (see <a href="/spring-boot/aws-integration/#aws-observability">AWS observability</a>).</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> putting <code>db</code> in liveness turns a 2-minute database blip into a full outage: every pod fails liveness, Kubernetes restarts them all, slow JVM restarts extend the downtime, and the restart storm hammers the recovering database. Handle dependency failures in code (timeouts, circuit breakers, error responses), not with probes.</div>
+</div>
+
+<hr>
+
+<div id="metrics">
+  <h2>Metrics with Micrometer</h2>
+  <p><strong>Micrometer</strong> is a vendor-neutral metrics facade, the "SLF4J for metrics". You record against a <code>MeterRegistry</code>; the registry implementation on the classpath (<code>micrometer-registry-prometheus</code>, <code>-cloudwatch2</code>, <code>-datadog</code>, <code>-otlp</code>) decides where the data goes. Boot auto-configures the registry and binds the built-in metrics.</p>
+
+  <h3>Built-in metrics you get for free</h3>
+  <table>
+    <thead>
+      <tr><th>Metric</th><th>What it tells you</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>http.server.requests</code></td><td>Latency, count, status, exception, <strong>URI template</strong> per endpoint</td></tr>
+      <tr><td><code>http.client.requests</code></td><td>Outbound calls from Boot-built <code>RestClient</code>, <code>WebClient</code>, <code>RestTemplate</code></td></tr>
+      <tr><td><code>jvm.memory.*</code>, <code>jvm.gc.*</code>, <code>jvm.threads.*</code></td><td>Heap, GC pauses, thread counts and states</td></tr>
+      <tr><td><code>process.cpu.usage</code>, <code>system.cpu.usage</code></td><td>CPU of the JVM and the host/container</td></tr>
+      <tr><td><code>hikaricp.connections.*</code></td><td>Active, idle, <strong>pending</strong>, acquire time</td></tr>
+      <tr><td><code>tomcat.*</code></td><td>Sessions; threads with <code>server.tomcat.mbeanregistry.enabled=true</code></td></tr>
+      <tr><td><code>executor.*</code>, <code>cache.*</code>, <code>spring.data.repository.invocations</code></td><td>Thread pools, cache hit/miss, repository call timings</td></tr>
+      <tr><td>Kafka / RabbitMQ client metrics</td><td>Consumer lag, records sent and consumed</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Meter types</h3>
+  <table>
+    <thead>
+      <tr><th>Type</th><th>Measures</th><th>Example</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>Counter</code></td><td>Monotonic count (rate is computed by the backend)</td><td>Orders placed, payments failed</td></tr>
+      <tr><td><code>Gauge</code></td><td>Current value, sampled when scraped</td><td>Queue depth, pending orders</td></tr>
+      <tr><td><code>Timer</code></td><td>Count, total time, max, optional histogram/percentiles</td><td>Payment call duration</td></tr>
+      <tr><td><code>DistributionSummary</code></td><td>Distribution of non-time values</td><td>Order amount, payload size</td></tr>
+      <tr><td><code>LongTaskTimer</code></td><td>Currently running long tasks and their duration so far</td><td>Nightly export in progress</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Custom business metrics</h3>
+  <pre>@Service
+class OrderService {
+    private final Counter ordersPlaced;
+    private final Timer paymentTimer;
+    private final DistributionSummary orderAmount;
+    private final MeterRegistry registry;
+    private final PaymentClient payments;
+
+    OrderService(MeterRegistry registry, OrderRepository repo, PaymentClient payments) {
+        this.registry = registry;
+        this.payments = payments;
+        this.ordersPlaced = Counter.builder("orders.placed")
+                .description("Orders successfully placed")
+                .tag("channel", "web")                       // bounded value: web, mobile, partner
+                .register(registry);
+        this.paymentTimer = Timer.builder("payment.duration")
+                .publishPercentileHistogram()                // buckets for server-side p95/p99
+                .register(registry);
+        this.orderAmount = DistributionSummary.builder("order.amount")
+                .baseUnit("inr")
+                .register(registry);
+        Gauge.builder("orders.pending", repo, r -&gt; r.countByStatus(PENDING))
+                .register(registry);                         // repo must stay strongly referenced
+    }
+
+    void place(Order order) {
+        paymentTimer.record(() -&gt; payments.charge(order));
+        ordersPlaced.increment();
+        orderAmount.record(order.total().doubleValue());
+    }
+
+    void fail(Order order, PaymentException e) {
+        registry.counter("payments.failed", "reason", e.reasonCode()).increment();   // reason is an enum-like code
+    }
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> a <code>Gauge</code> holds only a <strong>weak reference</strong> to the object it observes. If that object is garbage-collected, the gauge reports <code>NaN</code>. Observe a bean or a field that lives as long as the application, or use <code>registry.gauge(...)</code> with a strongly held <code>AtomicInteger</code>.</div>
+
+  <h3>Declarative metrics and the Observation API</h3>
+  <ul>
+    <li><strong><code>@Timed</code> / <code>@Counted</code></strong>: a timer or counter around a method.</li>
+    <li><strong><code>@Observed</code></strong>: an <code>Observation</code> around a method, which produces a timer <em>and</em> a span.</li>
+    <li>All three are applied by aspects; in Boot 3.2+ set <code>management.observations.annotations.enabled=true</code> with AOP on the classpath. Being proxy-based, they do not apply to self-invocation or private methods (see <a href="/spring-boot/aspect-oriented-programming/">AOP</a>).</li>
+  </ul>
+  <pre>@Observed(name = "orders.place", contextualName = "place-order",
+          lowCardinalityKeyValues = {"channel", "web"})
+public Order place(OrderRequest request) { ... }
+
+// Programmatic: same result, more control
+Observation.createNotStarted("inventory.reserve", observationRegistry)
+        .lowCardinalityKeyValue("warehouse", "BLR")       // metric tag AND span tag
+        .highCardinalityKeyValue("order.id", orderId)     // span tag only: safe for unique values
+        .observe(() -&gt; inventory.reserve(items));</pre>
+  <div class="note-box"><b>Note:</b> the low/high cardinality split is the Observation API's built-in guard: low-cardinality key-values become metric tags; high-cardinality ones go only to traces, where unique values are fine.</div>
+
+  <h3>Tags and cardinality explosion</h3>
+  <p>Every unique combination of metric name and tag values is a separate <strong>time series</strong>. Tagging with an unbounded value (user id, order id, email, raw URL with ids, exception message) creates millions of series: application memory grows, the Prometheus server slows down or falls over, and SaaS backends bill per series.</p>
+  <table>
+    <thead>
+      <tr><th>Bad tag</th><th>Good tag</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>userId=81723</code></td><td><code>userTier=gold</code></td></tr>
+      <tr><td><code>uri=/orders/12345</code></td><td><code>uri=/orders/{id}</code> (what <code>http.server.requests</code> uses)</td></tr>
+      <tr><td><code>error=Connection refused to 10.0.3.7:5432</code></td><td><code>exception=ConnectException</code></td></tr>
+    </tbody>
+  </table>
+  <pre>// Client-side trap: string concatenation produces one uri tag per id
+restClient.get().uri("/orders/" + id).retrieve().body(Order.class);        // uri=/orders/12345
+restClient.get().uri("/orders/{id}", id).retrieve().body(Order.class);    // uri=/orders/{id}
+
+// Safety net: cap the distinct values of a tag
+@Bean
+MeterFilter capUriTags() {
+    return MeterFilter.maximumAllowableTags("http.client.requests", "uri", 100, MeterFilter.deny());
+}</pre>
+
+  <h3>Percentiles vs histograms</h3>
+  <ul>
+    <li><strong>Client-side percentiles</strong> (<code>management.metrics.distribution.percentiles.http.server.requests=0.95,0.99</code>): computed in each instance. Cheap to query, but <strong>cannot be aggregated</strong>: averaging the p99 of 10 pods is not the p99 of the service.</li>
+    <li><strong>Percentile histograms</strong> (<code>percentiles-histogram...=true</code>): publish bucket counters; the backend computes any percentile across all instances (<code>histogram_quantile</code> in Prometheus). Prefer them for service-level latency. More series per meter, so enable them selectively.</li>
+    <li><strong>SLO buckets</strong> (<code>management.metrics.distribution.slo.http.server.requests=100ms,300ms</code>): explicit buckets at your SLO thresholds, so "percentage of requests under 300 ms" is exact.</li>
+  </ul>
+
+  <h3>Prometheus scraping and common tags</h3>
+  <pre>management:
+  metrics:
+    tags:                                       # added to every meter
+      application: ${spring.application.name}
+      env: ${ENV:local}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+
+# Prometheus scrape job (management port, inside the cluster)
+scrape_configs:
+  - job_name: order-service
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["order-service:8081"]
+
+# p99 latency per endpoint, across all pods
+histogram_quantile(0.99,
+  sum by (le, uri) (rate(http_server_requests_seconds_bucket{application="order-service"}[5m])))</pre>
+  <p>Naming: Micrometer uses dot notation; the Prometheus registry converts it, so <code>orders.placed</code> becomes <code>orders_placed_total</code> and the timer <code>payment.duration</code> becomes <code>payment_duration_seconds_count</code>, <code>_sum</code>, <code>_max</code> and <code>_bucket</code>.</p>
+
+  <h3>What to alert on: RED, USE and SLOs</h3>
+  <ul>
+    <li><strong>RED</strong> for request-driven services: <strong>R</strong>ate (req/s), <strong>E</strong>rrors (5xx ratio), <strong>D</strong>uration (p95/p99).</li>
+    <li><strong>USE</strong> for resources: <strong>U</strong>tilization, <strong>S</strong>aturation, <strong>E</strong>rrors. Examples: Hikari pending connections, executor queue size, heap after GC, CPU throttling.</li>
+    <li><strong>SLOs:</strong> define a target such as "99.9% of requests under 300 ms over 30 days" and alert on <strong>error-budget burn rate</strong> (how fast you are using up the allowed 0.1%), not on every CPU spike. Burn-rate alerts page for real user impact and stay quiet for noise.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="tracing">
+  <h2>Distributed tracing with Micrometer Tracing</h2>
+  <h3>Concepts</h3>
+  <ul>
+    <li><strong>Trace:</strong> the whole journey of one request across services, identified by a <strong>trace id</strong>.</li>
+    <li><strong>Span:</strong> one operation inside it (an incoming HTTP request, an outgoing call, a DB query, a Kafka publish), with a span id, a parent span id, start/end time and tags.</li>
+    <li><strong>Context propagation:</strong> passing the trace id and parent span id to the next hop, across the network (headers) and across threads inside a service.</li>
+    <li><strong>Micrometer Tracing</strong> is the tracing facade in Boot 3; it <strong>replaces Spring Cloud Sleuth</strong>, which does not support Boot 3. It bridges to OpenTelemetry or Brave.</li>
+  </ul>
+
+  <h3>Setup: OpenTelemetry bridge and OTLP export</h3>
+  <pre>&lt;dependency&gt;
+  &lt;groupId&gt;io.micrometer&lt;/groupId&gt;
+  &lt;artifactId&gt;micrometer-tracing-bridge-otel&lt;/artifactId&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+  &lt;groupId&gt;io.opentelemetry&lt;/groupId&gt;
+  &lt;artifactId&gt;opentelemetry-exporter-otlp&lt;/artifactId&gt;
+&lt;/dependency&gt;
+
+management:
+  tracing:
+    sampling:
+      probability: 0.1          # default 0.1 (10%); 1.0 in dev
+    propagation:
+      type: w3c                 # default; b3 for older Zipkin/Brave estates
+  otlp:
+    tracing:
+      endpoint: http://otel-collector:4318/v1/traces</pre>
+  <p>The Brave alternative is <code>micrometer-tracing-bridge-brave</code> with <code>zipkin-reporter-brave</code>. Spring Boot 4 adds a <code>spring-boot-starter-opentelemetry</code> that pulls the right pieces together.</p>
+
+  <h3>How the context crosses services</h3>
+  <p>The default format is the <strong>W3C Trace Context</strong> <code>traceparent</code> header: version, 32-hex trace id, 16-hex parent span id, flags (01 = sampled).</p>
+  <pre>order-service                                   inventory-service
+  span A (server: POST /orders)                    span C (server: POST /reserve)
+    span B (client: POST /reserve) --- HTTP ---&gt;     parent = B, same trace id
+       traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+                       version   trace id (shared)        parent span  sampled</pre>
+  <p>Boot instruments these automatically:</p>
+  <ul>
+    <li>Incoming requests in Spring MVC and WebFlux.</li>
+    <li><code>RestClient</code>, <code>WebClient</code> and <code>RestTemplate</code> <strong>built from the auto-configured builders</strong> (<code>RestClient.Builder</code>, <code>WebClient.Builder</code>, <code>RestTemplateBuilder</code>).</li>
+    <li>Kafka and RabbitMQ templates and listeners, once observation is enabled: <code>spring.kafka.template.observation-enabled=true</code>, <code>spring.kafka.listener.observation-enabled=true</code> (similar <code>spring.rabbitmq.*</code> properties).</li>
+    <li>JDBC with the <code>datasource-micrometer</code> library, or with the OpenTelemetry Java agent.</li>
+    <li>Methods annotated with <code>@Observed</code>, and custom <code>Observation</code>s.</li>
+  </ul>
+
+  <h3>How the context crosses threads</h3>
+  <p>Inside a service, the current span lives in a <code>ThreadLocal</code>. A hop to another thread loses it unless something copies it:</p>
+  <ul>
+    <li><strong><code>@Async</code> and executors:</strong> register a <code>ContextPropagatingTaskDecorator</code> bean (Spring 6.1+), which Boot applies to the auto-configured executor; custom executors need <code>setTaskDecorator</code>. Details in <a href="/spring-boot/async-scheduling-events/#async-context">what does not propagate to async threads</a>.</li>
+    <li><strong><code>CompletableFuture.supplyAsync(task)</code></strong> without an executor uses the common pool: no propagation. Pass a decorated executor.</li>
+    <li><strong>Reactor:</strong> <code>spring.reactor.context-propagation=auto</code> (Boot 3.2+) or <code>Hooks.enableAutomaticContextPropagation()</code> restores the span and MDC on every operator (see <a href="/spring-boot/reactive-and-virtual-threads/#reactor-basics">Reactor Context</a>).</li>
+    <li><strong>Virtual threads</strong> behave like any new thread: nothing is inherited.</li>
+  </ul>
+  <pre>@Bean
+TaskDecorator contextPropagatingTaskDecorator() {
+    return new ContextPropagatingTaskDecorator();     // copies trace context, MDC and other registered ThreadLocals
+}</pre>
+
+  <h3>Baggage</h3>
+  <p><strong>Baggage</strong> is key-value context propagated with the trace to downstream services (for example <code>tenant-id</code>). Declare which fields travel over the wire and which are copied into the MDC for logging.</p>
+  <pre>management:
+  tracing:
+    baggage:
+      remote-fields: tenant-id          # sent as a header to downstream services
+      correlation:
+        fields: tenant-id               # also put into the MDC, so it appears in logs
+
+try (BaggageInScope baggage = tracer.createBaggageInScope("tenant-id", tenantId)) {
+    orderClient.place(order);           // downstream receives tenant-id with the trace
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> baggage goes to every downstream hop, including third parties if you call them with an instrumented client. Never put PII or secrets in it, and keep it small: it is added to every request.</div>
+
+  <h3>Sampling</h3>
+  <ul>
+    <li><strong>Head sampling</strong> (<code>management.tracing.sampling.probability</code>): the decision is made at the first service and propagated with the <code>sampled</code> flag, so a trace is either complete or absent.</li>
+    <li>Sampling 100% in production is expensive at high traffic (network, collector, storage). Typical setup: 1 to 10% head sampling, plus <strong>tail sampling</strong> in the OpenTelemetry Collector to keep all error and slow traces.</li>
+    <li>Unsampled requests still have trace ids in the MDC, so log correlation works for every request.</li>
+  </ul>
+
+  <h3>Trace ids in logs</h3>
+  <p>With a tracer present, Boot puts <code>traceId</code> and <code>spanId</code> in the MDC, and since Boot 3.2 the default console pattern includes them (customize with <code>logging.pattern.correlation</code>). Structured JSON formats include them as fields. That is the link from a trace to its logs.</p>
+
+  <h3>OpenTelemetry Java agent: the alternative</h3>
+  <p><code>-javaagent:opentelemetry-javaagent.jar</code> instruments the app with zero code and covers more libraries (JDBC, many clients). On AWS, the <strong>ADOT</strong> (AWS Distro for OpenTelemetry) agent and collector export to X-Ray and CloudWatch. Choose one approach per service: running the agent and the Micrometer OTel bridge together can produce duplicate spans.</p>
+
+  <h3>Troubleshooting: trace ids missing in downstream logs</h3>
+  <table>
+    <thead>
+      <tr><th>Cause</th><th>How to confirm</th><th>Fix</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Manually created client: <code>RestClient.create()</code>, <code>new RestTemplate()</code>, <code>WebClient.create()</code></td><td>No <code>traceparent</code> header on the outgoing request; no <code>http.client.requests</code> metric for it</td><td>Inject the auto-configured <code>RestClient.Builder</code> / <code>WebClient.Builder</code> / <code>RestTemplateBuilder</code></td></tr>
+      <tr><td>Thread hop without propagation (<code>@Async</code>, custom executor, <code>CompletableFuture</code>, Reactor)</td><td>Trace id present in the request thread's logs, empty in the worker's</td><td><code>ContextPropagatingTaskDecorator</code>; pass the executor; <code>spring.reactor.context-propagation=auto</code></td></tr>
+      <tr><td>Kafka/RabbitMQ observation not enabled</td><td>No <code>traceparent</code> record header; consumer starts a new trace</td><td><code>spring.kafka.template.observation-enabled=true</code> and <code>spring.kafka.listener.observation-enabled=true</code></td></tr>
+      <tr><td>Missing tracing bridge dependency</td><td>No <code>Tracer</code> bean; MDC has no <code>traceId</code> anywhere</td><td>Add <code>micrometer-tracing-bridge-otel</code> (or Brave) and Actuator</td></tr>
+      <tr><td>Propagation format mismatch (W3C vs B3)</td><td>Header sent but downstream starts a new trace</td><td>Align <code>management.tracing.propagation.type</code> across services (it accepts several)</td></tr>
+      <tr><td>Business id expected in logs, not just trace id</td><td>Downstream logs have the trace id but no <code>tenant-id</code></td><td>Baggage with <code>remote-fields</code> and <code>correlation.fields</code></td></tr>
+      <tr><td>Expecting a trace in the backend for every request</td><td>Trace id in logs, nothing in Tempo/Jaeger</td><td>That is sampling, not a bug; raise the rate in dev or add tail sampling for errors</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="logging">
+  <h2>Logging: levels, structured JSON, MDC</h2>
+  <h3>Defaults</h3>
+  <ul>
+    <li>Code logs against the <strong>SLF4J</strong> API; Boot's default backend is <strong>Logback</strong>, with console output at <code>INFO</code>. Log4j2 is supported by swapping starters.</li>
+    <li>Log to <strong>stdout</strong> in containers and let the platform ship logs (Fluent Bit, CloudWatch agent). <code>logging.file.name</code> is rarely needed there.</li>
+    <li>For custom Logback configuration use <code>logback-spring.xml</code>, not <code>logback.xml</code>: only the Spring variant supports <code>&lt;springProfile&gt;</code> and <code>&lt;springProperty&gt;</code>, because it is loaded after the <code>Environment</code> exists.</li>
+  </ul>
+
+  <h3>Levels per package and log groups</h3>
+  <pre>logging:
+  level:
+    root: INFO
+    com.example.orders: DEBUG
+    org.hibernate.SQL: DEBUG                 # SQL statements: dev only
+    web: DEBUG                               # predefined group: Spring MVC, codecs, ...
+  group:
+    payments: com.example.payments, com.example.billing   # change both with one name
+  structured:
+    format:
+      console: ecs                           # Boot 3.4+: ecs | logstash | gelf</pre>
+
+  <h3>Change the level at runtime, without restart</h3>
+  <pre>curl -s localhost:8081/actuator/loggers/com.example.orders
+# {"configuredLevel":null,"effectiveLevel":"INFO"}
+
+curl -X POST localhost:8081/actuator/loggers/com.example.orders \
+     -H 'Content-Type: application/json' -d '{"configuredLevel":"DEBUG"}'
+
+curl -X POST localhost:8081/actuator/loggers/com.example.orders \
+     -H 'Content-Type: application/json' -d '{"configuredLevel":null}'     # reset to inherited</pre>
+  <p>The change is in memory, applies to <strong>one instance</strong>, and is lost on restart. With ten pods you call each one (or use a fleet tool); this is one of the reasons the <code>loggers</code> endpoint must be write-protected.</p>
+
+  <h3>Structured JSON logs (Boot 3.4+)</h3>
+  <p><code>logging.structured.format.console</code> (and <code>.file</code>) switches output to JSON in Elastic Common Schema (<code>ecs</code>), Logstash or Graylog (<code>gelf</code>) format, with no extra library. MDC entries, including <code>traceId</code> and <code>spanId</code>, become JSON fields. Log backends (CloudWatch Logs Insights, Elasticsearch/OpenSearch, Loki) can then filter by field instead of parsing text with regex.</p>
+  <pre>{"@timestamp":"2026-12-10T03:41:07.112Z","log.level":"INFO","message":"Order placed",
+ "process.thread.name":"tomcat-handler-12","log.logger":"com.example.orders.OrderService",
+ "traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7","tenantId":"acme",
+ "service.name":"order-service"}</pre>
+
+  <h3>MDC and correlation ids</h3>
+  <p>The <strong>MDC</strong> (Mapped Diagnostic Context) is a per-thread map whose entries are added to every log line. With tracing on, the trace id <em>is</em> the correlation id; add business context (tenant, order id) yourself, and always clean up because threads are reused.</p>
+  <pre>@Component
+class TenantMdcFilter extends OncePerRequestFilter {
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
+                                    FilterChain chain) throws ServletException, IOException {
+        String tenant = Optional.ofNullable(request.getHeader("X-Tenant-Id")).orElse("unknown");
+        try (MDC.MDCCloseable ignored = MDC.putCloseable("tenantId", tenant)) {
+            chain.doFilter(request, response);             // removed even if the chain throws
+        }
+    }
+}</pre>
+  <p>If clients send a legacy <code>X-Correlation-Id</code>, keep accepting it and log it, but rely on the trace id for cross-service correlation.</p>
+
+  <h3>Best practices</h3>
+  <ol>
+    <li><strong>Parameterized logging:</strong> <code>log.info("Order {} placed", id)</code>; no string concatenation, and no <code>isDebugEnabled()</code> guard needed unless computing an argument is expensive.</li>
+    <li><strong>Log an exception once,</strong> where you handle it, with the stack trace (<code>log.error("Payment failed for {}", id, e)</code>); don't log-and-rethrow at every layer.</li>
+    <li><strong>Never log</strong> passwords, tokens, <code>Authorization</code> headers, full card numbers or personal data. Log ids, not request bodies; mask where unavoidable. Logs are often retained longer and accessed more widely than the database.</li>
+    <li><strong>Log volume costs money:</strong> ingestion and retention are billed per GB. Keep production at <code>INFO</code>, turn <code>DEBUG</code> on for a package and a limited time through <code>loggers</code>, and avoid per-item logs inside hot loops.</li>
+    <li><strong>Async appenders</strong> reduce latency for high-volume logging, but buffered events can be lost on a crash and dropped when the queue is full.</li>
+    <li><strong>Levels mean something:</strong> <code>ERROR</code> needs a human, <code>WARN</code> is unusual but handled, <code>INFO</code> is business events, <code>DEBUG</code> is diagnostic.</li>
+  </ol>
+</div>
+
+<hr>
+
+<div id="observability-stack">
+  <h2>Putting it together: an observability stack</h2>
+  <pre>Spring Boot app --metrics--&gt; /actuator/prometheus &lt;--scrape-- Prometheus --&gt; Grafana
+               --traces (OTLP)--&gt; OTel Collector --&gt; Tempo / Jaeger / AWS X-Ray
+               --JSON logs (stdout)--&gt; Fluent Bit --&gt; Loki / OpenSearch / CloudWatch Logs
+                         (traceId links logs, traces and metric exemplars)</pre>
+  <ul>
+    <li><strong>Open-source stack:</strong> Prometheus + Grafana for metrics and alerts, Tempo or Jaeger for traces, Loki for logs; Grafana links them by trace id. <strong>Exemplars</strong> (a trace id attached to a histogram bucket) let you click from a latency spike to an example slow trace.</li>
+    <li><strong>OpenTelemetry Collector</strong> as the single pipeline: the app exports OTLP once; the collector does batching, tail sampling, attribute filtering (drop PII) and fan-out to one or more vendors, so changing backends needs no code change.</li>
+    <li><strong>AWS-native:</strong> CloudWatch metrics (<code>micrometer-registry-cloudwatch2</code>) or Amazon Managed Prometheus, X-Ray or CloudWatch Application Signals through ADOT, CloudWatch Logs and Logs Insights (see <a href="/spring-boot/aws-integration/#aws-observability">AWS observability</a>).</li>
+  </ul>
+  <h3>SLOs and alerting</h3>
+  <ul>
+    <li>Alert on <strong>symptoms users feel</strong> (SLO burn rate on error ratio and latency), not on causes (CPU 80%); use cause metrics on dashboards for diagnosis.</li>
+    <li>Every alert needs an owner and a runbook link; an alert nobody acts on should be deleted.</li>
+    <li>Annotate deployments on dashboards: the first question in any incident is "what changed?"</li>
+  </ul>
+  <p>For the step-by-step investigation of a latency problem (thread dumps, pool metrics, the "high latency, low CPU" pattern), see <a href="/spring-boot/debugging-troubleshooting/#performance-jvm">Debugging: performance and JVM issues</a>.</p>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet: key properties</h2>
+  <table>
+    <thead>
+      <tr><th>Property</th><th>Purpose</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>management.endpoints.web.exposure.include</code></td><td>Which endpoints are reachable over HTTP (default: <code>health</code>)</td></tr>
+      <tr><td><code>management.server.port</code></td><td>Separate port for Actuator</td></tr>
+      <tr><td><code>management.endpoint.&lt;id&gt;.access</code></td><td>Boot 3.4+: <code>none</code> | <code>read-only</code> | <code>unrestricted</code></td></tr>
+      <tr><td><code>management.endpoint.health.show-details</code></td><td><code>never</code> | <code>when-authorized</code> | <code>always</code></td></tr>
+      <tr><td><code>management.endpoint.health.probes.enabled</code></td><td>Liveness/readiness groups (auto on Kubernetes)</td></tr>
+      <tr><td><code>management.endpoint.health.group.&lt;name&gt;.include</code></td><td>Indicators in a health group</td></tr>
+      <tr><td><code>management.endpoint.env.show-values</code></td><td>Unmask property values (keep <code>never</code>)</td></tr>
+      <tr><td><code>management.metrics.tags.*</code></td><td>Common tags on every meter</td></tr>
+      <tr><td><code>management.metrics.distribution.percentiles-histogram.*</code></td><td>Publish histogram buckets for a meter</td></tr>
+      <tr><td><code>management.observations.annotations.enabled</code></td><td>Enable <code>@Observed</code>, <code>@Timed</code>, <code>@Counted</code> aspects (3.2+)</td></tr>
+      <tr><td><code>management.tracing.sampling.probability</code></td><td>Head sampling rate (default 0.1)</td></tr>
+      <tr><td><code>management.otlp.tracing.endpoint</code></td><td>Where to send spans</td></tr>
+      <tr><td><code>management.tracing.baggage.remote-fields</code></td><td>Baggage propagated downstream</td></tr>
+      <tr><td><code>logging.level.&lt;package&gt;</code></td><td>Level per logger or group</td></tr>
+      <tr><td><code>logging.structured.format.console</code></td><td>JSON logs: <code>ecs</code> | <code>logstash</code> | <code>gelf</code> (3.4+)</td></tr>
+    </tbody>
+  </table>
+  <p>The endpoint list in one line per row is also on the <a href="/spring-boot/spring-boot-cheat-sheet/#actuator">Spring Boot cheat sheet</a>.</p>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#three-pillars">What are the three pillars of observability, and which tool covers each in Boot?</a></li>
+    <li><a href="#actuator-endpoints">What is Actuator, and which endpoints are exposed by default?</a></li>
+    <li><a href="#actuator-endpoints">Which Actuator endpoints are dangerous to expose, and why?</a></li>
+    <li><a href="#q2-expose-safely">How do you expose Actuator safely?</a></li>
+    <li><a href="#health-probes">How does health aggregation work, and what HTTP status does DOWN return?</a></li>
+    <li><a href="#health-probes">How do you write a custom health indicator?</a></li>
+    <li><a href="#q1-liveness-readiness">Liveness vs readiness: what each does on failure and what each should check?</a></li>
+    <li><a href="#q1-liveness-readiness">Both probes include the DB indicator and the DB has a 2-minute blip. What happens?</a></li>
+    <li><a href="#health-probes">What is a startup probe for, and how do you take a pod out of rotation programmatically?</a></li>
+    <li><a href="#metrics">What is Micrometer?</a></li>
+    <li><a href="#metrics">Name five built-in metrics you'd put on a service dashboard.</a></li>
+    <li><a href="#q7-custom-metric">How do you add a custom business metric?</a></li>
+    <li><a href="#q4-cardinality">What is cardinality explosion? Give a bad and a good tag.</a></li>
+    <li><a href="#metrics">Client-side percentiles vs histograms: which can you aggregate?</a></li>
+    <li><a href="#metrics">What are RED and USE metrics, and how do you alert on an SLO?</a></li>
+    <li><a href="#q5-trace-propagation">How does distributed tracing work in Boot 3, and how does a trace id get from service A to service B?</a></li>
+    <li><a href="#tracing">Why are trace ids missing in downstream logs?</a></li>
+    <li><a href="#q9-sampling">Should you sample 100% of traces in production?</a></li>
+    <li><a href="#logging">How do you enable JSON logs in Boot 3.4?</a></li>
+    <li><a href="#q6-log-level">How do you change a log level in production without a restart?</a></li>
+    <li><a href="#q3-p99">How would you find why p99 latency increased?</a></li>
+    <li><a href="#q8-metrics-missing">Why are my custom metrics not in Prometheus?</a></li>
+    <li><a href="#q10-crashloop">Pods restart in a loop right after deployment. What do you check?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="actuator-observability-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-liveness-readiness">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">What is the difference between liveness and readiness, and why must the database not be in liveness?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Liveness</strong> asks "is this process broken beyond repair?"; when it fails, Kubernetes <strong>restarts</strong> the container. <strong>Readiness</strong> asks "can this instance serve traffic right now?"; when it fails, the pod is <strong>removed from Service endpoints</strong> but keeps running. A database outage is not something a restart fixes, so putting the DB in liveness turns a dependency blip into a restart storm across every pod.</p>
+      <h4>Scenario: both probes include the DB, and the DB has a 2-minute blip</h4>
+      <ul>
+        <li><strong>Liveness fails on all pods:</strong> Kubernetes restarts every pod. JVM restarts are slow (warm-up, migrations, caches), so the outage outlasts the blip, and reconnecting pods hammer the recovering database.</li>
+        <li><strong>Readiness fails on all pods:</strong> the Service has no endpoints; every client gets 503, even for endpoints that don't need the DB (cached reads, health of other features).</li>
+      </ul>
+      <h4>Correct setup</h4>
+      <pre>management:
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      group:
+        liveness:
+          include: livenessState                  # only the process' own state
+        readiness:
+          include: readinessState                 # plus instance-local checks only</pre>
+      <ul>
+        <li>Handle DB failure in code: timeouts, circuit breakers, meaningful error responses.</li>
+        <li>Use readiness for instance-local conditions: warm-up not finished, draining on shutdown, a local cache rebuilding (<code>AvailabilityChangeEvent.publish(..., ReadinessState.REFUSING_TRAFFIC)</code>).</li>
+        <li>Add a <strong>startup probe</strong> so a slow start isn't killed by liveness.</li>
+        <li>Keep a separate "deep" health group with dependencies for dashboards, not for probes.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I ask of every probe check: 'would restarting this pod, or removing it from the load balancer, fix this?' For a shared database the answer is no for both, so the database belongs in alerts and circuit breakers, not in probes."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-expose-safely">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">How do you expose Actuator safely?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Expose only what you use, on a separate management port that the public load balancer doesn't route, protected by Spring Security, with sensitive endpoints (<code>heapdump</code>, <code>env</code>, <code>configprops</code>, <code>threaddump</code>, <code>shutdown</code>) not exposed at all or locked to an operations role. Only <code>health</code> should be anonymously reachable, and without details.</p>
+      <h4>Target: health public on 8080; info, prometheus, loggers on 8081; no heapdump/env over HTTP</h4>
+      <pre>management:
+  server:
+    port: 8081                                     # not in the Ingress/ALB; scraped inside the cluster
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,loggers    # heapdump and env are simply not listed
+    access:
+      default: read-only                           # Boot 3.4+: no write operations by default
+  endpoint:
+    health:
+      probes:
+        enabled: true
+        add-additional-paths: true                 # /livez and /readyz on the main port 8080
+      show-details: when-authorized
+    loggers:
+      access: unrestricted                         # the one endpoint that needs POST</pre>
+      <ul>
+        <li><strong>Authentication:</strong> a security filter chain matching <code>EndpointRequest.toAnyEndpoint()</code> that permits <code>health</code>/<code>info</code> and requires an <code>OPS</code> role for the rest (see <a href="/spring-boot/spring-security/#headers-actuator">Actuator security</a>).</li>
+        <li><strong>Network:</strong> Kubernetes NetworkPolicy or security groups so only Prometheus and the kubelet reach port 8081.</li>
+        <li><strong>Values:</strong> keep <code>show-values=never</code> for <code>env</code>/<code>configprops</code>.</li>
+        <li><strong>Verify:</strong> from outside, <code>curl https://api.example.com/actuator/heapdump</code> must return 404, not a file.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I treat <code>heapdump</code> as equivalent to leaking every secret in memory. Defense in depth: not exposed, not routed, and authenticated, so any single misconfiguration still doesn't open it."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-p99">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">p99 latency of a service increased. How would you find out why?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">I go from <strong>metrics to traces to logs</strong>. Metrics narrow it down: which endpoint, which instances, since when, and what changed at that time. Traces show which span inside a slow request grew. Logs filtered by that trace id show exactly what happened. Then, if the time is spent inside the JVM, thread dumps and profiling.</p>
+      <h4>Step by step</h4>
+      <ol>
+        <li><strong>Scope it:</strong> <code>http.server.requests</code> p99 by <code>uri</code>, <code>status</code> and instance. One endpoint or all? One pod or all? Correlate with deploys, traffic, config changes.</li>
+        <li><strong>Saturation (USE):</strong> <code>hikaricp.connections.pending</code>, executor queue size, Tomcat busy threads, CPU (and CPU throttling in containers), <code>jvm.gc.pause</code>, heap after GC.</li>
+        <li><strong>Dependencies:</strong> <code>http.client.requests</code> per downstream, DB query timings; did a dependency get slower?</li>
+        <li><strong>Traces:</strong> search for traces of that endpoint with duration above the p99, or click an exemplar; compare the span breakdown with a fast trace. The span that grew is your suspect (a query, a downstream call, a lock wait).</li>
+        <li><strong>Logs:</strong> filter by the trace id for errors, retries, timeouts, unusual parameters.</li>
+        <li><strong>Inside the JVM:</strong> if latency is high and CPU low, threads are waiting: take a few thread dumps; if CPU is high, profile (see <a href="/spring-boot/debugging-troubleshooting/#performance-jvm">performance and JVM issues</a>).</li>
+      </ol>
+      <h4>Usual culprits</h4>
+      <ul>
+        <li>Connection pool exhaustion (pending connections), slow query after data growth, N+1 after a code change.</li>
+        <li>Retries without backoff against a degraded dependency (latency multiplied).</li>
+        <li>GC pauses from a memory leak or undersized heap; CPU throttling from a low container limit.</li>
+        <li>A noisy neighbour: one tenant or one endpoint saturating a shared pool.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "p99 problems are usually queueing problems. So I look for the saturated resource first, pool pending counts, queue sizes, throttling, rather than reading code. And I check the deploy timeline, because most regressions follow a change."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-cardinality">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">What is high cardinality in metrics, and why does it hurt?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Cardinality</strong> is the number of distinct time series a metric produces: one per unique combination of tag values. A tag with unbounded values (user id, order id, raw URL path, exception message) creates a new series for every value. That grows memory in the application and the metrics backend, slows queries, can crash Prometheus, and multiplies the bill on SaaS backends that charge per series.</p>
+      <h4>Arithmetic</h4>
+      <p><code>http.server.requests</code> with 20 URI templates x 5 statuses x 3 methods x 30 histogram buckets is 9,000 series per instance; fine. Replace the URI template with raw paths containing order ids and it becomes millions.</p>
+      <h4>Prevention</h4>
+      <ul>
+        <li>Tag with <strong>bounded categories</strong>: <code>tier</code>, <code>region</code>, <code>channel</code>, <code>status</code>, exception class name.</li>
+        <li>Use URI templates on clients: <code>uri("/orders/{id}", id)</code>, never string concatenation.</li>
+        <li>With the Observation API, put unique values in <code>highCardinalityKeyValue</code>: they go to spans, not metrics.</li>
+        <li>Guard with a <code>MeterFilter</code> (<code>maximumAllowableTags</code>, or <code>deny</code> by tag) and enable histograms only on meters you query.</li>
+        <li>Per-user questions belong in logs or traces, which are designed for high-cardinality data.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "My rule: metrics answer 'how many and how fast' across categories; traces and logs answer 'which one'. If a tag would let you identify a single user or order, it belongs in a trace, not a metric."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-trace-propagation">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">How does trace context propagate across services and across threads?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Across services</strong>, the instrumented client injects the current trace id and span id into the outgoing request, by default as the W3C <code>traceparent</code> header (or Kafka record header); the instrumented server on the other side extracts it and creates a child span in the same trace. <strong>Across threads</strong>, the current context lives in a <code>ThreadLocal</code>, so it must be explicitly captured and restored on the new thread with a <code>ContextPropagatingTaskDecorator</code>, or Reactor's automatic context propagation.</p>
+      <h4>Across services: what has to be true</h4>
+      <ul>
+        <li>The tracing bridge is on the classpath (<code>micrometer-tracing-bridge-otel</code>).</li>
+        <li>The client is built from Boot's builder (<code>RestClient.Builder</code>, <code>WebClient.Builder</code>, <code>RestTemplateBuilder</code>), not <code>RestClient.create()</code>.</li>
+        <li>Messaging observation is enabled (<code>spring.kafka.template.observation-enabled</code>, <code>spring.kafka.listener.observation-enabled</code>).</li>
+        <li>Both sides use the same propagation format (W3C by default).</li>
+      </ul>
+      <pre>@Bean
+RestClient inventoryClient(RestClient.Builder builder) {      // instrumented: adds traceparent
+    return builder.baseUrl("http://inventory-service").build();
+}
+// RestClient.create("http://inventory-service")             // not instrumented: trace breaks here</pre>
+      <h4>Across threads</h4>
+      <pre>@Bean
+TaskDecorator contextPropagatingTaskDecorator() {
+    return new ContextPropagatingTaskDecorator();          // applied to Boot's applicationTaskExecutor
+}
+
+# Reactor (WebFlux, WebClient chains)
+spring.reactor.context-propagation=auto</pre>
+      <ul>
+        <li>Custom <code>ThreadPoolTaskExecutor</code> beans need <code>setTaskDecorator(...)</code> themselves.</li>
+        <li><code>CompletableFuture.supplyAsync</code> without an executor, raw <code>new Thread</code> and virtual threads you create yourself inherit nothing.</li>
+        <li>Business context (tenant id) travels as <strong>baggage</strong> (<code>management.tracing.baggage.remote-fields</code>).</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "When trace ids go missing downstream, I check three boundaries in order: the client (was it built from Boot's builder?), the thread hop (is there a context-propagating decorator?), and messaging (is observation enabled?). In my experience one of those three is always the culprit."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-log-level">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">How do you change a log level in production without a restart?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">With the Actuator <code>loggers</code> endpoint: <code>POST /actuator/loggers/com.example.orders</code> with body <code>{"configuredLevel":"DEBUG"}</code>. The change takes effect immediately in the running logging system, and <code>{"configuredLevel":null}</code> resets it to the inherited level. It is in memory and per instance, so it is lost on restart and has to be applied to each pod.</p>
+      <pre>curl -X POST http://order-service:8081/actuator/loggers/com.example.orders \
+     -H 'Content-Type: application/json' -u ops:*** \
+     -d '{"configuredLevel":"DEBUG"}'
+
+# also works for log groups
+curl -X POST http://order-service:8081/actuator/loggers/payments \
+     -H 'Content-Type: application/json' -u ops:*** -d '{"configuredLevel":"TRACE"}'</pre>
+      <h4>Operational care</h4>
+      <ul>
+        <li>The endpoint must be exposed, on the management port, and write access restricted to an operations role (with Boot 3.4+ access control, <code>unrestricted</code> only where needed).</li>
+        <li>Target a narrow package, not <code>root</code>; DEBUG on Hibernate or Spring web at high traffic can multiply log volume and latency.</li>
+        <li>Set a reminder to reset it; DEBUG left on for days is a cost and data-exposure risk.</li>
+        <li>For a fleet-wide change, use a config change through your configuration system, or call each pod.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Runtime log levels are my first move in an incident because they need no deploy, but I scope them to one package and often one pod, so I get the detail without flooding the log pipeline."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-custom-metric">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">How do you add a custom business metric?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Inject the <code>MeterRegistry</code> and register the right meter type: a <code>Counter</code> for events (orders placed), a <code>Timer</code> for durations, a <code>Gauge</code> for a current value (pending orders), a <code>DistributionSummary</code> for amounts. Or annotate methods with <code>@Observed</code>, <code>@Timed</code> or <code>@Counted</code> once the aspects are enabled. Keep tags bounded and add common tags for the application and environment.</p>
+      <pre>@Component
+class CheckoutMetrics {
+    private final MeterRegistry registry;
+    private final Timer checkoutTimer;
+
+    CheckoutMetrics(MeterRegistry registry) {
+        this.registry = registry;
+        this.checkoutTimer = Timer.builder("checkout.duration")
+                .description("End-to-end checkout time")
+                .publishPercentileHistogram()
+                .register(registry);
+    }
+
+    void orderPlaced(Order order) {
+        registry.counter("orders.placed",
+                "channel", order.channel().name(),         // WEB, MOBILE, PARTNER
+                "payment", order.paymentMethod().name())   // CARD, UPI, WALLET
+                .increment();
+    }
+
+    &lt;T&gt; T timeCheckout(Supplier&lt;T&gt; checkout) {
+        return checkoutTimer.record(checkout);
+    }
+}</pre>
+      <h4>Checklist</h4>
+      <ul>
+        <li>Naming: lowercase dot-separated, unit in the base unit (<code>seconds</code>, <code>bytes</code>), not in the name.</li>
+        <li>Register meters once (constructor) or via <code>registry.counter(name, tags)</code>, which returns the existing meter for the same name and tags.</li>
+        <li>Gauges: keep the observed object strongly referenced.</li>
+        <li>Verify locally at <code>/actuator/metrics/orders.placed</code> and <code>/actuator/prometheus</code>.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Business metrics are what product and on-call actually care about: orders per minute dropping to zero catches bugs that every technical metric misses. I put one business-level alert next to the RED alerts for every critical flow."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-metrics-missing">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">Your custom metrics don't show up in Prometheus. What do you check?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Work from the app outwards: is the meter registered (visible at <code>/actuator/metrics</code>)? Is the Prometheus registry on the classpath and the <code>prometheus</code> endpoint exposed? Is Prometheus scraping the right port and path? And are you looking for the right converted name?</p>
+      <ol>
+        <li><strong><code>micrometer-registry-prometheus</code> missing:</strong> no <code>/actuator/prometheus</code> endpoint at all.</li>
+        <li><strong><code>prometheus</code> not in <code>exposure.include</code></strong>, or blocked by Spring Security (scraper gets 401/403).</li>
+        <li><strong>Meter registered on a different registry:</strong> <code>new SimpleMeterRegistry()</code> or <code>Metrics.globalRegistry</code> instead of the injected <code>MeterRegistry</code>.</li>
+        <li><strong>Gauge garbage-collected:</strong> it shows <code>NaN</code> because Gauges hold weak references.</li>
+        <li><strong>Meter created lazily:</strong> if <code>registry.counter(...)</code> is only called when the first event happens, the series does not exist until then; register it at startup if dashboards need a zero.</li>
+        <li><strong>Wrong name:</strong> <code>orders.placed</code> becomes <code>orders_placed_total</code>; timers get a <code>_seconds</code> suffix.</li>
+        <li><strong>Scrape config:</strong> wrong port (management port 8081?), wrong <code>metrics_path</code>, target down; check Prometheus' Targets page.</li>
+        <li><strong>Denied by a <code>MeterFilter</code>:</strong> a filter added to cap cardinality may be removing it.</li>
+      </ol>
+      <div class="ans-insight">Interview differentiator: "I always check <code>/actuator/prometheus</code> from inside the pod first; it splits the problem in half: either the app isn't producing the metric, or Prometheus isn't collecting it."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q9-sampling">
+    <summary><span class="qa-q-num">Q9</span><span class="qa-q-text">Should you sample 100% of traces in production?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Usually not at high traffic: every span costs CPU, network, collector capacity and storage, and most traces of successful fast requests are never looked at. The common setup is low <strong>head sampling</strong> (1 to 10%, Boot's default is 10%) plus <strong>tail sampling</strong> in the OpenTelemetry Collector, which keeps every error and slow trace after seeing the whole trace.</p>
+      <ul>
+        <li><strong>Head sampling</strong> (<code>management.tracing.sampling.probability</code>): decided at the entry service and propagated in the <code>traceparent</code> flags, so downstream services follow the same decision and traces stay complete.</li>
+        <li><strong>Tail sampling:</strong> the collector buffers spans per trace, then keeps it if it has an error, exceeds a latency threshold or matches a rule. It needs all spans of a trace to reach the same collector instance.</li>
+        <li><strong>Low-traffic services</strong> can afford 100%; decide by volume and budget, not by habit.</li>
+        <li>Logs still carry the trace id of unsampled requests, so correlation works regardless.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I want 100% of the interesting traces, not 100% of traces. Tail sampling on errors and latency gets me that at a fraction of the cost."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q10-crashloop">
+    <summary><span class="qa-q-num">Q10</span><span class="qa-q-text">After a deployment, pods restart in a loop (<code>CrashLoopBackOff</code>) or the ALB marks them unhealthy. What do you check?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">First, distinguish "the app crashed" from "a probe killed it". <code>kubectl logs --previous</code> and <code>kubectl describe pod</code> show whether the container exited with a startup exception, was OOMKilled, or was restarted because the liveness probe failed. Probe-induced restarts usually come from a liveness probe that fires before a slow JVM is up, or a probe pointed at the wrong path or port.</p>
+      <h4>Checklist</h4>
+      <ul>
+        <li><strong>Liveness too aggressive for startup:</strong> add a <code>startupProbe</code> with enough <code>failureThreshold x periodSeconds</code> for the worst-case start.</li>
+        <li><strong>Wrong path or port:</strong> probes on 8080 while Actuator moved to <code>management.server.port=8081</code>, or the probe group isn't enabled outside Kubernetes (<code>management.endpoint.health.probes.enabled=true</code>).</li>
+        <li><strong>Security blocks the health endpoint:</strong> the probe gets 401 and counts it as failure; permit <code>/actuator/health/**</code>.</li>
+        <li><strong>Readiness depends on a shared dependency</strong> that is down or slow, so no pod ever becomes ready.</li>
+        <li><strong>Real crash:</strong> a configuration or bean creation error at startup (see <a href="/spring-boot/debugging-troubleshooting/#startup-failures">startup failures</a>), or an OOMKill from container memory limits.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The exit reason tells me where to look: a Java stack trace means the app, 'Liveness probe failed' in the events means my probe design, and exit code 137 means memory. I never just raise the probe timeout without knowing which one it is."</div>
+    </div>
+  </details>
+</div>

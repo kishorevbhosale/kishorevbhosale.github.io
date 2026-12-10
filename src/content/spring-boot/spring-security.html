@@ -1,0 +1,1351 @@
+---
+title: "Spring Security Architecture – Filter Chain, Authentication & Authorization"
+description: "Spring Security 6 interview guide: DelegatingFilterProxy, FilterChainProxy and the filter order, SecurityContextHolder, AuthenticationManager and providers, password hashing with BCrypt and Argon2, SecurityFilterChain config, method security and ownership checks, CSRF, CORS, sessions vs JWT, SecurityContext in async code, security headers, mTLS, 401/403 troubleshooting and a hardening checklist."
+heading: "Spring Security Architecture: Filters, Authentication & Authorization"
+nav: "Spring Security"
+---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Authentication vs authorization:</strong> authentication proves <em>who</em> you are; authorization decides <em>what</em> you may do. Authentication always comes first.</li>
+    <li><strong>Servlet integration:</strong> <code>DelegatingFilterProxy</code> (a servlet filter) hands the request to the <code>FilterChainProxy</code> bean, which picks the <strong>first matching</strong> <code>SecurityFilterChain</code>.</li>
+    <li><strong>Configuration style (6.x):</strong> one or more <code>SecurityFilterChain</code> beans with the lambda DSL. <code>WebSecurityConfigurerAdapter</code> is removed.</li>
+    <li><strong><code>SecurityContextHolder</code>:</strong> holds the current <code>Authentication</code> in a <code>ThreadLocal</code> by default, so it does not reach <code>@Async</code> threads on its own.</li>
+    <li><strong>Authentication pipeline:</strong> a filter builds an unauthenticated token, <code>ProviderManager</code> asks each <code>AuthenticationProvider</code>, and the result is stored in the <code>SecurityContext</code>.</li>
+    <li><strong>Roles vs authorities:</strong> a role is an authority with the <code>ROLE_</code> prefix. <code>hasRole('ADMIN')</code> checks <code>ROLE_ADMIN</code>; JWT scopes become <code>SCOPE_xxx</code>.</li>
+    <li><strong>Passwords:</strong> store them with an adaptive, salted one-way hash (Argon2id or BCrypt) behind a <code>DelegatingPasswordEncoder</code>. Never encrypt them and never use plain SHA-256.</li>
+    <li><strong>URL authorization:</strong> <code>authorizeHttpRequests</code> rules are checked top to bottom, the first match wins, and <code>anyRequest()</code> goes last.</li>
+    <li><strong>Method security:</strong> <code>@EnableMethodSecurity</code> plus <code>@PreAuthorize</code>. It is proxy-based, so self-invocation is not secured.</li>
+    <li><strong>401 vs 403:</strong> <code>ExceptionTranslationFilter</code> sends "not authenticated" to the <code>AuthenticationEntryPoint</code> (401) and "authenticated but forbidden" to the <code>AccessDeniedHandler</code> (403).</li>
+    <li><strong>CSRF:</strong> needed when the browser sends credentials automatically (session or JWT cookies). It is safe to disable for pure <code>Authorization: Bearer</code> APIs.</li>
+    <li><strong>Session vs JWT:</strong> sessions give instant revocation and small cookies; stateless tokens scale horizontally and suit APIs and mobile clients, but revocation is harder.</li>
+    <li><strong>mTLS:</strong> both sides present X.509 certificates. It proves which <em>workload</em> is calling; OAuth2 client credentials say what it is <em>allowed</em> to do. They are often combined.</li>
+    <li><strong>Zero-config defaults:</strong> adding the starter secures every endpoint, generates a password for user <code>user</code>, and enables form login, HTTP Basic, CSRF, security headers and session fixation protection.</li>
+    <li><strong>Debugging:</strong> <code>logging.level.org.springframework.security=TRACE</code> shows the chosen chain, every filter and the reason for a denial. Turn it on first for any surprising 401 or 403.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="core-concepts">
+  <h2>Core concepts: authentication, authorization, principal, authorities</h2>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>Authentication (AuthN)</th><th>Authorization (AuthZ)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Question</strong></td><td>Who are you?</td><td>Are you allowed to do this?</td></tr>
+      <tr><td><strong>Input</strong></td><td>Credentials: password, token, certificate, API key</td><td>The authenticated identity plus the resource and action</td></tr>
+      <tr><td><strong>Failure</strong></td><td>401 Unauthorized (the name is historical: it means unauthenticated)</td><td>403 Forbidden</td></tr>
+      <tr><td><strong>Where in Spring</strong></td><td>Authentication filters + <code>AuthenticationManager</code></td><td><code>AuthorizationFilter</code> (URLs) and method-security interceptors</td></tr>
+      <tr><td><strong>Result</strong></td><td>An authenticated <code>Authentication</code> in the <code>SecurityContext</code></td><td>Allow, or throw <code>AccessDeniedException</code></td></tr>
+    </tbody>
+  </table>
+  <h3>The vocabulary</h3>
+  <ul>
+    <li><strong>Principal:</strong> the identity of the caller, typically a <code>UserDetails</code>, a username, or a <code>Jwt</code>. <code>authentication.getName()</code> returns its name (for a JWT, the <code>sub</code> claim by default).</li>
+    <li><strong>Credentials:</strong> the proof, such as a password. <code>ProviderManager</code> erases them after successful authentication by default.</li>
+    <li><strong>Authorities:</strong> a <code>Collection&lt;? extends GrantedAuthority&gt;</code> of plain strings such as <code>orders:read</code>, <code>ROLE_ADMIN</code> or <code>SCOPE_orders:write</code>. Spring Security has no separate "role" type.</li>
+    <li><strong>Role:</strong> just a naming convention, an authority with the <code>ROLE_</code> prefix. <code>hasRole('ADMIN')</code> adds the prefix for you; <code>hasAuthority('ROLE_ADMIN')</code> is the same check written in full.</li>
+    <li><strong>Scopes from a JWT:</strong> the resource server maps the <code>scope</code> / <code>scp</code> claim to authorities with the <code>SCOPE_</code> prefix, so check them with <code>hasAuthority('SCOPE_orders:write')</code>, not <code>hasRole</code>. See <a href="/spring-boot/jwt-oauth2-oidc/#spring-boot-config">JWT resource server configuration</a>.</li>
+    <li><strong>SecurityContext:</strong> the holder of the current <code>Authentication</code>, kept per request thread by <code>SecurityContextHolder</code> (see <a href="#security-context">SecurityContextHolder</a>).</li>
+  </ul>
+  <h3 id="zero-config-defaults">What you get with zero configuration</h3>
+  <p>Adding <code>spring-boot-starter-security</code> without declaring a <code>SecurityFilterChain</code> gives you a secure-by-default application:</p>
+  <ol>
+    <li><strong>Every endpoint requires authentication</strong>, including ones you add later.</li>
+    <li><strong>One in-memory user</strong> named <code>user</code> with a random password printed in the startup log ("Using generated security password: ..."). Override it with <code>spring.security.user.name</code> / <code>password</code>; it disappears once you declare your own <code>UserDetailsService</code> bean.</li>
+    <li><strong>Form login and HTTP Basic</strong>: browsers get redirected to a generated <code>/login</code> page, API clients get 401 with <code>WWW-Authenticate: Basic</code>.</li>
+    <li><strong>CSRF protection</strong> on state-changing requests, <strong>security headers</strong> (<code>X-Content-Type-Options</code>, <code>X-Frame-Options</code>, cache control, HSTS on HTTPS) and <strong>session fixation protection</strong>.</li>
+  </ol>
+  <p>As soon as you declare your own <code>SecurityFilterChain</code> bean, Boot's default chain backs off and only what you configure applies.</p>
+  <pre>// Same user, three equivalent ways to express a check
+.requestMatchers("/admin/**").hasRole("ADMIN")                 // checks ROLE_ADMIN
+.requestMatchers("/admin/**").hasAuthority("ROLE_ADMIN")       // identical
+.requestMatchers(HttpMethod.POST, "/api/orders/**").hasAuthority("SCOPE_orders:write")
+
+// Wrong: hasRole adds the prefix itself; 6.x rejects a role name starting with ROLE_ at startup
+.requestMatchers("/admin/**").hasRole("ROLE_ADMIN")</pre>
+  <div class="tip-box"><b>Interview tip:</b> "Coarse business roles go in <code>ROLE_</code> authorities; fine-grained permissions or OAuth2 scopes go in plain authorities. I prefer permission-style authorities like <code>orders:refund</code> in checks, because roles change more often than the operations the code protects."</div>
+</div>
+
+<hr>
+
+<div id="architecture">
+  <h2>Architecture: from the servlet container to the security filters</h2>
+  <p>Spring Security on the servlet stack is <strong>entirely a chain of servlet filters</strong>. It runs before the <code>DispatcherServlet</code>, so a rejected request never reaches your controller (see <a href="/spring-boot/servlets/">Servlets</a> and <a href="/spring-boot/spring-mvc-internals/">Spring MVC internals</a>).</p>
+  <pre>HTTP request
+    |
+    v
+Servlet container filter chain (Tomcat)
+    |  other servlet filters (encoding, observation, ...)
+    v
+DelegatingFilterProxy  name = "springSecurityFilterChain"   (plain servlet Filter)
+    |  looks up the bean lazily: the filter is registered before the context is ready
+    v
+FilterChainProxy  (bean "springSecurityFilterChain")
+    |  firewall checks (StrictHttpFirewall), then picks the FIRST SecurityFilterChain
+    |  whose securityMatcher matches the request
+    |
+    +-- @Order(1)  SecurityFilterChain  securityMatcher("/api/**")    stateless JWT
+    +-- @Order(2)  SecurityFilterChain  securityMatcher("/admin/**")  form login + session
+    +-- @Order(3)  SecurityFilterChain  (any request)                 fallback
+                     |
+                     v
+          security filters of the chosen chain, in a fixed order
+          SecurityContextHolderFilter -&gt; HeaderWriterFilter -&gt; CorsFilter -&gt; CsrfFilter
+          -&gt; ... authentication filters ... -&gt; ExceptionTranslationFilter
+          -&gt; AuthorizationFilter
+                     |
+                     v
+          rest of the servlet chain -&gt; DispatcherServlet -&gt; controller</pre>
+  <ul>
+    <li><strong><code>DelegatingFilterProxy</code>:</strong> bridges the servlet container's lifecycle and the Spring <code>ApplicationContext</code>. Spring Boot registers it automatically.</li>
+    <li><strong><code>FilterChainProxy</code>:</strong> the single entry point. It clears the <code>SecurityContextHolder</code> at the end of each request, applies the <code>HttpFirewall</code> (rejects encoded slashes, <code>..</code> path traversal, non-normalized URLs) and is the best place to set a breakpoint when debugging.</li>
+    <li><strong>Only one chain runs per request:</strong> the first chain whose matcher matches. Chains are not merged.</li>
+  </ul>
+  <h3>Multiple chains: API and admin UI in one application</h3>
+  <pre>@Configuration
+@EnableWebSecurity
+@EnableMethodSecurity
+class SecurityConfig {
+
+    @Bean
+    @Order(1)
+    SecurityFilterChain apiChain(HttpSecurity http) throws Exception {
+        http.securityMatcher("/api/**")  // this chain only handles /api/**
+            .authorizeHttpRequests(auth -&gt; auth.anyRequest().authenticated())
+            .sessionManagement(s -&gt; s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .csrf(csrf -&gt; csrf.disable())  // bearer tokens only, see CSRF section
+            .oauth2ResourceServer(rs -&gt; rs.jwt(Customizer.withDefaults()));
+        return http.build();
+    }
+
+    @Bean
+    @Order(2)
+    SecurityFilterChain adminChain(HttpSecurity http) throws Exception {
+        http.securityMatcher("/admin/**", "/login", "/logout")
+            .authorizeHttpRequests(auth -&gt; auth
+                .requestMatchers("/login").permitAll()
+                .anyRequest().hasRole("ADMIN"))
+            .formLogin(form -&gt; form.loginPage("/login").defaultSuccessUrl("/admin"))
+            .logout(Customizer.withDefaults());  // CSRF stays enabled: session cookies
+        return http.build();
+    }
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> a chain without <code>securityMatcher</code> matches every request. If it has a higher priority (lower <code>@Order</code>) than a specific chain, the specific chain is never used. Spring Security 6 detects the obvious case at startup ("A filter chain that matches any request has already been configured"), so always give the catch-all chain the lowest priority.</div>
+</div>
+
+<hr>
+
+<div id="filter-order">
+  <h2>The security filters, in order</h2>
+  <p>Each chain contains only the filters for the features you enabled, but they always appear in this relative order (defined by <code>FilterOrderRegistration</code>). Knowing the order explains most "why did I get 401/403" puzzles.</p>
+  <table>
+    <thead>
+      <tr><th>#</th><th>Filter</th><th>Purpose</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>1</td><td><code>DisableEncodeUrlFilter</code></td><td>Stops the session id from being written into URLs (<code>;jsessionid=</code>)</td></tr>
+      <tr><td>2</td><td><code>WebAsyncManagerIntegrationFilter</code></td><td>Propagates the <code>SecurityContext</code> to <code>Callable</code> async MVC processing</td></tr>
+      <tr><td>3</td><td><code>SecurityContextHolderFilter</code></td><td>Loads the <code>SecurityContext</code> from the <code>SecurityContextRepository</code> (replaces <code>SecurityContextPersistenceFilter</code>)</td></tr>
+      <tr><td>4</td><td><code>HeaderWriterFilter</code></td><td>Adds security headers: HSTS, <code>X-Content-Type-Options</code>, <code>X-Frame-Options</code>, cache control</td></tr>
+      <tr><td>5</td><td><code>CorsFilter</code></td><td>Handles CORS and answers preflight <code>OPTIONS</code> requests before authentication</td></tr>
+      <tr><td>6</td><td><code>CsrfFilter</code></td><td>Rejects state-changing requests without a valid CSRF token</td></tr>
+      <tr><td>7</td><td><code>LogoutFilter</code></td><td>Handles the logout URL: clears the context, invalidates the session, deletes cookies</td></tr>
+      <tr><td>8</td><td><code>OAuth2AuthorizationRequestRedirectFilter</code></td><td>Starts OAuth2 login by redirecting to the authorization server</td></tr>
+      <tr><td>9</td><td><code>UsernamePasswordAuthenticationFilter</code></td><td>Processes the form login <code>POST /login</code></td></tr>
+      <tr><td>10</td><td><code>BearerTokenAuthenticationFilter</code></td><td>Reads <code>Authorization: Bearer</code> and authenticates the JWT or opaque token</td></tr>
+      <tr><td>11</td><td><code>BasicAuthenticationFilter</code></td><td>Processes <code>Authorization: Basic</code></td></tr>
+      <tr><td>12</td><td><code>RequestCacheAwareFilter</code></td><td>Replays the original request saved before a login redirect</td></tr>
+      <tr><td>13</td><td><code>SecurityContextHolderAwareRequestFilter</code></td><td>Implements <code>HttpServletRequest.isUserInRole()</code>, <code>getUserPrincipal()</code>, <code>login()</code></td></tr>
+      <tr><td>14</td><td><code>AnonymousAuthenticationFilter</code></td><td>If still unauthenticated, puts an <code>AnonymousAuthenticationToken</code> in the context</td></tr>
+      <tr><td>15</td><td><code>SessionManagementFilter</code></td><td>Session-related checks (often absent in 6.x: authentication filters call the session strategy directly)</td></tr>
+      <tr><td>16</td><td><code>ExceptionTranslationFilter</code></td><td>Turns <code>AuthenticationException</code> into 401 and <code>AccessDeniedException</code> into 403</td></tr>
+      <tr><td>17</td><td><code>AuthorizationFilter</code></td><td>Applies <code>authorizeHttpRequests</code> rules (replaces <code>FilterSecurityInterceptor</code>)</td></tr>
+    </tbody>
+  </table>
+  <p>The order is logical: load existing state, write headers, reject cross-origin and forged requests cheaply, try every authentication mechanism, fall back to anonymous, and only then authorize. <code>ExceptionTranslationFilter</code> sits directly before <code>AuthorizationFilter</code> so it can catch the exceptions thrown by it (and by anything downstream, including method security).</p>
+  <h3>Seeing the actual chain</h3>
+  <pre># application.properties
+# startup: lists the filters of each chain
+logging.level.org.springframework.security=DEBUG
+                                                   # per request: which chain was chosen, why denied
+# also logs every filter invoked, e.g. "Invoking CsrfFilter (5/12)"
+logging.level.org.springframework.security=TRACE</pre>
+  <p>Never leave TRACE on in production: it is noisy and can log request details. <code>@EnableWebSecurity(debug = true)</code> prints a similar report but also logs headers, so it is for local use only.</p>
+  <h3>Adding a custom filter</h3>
+  <pre>// OncePerRequestFilter: runs once, even on forwards
+public class TenantFilter extends OncePerRequestFilter {
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+            throws ServletException, IOException {
+        String tenant = req.getHeader("X-Tenant-Id");
+        if (tenant == null) {
+            res.sendError(HttpServletResponse.SC_BAD_REQUEST, "missing tenant");
+            return;  // do not continue the chain
+        }
+        TenantContext.set(tenant);
+        try {
+            chain.doFilter(req, res);
+        } finally {
+            TenantContext.clear();  // ThreadLocal hygiene on pooled threads
+        }
+    }
+}
+
+// after authentication
+http.addFilterAfter(new TenantFilter(), BearerTokenAuthenticationFilter.class);
+// also: addFilterBefore(filter, X.class), addFilterAt(filter, X.class)</pre>
+  <div class="warn-box"><b>Pitfall:</b> if the custom filter is a <code>@Component</code> (or any <code>Filter</code> bean), Spring Boot <strong>also</strong> registers it in the servlet container chain, so it runs twice: once outside Spring Security (before authentication) and once inside. Either do not make it a bean, or disable the automatic registration:
+  <pre>@Bean
+FilterRegistrationBean&lt;TenantFilter&gt; tenantFilterRegistration(TenantFilter filter) {
+    FilterRegistrationBean&lt;TenantFilter&gt; reg = new FilterRegistrationBean&lt;&gt;(filter);
+    reg.setEnabled(false);  // only Spring Security's chain runs it
+    return reg;
+}</pre></div>
+</div>
+
+<hr>
+
+<div id="security-context">
+  <h2>SecurityContextHolder, SecurityContext and Authentication</h2>
+  <pre>SecurityContextHolder          (static access point, holds a strategy)
+   +-- SecurityContext         (one per request / thread)
+         +-- Authentication
+               +-- principal      UserDetails, username or Jwt
+               +-- credentials    password or token (erased after login)
+               +-- authorities    [ROLE_USER, SCOPE_orders:read]
+               +-- authenticated  true / false
+               +-- details        e.g. remote IP, session id</pre>
+  <pre>// Reading the current user
+Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+String userId = auth.getName();
+
+// Preferred in controllers: let Spring inject it
+@GetMapping("/api/me")
+UserView me(@AuthenticationPrincipal Jwt jwt) {
+    return new UserView(jwt.getSubject(), jwt.getClaimAsString("email"));
+}
+
+// Setting it manually (custom filter or programmatic login): create a NEW context
+SecurityContext context = SecurityContextHolder.createEmptyContext();
+context.setAuthentication(authenticated);
+// avoid getContext().setAuthentication(): races
+SecurityContextHolder.setContext(context);</pre>
+  <h3>Holder strategies and asynchronous code</h3>
+  <ul>
+    <li><strong><code>MODE_THREADLOCAL</code> (default):</strong> the context lives in a <code>ThreadLocal</code> of the request thread. A thread from an executor, <code>@Async</code> method or <code>CompletableFuture.supplyAsync</code> sees an <strong>empty</strong> context.</li>
+    <li><strong><code>MODE_INHERITABLETHREADLOCAL</code>:</strong> child threads copy the context <em>when they are created</em>. With thread pools, threads are created once and reused, so a worker can keep a stale user from an earlier request. Avoid it for pooled executors.</li>
+    <li><strong><code>MODE_GLOBAL</code>:</strong> one context for the whole JVM; only for desktop apps.</li>
+    <li><strong>The right fix for <code>@Async</code>:</strong> wrap the executor so each submitted task captures the caller's context and restores it around the task.</li>
+  </ul>
+  <pre>@Bean(name = "taskExecutor")                        // the executor @Async uses by default
+Executor taskExecutor() {
+    ThreadPoolTaskExecutor delegate = new ThreadPoolTaskExecutor();
+    delegate.setCorePoolSize(8);
+    delegate.initialize();
+    // copies context per task
+    return new DelegatingSecurityContextAsyncTaskExecutor(delegate);
+}
+
+// For a plain ExecutorService
+ExecutorService secured = new DelegatingSecurityContextExecutorService(Executors.newFixedThreadPool(8));
+
+// Keep Boot's auto-configured executor (pool properties still apply): a TaskDecorator bean
+// is applied to it; the Runnable captures the caller's context when the task is submitted
+@Bean
+TaskDecorator securityContextTaskDecorator() {
+    return DelegatingSecurityContextRunnable::new;
+}</pre>
+  <ul>
+    <li><strong>Often clearer:</strong> pass the user id (or tenant) explicitly as a method argument to async code and scheduled jobs. It survives queues and retries, and a job that runs later should not depend on a token that may have expired.</li>
+    <li><strong>WebFlux:</strong> uses <code>ReactiveSecurityContextHolder</code>, which stores the context in the Reactor <code>Context</code>, not in a <code>ThreadLocal</code>, so it follows the reactive chain across threads.</li>
+    <li><strong>Virtual threads:</strong> each task gets its own fresh thread, so the context is empty there too; the same wrappers apply.</li>
+  </ul>
+  <p>Executor configuration itself is covered in <a href="/spring-boot/async-scheduling-events/#async-executor">Async executors</a>; see also <a href="/java/multithreading/">Multithreading</a>.</p>
+  <h3>SecurityContextRepository: where the context lives between requests</h3>
+  <table>
+    <thead>
+      <tr><th>Repository</th><th>Used for</th><th>Behavior</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>HttpSessionSecurityContextRepository</code></td><td>Form login, session apps</td><td>Stores the context in the <code>HttpSession</code>; next request reloads it</td></tr>
+      <tr><td><code>RequestAttributeSecurityContextRepository</code></td><td>Stateless APIs</td><td>Keeps the context only for the current request (including error dispatches)</td></tr>
+      <tr><td><code>DelegatingSecurityContextRepository</code></td><td>Default in 6.x</td><td>Combines both of the above</td></tr>
+    </tbody>
+  </table>
+  <div class="note-box"><b>Note:</b> Spring Security 6 no longer saves the context automatically at the end of a request. Built-in login filters save it themselves, but if you write a custom login endpoint that calls <code>authenticationManager.authenticate(...)</code>, you must call <code>securityContextRepository.saveContext(context, request, response)</code> yourself, otherwise the user is "logged out" on the next request.</div>
+</div>
+
+<hr>
+
+<div id="authentication-flow">
+  <h2>Authentication flow: AuthenticationManager, providers and UserDetailsService</h2>
+  <pre>POST /login  username=asha  password=secret
+    |
+    v
+UsernamePasswordAuthenticationFilter
+    |  builds UsernamePasswordAuthenticationToken(asha, secret)   authenticated = false
+    v
+AuthenticationManager  (interface: Authentication authenticate(Authentication))
+    |  implementation: ProviderManager
+    v
+ProviderManager -- for each AuthenticationProvider where supports(token.getClass()):
+    |
+    +-- DaoAuthenticationProvider
+    |       1. UserDetailsService.loadUserByUsername("asha") -&gt; UserDetails (hash, flags)
+    |       2. pre-checks: locked? disabled? account expired?
+    |       3. PasswordEncoder.matches("secret", storedHash)
+    |       4. post-check: credentials expired?
+    |       5. upgradeEncoding? -&gt; UserDetailsPasswordService.updatePassword(...)
+    |
+    +-- (other providers: JwtAuthenticationProvider, ApiKeyAuthenticationProvider ...)
+    |
+    |  no provider supports it: try the parent manager, else ProviderNotFoundException
+    v
+authenticated token (principal = UserDetails, authorities, credentials erased)
+    |
+    v
+SecurityContext saved -&gt; session fixation protection -&gt; success handler (redirect / 200)
+on failure: AuthenticationException -&gt; failure handler (redirect to /login?error / 401)</pre>
+  <ul>
+    <li><strong>User enumeration protection:</strong> <code>DaoAuthenticationProvider</code> reports an unknown user as <code>BadCredentialsException</code> and still runs a dummy password check, so response time does not reveal which usernames exist.</li>
+    <li><strong>Events:</strong> <code>ProviderManager</code> publishes <code>AuthenticationSuccessEvent</code> / failure events; listen to them for audit logs and brute-force lockout counters.</li>
+  </ul>
+  <h3>Custom UserDetailsService backed by JPA</h3>
+  <pre>@Service
+class JpaUserDetailsService implements UserDetailsService {
+
+    private final UserRepository users;
+
+    JpaUserDetailsService(UserRepository users) { this.users = users; }
+
+    @Override
+    @Transactional(readOnly = true)
+    public UserDetails loadUserByUsername(String email) throws UsernameNotFoundException {
+        AppUser u = users.findByEmailIgnoreCase(email)
+                // shown as bad credentials
+                .orElseThrow(() -&gt; new UsernameNotFoundException("not found"));
+        return User.withUsername(u.getEmail())
+                .password(u.getPasswordHash())             // e.g. {bcrypt}$2a$12$...
+                .authorities(u.getRoles().stream()
+                        .map(r -&gt; new SimpleGrantedAuthority("ROLE_" + r.getName()))
+                        .toList())
+                .accountLocked(u.isLocked())
+                .disabled(!u.isActive())
+                .build();
+    }
+}</pre>
+  <p>With a single <code>UserDetailsService</code> bean and a <code>PasswordEncoder</code> bean, Spring Boot wires a <code>DaoAuthenticationProvider</code> for you and stops generating the default in-memory user. Return an immutable <code>UserDetails</code>, not your JPA entity, so lazy associations and the password hash do not leak into the session.</p>
+  <h3>Custom AuthenticationProvider: API key authentication</h3>
+  <pre>// 1. The token type: unauthenticated (key only) and authenticated (client + authorities)
+public class ApiKeyAuthenticationToken extends AbstractAuthenticationToken {
+    private final String apiKey;
+    private final String clientId;
+
+    public ApiKeyAuthenticationToken(String apiKey) {  // before authentication
+        super(null);
+        this.apiKey = apiKey;
+        this.clientId = null;
+        setAuthenticated(false);
+    }
+
+    public ApiKeyAuthenticationToken(String clientId, Collection&lt;? extends GrantedAuthority&gt; auth) {
+        super(auth);
+        this.apiKey = null;
+        this.clientId = clientId;
+        setAuthenticated(true);  // only the provider may do this
+    }
+
+    @Override public Object getCredentials() { return apiKey; }
+    @Override public Object getPrincipal()   { return clientId; }
+}
+
+// 2. The provider: verifies the key
+@Component
+class ApiKeyAuthenticationProvider implements AuthenticationProvider {
+
+    // stores SHA-256(key): keys are random, high-entropy
+    private final ApiClientRepository clients;
+
+    ApiKeyAuthenticationProvider(ApiClientRepository clients) { this.clients = clients; }
+
+    @Override
+    public Authentication authenticate(Authentication authentication) {
+        String key = (String) authentication.getCredentials();
+        ApiClient client = clients.findByKeyHash(sha256Hex(key))
+                .filter(ApiClient::isActive)
+                .orElseThrow(() -&gt; new BadCredentialsException("invalid API key"));
+        return new ApiKeyAuthenticationToken(client.getId(),
+                AuthorityUtils.createAuthorityList(client.getPermissions().toArray(String[]::new)));
+    }
+
+    private static String sha256Hex(String key) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(key.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @Override
+    public boolean supports(Class&lt;?&gt; type) {
+        return ApiKeyAuthenticationToken.class.isAssignableFrom(type);
+    }
+}
+
+// 3. The filter: extracts the key and calls the AuthenticationManager
+class ApiKeyFilter extends OncePerRequestFilter {
+    private final AuthenticationManager manager;
+    private final AuthenticationEntryPoint entryPoint;
+
+    ApiKeyFilter(AuthenticationManager manager, AuthenticationEntryPoint entryPoint) {
+        this.manager = manager;
+        this.entryPoint = entryPoint;
+    }
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+            throws ServletException, IOException {
+        String key = req.getHeader("X-API-Key");
+        // let other mechanisms try
+        if (key == null) { chain.doFilter(req, res); return; }
+        try {
+            Authentication result = manager.authenticate(new ApiKeyAuthenticationToken(key));
+            SecurityContext ctx = SecurityContextHolder.createEmptyContext();
+            ctx.setAuthentication(result);
+            SecurityContextHolder.setContext(ctx);
+            chain.doFilter(req, res);
+        } catch (AuthenticationException e) {
+            SecurityContextHolder.clearContext();
+            entryPoint.commence(req, res, e);                      // 401, do not continue
+        }
+    }
+}
+
+// 4. Wiring (inside the /api/** chain)
+http.addFilterBefore(new ApiKeyFilter(new ProviderManager(apiKeyProvider), entryPoint),
+                     BearerTokenAuthenticationFilter.class);</pre>
+  <p>An OTP or "magic link" provider follows the same pattern: a token type, a provider that validates it, and a filter or endpoint that starts the flow. Spring Security 6.4 also ships one-time token login (<code>oneTimeTokenLogin()</code>) and passkeys (<code>webAuthn()</code>) out of the box.</p>
+  <h3>AuthenticationEntryPoint (401) vs AccessDeniedHandler (403)</h3>
+  <pre>ExceptionTranslationFilter catches an exception thrown further down the chain:
+
+AuthenticationException --------------------&gt; AuthenticationEntryPoint (401 / login)
+AccessDeniedException  -- user anonymous? --&gt; yes: AuthenticationEntryPoint (401 / login)
+                                          --&gt; no:  AccessDeniedHandler      (403)</pre>
+  <ul>
+    <li>Form login's entry point redirects to <code>/login</code> (after saving the request in the <code>RequestCache</code>); HTTP Basic returns 401 with <code>WWW-Authenticate: Basic</code>; the resource server returns 401 with <code>WWW-Authenticate: Bearer error="invalid_token"</code>.</li>
+    <li>For JSON APIs, plug in handlers that return a <code>ProblemDetail</code> body (see <a href="/spring-boot/exception-handling/">Exception handling</a>).</li>
+  </ul>
+  <pre>http.exceptionHandling(ex -&gt; ex
+        .authenticationEntryPoint((req, res, e) -&gt; writeProblem(res, 401, "Authentication required"))
+        .accessDeniedHandler((req, res, e) -&gt; writeProblem(res, 403, "Insufficient permissions")));</pre>
+  <div class="warn-box"><b>Pitfall:</b> <code>AccessDeniedException</code> thrown by <code>@PreAuthorize</code> happens inside the controller call, so a <code>@RestControllerAdvice</code> with <code>@ExceptionHandler(Exception.class)</code> catches it first and turns a 403 into a 500. Rethrow <code>AccessDeniedException</code> and <code>AuthenticationException</code> from your catch-all handler, or handle them explicitly.</div>
+</div>
+
+<hr>
+
+<div id="password-hashing">
+  <h2>Password hashing: BCrypt, Argon2id and DelegatingPasswordEncoder</h2>
+  <ul>
+    <li><strong>Never encrypt passwords:</strong> encryption is reversible; whoever gets the key gets every password. You only ever need to <em>verify</em> a password, so use a one-way function.</li>
+    <li><strong>Never use a plain fast hash (MD5, SHA-1, SHA-256):</strong> a GPU computes billions of SHA-256 hashes per second, so leaked hashes are cracked by brute force and dictionaries. Unsalted hashes are also open to precomputed rainbow tables, and identical passwords produce identical hashes.</li>
+    <li><strong>Use an adaptive one-way hash with a per-password salt:</strong> the <strong>salt</strong> (random, stored in the hash string) defeats rainbow tables; the <strong>work factor</strong> makes each guess deliberately slow and can be raised as hardware gets faster. Tune it to roughly 100 ms to 1 s per check on your servers.</li>
+  </ul>
+  <table>
+    <thead>
+      <tr><th>Algorithm</th><th>Property</th><th>Spring encoder</th><th>Notes</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Argon2id</strong></td><td>Memory-hard (RAM per guess defeats GPUs/ASICs)</td><td><code>Argon2PasswordEncoder</code></td><td>OWASP's first choice; needs BouncyCastle on the classpath</td></tr>
+      <tr><td><strong>BCrypt</strong></td><td>CPU-hard, cost factor 4 to 31 (default 10; each +1 doubles the time)</td><td><code>BCryptPasswordEncoder</code></td><td>Spring's default; only the first <strong>72 bytes</strong> are used</td></tr>
+      <tr><td><strong>scrypt</strong></td><td>Memory-hard</td><td><code>SCryptPasswordEncoder</code></td><td>Good alternative to Argon2id</td></tr>
+      <tr><td><strong>PBKDF2</strong></td><td>CPU-hard, many HMAC iterations</td><td><code>Pbkdf2PasswordEncoder</code></td><td>Choose it when FIPS-140 compliance is required</td></tr>
+    </tbody>
+  </table>
+  <div class="note-box"><b>Note:</b> because BCrypt ignores bytes after 72, two long passwords sharing a 72-byte prefix would verify as equal. Recent Spring Security patch releases reject passwords longer than 72 bytes in <code>BCryptPasswordEncoder</code>; also cap password length in input validation (for example 64 to 128 characters), which also protects against denial of service through huge inputs.</div>
+  <h3>DelegatingPasswordEncoder: algorithm agility and migration</h3>
+  <pre>@Bean
+PasswordEncoder passwordEncoder() {
+    // encodes with bcrypt by default
+    return PasswordEncoderFactories.createDelegatingPasswordEncoder();
+}
+
+// Stored values carry their algorithm id as a prefix, so several schemes can coexist:
+{bcrypt}$2a$10$dXJ3SW6G7P50lGmMkkmwe.20cQQubK3.HZWzG3YB1tlRy.fqvM/BG
+{argon2@SpringSecurity_v5_8}$argon2id$v=19$m=16384,t=2,p=1$...
+{pbkdf2@SpringSecurity_v5_8}5d923b44a6d129f3ddf3e3c8d29412723dcbde72445e8ef6bf3b508fbf17fa4e
+{noop}password                                           // tests only</pre>
+  <pre>// Choose Argon2id for new hashes, still verify the old formats
+@Bean
+PasswordEncoder passwordEncoder() {
+    String idForEncode = "argon2";
+    Map&lt;String, PasswordEncoder&gt; encoders = new HashMap&lt;&gt;();
+    encoders.put("argon2", Argon2PasswordEncoder.defaultsForSpringSecurity_v5_8());
+    encoders.put("bcrypt", new BCryptPasswordEncoder(12));
+    encoders.put("legacy-sha1", new LegacySha1Encoder());  // your own, verify-only
+    return new DelegatingPasswordEncoder(idForEncode, encoders);
+}</pre>
+  <ul>
+    <li><strong>Upgrade on login:</strong> after a successful <code>matches</code>, <code>DaoAuthenticationProvider</code> calls <code>passwordEncoder.upgradeEncoding(storedHash)</code>. If it returns <code>true</code> (old algorithm or lower cost factor) and you provide a <code>UserDetailsPasswordService</code> bean, Spring re-hashes the raw password with the current algorithm and calls <code>updatePassword</code>. Users migrate silently the next time they log in.</li>
+    <li><strong>Users who never log in:</strong> you cannot re-hash without the plain password, so wrap the old hash offline: store <code>{bcrypt-sha1}bcrypt(oldSha1Hash)</code> with a matching encoder. Every row is protected immediately, and the wrapper is replaced on the next login. Force a reset for anything left after a deadline.</li>
+  </ul>
+  <pre>@Service
+class JpaUserPasswordService implements UserDetailsPasswordService {
+    private final UserRepository users;
+    JpaUserPasswordService(UserRepository users) { this.users = users; }
+
+    @Override
+    @Transactional
+    public UserDetails updatePassword(UserDetails user, String newEncodedPassword) {
+        // already {argon2}...
+        users.updatePasswordHash(user.getUsername(), newEncodedPassword);
+        return User.withUserDetails(user).password(newEncodedPassword).build();
+    }
+}</pre>
+  <div class="tip-box"><b>Interview tip:</b> "I hash, I never encrypt. Argon2id or BCrypt behind a <code>DelegatingPasswordEncoder</code>, so the algorithm id is stored with each hash and I can raise the cost or switch algorithms without a big-bang migration: hashes upgrade on login, and stragglers get wrapped offline."</div>
+</div>
+
+<hr>
+
+<div id="filter-chain-config">
+  <h2>Modern SecurityFilterChain configuration</h2>
+  <p>Spring Security 6 uses the <strong>lambda DSL</strong>: each feature is configured in its own lambda, and <code>and()</code> chaining is gone. <code>authorizeRequests</code>/<code>antMatchers</code>/<code>mvcMatchers</code> are replaced by <code>authorizeHttpRequests</code> + <code>requestMatchers</code>. Without your own chain you get the <a href="#zero-config-defaults">zero-config defaults</a>.</p>
+  <ul>
+    <li><strong>Rules are evaluated top to bottom, first match wins</strong> (see <a href="#authorization">Authorization</a>).</li>
+    <li><strong>Several chains</strong> need <code>securityMatcher</code> + <code>@Order</code> (see <a href="#architecture">Architecture</a>).</li>
+    <li><strong><code>hasRole("ADMIN")</code> equals <code>hasAuthority("ROLE_ADMIN")</code></strong>: mixing them up is the most common cause of unexpected 403s.</li>
+    <li><strong>Spring Security 7 (Boot 4):</strong> the non-lambda style and <code>and()</code> are removed, so code written with the lambda DSL today migrates without changes.</li>
+  </ul>
+  <h3>Stateless REST API (JWT resource server)</h3>
+  <pre>@Configuration
+@EnableWebSecurity
+@EnableMethodSecurity
+class ApiSecurityConfig {
+
+    @Bean
+    SecurityFilterChain api(HttpSecurity http) throws Exception {
+        http
+            // bearer header is not sent automatically by browsers
+            .csrf(csrf -&gt; csrf.disable())
+            .cors(Customizer.withDefaults())  // uses the CorsConfigurationSource bean
+            .sessionManagement(s -&gt; s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .authorizeHttpRequests(auth -&gt; auth
+                .requestMatchers("/actuator/health/**", "/error").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/products/**").permitAll()
+                .requestMatchers(HttpMethod.POST, "/api/orders/**").hasAuthority("SCOPE_orders:write")
+                .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                .anyRequest().authenticated())  // default: everything else needs a login
+            .oauth2ResourceServer(rs -&gt; rs.jwt(Customizer.withDefaults()))
+            .exceptionHandling(ex -&gt; ex
+                // 401 + WWW-Authenticate
+                .authenticationEntryPoint(new BearerTokenAuthenticationEntryPoint())
+                // 403 insufficient_scope
+                .accessDeniedHandler(new BearerTokenAccessDeniedHandler()));
+        return http.build();
+    }
+}</pre>
+  <p>The chain only says "this API accepts JWTs". Where the keys come from (<code>issuer-uri</code>, <code>jwk-set-uri</code>), audience and algorithm checks, and mapping roles claims to authorities are covered once, in <a href="/spring-boot/jwt-oauth2-oidc/#spring-boot-config">JWT resource server configuration</a>.</p>
+  <h3>Server-rendered app with form login and sessions</h3>
+  <pre>@Bean
+SecurityFilterChain web(HttpSecurity http) throws Exception {
+    http
+        .authorizeHttpRequests(auth -&gt; auth
+            .requestMatchers("/", "/login", "/css/**", "/js/**").permitAll()
+            .requestMatchers("/admin/**").hasRole("ADMIN")
+            .anyRequest().authenticated())
+        .formLogin(form -&gt; form
+            .loginPage("/login")  // your own page; POST /login is handled by the filter
+            // false: go back to the originally requested page
+            .defaultSuccessUrl("/dashboard", false))
+        .rememberMe(rm -&gt; rm.key(rememberMeKey).tokenValiditySeconds(14 * 24 * 3600))
+        .logout(logout -&gt; logout
+            .logoutUrl("/logout")  // POST only while CSRF is enabled
+            .deleteCookies("JSESSIONID"))
+        .sessionManagement(s -&gt; s
+            .sessionFixation(f -&gt; f.changeSessionId())   // the default, shown for clarity
+            .maximumSessions(3));
+    return http.build();  // CSRF is ON: session cookies need it
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> in Spring Security 6, authorization applies to <strong>every dispatch</strong>, including <code>ERROR</code> and <code>FORWARD</code>. If a controller throws, Boot forwards to <code>/error</code>; when <code>/error</code> is not permitted, the client sees 401 or 403 instead of the real 500 or 400. Permit <code>/error</code> (or <code>.dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()</code>).</div>
+</div>
+
+<hr>
+
+<div id="authorization">
+  <h2>Authorization: URL rules and method security</h2>
+  <h3>URL-based authorization</h3>
+  <ul>
+    <li><strong>Top to bottom, first match wins:</strong> put the most specific matchers first. A broad rule above a narrow one silently shadows it.</li>
+    <li><strong>Deny by default:</strong> end with <code>anyRequest().authenticated()</code>, or <code>anyRequest().denyAll()</code> for an allow-list design where every new endpoint is closed until someone opens it.</li>
+    <li><strong>Method-specific rules:</strong> <code>requestMatchers(HttpMethod.DELETE, "/api/orders/**")</code>.</li>
+    <li><strong>Custom logic:</strong> <code>.access(...)</code> takes an <code>AuthorizationManager&lt;RequestAuthorizationContext&gt;</code>, for example to check an IP range or a tenant path variable.</li>
+  </ul>
+  <pre>// Wrong: the first rule matches /api/admin/** too, so any logged-in user is an admin
+.requestMatchers("/api/**").authenticated()
+.requestMatchers("/api/admin/**").hasRole("ADMIN")      // never reached
+
+// Right: specific first
+.requestMatchers("/api/admin/**").hasRole("ADMIN")
+.requestMatchers("/api/**").authenticated()
+.anyRequest().denyAll()</pre>
+  <div class="warn-box"><b>Pitfall:</b> <code>permitAll()</code> is not the same as <code>WebSecurityCustomizer</code> / <code>web.ignoring()</code>. A permitted request still runs the whole filter chain (headers, CSRF, context loading, so <code>@AuthenticationPrincipal</code> works when a token is present). An ignored request bypasses Spring Security entirely: no security headers, no context. Spring Security logs a warning for <code>ignoring()</code>; use <code>permitAll()</code> even for static resources.</div>
+  <h3>Method security</h3>
+  <p><code>@EnableMethodSecurity</code> (replaces <code>@EnableGlobalMethodSecurity</code>) enables <code>@PreAuthorize</code>, <code>@PostAuthorize</code>, <code>@PreFilter</code> and <code>@PostFilter</code> by default. <code>@Secured</code> needs <code>securedEnabled = true</code>; JSR-250 <code>@RolesAllowed</code> (<code>jakarta.annotation.security</code>) needs <code>jsr250Enabled = true</code>. Use it for <strong>business rules</strong> like ownership; URL rules alone cannot see "whose order is this".</p>
+  <pre>@Service
+class OrderService {
+
+    @PreAuthorize("hasAuthority('SCOPE_orders:write')")
+    public Order place(PlaceOrderCommand cmd) { ... }
+
+    @PreAuthorize("#customerId == authentication.name")  // only your own orders
+    public List&lt;Order&gt; ordersOf(String customerId) { ... }
+
+    @PreAuthorize("hasRole('SUPPORT') or @orderSecurity.isOwner(#orderId, authentication)")
+    public Order get(Long orderId) { ... }
+
+    // checks the loaded result
+    @PostAuthorize("returnObject.customerId == authentication.name")
+    public Invoice invoice(Long invoiceId) { ... }
+
+    @PostFilter("filterObject.region == authentication.principal.claims['region']")
+    public List&lt;Report&gt; reports() { ... }  // filters in memory: small lists only
+
+    @Secured("ROLE_ADMIN")  // no SpEL, needs securedEnabled
+    public void purge() { ... }
+}
+// @orderSecurity is a bean referenced from SpEL: see the ownership example below</pre>
+  <ul>
+    <li><strong>Parameter names in SpEL (<code>#customerId</code>):</strong> need the <code>-parameters</code> compiler flag (the Spring Boot parent POM and Gradle plugin set it). Spring Framework 6.1+ no longer reads names from debug info, so without the flag the expression sees <code>null</code>. <code>@P("customerId")</code> is the explicit alternative.</li>
+    <li><strong><code>@PostAuthorize</code> runs the method first:</strong> never use it on methods with side effects. <code>@PostFilter</code> on a large list is an N+1 and memory problem: filter in the query instead (see <a href="/spring-boot/spring-data-jpa/">Spring Data JPA</a>).</li>
+    <li><strong>Return 404 vs 403:</strong> for "not your order", returning 404 avoids revealing that the id exists.</li>
+  </ul>
+  <h3 id="ownership">Object-level authorization (ownership, IDOR / BOLA)</h3>
+  <p><strong>IDOR</strong> (insecure direct object reference), called <strong>BOLA</strong> (broken object level authorization) in the OWASP API Security Top 10, is its number one risk: <code>GET /api/orders/1042</code> returns another customer's order because the code checked "logged in" but not "owns order 1042". URL rules cannot fix it; the check needs the object.</p>
+  <pre>// Option 1: method security delegating to a bean (admins see everything)
+@Service
+class OrderQueryService {
+    @PreAuthorize("hasRole('ADMIN') or @orderSecurity.isOwner(#id, authentication)")
+    public OrderResponse get(Long id) { ... }
+}
+
+@Component("orderSecurity")
+class OrderSecurity {
+    private final OrderRepository orders;
+    OrderSecurity(OrderRepository orders) { this.orders = orders; }
+
+    public boolean isOwner(Long orderId, Authentication auth) {
+        // JWT sub == customer id; unknown order -&gt; false -&gt; 403
+        return orders.existsByIdAndCustomerId(orderId, auth.getName());
+    }
+}
+
+// Option 2: scope the query itself; "not yours" and "does not exist" both become 404
+@GetMapping("/api/orders/{id}")
+OrderResponse get(@PathVariable Long id, @AuthenticationPrincipal Jwt jwt) {
+    return orders.findByIdAndCustomerId(id, jwt.getSubject())
+            .map(OrderResponse::from)
+            .orElseThrow(() -&gt; new ResponseStatusException(HttpStatus.NOT_FOUND));
+}</pre>
+  <ul>
+    <li><strong>Option 1</strong> keeps the rule declarative and testable, and admins share the same method. It costs an extra query unless the bean can answer from the loaded object (<code>@PostAuthorize</code>).</li>
+    <li><strong>Option 2</strong> cannot be forgotten on a new code path that reuses the query, and it does not leak which ids exist. For lists, always filter in the query (<code>where customer_id = :me</code>), never with <code>@PostFilter</code>.</li>
+    <li><strong>Take the owner from the token</strong> (<code>sub</code>), never from a request parameter or body field the client controls.</li>
+  </ul>
+  <h3 id="proxy-limits">Proxy-based limits: self-invocation</h3>
+  <p>Method security is applied by a Spring AOP proxy, so the check runs only when the call goes <strong>through the proxy</strong>. A call from one method to another in the same bean (<code>this.refundBalance(id)</code>), <code>private</code> methods and objects created with <code>new</code> are not secured, and nothing warns you: the method simply runs. The mechanics and every fix option (move the method to another bean, AspectJ mode) are in <a href="/spring-boot/aspect-oriented-programming/#proxy-limitations">AOP proxy limitations</a>; for security, the preferred fix is a separate bean plus a test that asserts the denial.</p>
+  <h3>Role hierarchy</h3>
+  <pre>@Bean
+static RoleHierarchy roleHierarchy() {
+    return RoleHierarchyImpl.fromHierarchy("""
+            ROLE_ADMIN &gt; ROLE_SUPPORT
+            ROLE_SUPPORT &gt; ROLE_USER
+            """);                              // ADMIN implicitly has SUPPORT and USER
+}</pre>
+  <p>With a hierarchy, <code>hasRole('USER')</code> also passes for admins, so you do not list every role on every rule. Recent 6.x versions pick up a <code>RoleHierarchy</code> bean for both URL and method security.</p>
+</div>
+
+<hr>
+
+<div id="csrf">
+  <h2>CSRF protection</h2>
+  <p><strong>Cross-Site Request Forgery</strong>: a malicious page on <code>evil.example</code> makes the victim's browser send a request to <code>bank.example</code>, for example with an auto-submitting form. The browser attaches the bank's cookies automatically, so the request is <strong>authenticated as the victim</strong>. The attacker cannot read the response, but the state change (transfer, email change) happens.</p>
+  <pre>&lt;!-- on evil.example --&gt;
+&lt;form action="https://bank.example/transfer" method="POST"&gt;
+  &lt;input type="hidden" name="to" value="attacker"&gt;&lt;input type="hidden" name="amount" value="5000"&gt;
+&lt;/form&gt;
+&lt;script&gt;document.forms[0].submit()&lt;/script&gt;   &lt;!-- session cookie is sent automatically --&gt;</pre>
+  <ul>
+    <li><strong>Defense: the synchronizer token.</strong> The server issues a random token tied to the session; every state-changing request (<code>POST</code>, <code>PUT</code>, <code>PATCH</code>, <code>DELETE</code>) must echo it in a form field or header. The attacker's page cannot read it because of the same-origin policy. Safe methods (<code>GET</code>, <code>HEAD</code>) must therefore never change state.</li>
+    <li><strong><code>SameSite</code> cookies:</strong> <code>SameSite=Lax</code> (what Chrome assumes for cookies without the attribute) does not send the cookie on cross-site <code>POST</code>; <code>Strict</code> never sends it cross-site. A strong second layer, but not a full replacement (subdomains count as same-site, older clients).</li>
+    <li><strong>Spring Security 6 defaults:</strong> CSRF is enabled; tokens are loaded lazily and XOR-masked per response (BREACH protection). Thymeleaf forms get the hidden <code>_csrf</code> field automatically.</li>
+  </ul>
+  <h3>When to disable it</h3>
+  <table>
+    <thead>
+      <tr><th>Client authenticates with</th><th>CSRF protection</th><th>Why</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Session cookie (form login, BFF)</td><td><strong>Keep</strong></td><td>The browser sends the cookie automatically</td></tr>
+      <tr><td>JWT stored in a cookie</td><td><strong>Keep</strong></td><td>Same as a session cookie: sent automatically</td></tr>
+      <tr><td>HTTP Basic from a browser</td><td><strong>Keep</strong></td><td>Browsers cache and resend Basic credentials</td></tr>
+      <tr><td><code>Authorization: Bearer</code> header only</td><td>Disable</td><td>Attacker's page cannot make the browser add the header</td></tr>
+      <tr><td>Server-to-server, mobile apps (no browser)</td><td>Disable</td><td>No ambient browser credentials</td></tr>
+    </tbody>
+  </table>
+  <h3>SPA with a session cookie: CookieCsrfTokenRepository</h3>
+  <pre>http.csrf(csrf -&gt; csrf
+        // XSRF-TOKEN cookie readable by JS
+        .csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())
+        // accept the raw cookie value
+        .csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler()));
+// The SPA reads the XSRF-TOKEN cookie and sends it back in the X-XSRF-TOKEN header (Angular does this
+// automatically). Because tokens are deferred in 6.x, make sure a response actually renders the token
+// (for example an endpoint or filter that calls csrfToken.getToken()) before the first POST.</pre>
+  <div class="warn-box"><b>Pitfall:</b> "<code>GET /api/orders</code> works, <code>POST /api/orders</code> returns 403 with a valid token that has the right scope." CSRF is on by default and only checks state-changing methods, so the bearer-token API is rejected by <code>CsrfFilter</code> before authorization even runs. TRACE logging shows "Invalid CSRF token found". For a pure bearer API, disable CSRF and make the chain <code>STATELESS</code>; for a cookie-based client, send the token instead.</div>
+  <h3 id="cors">CORS with Spring Security</h3>
+  <p>A browser sends a <strong>preflight</strong> <code>OPTIONS</code> request <em>without credentials</em> before a cross-origin call with a JSON body or <code>Authorization</code> header. If that preflight reaches authentication, it gets 401 and the browser blocks the real call ("CORS error in the browser, curl works"). Enabling <code>http.cors(Customizer.withDefaults())</code> puts <code>CorsFilter</code> before the authentication filters; it uses your <code>CorsConfigurationSource</code> bean, so define the rules there rather than only in <code>WebMvcConfigurer</code>.</p>
+  <pre>@Bean
+CorsConfigurationSource corsConfigurationSource() {
+    CorsConfiguration config = new CorsConfiguration();
+    config.setAllowedOrigins(List.of("https://shop.example.com"));  // never "*" with credentials
+    config.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE"));
+    config.setAllowedHeaders(List.of("Authorization", "Content-Type", "X-XSRF-TOKEN"));
+    config.setAllowCredentials(true);
+    UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+    source.registerCorsConfiguration("/api/**", config);
+    return source;
+}</pre>
+  <p>How CORS works (simple vs preflighted requests, headers, why it is not access control) is in <a href="/spring-boot/spring-mvc-internals/#cors">Spring MVC: CORS</a>.</p>
+</div>
+
+<hr>
+
+<div id="session-vs-token">
+  <h2>Session-based vs stateless token-based authentication</h2>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>Server session + cookie</th><th>Stateless JWT bearer token</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>State</strong></td><td>On the server (memory, Redis, JDBC)</td><td>In the token; server only needs public keys</td></tr>
+      <tr><td><strong>Scalability</strong></td><td>Needs sticky sessions or a shared store</td><td>Any instance can validate; no shared store</td></tr>
+      <tr><td><strong>Revocation</strong></td><td>Instant: delete the session</td><td>Hard: valid until <code>exp</code> unless you add a denylist</td></tr>
+      <tr><td><strong>CSRF exposure</strong></td><td>Yes (cookie sent automatically)</td><td>No, if sent in the <code>Authorization</code> header</td></tr>
+      <tr><td><strong>XSS exposure</strong></td><td>Low with an <code>HttpOnly</code> cookie</td><td>High if stored in <code>localStorage</code> (script can steal it)</td></tr>
+      <tr><td><strong>Mobile / non-browser clients</strong></td><td>Awkward (cookie jars)</td><td>Natural</td></tr>
+      <tr><td><strong>Size per request</strong></td><td>Small id (~32 bytes)</td><td>Often 800 bytes to several KB</td></tr>
+      <tr><td><strong>Cross-service propagation</strong></td><td>Session is local to one app</td><td>Token can be forwarded to downstream APIs</td></tr>
+      <tr><td><strong>Best fit</strong></td><td>Server-rendered web apps, BFF for SPAs</td><td>APIs, microservices, mobile, third-party clients</td></tr>
+    </tbody>
+  </table>
+  <h3>Session hardening</h3>
+  <ul>
+    <li><strong>Session fixation:</strong> an attacker plants a known session id in the victim's browser, the victim logs in, and the attacker reuses the id. Spring Security changes the session id on login (<code>changeSessionId()</code>, the default); <code>migrateSession()</code> and <code>newSession()</code> are alternatives.</li>
+    <li><strong>Concurrent session control:</strong> <code>maximumSessions(1)</code> expires the oldest session; add <code>maxSessionsPreventsLogin(true)</code> to reject the new login instead. It needs a <code>HttpSessionEventPublisher</code> bean so the registry learns about destroyed sessions.</li>
+    <li><strong>Cookie flags:</strong> <code>server.servlet.session.cookie.http-only=true</code>, <code>secure=true</code>, <code>same-site=lax</code>, and a sensible <code>server.servlet.session.timeout</code>.</li>
+    <li><strong>Spring Session with Redis:</strong> add <code>spring-session-data-redis</code> and Boot stores the <code>HttpSession</code> in Redis, so any instance can serve any user and sessions survive restarts. For concurrent session control across nodes, use <code>SpringSessionBackedSessionRegistry</code>. See <a href="/databases/redis/">Redis</a>.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "For a browser app I default to sessions, kept in Redis via Spring Session, or a BFF that holds OAuth2 tokens server-side. For APIs consumed by mobile apps and other services I use short-lived JWTs validated at each service. The deciding factors are who the client is, how quickly I must be able to revoke access, and whether I can afford a shared session store."</div>
+</div>
+
+<hr>
+
+<div id="headers-actuator">
+  <h2>Security headers and Actuator security</h2>
+  <p><code>HeaderWriterFilter</code> adds safe defaults: <code>X-Content-Type-Options: nosniff</code>, <code>X-Frame-Options: DENY</code>, <code>Cache-Control: no-cache, no-store</code>, <code>X-XSS-Protection: 0</code> (the old browser filter caused vulnerabilities) and <code>Strict-Transport-Security</code> on HTTPS requests. <strong>Content-Security-Policy is not added by default</strong> because it depends on your pages.</p>
+  <table>
+    <thead>
+      <tr><th>Header</th><th>Protects against</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>Strict-Transport-Security</code> (HSTS)</td><td>SSL stripping: browser uses HTTPS only for the domain</td></tr>
+      <tr><td><code>X-Content-Type-Options: nosniff</code></td><td>MIME sniffing that turns an upload into executable script</td></tr>
+      <tr><td><code>X-Frame-Options</code> / CSP <code>frame-ancestors</code></td><td>Clickjacking through hidden iframes</td></tr>
+      <tr><td><code>Content-Security-Policy</code></td><td>XSS impact: limits where scripts and connections may come from</td></tr>
+    </tbody>
+  </table>
+  <pre>http.headers(h -&gt; h
+        .contentSecurityPolicy(csp -&gt; csp.policyDirectives("default-src 'self'; frame-ancestors 'none'"))
+        .httpStrictTransportSecurity(hsts -&gt; hsts.includeSubDomains(true).maxAgeInSeconds(31_536_000))
+        // e.g. needed for the H2 console in dev only
+        .frameOptions(f -&gt; f.sameOrigin()));</pre>
+  <h3>Actuator endpoints</h3>
+  <pre>@Bean
+@Order(0)
+SecurityFilterChain actuator(HttpSecurity http) throws Exception {
+    http.securityMatcher(EndpointRequest.toAnyEndpoint())
+        .authorizeHttpRequests(auth -&gt; auth
+            .requestMatchers(EndpointRequest.to(HealthEndpoint.class, InfoEndpoint.class)).permitAll()
+            .anyRequest().hasRole("OPS"))
+        .httpBasic(Customizer.withDefaults());
+    return http.build();
+}
+
+# application.properties: expose only what you need, ideally on a separate internal port
+management.endpoints.web.exposure.include=health,info,prometheus
+management.server.port=8081
+management.endpoint.health.show-details=when-authorized</pre>
+  <div class="warn-box"><b>Pitfall:</b> dangerous endpoints are <code>heapdump</code> (a memory dump contains secrets, tokens and customer data), <code>env</code> and <code>configprops</code> (configuration, partly masked), <code>loggers</code> (an attacker can change log levels), <code>threaddump</code>, and <code>shutdown</code> (disabled by default). Expose only <code>health</code> publicly and never <code>*</code> on a public port. Endpoint exposure in general is covered in <a href="/spring-boot/actuator-observability/#actuator-endpoints">Actuator endpoints</a>.</div>
+</div>
+
+<hr>
+
+<div id="mtls">
+  <h2>mTLS for service-to-service authentication</h2>
+  <p>In normal TLS only the server presents a certificate. In <strong>mutual TLS (mTLS)</strong> the client also presents an <strong>X.509 certificate</strong>, and each side verifies the other's certificate against a trusted CA. The connection itself then proves <em>which workload</em> is calling, and stolen bearer tokens are useless without the private key.</p>
+  <pre>orders-service                                           payments-service
+   keystore: orders.p12 (cert CN=orders-service)            keystore: payments.p12
+   truststore: internal-ca.pem                              truststore: internal-ca.pem
+        |------------------- ClientHello -------------------------&gt;|
+        |&lt;--------- server cert + CertificateRequest ---------------|
+        |---------- client cert + proof of private key ------------&gt;|  checked against CA
+        |&lt;================= encrypted, mutually authenticated ======&gt;|</pre>
+  <h3>Server side: require a client certificate</h3>
+  <pre># application.yml (Spring Boot 3.1+ SSL bundles)
+spring:
+  ssl:
+    bundle:
+      jks:
+        server:
+          keystore:
+            location: file:/etc/certs/payments.p12
+            password: ${KEYSTORE_PASSWORD}
+            type: PKCS12
+          truststore:
+            location: file:/etc/certs/internal-ca.p12
+            password: ${TRUSTSTORE_PASSWORD}
+          # Boot 3.2+: pick up rotated certificates without restart
+          reload-on-update: true
+server:
+  port: 8443
+  ssl:
+    bundle: server
+    client-auth: need  # "want" = optional, "need" = handshake fails without a cert</pre>
+  <pre>// Map the certificate subject to a user / service identity
+http.x509(x -&gt; x
+        // CN=orders-service -&gt; "orders-service"
+        .subjectPrincipalRegex("CN=(.*?)(?:,|$)")
+        .userDetailsService(serviceIdentities))  // returns authorities for that service
+    .authorizeHttpRequests(auth -&gt; auth
+        .requestMatchers("/internal/payments/**").hasAuthority("SERVICE_orders")
+        .anyRequest().denyAll());</pre>
+  <h3>Client side: RestClient / WebClient with an SSL bundle</h3>
+  <pre>@Bean
+RestClient paymentsClient(RestClient.Builder builder, RestClientSsl ssl) {
+    return builder.baseUrl("https://payments.internal:8443")
+            // keystore with the client cert + truststore
+            .apply(ssl.fromBundle("orders-client"))
+            .build();
+}
+// WebClient: builder.apply(webClientSsl.fromBundle("orders-client"))</pre>
+  <h3>Operations and alternatives</h3>
+  <ul>
+    <li><strong>Certificate rotation:</strong> use short-lived certificates issued automatically (cert-manager, Vault PKI, SPIFFE/SPIRE). Rotate by deploying the new CA to trust stores first, then issuing leaf certificates from it, and only then removing the old CA.</li>
+    <li><strong>Service mesh:</strong> Istio or Linkerd sidecars perform mTLS transparently between pods, issue and rotate certificates, and expose the caller's identity (SPIFFE id) to authorization policies. The application then speaks plain HTTP to its local sidecar.</li>
+    <li><strong>mTLS vs OAuth2 client credentials:</strong> mTLS authenticates the workload at the transport layer; client credentials give an access token with <strong>scopes</strong> and an audience, which carries authorization and works through proxies that terminate TLS. Many systems use both: mTLS (often via the mesh) for transport identity, plus tokens for authorization.</li>
+    <li><strong>Certificate-bound access tokens (RFC 8705):</strong> the authorization server puts a hash of the client certificate in the token's <code>cnf</code> claim, and the resource server checks that the presenting TLS client certificate matches. A stolen token cannot be replayed from another machine.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="troubleshooting-401-403">
+  <h2>Troubleshooting 401 and 403 surprises</h2>
+  <p>Step one is always the same: set <code>logging.level.org.springframework.security=TRACE</code> (locally or on one instance), repeat the request, and read which chain was selected, which filter rejected it and why. Then match the symptom:</p>
+  <table>
+    <thead>
+      <tr><th>Symptom</th><th>Likely cause</th><th>Fix</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>GET works, POST/PUT/DELETE return 403 with a valid token</td><td>CSRF enabled (default); log: "Invalid CSRF token found"</td><td>Bearer API: <code>csrf.disable()</code> + <code>STATELESS</code>; cookie client: send the token (<a href="#csrf">CSRF</a>)</td></tr>
+      <tr><td>403 although the user "is an admin"</td><td>Authority stored as <code>ADMIN</code> but checked with <code>hasRole</code>, which needs <code>ROLE_ADMIN</code></td><td>Align prefix: <code>hasAuthority</code> for the exact string (<a href="#core-concepts">roles vs authorities</a>)</td></tr>
+      <tr><td>403 with a JWT that has the scope</td><td>Scope checked with <code>hasRole</code>; scopes become <code>SCOPE_x</code></td><td><code>hasAuthority("SCOPE_orders:write")</code>; map custom role claims with a converter</td></tr>
+      <tr><td>401, log "The iss claim is not valid" / "The aud claim is not valid" / "Jwt expired at"</td><td>Issuer or audience mismatch, or clock skew</td><td>See <a href="/spring-boot/jwt-oauth2-oidc/#production-401">JWT 401s in production</a></td></tr>
+      <tr><td>Rules seem ignored</td><td>Another chain matched first (missing <code>securityMatcher</code>, wrong <code>@Order</code>), or a broad matcher above a specific one</td><td>Check "Trying to match request against ..." in the log (<a href="#architecture">chains</a>, <a href="#authorization">rule order</a>)</td></tr>
+      <tr><td>Actuator works with Basic but API calls get a login redirect (or the reverse)</td><td>Request handled by the Actuator chain vs the API chain</td><td><code>EndpointRequest.toAnyEndpoint()</code> matcher on a dedicated chain (<a href="#headers-actuator">Actuator</a>)</td></tr>
+      <tr><td>401/403 instead of the real 400/500</td><td>The <code>/error</code> dispatch is authorized and not permitted</td><td>Permit <code>/error</code> or the <code>ERROR</code> dispatcher type (<a href="#filter-chain-config">config</a>)</td></tr>
+      <tr><td>500 instead of 403 from <code>@PreAuthorize</code></td><td>Catch-all <code>@ExceptionHandler(Exception.class)</code> swallows <code>AccessDeniedException</code></td><td>Rethrow or map it explicitly (<a href="#authentication-flow">entry point vs handler</a>)</td></tr>
+      <tr><td>Browser: CORS error and 401 on <code>OPTIONS</code>; curl works</td><td>Preflight reached authentication</td><td><code>http.cors(...)</code> + <code>CorsConfigurationSource</code> (<a href="#cors">CORS</a>)</td></tr>
+      <tr><td>Logged in, but the next request is anonymous</td><td>Custom login code never saved the context (6.x)</td><td><code>securityContextRepository.saveContext(...)</code> (<a href="#security-context">repository note</a>)</td></tr>
+      <tr><td>User is <code>null</code> inside <code>@Async</code></td><td>ThreadLocal context not propagated</td><td>Delegating executor or <code>TaskDecorator</code> (<a href="#security-context">threads</a>)</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview tip:</b> "401 means the request never got an identity, so I look at authentication: missing header, token rejected, which validator failed. 403 means it had an identity, so I look at the authority strings and the CSRF filter. TRACE logging tells me which of the two in one request."</div>
+</div>
+
+<hr>
+
+<div id="hardening-checklist">
+  <h2>Security hardening checklist (senior interview talk track)</h2>
+  <p>"How would you secure this service?" is an open question; answer it as a checklist that goes from the edge to the data, and mention why each item matters.</p>
+  <ol>
+    <li><strong>HTTPS everywhere:</strong> TLS usually terminates at the load balancer or API gateway. Set <code>server.forward-headers-strategy=framework</code> (or <code>native</code>) so redirects, generated links and <code>request.isSecure()</code> respect <code>X-Forwarded-Proto</code>/<code>Host</code>; otherwise login redirects go to <code>http://</code>. Add HSTS.</li>
+    <li><strong>Authentication delegated to an IdP:</strong> OAuth2/OIDC with short-lived tokens; the service is a resource server (<a href="/spring-boot/jwt-oauth2-oidc/">JWT, OAuth2 &amp; OIDC</a>).</li>
+    <li><strong>Deny by default:</strong> <code>anyRequest().authenticated()</code> or <code>denyAll()</code>, scope per endpoint.</li>
+    <li><strong>Object-level authorization</strong> on every resource access (<a href="#ownership">ownership</a>): the top API vulnerability.</li>
+    <li><strong>Input validation and parameterized queries:</strong> Bean Validation on every request DTO; JPA, Spring Data and <code>JdbcClient</code> bind parameters, so never concatenate SQL or JPQL strings (<a href="/spring-boot/input-validation/">Input validation</a>).</li>
+    <li><strong>No information leakage:</strong> generic <code>ProblemDetail</code> bodies for 500s, no stack traces or SQL in responses (<a href="/spring-boot/exception-handling/">Exception handling</a>).</li>
+    <li><strong>Secrets</strong> in Secrets Manager or Vault, never in the image or Git; rotate them (<a href="/spring-boot/externalized-configuration/">Externalized configuration</a>).</li>
+    <li><strong>Dependencies:</strong> OWASP Dependency-Check, Snyk or Dependabot in CI; stay on a supported, patched Spring Boot line.</li>
+    <li><strong>Abuse control:</strong> rate-limit login and other expensive endpoints, account lockout or backoff on repeated failures, request size limits.</li>
+    <li><strong>Actuator locked down:</strong> only <code>health</code> public, the rest on a management port behind authentication (<a href="#headers-actuator">Actuator</a>).</li>
+    <li><strong>Security headers:</strong> CSP, HSTS, <code>X-Content-Type-Options</code>, frame options (<a href="#headers-actuator">headers</a>).</li>
+    <li><strong>Passwords</strong> (if you store any): Argon2id or BCrypt via <code>DelegatingPasswordEncoder</code> (<a href="#password-hashing">passwords</a>).</li>
+    <li><strong>Service-to-service:</strong> mTLS and/or client credentials with audience-restricted tokens (<a href="#mtls">mTLS</a>).</li>
+    <li><strong>Audit logging:</strong> listen to <code>AuthenticationSuccessEvent</code>, <code>AbstractAuthenticationFailureEvent</code> and <code>AuthorizationDeniedEvent</code> (needs an <code>AuthorizationEventPublisher</code> bean); log who, what, when, never passwords or tokens.</li>
+  </ol>
+  <pre>@Component
+class SecurityAuditListener {
+    private static final Logger log = LoggerFactory.getLogger("security.audit");
+
+    @EventListener
+    void onFailure(AbstractAuthenticationFailureEvent e) {
+        // feeds lockout counters and alerting; never log the credentials
+        log.warn("login failed user={} reason={}", e.getAuthentication().getName(),
+                e.getException().getClass().getSimpleName());
+    }
+
+    @EventListener
+    void onDenied(AuthorizationDeniedEvent&lt;?&gt; e) {
+        log.warn("access denied user={}", e.getAuthentication().get().getName());
+    }
+}
+
+@Bean  // authorization denials are only published with this bean
+AuthorizationEventPublisher authorizationEventPublisher(ApplicationEventPublisher publisher) {
+    return new SpringAuthorizationEventPublisher(publisher);
+}</pre>
+  <div class="tip-box"><b>Interview tip:</b> "I structure it edge to data: transport, identity, authorization at URL, method and object level, input handling, error handling, secrets, dependencies, operations. Saying 'object-level authorization' and 'Actuator heapdump' unprompted is usually what separates a senior answer."</div>
+</div>
+
+<hr>
+
+<div id="testing-security">
+  <h2>Testing security</h2>
+  <p>Test the denials, not only the happy path: anonymous requests must get 401, missing scopes 403, and every <code>@PreAuthorize</code> rule needs a test that asserts <code>AccessDeniedException</code>, because proxy problems fail open. Slice tests need <code>@Import</code> of your security configuration; MockMvc's <code>jwt()</code>, <code>csrf()</code> post-processors and <code>@WithMockUser</code> supply identities without a real IdP.</p>
+  <p>Complete examples are in <a href="/spring-boot/testing/#security-testing">Testing: security tests</a>.</p>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet</h2>
+  <table>
+    <thead>
+      <tr><th>Need</th><th>Spring Security 6 answer</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Configure security</td><td><code>@Bean SecurityFilterChain</code> with the lambda DSL</td></tr>
+      <tr><td>Different rules for API and UI</td><td>Several chains with <code>securityMatcher</code> + <code>@Order</code></td></tr>
+      <tr><td>Current user</td><td><code>@AuthenticationPrincipal</code> or <code>SecurityContextHolder.getContext()</code></td></tr>
+      <tr><td>Load users from DB</td><td><code>UserDetailsService</code> bean + <code>PasswordEncoder</code> bean</td></tr>
+      <tr><td>New credential type</td><td>Token class + <code>AuthenticationProvider</code> + filter</td></tr>
+      <tr><td>Hash passwords</td><td><code>PasswordEncoderFactories.createDelegatingPasswordEncoder()</code>, Argon2id or BCrypt</td></tr>
+      <tr><td>Validate JWTs</td><td><code>oauth2ResourceServer(rs -&gt; rs.jwt(...))</code> + <code>issuer-uri</code></td></tr>
+      <tr><td>Ownership rule</td><td><code>@PreAuthorize("@orderSecurity.isOwner(#id, authentication)")</code></td></tr>
+      <tr><td>Context in <code>@Async</code></td><td><code>DelegatingSecurityContextAsyncTaskExecutor</code> or a <code>TaskDecorator</code> bean</td></tr>
+      <tr><td>Public endpoint</td><td><code>permitAll()</code>, not <code>web.ignoring()</code></td></tr>
+      <tr><td>POST 403, GET fine</td><td>CSRF: disable for bearer APIs, send the token for cookie clients</td></tr>
+      <tr><td>Audit denials</td><td><code>AuthorizationDeniedEvent</code> + <code>SpringAuthorizationEventPublisher</code> bean</td></tr>
+      <tr><td>JSON 401 / 403</td><td>Custom <code>AuthenticationEntryPoint</code> / <code>AccessDeniedHandler</code></td></tr>
+      <tr><td>SPA + session</td><td><code>CookieCsrfTokenRepository.withHttpOnlyFalse()</code> + <code>SameSite</code> cookie</td></tr>
+      <tr><td>Service identity</td><td>mTLS (<code>client-auth: need</code>, <code>x509()</code>) and/or client credentials</td></tr>
+      <tr><td>Debug denials</td><td><code>logging.level.org.springframework.security=DEBUG</code> (TRACE for every filter)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#q1-filter-chain-flow">How does a request flow through the Spring Security filter chain?</a></li>
+    <li><a href="#q2-authn-vs-authz">Authentication vs authorization: where does each happen in Spring Security?</a></li>
+    <li><a href="#core-concepts">What is the difference between <code>hasRole</code> and <code>hasAuthority</code>?</a></li>
+    <li><a href="#q11-multiple-chains">How do you configure different security for <code>/api/**</code> and <code>/admin/**</code>?</a></li>
+    <li><a href="#filter-order">Name the important security filters in order.</a></li>
+    <li><a href="#q10-async-context">Why is the <code>SecurityContext</code> empty inside an <code>@Async</code> method?</a></li>
+    <li><a href="#authentication-flow">Walk through <code>ProviderManager</code> and <code>DaoAuthenticationProvider</code>.</a></li>
+    <li><a href="#q12-api-key">How would you add API key authentication?</a></li>
+    <li><a href="#q3-password-storage">How do you store passwords and migrate an old hashing scheme?</a></li>
+    <li><a href="#authorization">Why does the order of <code>requestMatchers</code> matter?</a></li>
+    <li><a href="#q14-ownership">How do you prevent user A from reading user B's order?</a></li>
+    <li><a href="#q15-permitall-vs-ignoring">Is <code>permitAll()</code> the same as <code>web.ignoring()</code>?</a></li>
+    <li><a href="#filter-chain-config">Write a stateless resource-server chain with public GETs and admin-only <code>/admin/**</code>.</a></li>
+    <li><a href="/spring-boot/jwt-oauth2-oidc/#cognito">How do you map Cognito groups to Spring roles?</a></li>
+    <li><a href="#q13-post-403">GET works but POST returns 403 with a valid token. Why?</a></li>
+    <li><a href="#troubleshooting-401-403">Walk through how you debug an unexpected 401 or 403.</a></li>
+    <li><a href="#hardening-checklist">How would you harden a Spring Boot service?</a></li>
+    <li><a href="#q6-preauthorize-self-invocation">Why doesn't <code>@PreAuthorize</code> work on an internal method call?</a></li>
+    <li><a href="#q4-csrf-disable">When should you disable CSRF protection?</a></li>
+    <li><a href="#q5-session-vs-jwt">Session vs stateless JWT: which would you choose?</a></li>
+    <li><a href="#session-vs-token">What is session fixation and how does Spring prevent it?</a></li>
+    <li><a href="#headers-actuator">Which security headers does Spring add, and which Actuator endpoints are dangerous?</a></li>
+    <li><a href="#q7-service-to-service">mTLS vs client credentials for service-to-service calls?</a></li>
+    <li><a href="#q8-401-vs-403">401 vs 403: which component produces each?</a></li>
+    <li><a href="#q9-unexpected-401">After upgrading to Spring Security 6, endpoints return 401 unexpectedly. What do you check?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="spring-security-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-filter-chain-flow">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">How does a request flow through the Spring Security filter chain?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The servlet container calls <code>DelegatingFilterProxy</code>, which delegates to the <code>FilterChainProxy</code> bean. <code>FilterChainProxy</code> applies the HTTP firewall and selects the <strong>first</strong> <code>SecurityFilterChain</code> whose matcher matches. That chain's filters run in a fixed order: load the security context, write headers, handle CORS and CSRF, try each authentication mechanism, fall back to anonymous, and finally <code>AuthorizationFilter</code> decides. <code>ExceptionTranslationFilter</code> converts security exceptions into 401 or 403. Only then does the request reach the <code>DispatcherServlet</code>.</p>
+      <h4>Step by step for <code>POST /api/orders</code> with a bearer token</h4>
+      <ol>
+        <li><strong>Tomcat</strong> runs its filters, then <code>DelegatingFilterProxy("springSecurityFilterChain")</code>.</li>
+        <li><strong><code>FilterChainProxy</code></strong> rejects malformed URLs (<code>StrictHttpFirewall</code>) and matches <code>/api/**</code> to the API chain.</li>
+        <li><strong><code>SecurityContextHolderFilter</code></strong> loads an empty context (stateless).</li>
+        <li><strong><code>HeaderWriterFilter</code></strong> prepares security headers; <strong><code>CorsFilter</code></strong> checks the <code>Origin</code> (and would answer a preflight here).</li>
+        <li><strong><code>CsrfFilter</code></strong> is absent because CSRF is disabled for this bearer-token chain.</li>
+        <li><strong><code>BearerTokenAuthenticationFilter</code></strong> extracts the token, calls the <code>AuthenticationManager</code> (<code>JwtAuthenticationProvider</code>: decode, verify signature, validate claims, convert scopes to authorities) and stores a <code>JwtAuthenticationToken</code> in the context. An invalid token gives 401 immediately.</li>
+        <li><strong><code>AnonymousAuthenticationFilter</code></strong> does nothing because the user is authenticated.</li>
+        <li><strong><code>AuthorizationFilter</code></strong> evaluates the <code>authorizeHttpRequests</code> rules: <code>hasAuthority('SCOPE_orders:write')</code>.</li>
+        <li>If denied, <code>AccessDeniedException</code> propagates up to <strong><code>ExceptionTranslationFilter</code></strong>, which calls the <code>AccessDeniedHandler</code> (403).</li>
+        <li>If allowed, the request reaches the controller; <code>@PreAuthorize</code> may apply a second, finer check. At the end, <code>FilterChainProxy</code> clears the <code>SecurityContextHolder</code>.</li>
+      </ol>
+      <h4>How to prove it on a real application</h4>
+      <pre>logging.level.org.springframework.security=TRACE
+# Securing POST /api/orders
+# Invoking DisableEncodeUrlFilter (1/11) ... Invoking BearerTokenAuthenticationFilter (7/11)
+# Authenticated token ... Invoking AuthorizationFilter (11/11)
+# Secured POST /api/orders</pre>
+      <div class="ans-insight">Interview differentiator: "Spring Security is just a servlet filter that hosts its own ordered mini-chains. When I debug a 401 or 403, I turn on DEBUG for <code>org.springframework.security</code>, see which chain was selected and which filter decided, and most surprises turn out to be the wrong chain matching, a missing <code>/error</code> permit, or a rule order problem."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-authn-vs-authz">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">Authentication vs authorization: what is the difference, and where does each happen in Spring Security?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Authentication establishes <strong>who</strong> the caller is; authorization decides whether that identity may perform <strong>this action on this resource</strong>. In Spring Security, authentication happens in the <strong>authentication filters</strong> (form login, bearer token, basic, x509) through the <code>AuthenticationManager</code> and its providers, producing an <code>Authentication</code> in the <code>SecurityContext</code>. Authorization happens in <code>AuthorizationFilter</code> for URL rules and in method-security interceptors for <code>@PreAuthorize</code>, both using <code>AuthorizationManager</code>.</p>
+      <table>
+        <thead>
+          <tr><th></th><th>Authentication</th><th>Authorization</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Main types</td><td><code>AuthenticationManager</code>, <code>AuthenticationProvider</code>, <code>UserDetailsService</code></td><td><code>AuthorizationManager</code>, <code>AuthorizationFilter</code>, <code>AuthorizationManagerBeforeMethodInterceptor</code></td></tr>
+          <tr><td>Failure exception</td><td><code>AuthenticationException</code></td><td><code>AccessDeniedException</code></td></tr>
+          <tr><td>HTTP result</td><td>401 via <code>AuthenticationEntryPoint</code></td><td>403 via <code>AccessDeniedHandler</code></td></tr>
+          <tr><td>Granularity</td><td>Once per request (or per session)</td><td>Per URL, then per method, then per object</td></tr>
+        </tbody>
+      </table>
+      <h4>Layered authorization in practice</h4>
+      <ul>
+        <li><strong>Gateway / URL level:</strong> coarse checks (authenticated, scope per route).</li>
+        <li><strong>Method level:</strong> business permissions (<code>orders:refund</code>).</li>
+        <li><strong>Data level:</strong> ownership and tenant filters in the query (<code>where customer_id = :me</code>).</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I keep authentication pluggable (session, JWT, API key all end up as an <code>Authentication</code>) so authorization code never cares how the user logged in. Authorization I layer: coarse rules at the edge, business rules on service methods, and ownership enforced in the data access itself so a missing annotation cannot leak another customer's data."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-password-storage">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">How do you store passwords securely and migrate from an old hashing scheme?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Store only a <strong>salted, adaptive, one-way hash</strong>: Argon2id (memory-hard, OWASP's preference) or BCrypt with a cost factor tuned to a few hundred milliseconds. Never encrypt passwords and never use a fast hash such as SHA-256. Use a <code>DelegatingPasswordEncoder</code> so each stored hash carries its algorithm id (<code>{bcrypt}</code>, <code>{argon2}</code>), and migrate by re-hashing on successful login through <code>upgradeEncoding</code> and <code>UserDetailsPasswordService</code>, wrapping remaining legacy hashes offline.</p>
+      <h4>Why fast hashes fail</h4>
+      <ul>
+        <li>SHA-256 is designed to be fast: attackers try billions of guesses per second on GPUs.</li>
+        <li>Without a salt, equal passwords have equal hashes and rainbow tables work.</li>
+        <li>Adaptive hashes add a per-hash salt and a tunable work factor (and memory cost for Argon2/scrypt).</li>
+      </ul>
+      <h4>Migration plan from unsalted SHA-1</h4>
+      <ol>
+        <li>Register a verify-only encoder for the legacy format under an id, for example <code>{sha1}</code>, and prefix existing rows.</li>
+        <li>Make Argon2id (or BCrypt) the encoding id of the <code>DelegatingPasswordEncoder</code>.</li>
+        <li>Implement <code>UserDetailsPasswordService</code>: on each successful login, Spring sees <code>upgradeEncoding == true</code> and stores the new hash.</li>
+        <li>Immediately wrap all remaining rows: <code>{bcrypt-sha1}bcrypt(sha1Hash)</code>, so a leak today is not catastrophic.</li>
+        <li>After a deadline, force a password reset for unmigrated accounts and remove the legacy encoder.</li>
+      </ol>
+      <pre>Map&lt;String, PasswordEncoder&gt; encoders = Map.of(
+        "argon2", Argon2PasswordEncoder.defaultsForSpringSecurity_v5_8(),
+        "bcrypt", new BCryptPasswordEncoder(12),
+        // matches(raw) = bcrypt.matches(sha1(raw), hash)
+        "bcrypt-sha1", new BcryptOverSha1Encoder());
+DelegatingPasswordEncoder encoder = new DelegatingPasswordEncoder("argon2", encoders);</pre>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>BCrypt uses only the first 72 bytes; cap input length.</li>
+        <li>A high cost factor makes login a CPU-based denial of service vector: rate-limit login attempts.</li>
+        <li>Do not log the request body of the login endpoint.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The key design decision is algorithm agility: the prefix in each hash lets me change algorithms or raise the cost without a flag day. I combine upgrade-on-login with offline wrapping, because waiting for every user to log in leaves weak hashes in the database for years."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-csrf-disable">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">When should you disable CSRF protection?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Only when the browser does <strong>not</strong> send credentials automatically. CSRF works because cookies (and cached Basic credentials) are attached to cross-site requests. A stateless API that authenticates only via the <code>Authorization: Bearer</code> header, or that serves non-browser clients, can disable it. Keep it enabled for session-based apps, BFFs, and any design that stores a JWT in a cookie.</p>
+      <h4>Decision rule</h4>
+      <ul>
+        <li>"Does any credential reach the server without JavaScript explicitly adding it?" If yes, keep CSRF on.</li>
+        <li>JWT in an <code>HttpOnly</code> cookie protects against XSS theft but brings back CSRF. Use a CSRF token (or at least <code>SameSite=Strict</code>/<code>Lax</code> plus a custom-header check).</li>
+        <li>Mixed apps: keep CSRF on, and exempt only the token API paths: <code>csrf.ignoringRequestMatchers("/api/**")</code>, or better, give them a separate chain.</li>
+      </ul>
+      <pre>// API chain: bearer header only
+http.securityMatcher("/api/**").csrf(csrf -&gt; csrf.disable());
+
+// Browser chain: session cookie, SPA reads token from cookie
+http.csrf(csrf -&gt; csrf.csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())
+                      .csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler()));</pre>
+      <div class="warn-box"><b>Pitfall:</b> GET endpoints that change state (<code>GET /orders/1/cancel</code>) are vulnerable even with CSRF protection, because safe methods are never checked. Keep GET side-effect free.</div>
+      <div class="ans-insight">Interview differentiator: "CSRF is about ambient authority, not about JWT vs sessions. I disable it only where the credential is an explicit header; the moment someone moves the token into a cookie for XSS reasons, CSRF protection has to come back."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-session-vs-jwt">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">Session vs stateless JWT: which would you choose and why?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">It depends on the client and the revocation requirement. For a <strong>browser application</strong> I prefer a server-side session (or a BFF that keeps OAuth2 tokens on the server) with an <code>HttpOnly</code>, <code>Secure</code>, <code>SameSite</code> cookie: no token in JavaScript, instant logout and revocation. For <strong>APIs, mobile apps and service-to-service</strong> calls I use short-lived JWT access tokens that every service can validate locally, plus revocable refresh tokens.</p>
+      <h4>Trade-offs to state</h4>
+      <ul>
+        <li><strong>Scaling sessions</strong> is solved: Spring Session with Redis, no sticky sessions needed. "JWT because sessions don't scale" is a weak argument.</li>
+        <li><strong>Revocation</strong> is JWT's weak point: mitigate with 5 to 15 minute lifetimes and a <code>jti</code> denylist for high-risk cases (see <a href="/spring-boot/jwt-oauth2-oidc/">JWT, OAuth2 &amp; OIDC</a>).</li>
+        <li><strong>XSS:</strong> a token in <code>localStorage</code> is stolen by any injected script; an <code>HttpOnly</code> cookie is not readable.</li>
+        <li><strong>CSRF:</strong> cookies need it; bearer headers do not.</li>
+        <li><strong>Size and cost:</strong> JWTs are larger and signature verification costs CPU on every request; session lookups cost a Redis round trip.</li>
+      </ul>
+      <h4>A typical combined architecture</h4>
+      <pre>Browser --(session cookie)--&gt; BFF / gateway --(JWT access token)--&gt; microservices
+Mobile  --(JWT access token)--------------------------------------&gt; gateway --&gt; services</pre>
+      <div class="ans-insight">Interview differentiator: "I don't treat it as either-or: sessions at the browser edge, tokens inside the system. Tokens shine where identity must cross service boundaries; sessions shine where a human in a browser needs instant logout and minimal exposure to XSS."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-preauthorize-self-invocation">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">Why doesn't <code>@PreAuthorize</code> work on an internal method call?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Method security is applied by a Spring AOP <strong>proxy</strong> around the bean. Other beans call the proxy, which runs the authorization interceptor and then the real method. A call from one method to another <strong>inside the same object</strong> uses <code>this</code>, the raw target, so the interceptor never runs: the same limitation as <code>@Transactional</code> self-invocation. Fix it by moving the secured method into another bean (best), securing the public entry point with the stricter rule as well, or using AspectJ mode (<code>@EnableMethodSecurity(mode = AdviceMode.ASPECTJ)</code>).</p>
+      <pre>@Service
+class AccountService {
+    public void closeAccount(Long id) {
+        refundBalance(id);  // this.refundBalance(): bypasses the proxy, NO check
+    }
+
+    @PreAuthorize("hasRole('FINANCE')")
+    public void refundBalance(Long id) { ... }
+}</pre>
+      <p>Proxy mechanics and all fix options are explained once in <a href="/spring-boot/aspect-oriented-programming/#proxy-limitations">AOP proxy limitations</a>.</p>
+      <h4>Other cases where it silently does nothing</h4>
+      <ul>
+        <li><code>@EnableMethodSecurity</code> missing (the annotation is just ignored).</li>
+        <li>Private or <code>final</code> methods; objects not managed by Spring.</li>
+        <li>Parameter names unavailable (<code>-parameters</code> missing), so <code>#id</code> is <code>null</code> and the check fails or misbehaves.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I write a test for every security annotation that asserts the denial, precisely because proxy problems fail open: the code runs without the check and nothing complains. A failing-access test catches self-invocation, a missing enable annotation and parameter-name issues in one go."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-service-to-service">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">How do you secure service-to-service communication (mTLS vs client credentials)?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Use <strong>mTLS</strong> to authenticate the calling workload and encrypt the channel, and <strong>OAuth2 client credentials</strong> (or token exchange, when acting for a user) to carry authorization as scoped, audience-restricted access tokens. mTLS is often provided transparently by a service mesh; tokens are validated by each service with Spring's resource server support. Together they give zero-trust defense in depth.</p>
+      <table>
+        <thead>
+          <tr><th></th><th>mTLS</th><th>OAuth2 client credentials</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Layer</td><td>Transport (TLS handshake)</td><td>Application (HTTP header)</td></tr>
+          <tr><td>Proves</td><td>Possession of a private key for a certificate</td><td>Client authenticated to the authorization server</td></tr>
+          <tr><td>Authorization data</td><td>Only the identity (CN / SAN / SPIFFE id)</td><td>Scopes, audience, expiry</td></tr>
+          <tr><td>Stolen credential</td><td>Useless without the private key</td><td>Bearer token usable until expiry (unless sender-constrained)</td></tr>
+          <tr><td>Through TLS-terminating proxies</td><td>Identity is lost unless forwarded</td><td>Survives</td></tr>
+          <tr><td>Operations</td><td>PKI, rotation (mesh automates it)</td><td>Authorization server, token caching</td></tr>
+        </tbody>
+      </table>
+      <h4>Spring setup</h4>
+      <ul>
+        <li><strong>mTLS:</strong> SSL bundles, <code>server.ssl.client-auth=need</code>, <code>http.x509(...)</code> on the server, <code>RestClientSsl.fromBundle(...)</code> on the client.</li>
+        <li><strong>Client credentials:</strong> <code>spring-boot-starter-oauth2-client</code> with an <code>authorization-grant-type: client_credentials</code> registration; tokens are cached and refreshed before expiry. Details on the <a href="/spring-boot/jwt-oauth2-oidc/">JWT, OAuth2 &amp; OIDC</a> page.</li>
+        <li><strong>Strongest option:</strong> certificate-bound tokens (RFC 8705), where the token is only valid on a TLS connection using the certificate it was issued for.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "mTLS answers 'which workload is on the other end of this connection'; a token answers 'what is this caller allowed to do, for whom, and until when'. In Kubernetes I let the mesh do mTLS everywhere and still validate audience and scopes in each service, so a compromised pod cannot call APIs it was never granted."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-401-vs-403">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">401 vs 403: which component produces each?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>401 Unauthorized</strong> means "not authenticated": it is produced by an <code>AuthenticationEntryPoint</code>. <strong>403 Forbidden</strong> means "authenticated, but not allowed": it is produced by an <code>AccessDeniedHandler</code>. <code>ExceptionTranslationFilter</code> routes between them: an <code>AuthenticationException</code>, or an <code>AccessDeniedException</code> for an <strong>anonymous</strong> user, goes to the entry point; an <code>AccessDeniedException</code> for an authenticated user goes to the access denied handler.</p>
+      <h4>Who throws what</h4>
+      <ul>
+        <li><strong>Invalid or expired JWT:</strong> <code>BearerTokenAuthenticationFilter</code> catches the <code>AuthenticationException</code> and calls its entry point directly: 401 with <code>WWW-Authenticate: Bearer error="invalid_token"</code>.</li>
+        <li><strong>No token, protected URL:</strong> the user is anonymous, <code>AuthorizationFilter</code> throws <code>AccessDeniedException</code>, translated to 401 (or a redirect to <code>/login</code> for form login).</li>
+        <li><strong>Valid token, missing scope:</strong> <code>AuthorizationFilter</code> or <code>@PreAuthorize</code> throws <code>AccessDeniedException</code>: 403 (<code>insufficient_scope</code> with <code>BearerTokenAccessDeniedHandler</code>).</li>
+        <li><strong>Missing CSRF token:</strong> <code>CsrfFilter</code> calls the <code>AccessDeniedHandler</code> directly: 403, even for valid sessions. A common confusion.</li>
+      </ul>
+      <h4>Surprises seen in production</h4>
+      <ul>
+        <li>403 on every <code>POST</code> from Postman with a session: CSRF.</li>
+        <li>500 instead of 403: a catch-all <code>@ExceptionHandler(Exception.class)</code> swallowed the <code>AccessDeniedException</code> thrown from <code>@PreAuthorize</code>.</li>
+        <li>401 instead of 500: the error dispatch to <code>/error</code> is not permitted.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "401 tells the client 'authenticate and retry', 403 says 'retrying with the same identity won't help'. I make sure APIs never redirect to a login page, return a <code>WWW-Authenticate</code> header with 401, and use the same <code>ProblemDetail</code> shape for both so clients can handle them consistently."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q9-unexpected-401">
+    <summary><span class="qa-q-num">Q9</span><span class="qa-q-text">After upgrading to Spring Boot 3 / Spring Security 6, some endpoints return 401 or 403 unexpectedly. What do you check?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Turn on DEBUG logging for <code>org.springframework.security</code> to see which chain handled the request and which filter denied it. Then check the behavior changes of Spring Security 6: authorization now applies to <strong>all dispatcher types</strong> (so <code>/error</code> and forwards need permits), the security context is <strong>no longer saved automatically</strong>, <code>requestMatchers</code> replaced <code>antMatchers</code>/<code>mvcMatchers</code>, and rule order or a catch-all chain can shadow your rules.</p>
+      <h4>Checklist</h4>
+      <ol>
+        <li><strong>Real error hidden behind 401:</strong> a 400/500 forwards to <code>/error</code>, which is now authorized. Permit <code>/error</code>.</li>
+        <li><strong>User logged out after custom login:</strong> your controller authenticates but never calls <code>SecurityContextRepository.saveContext</code>.</li>
+        <li><strong>Wrong chain:</strong> a chain without <code>securityMatcher</code> has a higher priority.</li>
+        <li><strong>Rule order:</strong> a broad matcher above a specific one.</li>
+        <li><strong>Generic causes</strong> (role prefix, scopes, CSRF on <code>POST</code>, CORS preflight): see the <a href="#troubleshooting-401-403">401/403 troubleshooting table</a>.</li>
+        <li><strong>Trailing slash:</strong> Spring Framework 6 no longer matches <code>/orders/</code> to <code>/orders</code> by default; clients relying on it now get 404 or hit a different rule.</li>
+      </ol>
+      <div class="ans-insight">Interview differentiator: "I never guess with security config: DEBUG logging tells me the chain, the filter and the decision in one line. Most Boot 3 upgrade regressions I have seen were the error dispatch being secured and custom login code relying on the old automatic context save."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q10-async-context">
+    <summary><span class="qa-q-num">Q10</span><span class="qa-q-text">Why is the <code>SecurityContext</code> empty inside an <code>@Async</code> method, and how do you fix it?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The default <code>SecurityContextHolder</code> strategy stores the context in a <code>ThreadLocal</code> of the request thread. <code>@Async</code> runs on an executor thread, which has its own (empty) <code>ThreadLocal</code>. Fix it by wrapping the executor with <code>DelegatingSecurityContextAsyncTaskExecutor</code> (or <code>DelegatingSecurityContextExecutorService</code>), which captures the caller's context at submit time and restores and clears it around the task.</p>
+      <ul>
+        <li><strong>Why not <code>MODE_INHERITABLETHREADLOCAL</code>:</strong> it copies only when a thread is created. Pooled threads are reused, so a task can run with a <em>previous</em> user's identity: a security bug, not just a missing value.</li>
+        <li><strong>Reactive code:</strong> WebFlux uses <code>ReactiveSecurityContextHolder</code> (Reactor context), not <code>ThreadLocal</code>.</li>
+        <li><strong>Long-running jobs:</strong> pass the user id explicitly in the job payload instead of the whole <code>Authentication</code>; tokens may expire before the job runs.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Propagating security context is the same problem as propagating MDC or tracing context: capture at submit time, restore and clean up around the task. I never use inheritable thread locals with pools, because a stale identity is worse than an empty one."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q11-multiple-chains">
+    <summary><span class="qa-q-num">Q11</span><span class="qa-q-text">How do you configure different security for a JWT API and a form-login admin UI in one application?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Declare two <code>SecurityFilterChain</code> beans. Give the API chain <code>securityMatcher("/api/**")</code> and <code>@Order(1)</code>, stateless sessions, CSRF disabled and <code>oauth2ResourceServer().jwt()</code>. Give the admin chain <code>securityMatcher("/admin/**", "/login", "/logout")</code> and <code>@Order(2)</code>, with form login, sessions and CSRF enabled. <code>FilterChainProxy</code> uses only the first chain whose matcher matches, so each request gets exactly one configuration.</p>
+      <ul>
+        <li><code>securityMatcher</code> decides <strong>which chain</strong> applies; <code>requestMatchers</code> inside <code>authorizeHttpRequests</code> decides <strong>which rule</strong> inside that chain.</li>
+        <li>Add a last chain without a matcher (lowest priority) that denies or requires authentication for everything else.</li>
+        <li>Each chain has its own entry point: the API returns 401 JSON, the UI redirects to <code>/login</code>.</li>
+      </ul>
+      <p>Code is in <a href="#architecture">Architecture</a>.</p>
+      <div class="ans-insight">Interview differentiator: "Separate chains are cleaner than one chain full of exceptions like <code>ignoringRequestMatchers</code>: each chain states a single security model, and reviewers can reason about it in isolation."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q12-api-key">
+    <summary><span class="qa-q-num">Q12</span><span class="qa-q-text">How would you implement API key authentication for partner integrations?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Plug it into the standard pipeline: a custom <code>Authentication</code> token type, an <code>AuthenticationProvider</code> that verifies the key and returns an authenticated token with the partner's authorities, and a <code>OncePerRequestFilter</code> that extracts the <code>X-API-Key</code> header, calls the <code>AuthenticationManager</code> and stores the result in the <code>SecurityContext</code>. Then URL and method authorization work unchanged.</p>
+      <h4>Design details interviewers look for</h4>
+      <ul>
+        <li><strong>Store a hash, not the key:</strong> keys are long random values (for example 256 bits), so a fast SHA-256 lookup is fine here, unlike passwords. Show the key only once at creation.</li>
+        <li><strong>Prefix for identification:</strong> <code>pk_live_ab12...</code> lets support identify a key and secret scanners detect leaks.</li>
+        <li><strong>Per-key permissions, expiry, rotation</strong> (two active keys during rotation) and rate limiting per key.</li>
+        <li><strong>Constant-time comparison</strong> if you compare secrets directly (<code>MessageDigest.isEqual</code>).</li>
+        <li><strong>Never in the URL</strong> query string: it ends up in logs and proxies.</li>
+        <li>For server-to-server integrations at scale, prefer OAuth2 client credentials: short-lived tokens instead of a long-lived shared secret on every request.</li>
+      </ul>
+      <p>Full code is in <a href="#authentication-flow">Authentication flow</a>.</p>
+      <div class="ans-insight">Interview differentiator: "I don't put API key checks in an interceptor or controller; I make the key produce a normal <code>Authentication</code>, so every downstream feature (method security, auditing, <code>@AuthenticationPrincipal</code>) works and the key becomes just another credential type."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q13-post-403">
+    <summary><span class="qa-q-num">Q13</span><span class="qa-q-text">After adding a JWT resource server, <code>GET /api/orders</code> works but <code>POST /api/orders</code> returns 403 with a valid token that has the right scope. Why?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">CSRF protection is enabled by default and applies only to state-changing methods, so <code>CsrfFilter</code> rejects the POST (no CSRF token) with 403 before <code>AuthorizationFilter</code> ever looks at the scope. GET is a safe method and is not checked, which is why it works. For a stateless API authenticated only through the <code>Authorization: Bearer</code> header, disable CSRF and make the chain stateless.</p>
+      <h4>Confirm, then fix</h4>
+      <pre># TRACE shows the filter that rejected the request
+logging.level.org.springframework.security=TRACE
+# ... Invoking CsrfFilter (5/12)
+# ... Invalid CSRF token found for http://localhost:8080/api/orders
+
+// fix in the API chain
+http.securityMatcher("/api/**")
+    .csrf(csrf -&gt; csrf.disable())  // bearer header is never sent automatically by browsers
+    .sessionManagement(s -&gt; s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+    .oauth2ResourceServer(rs -&gt; rs.jwt(Customizer.withDefaults()));</pre>
+      <h4>Also check</h4>
+      <ul>
+        <li>The rule uses <code>hasAuthority("SCOPE_orders:write")</code>, not <code>hasRole</code>, and the scope string matches the IdP exactly (<code>orders.write</code> vs <code>orders:write</code>).</li>
+        <li>If the client is a browser using a session cookie, do not disable CSRF: send the token (<a href="#csrf">CSRF</a>).</li>
+        <li>In MockMvc tests, a POST without <code>.with(csrf())</code> fails the same way when CSRF is on.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "A 403 that depends on the HTTP method rather than the user is almost always CSRF. I confirm it in one TRACE log line instead of guessing, and I only disable CSRF on chains where the credential is an explicit header."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q14-ownership">
+    <summary><span class="qa-q-num">Q14</span><span class="qa-q-text">Users must only read their own orders and admins can read any; the JWT <code>sub</code> is the customer id. Implement it.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Use object-level authorization: <code>@PreAuthorize("hasRole('ADMIN') or @orderSecurity.isOwner(#id, authentication)")</code> on the service method, where the <code>orderSecurity</code> bean checks the order's customer id against <code>authentication.getName()</code> (the <code>sub</code>). Enable it with <code>@EnableMethodSecurity</code>. The alternative is to scope the query itself, <code>findByIdAndCustomerId(id, jwt.getSubject())</code>, and return 404 so the API does not reveal which ids exist. Either way this prevents IDOR / BOLA.</p>
+      <pre>@PreAuthorize("hasRole('ADMIN') or @orderSecurity.isOwner(#id, authentication)")
+public OrderResponse get(Long id) { ... }
+
+@Component("orderSecurity")
+class OrderSecurity {
+    private final OrderRepository repo;
+    OrderSecurity(OrderRepository repo) { this.repo = repo; }
+
+    public boolean isOwner(Long orderId, Authentication auth) {
+        return repo.findCustomerIdById(orderId)   // projection: no full entity load
+                .map(customerId -&gt; customerId.equals(auth.getName()))
+                .orElse(false);
+    }
+}</pre>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li><code>#id</code> needs the <code>-parameters</code> compiler flag (set by Boot's build plugins) or <code>@P("id")</code>.</li>
+        <li>Never take the customer id from a request parameter; take it from the token.</li>
+        <li>Lists: filter in the query, not with <code>@PostFilter</code>.</li>
+        <li>Write a test where user B requests user A's order and expects 403 or 404.</li>
+      </ul>
+      <p>Both options side by side are in <a href="#ownership">Object-level authorization</a>.</p>
+      <div class="ans-insight">Interview differentiator: "URL rules answer 'may this user call this endpoint', ownership answers 'may this user touch this row'. BOLA is the top OWASP API risk precisely because the first check looks sufficient in code review. For reads I prefer owner-scoped queries returning 404; for commands I like a named policy bean that the tests exercise directly."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q15-permitall-vs-ignoring">
+    <summary><span class="qa-q-num">Q15</span><span class="qa-q-text">Is <code>permitAll()</code> the same as <code>web.ignoring()</code>?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">No. <code>permitAll()</code> is an authorization rule: the request still passes through the full security filter chain, so security headers are written, CSRF applies to state-changing methods, the security context is loaded, and a token that happens to be present is still authenticated. <code>WebSecurityCustomizer</code> with <code>web.ignoring()</code> removes the path from Spring Security altogether: no filters, no headers, no context. Use <code>permitAll()</code>; Spring Security even logs a warning recommending it when you configure <code>ignoring()</code>.</p>
+      <pre>// Preferred
+http.authorizeHttpRequests(auth -&gt; auth
+        .requestMatchers("/css/**", "/js/**", "/actuator/health").permitAll()
+        .anyRequest().authenticated());
+
+// Avoid: no security headers or context for these paths
+@Bean
+WebSecurityCustomizer ignore() {
+    return web -&gt; web.ignoring().requestMatchers("/css/**");
+}</pre>
+      <div class="ans-insight">Interview differentiator: "Ignoring a path is opting out of security, permitting it is a security decision. Since 6.x the cost of running the chain for static files is negligible, so I keep every path inside the chain and get headers and consistent behavior for free."</div>
+    </div>
+  </details>
+</div>

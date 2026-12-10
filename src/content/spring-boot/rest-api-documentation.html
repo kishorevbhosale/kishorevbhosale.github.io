@@ -1,106 +1,837 @@
 ---
-title: "Spring Boot REST API Documentation with SpringDoc OpenAPI"
-description: "Document REST APIs using SpringDoc OpenAPI in Spring Boot. Learn @OpenAPIDefinition, @Tag, @Operation, @ApiResponse, and @Schema annotations with examples."
-heading: "REST API Documentation with SpringDoc OpenAPI"
+title: "Spring Boot OpenAPI with springdoc v2 – Swagger UI, Security, CI"
+description: "Document Spring Boot 3 REST APIs with springdoc-openapi v2: setup, /v3/api-docs and Swagger UI, @OpenAPIDefinition, @Tag, @Operation, @ApiResponse, @Schema, OpenAPI bean, ProblemDetail errors, JWT bearer security scheme, GroupedOpenApi, hiding endpoints, disabling Swagger UI in production, code-first vs contract-first, spec generation in CI and breaking-change detection."
+heading: "REST API Documentation with springdoc-openapi"
 nav: "REST API Documentation"
 redirectFrom:
   - /design/pages/spring_boot/rest_api_documentation.html
 ---
-<h2>Overview</h2>
-            <p>
-                SpringDoc OpenAPI is a powerful tool for documenting REST APIs in Spring Boot. It automatically generates OpenAPI documentation from annotations and can be customized using various annotations provided by the OpenAPI specification.
-            </p>
 
-            <h2>Key Annotations</h2>
-            <ul>
-                <li><strong>@OpenAPIDefinition</strong>: Used for providing metadata about the API, such as title, description, and version.</li>
-                <li><strong>@Tag</strong>: Groups related operations under a specific name or tag.</li>
-                <li><strong>@Operation</strong>: Describes individual API operations, such as the HTTP method, summary, and description.</li>
-                <li><strong>@ApiResponse</strong>: Specifies possible HTTP responses for the API operation.</li>
-                <li><strong>@Schema</strong>: Used to describe the model or data types of request and response bodies.</li>
-            </ul>
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>OpenAPI:</strong> a language-neutral specification (formerly Swagger) that describes a REST API's paths, parameters, bodies, responses and security in JSON or YAML.</li>
+    <li><strong>springdoc-openapi v2:</strong> the library for Spring Boot 3; dependency <code>org.springdoc:springdoc-openapi-starter-webmvc-ui</code> (WebFlux: <code>-webflux-ui</code>). v1 (<code>springdoc-openapi-ui</code>) is for Boot 2 only.</li>
+    <li><strong>Endpoints:</strong> spec at <code>/v3/api-docs</code> (and <code>/v3/api-docs.yaml</code>), UI at <code>/swagger-ui.html</code>, which redirects to <code>/swagger-ui/index.html</code>.</li>
+    <li><strong>How it works:</strong> at runtime springdoc reads Spring MVC's handler mappings, method signatures, Jackson types and Bean Validation annotations; annotations only refine what it infers.</li>
+    <li><strong>Annotations:</strong> <code>@OpenAPIDefinition</code> (API info), <code>@Tag</code> (grouping), <code>@Operation</code> (one endpoint), <code>@ApiResponse</code> (one status), <code>@Schema</code> (a model or field), <code>@Parameter</code>, <code>@Hidden</code>.</li>
+    <li><strong>OpenAPI bean:</strong> the programmatic alternative to <code>@OpenAPIDefinition</code>; easier to fill from properties (version, servers).</li>
+    <li><strong>Errors:</strong> document <code>application/problem+json</code> with a <code>ProblemDetail</code> schema; responses of <code>@ResponseStatus</code> exception handlers in a <code>@RestControllerAdvice</code> are added to operations automatically.</li>
+    <li><strong>Security:</strong> <code>@SecurityScheme(type = HTTP, scheme = "bearer", bearerFormat = "JWT")</code> + <code>@SecurityRequirement</code>; this documents security, it does not enforce it.</li>
+    <li><strong>Grouping:</strong> <code>GroupedOpenApi</code> beans split one app into several specs (<code>/v3/api-docs/{group}</code>), e.g. public vs admin.</li>
+    <li><strong>Production:</strong> <code>springdoc.api-docs.enabled=false</code> and <code>springdoc.swagger-ui.enabled=false</code> per profile, or keep them behind authentication.</li>
+    <li><strong>Code-first vs contract-first:</strong> generate the spec from code (springdoc) or generate code from a reviewed spec (<code>openapi-generator</code>).</li>
+    <li><strong>Docs in CI:</strong> export the spec in the build, commit or publish it, and fail the pipeline on breaking changes with <code>openapi-diff</code>.</li>
+    <li><strong>springfox:</strong> unmaintained since 2020 and incompatible with Boot 3; migrate to springdoc.</li>
+  </ul>
+</div>
 
-            <h2>Setting up SpringDoc OpenAPI</h2>
-            <p>
-                To start using SpringDoc OpenAPI, you need to add the following dependency in your <b>pom.xml</b>:
-            </p>
-            <pre>    &lt;dependency&gt;
-    &nbsp;&nbsp;&lt;groupId&gt;org.springdoc&lt;/groupId&gt;
-    &nbsp;&nbsp;&lt;artifactId&gt;springdoc-openapi-ui&lt;/artifactId&gt;
-    &nbsp;&nbsp;&lt;version&gt;1.5.13&lt;/version&gt;
-    &lt;/dependency&gt;
-            </pre>
-            
-            <h2>@OpenAPIDefinition Example</h2>
-            <p>The <b>@OpenAPIDefinition</b> annotation allows you to define API-level information such as the title, description, and version.</p>
-            <pre>    @OpenAPIDefinition(
-    &nbsp;&nbsp;info = @Info(
-    &nbsp;&nbsp;&nbsp;&nbsp;title = "Employee API",
-    &nbsp;&nbsp;&nbsp;&nbsp;version = "1.0",
-    &nbsp;&nbsp;&nbsp;&nbsp;description = "API for managing employees"
-    &nbsp;&nbsp;)
-    )
-    @RestController
-    @RequestMapping("/api/employees")
-    public class EmployeeController {
-    &nbsp;&nbsp;// Controller code here
+<hr>
+
+<div id="overview">
+  <h2>OpenAPI, Swagger and springdoc: what is what</h2>
+  <ul>
+    <li><strong>OpenAPI Specification (OAS):</strong> the standard document format, currently 3.0 and 3.1. A spec is the API <strong>contract</strong>: clients, gateways, mocks, contract tests and SDKs can all be generated from it.</li>
+    <li><strong>Swagger:</strong> the original name of the spec (Swagger 2.0) and today the name of SmartBear's tools: Swagger UI (interactive docs), Swagger Editor, swagger-core (the Java model and the <code>io.swagger.v3.oas.annotations</code> annotations).</li>
+    <li><strong>springdoc-openapi:</strong> a Spring-specific library that builds an OpenAPI document from your running Spring Boot application and serves it together with Swagger UI. It uses swagger-core's annotations and model classes.</li>
+  </ul>
+  <p>Why document an API at all: consumers (frontend, partner teams, other services) need an accurate contract; a machine-readable spec enables client generation, request validation at the gateway and breaking-change checks. Hand-written wiki pages drift from the code within weeks.</p>
+</div>
+
+<hr>
+
+<div id="springdoc-setup">
+  <h2>Setup: springdoc-openapi v2 for Spring Boot 3</h2>
+  <pre>&lt;!-- pom.xml: springdoc is NOT managed by the Spring Boot BOM, so set a version
+     from the springdoc 2.x line that matches your Boot version (2.8.x for Boot 3.4/3.5) --&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;org.springdoc&lt;/groupId&gt;
+    &lt;artifactId&gt;springdoc-openapi-starter-webmvc-ui&lt;/artifactId&gt;
+    &lt;version&gt;${springdoc.version}&lt;/version&gt;
+&lt;/dependency&gt;</pre>
+  <table>
+    <thead>
+      <tr><th>Artifact</th><th>Use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>springdoc-openapi-starter-webmvc-ui</code></td><td>Spring MVC: spec + Swagger UI</td></tr>
+      <tr><td><code>springdoc-openapi-starter-webmvc-api</code></td><td>Spring MVC: spec only, no UI (APIs whose docs are published elsewhere)</td></tr>
+      <tr><td><code>springdoc-openapi-starter-webflux-ui</code></td><td>Spring WebFlux: spec + Swagger UI</td></tr>
+      <tr><td><code>springdoc-openapi-ui</code> (v1.x)</td><td>Spring Boot 2 only; does not work with Boot 3 (Jakarta)</td></tr>
+    </tbody>
+  </table>
+  <p>With only the dependency, the app serves:</p>
+  <ul>
+    <li><code>GET /v3/api-docs</code>: the OpenAPI document as JSON; <code>/v3/api-docs.yaml</code> as YAML.</li>
+    <li><code>GET /swagger-ui.html</code>: redirects to <code>/swagger-ui/index.html</code>, the interactive UI with "Try it out".</li>
+  </ul>
+  <pre># application.yml: common settings
+springdoc:
+  api-docs:
+    path: /v3/api-docs              # default
+  swagger-ui:
+    path: /swagger-ui.html          # default
+    operations-sorter: method
+    tags-sorter: alpha
+  paths-to-match: /api/**           # document only API paths
+  packages-to-scan: com.acme.hr.api
+  show-actuator: false              # default: actuator endpoints are not documented</pre>
+  <p>If Spring Security protects the app, the docs endpoints need their own rule (only in environments where docs are exposed):</p>
+  <pre>http.authorizeHttpRequests(auth -&gt; auth
+        .requestMatchers("/v3/api-docs/**", "/swagger-ui/**", "/swagger-ui.html").permitAll()
+        .anyRequest().authenticated());</pre>
+  <div class="warn-box"><b>Pitfall:</b> copying an old tutorial that uses <code>springdoc-openapi-ui</code> 1.x (or springfox) into a Boot 3 project fails at startup or silently produces no spec, because those libraries use <code>javax.*</code> and Boot 2 internals. For Boot 3 the artifact names always contain <code>starter</code>.</div>
+</div>
+
+<hr>
+
+<div id="how-it-works">
+  <h2>How springdoc builds the spec</h2>
+  <p>springdoc is <strong>code-first</strong>: at runtime (on the first request to <code>/v3/api-docs</code>, cached afterwards) it inspects the beans the application actually registered:</p>
+  <ul>
+    <li><strong>Paths and operations</strong> from <code>RequestMappingHandlerMapping</code>: every <code>@GetMapping</code>, <code>@PostMapping</code> etc., with <code>consumes</code>/<code>produces</code>.</li>
+    <li><strong>Parameters</strong> from <code>@PathVariable</code>, <code>@RequestParam</code>, <code>@RequestHeader</code>, <code>@CookieValue</code>, including required flags and defaults (see <a href="/spring-boot/controller-annotations/">controller annotations</a>).</li>
+    <li><strong>Request and response schemas</strong> from <code>@RequestBody</code> types and return types (unwrapping <code>ResponseEntity&lt;T&gt;</code>, <code>Optional</code>, collections), introspected the way Jackson serializes them: records, <code>@JsonProperty</code> names, <code>@JsonIgnore</code>, enums.</li>
+    <li><strong>Constraints</strong> from Bean Validation annotations: <code>@NotNull</code>/<code>@NotBlank</code>/<code>@NotEmpty</code> make a property required, <code>@Size</code> becomes <code>minLength</code>/<code>maxLength</code> (or <code>minItems</code>/<code>maxItems</code>), <code>@Min</code>/<code>@Max</code>/<code>@Positive</code> become <code>minimum</code>/<code>maximum</code>, <code>@Pattern</code> becomes <code>pattern</code> (see <a href="/spring-boot/input-validation/">input validation</a>).</li>
+    <li><strong>Error responses</strong> from <code>@ExceptionHandler</code> methods with <code>@ResponseStatus</code> in <code>@ControllerAdvice</code> classes.</li>
+    <li><strong>Security</strong> only from what you declare (<code>@SecurityScheme</code>, <code>@SecurityRequirement</code>); springdoc does not read your <code>SecurityFilterChain</code>.</li>
+  </ul>
+  <p>Annotations are therefore <strong>refinements</strong>: summaries, descriptions, examples, extra status codes. An undocumented controller still appears in the spec, with generated names and inferred schemas.</p>
+  <div class="tip-box"><b>Interview tip:</b> say that springdoc reflects the <em>running</em> application, so the spec cannot document an endpoint that does not exist, but it also cannot know business semantics, error cases or security unless you add them. That is the core trade-off of code-first.</div>
+</div>
+
+<hr>
+
+<div id="openapi-definition">
+  <h2>@OpenAPIDefinition and the OpenAPI bean: API-level information</h2>
+  <p><strong><code>@OpenAPIDefinition</code></strong> provides metadata for the whole API: title, version, description, contact, license, servers, global security. Put it on <strong>one</strong> configuration class (or the main class), not on a controller: it describes the API, not a resource.</p>
+  <pre>@OpenAPIDefinition(
+        info = @Info(
+                title = "Employee API",
+                version = "1.0",
+                description = "API for managing employees",
+                contact = @Contact(name = "HR Platform team", email = "hr-platform@acme.com")),
+        servers = @Server(url = "https://api.acme.com", description = "Production"))
+@Configuration
+public class OpenApiConfig { }</pre>
+  <p>The <strong><code>OpenAPI</code> bean</strong> (model classes from <code>io.swagger.v3.oas.models</code>) does the same programmatically, which is easier when values come from configuration, such as the build version:</p>
+  <pre>@Configuration
+public class OpenApiConfig {
+
+    @Bean
+    OpenAPI employeeOpenApi(@Value("${app.version:1.0}") String version) {
+        return new OpenAPI()
+                .info(new Info()
+                        .title("Employee API")
+                        .version(version)                                  // from the build, not hard-coded
+                        .description("API for managing employees")
+                        .contact(new Contact().name("HR Platform team").email("hr-platform@acme.com"))
+                        .license(new License().name("Proprietary")))
+                .externalDocs(new ExternalDocumentation()
+                        .description("Runbook and changelog")
+                        .url("https://wiki.acme.com/hr-api"));
     }
-            </pre>
+}</pre>
+  <ul>
+    <li>Use one style per application; mixing both makes it unclear which value wins.</li>
+    <li>Only set <code>servers</code> explicitly if needed. By default springdoc derives the server URL from the current request, which is correct behind a load balancer once forwarded headers are configured (see <a href="/spring-boot/spring-mvc-internals/#forwarded-headers">forwarded headers</a>).</li>
+  </ul>
+</div>
 
-            <h2>Using @Tag for Grouping API Endpoints</h2>
-            <p>
-                The <b>@Tag</b> annotation is used to group related API operations together under a common tag name.
-            </p>
-            <pre>                @Tag(name = "Employee Management", description = "Operations related to employee management")
-                @RestController
-                @RequestMapping("/api/employees")
-                public class EmployeeController {
-                // Controller code here
-                }
-            </pre>
-            
-            <h2>@Operation and @ApiResponse for API Documentation</h2>
-            <p>
-                The <b>@Operation</b> annotation provides metadata for an individual API operation. You can define the HTTP method, summary, and detailed description for each operation. 
-                The <b>@ApiResponse</b> annotation specifies the possible responses the API can return.
-            </p>
-            <pre>    @Operation(summary = "Get employee by ID", description = "Fetch an employee's details by their unique ID")
-    @ApiResponse(responseCode = "200", description = "Successful operation"
-                content = @Content(schema = @Schema(implementation = Employee.class)))
-    @ApiResponse(responseCode = "404", description = "Employee not found")
+<hr>
+
+<div id="tag-operation">
+  <h2>@Tag, @Operation, @Parameter and @ApiResponse</h2>
+  <ul>
+    <li><strong><code>@Tag</code>:</strong> groups related operations under a name in Swagger UI and in generated clients (one API class per tag). On a controller class it applies to all its methods.</li>
+    <li><strong><code>@Operation</code>:</strong> describes one endpoint: <code>summary</code> (one line), <code>description</code>, <code>operationId</code> (method name in generated clients), <code>deprecated</code>. The HTTP method and path are already known from the mapping.</li>
+    <li><strong><code>@Parameter</code>:</strong> describes a path, query or header parameter (description, example, <code>hidden</code>).</li>
+    <li><strong><code>@ApiResponse</code>:</strong> documents one possible status code with its description and content. It is repeatable, or grouped with <code>@ApiResponses</code>.</li>
+  </ul>
+  <pre>@Tag(name = "Employee Management", description = "Operations related to employee management")
+@RestController
+@RequestMapping("/api/employees")
+public class EmployeeController {
+
+    private final EmployeeService employees;
+
+    public EmployeeController(EmployeeService employees) { this.employees = employees; }
+
+    @Operation(summary = "Get employee by ID",
+               description = "Fetch an employee's details by their unique ID",
+               operationId = "getEmployeeById")
+    @ApiResponse(responseCode = "200", description = "Employee found",
+                 content = @Content(schema = @Schema(implementation = EmployeeResponse.class)))
+    @ApiResponse(responseCode = "404", description = "Employee not found",
+                 content = @Content(mediaType = "application/problem+json",
+                                    schema = @Schema(implementation = ProblemDetail.class)))
     @GetMapping("/{id}")
-    public ResponseEntity&lt;Employee&gt; getEmployeeById(@PathVariable Long id) {
-    &nbsp;&nbsp;// Method implementation
+    public ResponseEntity&lt;EmployeeResponse&gt; getEmployeeById(
+            @Parameter(description = "Unique employee ID", example = "1") @PathVariable Long id) {
+        return ResponseEntity.ok(employees.get(id));
     }
-            </pre>
-            
-            <h2>@Schema for Describing Data Models</h2>
-            <p>
-                The <b>@Schema</b> annotation is used to describe the structure of request and response bodies. 
-                It can also be used to specify constraints like minimum and maximum values, and required fields.
-            </p>
-            <pre>    public class Employee { 
-    &nbsp;&nbsp;@Schema(description = "Unique identifier of the employee", example = "1", required = true) 
-    &nbsp;&nbsp;private Long id;
-    &nbsp;&nbsp;@Schema(description = "Name of the employee", example = "John Doe") 
-    &nbsp;&nbsp;private String name;
-    &nbsp;&nbsp;@Schema(description = "Employee's department", example = "HR") 
-    &nbsp;&nbsp;private String department;
-    &nbsp;&nbsp;// Getters and Setters 
-        }
-            </pre>
-            
-            <h2>Sample API Response</h2>
-            <p>Here is an example of a response from the <b>/api/employees/{id}</b> endpoint:</p>
-            <pre>                { <br>
-                &nbsp;&nbsp;"id": 1,
-                &nbsp;&nbsp;"name": "John Doe",
-                &nbsp;&nbsp;"department": "HR"
-                }
-            </pre>
-            
-            <h2>Conclusion</h2>
-            <p>
-                SpringDoc OpenAPI simplifies the process of documenting your Spring Boot REST APIs by generating OpenAPI-compliant documentation based on annotations. 
-                Using annotations like <b>@OpenAPIDefinition</b>, <b>@Tag</b>, <b>@Operation</b>, <b>@ApiResponse</b>, and <b>@Schema</b>, you can easily create detailed and organized API documentation.
-            </p>
+
+    @Operation(summary = "Create an employee")
+    @ApiResponse(responseCode = "201", description = "Created; Location header points to the new employee")
+    @PostMapping
+    public ResponseEntity&lt;EmployeeResponse&gt; create(@Valid @RequestBody CreateEmployeeRequest request) {
+        EmployeeResponse created = employees.create(request);
+        return ResponseEntity.created(URI.create("/api/employees/" + created.id())).body(created);
+    }
+}</pre>
+  <ul>
+    <li>Declare the success status explicitly when it is not 200: springdoc cannot see which status a <code>ResponseEntity</code> builder sets at runtime, so <code>create</code> would otherwise be documented as 200 instead of 201. (<code>@ResponseStatus(HttpStatus.CREATED)</code> on the method is visible to it.)</li>
+    <li>Keep <code>summary</code> short and imperative; put business rules (who may call it, side effects, idempotency) in <code>description</code>.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> swagger-core also has an annotation called <code>@RequestBody</code> (<code>io.swagger.v3.oas.annotations.parameters.RequestBody</code>). Importing it instead of Spring's <code>org.springframework.web.bind.annotation.RequestBody</code> compiles, but Spring then binds the parameter as a <code>@ModelAttribute</code> and every field is <code>null</code>. If you need both, fully qualify the swagger one.</div>
+</div>
+
+<hr>
+
+<div id="schema">
+  <h2>@Schema: describing models, records and validation</h2>
+  <p><strong><code>@Schema</code></strong> describes a model class or a single field: description, example, required mode, access mode, allowed values, format. Bean Validation annotations on the same fields are translated automatically, so you rarely repeat constraints in <code>@Schema</code>.</p>
+  <pre>@Schema(description = "Employee as returned by the API")
+public record EmployeeResponse(
+        @Schema(description = "Unique identifier of the employee", example = "1",
+                accessMode = Schema.AccessMode.READ_ONLY)
+        Long id,
+        @Schema(description = "Name of the employee", example = "John Doe")
+        String name,
+        @Schema(description = "Employee's department", example = "HR")
+        Department department) { }
+
+public record CreateEmployeeRequest(
+        @NotBlank @Size(max = 100)
+        @Schema(description = "Full name", example = "John Doe")
+        String name,
+
+        @NotNull                                          // becomes "required" in the schema
+        Department department,                            // enum: values listed in the schema
+
+        @Schema(description = "Optional internal note", requiredMode = Schema.RequiredMode.NOT_REQUIRED)
+        String note) { }</pre>
+  <p>Resulting schema fragment (abbreviated):</p>
+  <pre>"CreateEmployeeRequest": {
+  "type": "object",
+  "required": ["department", "name"],
+  "properties": {
+    "name":       { "type": "string", "maxLength": 100, "description": "Full name", "example": "John Doe" },
+    "department": { "type": "string", "enum": ["HR", "ENGINEERING", "FINANCE"] },
+    "note":       { "type": "string", "description": "Optional internal note" }
+  }
+}</pre>
+  <p>Sample response from <code>GET /api/employees/1</code>, matching <code>EmployeeResponse</code>:</p>
+  <pre>{
+  "id": 1,
+  "name": "John Doe",
+  "department": "HR"
+}</pre>
+  <ul>
+    <li><strong><code>required = true</code> is deprecated</strong> in current swagger-core; use <code>requiredMode = Schema.RequiredMode.REQUIRED</code>, or simply <code>@NotNull</code>, which also enforces it at runtime.</li>
+    <li><strong>Records</strong> are documented from their components, the same way Jackson serializes them; annotations on record components apply.</li>
+    <li><strong>Separate request and response DTOs</strong> give accurate schemas: <code>id</code> is read-only in the response and absent from the create request. A single entity class for both produces a misleading contract (see <a href="/spring-boot/controller-annotations/#dtos">DTOs</a>).</li>
+    <li>Use <code>@ArraySchema</code> to describe the items of a list, and <code>@Schema(implementation = ...)</code> when the declared type is too generic (<code>Object</code>, <code>ResponseEntity&lt;?&gt;</code>), which otherwise renders as an empty object.</li>
+    <li>For a <code>Pageable</code> parameter, annotate it with springdoc's <code>@ParameterObject</code> so <code>page</code>, <code>size</code> and <code>sort</code> appear as separate query parameters.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="documenting-errors">
+  <h2>Documenting error responses with ProblemDetail</h2>
+  <p>Most published specs only document the happy path, yet clients spend most of their integration time on errors. With Spring 6, errors are best returned as RFC 9457 <strong><code>ProblemDetail</code></strong> bodies with media type <code>application/problem+json</code> (see <a href="/spring-boot/exception-handling/#problem-detail">ProblemDetail</a>); the spec should say so.</p>
+  <h3>Global: let springdoc read your exception handlers</h3>
+  <pre>@RestControllerAdvice
+public class ApiExceptionHandler {
+
+    @ExceptionHandler(EmployeeNotFoundException.class)
+    @ResponseStatus(HttpStatus.NOT_FOUND)                 // springdoc adds a 404 response from this
+    public ProblemDetail notFound(EmployeeNotFoundException ex) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, ex.getMessage());
+        pd.setType(URI.create("https://api.acme.com/problems/employee-not-found"));
+        return pd;
+    }
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    @ResponseStatus(HttpStatus.BAD_REQUEST)
+    public ProblemDetail invalid(MethodArgumentNotValidException ex) { ... }
+}</pre>
+  <ul>
+    <li>By default (<code>springdoc.override-with-generic-response=true</code>), responses of <code>@ExceptionHandler</code> methods that carry <code>@ResponseStatus</code> are added to operations as generic responses, with the handler's return type as schema.</li>
+    <li>That makes every operation list every error, even ones it cannot produce (a GET listing 409). For precise docs, add <code>@ApiResponse</code> per operation for the errors that really apply.</li>
+    <li>Extension members added with <code>problemDetail.setProperty("errors", ...)</code> do not appear as named fields in the generated schema. If clients depend on them (for example a list of field errors), document a dedicated subclass or record and reference it with <code>@Schema(implementation = ...)</code>.</li>
+  </ul>
+  <h3>Per operation: explicit and accurate</h3>
+  <pre>@Operation(summary = "Change an employee's department")
+@ApiResponse(responseCode = "200", description = "Updated employee")
+@ApiResponse(responseCode = "400", description = "Validation failed",
+             content = @Content(mediaType = "application/problem+json",
+                                schema = @Schema(implementation = ValidationProblem.class)))
+@ApiResponse(responseCode = "404", description = "Employee not found",
+             content = @Content(mediaType = "application/problem+json",
+                                schema = @Schema(implementation = ProblemDetail.class)))
+@ApiResponse(responseCode = "409", description = "Concurrent modification (stale If-Match)",
+             content = @Content(mediaType = "application/problem+json",
+                                schema = @Schema(implementation = ProblemDetail.class)))
+@PatchMapping("/{id}/department")
+public EmployeeResponse changeDepartment(@PathVariable Long id,
+                                         @Valid @RequestBody ChangeDepartmentRequest request) { ... }
+
+// documentation type for validation errors: the standard fields plus the extension member
+@Schema(name = "ValidationProblem")
+public record ValidationProblem(URI type, String title, int status, String detail, URI instance,
+                                List&lt;FieldError&gt; errors) {
+    public record FieldError(String field, String message) { }
+}</pre>
+  <div class="tip-box"><b>Interview tip:</b> mention that each documented error should have a stable <code>type</code> URI (or error code) that clients can switch on. Error <em>messages</em> are for humans and may change; the type is part of the contract.</div>
+</div>
+
+<hr>
+
+<div id="security-scheme">
+  <h2>Documenting security: JWT bearer scheme</h2>
+  <p>OpenAPI separates two things: a <strong>security scheme</strong> (how a client authenticates: bearer token, API key, OAuth2 flow) declared once in <code>components</code>, and <strong>security requirements</strong> (which operations need which scheme). With them, Swagger UI shows an "Authorize" button and sends the token on "Try it out".</p>
+  <pre>@Configuration
+@SecurityScheme(
+        name = "bearerAuth",
+        type = SecuritySchemeType.HTTP,
+        scheme = "bearer",
+        bearerFormat = "JWT",
+        description = "Access token from the identity provider")
+@OpenAPIDefinition(
+        info = @Info(title = "Employee API", version = "1.0"),
+        security = @SecurityRequirement(name = "bearerAuth"))     // applies to every operation
+public class OpenApiConfig { }
+
+@RestController
+@RequestMapping("/api/public")
+class PublicController {
+
+    @Operation(summary = "Service status")
+    @SecurityRequirements                                         // empty: this operation needs no token
+    @GetMapping("/status")
+    StatusResponse status() { ... }
+}
+
+@RestController
+@RequestMapping("/api/admin")
+@SecurityRequirement(name = "bearerAuth")                         // per class, if not global
+class AdminController { ... }</pre>
+  <p>Programmatic equivalent with the <code>OpenAPI</code> bean:</p>
+  <pre>@Bean
+OpenAPI securedOpenApi() {
+    return new OpenAPI()
+            .components(new Components().addSecuritySchemes("bearerAuth",
+                    new io.swagger.v3.oas.models.security.SecurityScheme()
+                            .type(io.swagger.v3.oas.models.security.SecurityScheme.Type.HTTP)
+                            .scheme("bearer")
+                            .bearerFormat("JWT")))
+            .addSecurityItem(new SecurityRequirement().addList("bearerAuth"));
+}</pre>
+  <ul>
+    <li>The <code>name</code> in <code>@SecurityScheme</code> and in <code>@SecurityRequirement</code> must match exactly.</li>
+    <li>This is <strong>documentation only</strong>. The real rules live in the <code>SecurityFilterChain</code> and method security (<a href="/spring-boot/spring-security/">Spring Security</a>, <a href="/spring-boot/jwt-oauth2-oidc/">JWT and OAuth2</a>). Keep them consistent, and document 401 and 403 responses where they apply.</li>
+    <li>For OAuth2, a scheme of <code>type = OAUTH2</code> with an authorization-code flow lets Swagger UI obtain tokens itself (configure the UI client with <code>springdoc.swagger-ui.oauth.client-id</code>; use PKCE, never a confidential client secret in the browser).</li>
+    <li>Document required scopes or roles in the operation <code>description</code> (or as scopes in the requirement for OAuth2) so consumers know why they get 403.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="grouping">
+  <h2>Grouping: several specs from one application (GroupedOpenApi)</h2>
+  <p>A <strong><code>GroupedOpenApi</code></strong> bean selects a subset of endpoints (by path or package) and publishes it as a separate document. Use it for public vs internal/admin APIs, or for API versions living in one service.</p>
+  <pre>@Bean
+GroupedOpenApi publicApi() {
+    return GroupedOpenApi.builder()
+            .group("public")
+            .pathsToMatch("/api/**")
+            .pathsToExclude("/api/internal/**")
+            .build();
+}
+
+@Bean
+GroupedOpenApi adminApi() {
+    return GroupedOpenApi.builder()
+            .group("admin")
+            .pathsToMatch("/admin/**")
+            .addOpenApiCustomizer(api -&gt; api.info(new Info().title("Admin API").version("1.0")))
+            .build();
+}
+
+@Bean
+GroupedOpenApi v2Api() {
+    return GroupedOpenApi.builder()
+            .group("v2")
+            .packagesToScan("com.acme.hr.api.v2")
+            .build();
+}</pre>
+  <ul>
+    <li>Each group is served at <code>/v3/api-docs/{group}</code> (for example <code>/v3/api-docs/admin</code>), and Swagger UI shows a dropdown to switch groups.</li>
+    <li>The same can be configured with properties: <code>springdoc.group-configs[0].group=public</code>, <code>springdoc.group-configs[0].paths-to-match=/api/**</code>.</li>
+    <li>Groups are a publishing tool, not an access-control mechanism: hiding the admin group from the public portal does not protect <code>/admin/**</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="hiding-endpoints">
+  <h2>Hiding endpoints and parameters</h2>
+  <table>
+    <thead>
+      <tr><th>Goal</th><th>How</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Hide a whole controller or one method</td><td><code>@Hidden</code> on the class or method</td></tr>
+      <tr><td>Hide a parameter injected by the framework (custom resolver, <code>@AuthenticationPrincipal</code>)</td><td><code>@Parameter(hidden = true)</code></td></tr>
+      <tr><td>Hide a property of a model</td><td><code>@Schema(hidden = true)</code>, or <code>@JsonIgnore</code> if it must not be serialized at all</td></tr>
+      <tr><td>Exclude paths or packages</td><td><code>springdoc.paths-to-exclude</code>, <code>springdoc.packages-to-exclude</code>, or <code>pathsToExclude</code> in a group</td></tr>
+      <tr><td>Hide Actuator endpoints</td><td>Default (<code>springdoc.show-actuator=false</code>)</td></tr>
+    </tbody>
+  </table>
+  <pre>@Hidden                                       // internal callback, not part of the public contract
+@RestController
+@RequestMapping("/internal/webhooks")
+class PaymentWebhookController { ... }
+
+@GetMapping("/api/orders/mine")
+List&lt;OrderSummary&gt; myOrders(@Parameter(hidden = true) @CurrentUser UserContext user) { ... }</pre>
+  <div class="warn-box"><b>Pitfall:</b> <code>@Hidden</code> removes an endpoint from the documentation, not from the application. An "undocumented" admin endpoint is still reachable and must be secured like any other; security through obscurity fails the first time someone reads your JavaScript bundle or an old spec.</div>
+</div>
+
+<hr>
+
+<div id="production">
+  <h2>Swagger UI and /v3/api-docs in production</h2>
+  <p>The spec and the UI are a map of your attack surface and add a few endpoints and static files to the app. Decide explicitly per environment:</p>
+  <pre># application.yml (defaults for dev and test)
+springdoc:
+  api-docs:
+    enabled: true
+  swagger-ui:
+    enabled: true
+
+---
+# application-prod.yml
+springdoc:
+  api-docs:
+    enabled: false        # no /v3/api-docs (Swagger UI would have nothing to load anyway)
+  swagger-ui:
+    enabled: false        # no /swagger-ui.html</pre>
+  <table>
+    <thead>
+      <tr><th>Option</th><th>When</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Disable both in prod; publish the spec from CI to a developer portal or API gateway</td><td>Default choice for internal and partner APIs</td></tr>
+      <tr><td>Keep <code>/v3/api-docs</code> enabled but authenticated (an internal role, or internal network only)</td><td>Service catalogs or gateways pull the spec from running services</td></tr>
+      <tr><td>Expose UI and spec publicly</td><td>Public APIs where the spec is meant to be public; still rate-limited and without "Try it out" against production data</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>Make the profile-based switch the <strong>default-safe</strong> way round in larger organizations: disabled in the base config, enabled in <code>dev</code>/<code>test</code> profiles, so a forgotten profile does not expose docs.</li>
+    <li>Remember the Spring Security <code>permitAll()</code> rule for the docs paths: if it stays while docs are disabled, it is harmless; if docs are enabled in prod with that rule, they are public.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="code-vs-contract-first">
+  <h2>Code-first vs contract-first (openapi-generator)</h2>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>Code-first (springdoc)</th><th>Contract-first (openapi-generator)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Source of truth</td><td>Java code; spec generated from it</td><td>The OpenAPI YAML; code generated from it</td></tr>
+      <tr><td>Speed to start</td><td>Fast: add a dependency</td><td>Slower: write and review the spec first</td></tr>
+      <tr><td>API design review</td><td>After implementation (in the PR)</td><td>Before implementation, with consumers</td></tr>
+      <tr><td>Parallel work</td><td>Consumers wait for the code</td><td>Frontend/partners mock from the spec immediately</td></tr>
+      <tr><td>Drift risk</td><td>Docs always match code, but semantics may be missing</td><td>Code cannot drift: it must implement the generated interface</td></tr>
+      <tr><td>Typical fit</td><td>Internal services, one consumer team, fast iteration</td><td>Public/partner APIs, many consumers, API-first organizations</td></tr>
+    </tbody>
+  </table>
+  <h3>Contract-first with the Maven plugin</h3>
+  <pre>&lt;plugin&gt;
+    &lt;groupId&gt;org.openapitools&lt;/groupId&gt;
+    &lt;artifactId&gt;openapi-generator-maven-plugin&lt;/artifactId&gt;
+    &lt;version&gt;${openapi-generator.version}&lt;/version&gt;
+    &lt;executions&gt;
+        &lt;execution&gt;
+            &lt;goals&gt;&lt;goal&gt;generate&lt;/goal&gt;&lt;/goals&gt;
+            &lt;configuration&gt;
+                &lt;inputSpec&gt;${project.basedir}/src/main/resources/openapi/employee-api.yaml&lt;/inputSpec&gt;
+                &lt;generatorName&gt;spring&lt;/generatorName&gt;
+                &lt;apiPackage&gt;com.acme.hr.api&lt;/apiPackage&gt;
+                &lt;modelPackage&gt;com.acme.hr.api.model&lt;/modelPackage&gt;
+                &lt;configOptions&gt;
+                    &lt;interfaceOnly&gt;true&lt;/interfaceOnly&gt;     &lt;!-- generate interfaces, you write the controllers --&gt;
+                    &lt;useSpringBoot3&gt;true&lt;/useSpringBoot3&gt;   &lt;!-- jakarta.* imports --&gt;
+                    &lt;useTags&gt;true&lt;/useTags&gt;                 &lt;!-- one interface per tag --&gt;
+                    &lt;openApiNullable&gt;false&lt;/openApiNullable&gt; &lt;!-- no extra jackson-databind-nullable dependency --&gt;
+                &lt;/configOptions&gt;
+            &lt;/configuration&gt;
+        &lt;/execution&gt;
+    &lt;/executions&gt;
+&lt;/plugin&gt;</pre>
+  <pre>// Generated at build time (target/generated-sources): mappings, parameters, validation annotations
+// public interface EmployeesApi { ResponseEntity&lt;Employee&gt; getEmployeeById(Long id); ... }
+
+@RestController
+class EmployeeController implements EmployeesApi {        // compile error if the contract changes
+    private final EmployeeService employees;
+    EmployeeController(EmployeeService employees) { this.employees = employees; }
+
+    @Override
+    public ResponseEntity&lt;Employee&gt; getEmployeeById(Long id) {
+        return ResponseEntity.ok(employees.getAsApiModel(id));
+    }
+}</pre>
+  <ul>
+    <li>Generated models are API DTOs; map them to your domain in the service layer instead of using them as entities.</li>
+    <li>The same spec generates <strong>clients</strong> (Java, TypeScript) for consumers, and can drive gateway request validation and contract tests.</li>
+    <li>To serve the hand-written spec in Swagger UI instead of a generated one, put it under <code>static/</code> and set <code>springdoc.swagger-ui.url=/openapi/employee-api.yaml</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="spec-in-ci">
+  <h2>Generating the spec in CI and detecting breaking changes</h2>
+  <p>With code-first, the spec only exists while the app runs. Export it during the build so it can be reviewed in pull requests, published, and compared with the last released version.</p>
+  <h3>1. Export the spec in a test</h3>
+  <pre>@SpringBootTest
+@AutoConfigureMockMvc
+class OpenApiSpecExportTest {
+
+    @Autowired MockMvc mvc;
+
+    @Test
+    void exportOpenApiSpec() throws Exception {
+        String spec = mvc.perform(get("/v3/api-docs"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        Files.writeString(Path.of("target/openapi.json"), spec);   // picked up by the CI job
+    }
+}</pre>
+  <p>Alternative: the <code>springdoc-openapi-maven-plugin</code> starts the application during <code>integration-test</code> (with <code>spring-boot-maven-plugin</code> start/stop goals) and downloads <code>/v3/api-docs</code> into <code>target/</code>.</p>
+  <h3>2. Fail the build on breaking changes</h3>
+  <pre># compare the released contract (from main or the last release artifact) with the new one
+docker run --rm -v "$PWD:/specs" openapitools/openapi-diff:latest \
+    /specs/openapi-released.json /specs/target/openapi.json --fail-on-incompatible</pre>
+  <table>
+    <thead>
+      <tr><th>Breaking (incompatible)</th><th>Usually safe (additive)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Removing or renaming an endpoint, parameter or response field</td><td>Adding a new endpoint</td></tr>
+      <tr><td>Making an optional request field or parameter required</td><td>Adding an optional request field or parameter</td></tr>
+      <tr><td>Changing a field's type or format</td><td>Adding a response field (clients must ignore unknown fields)</td></tr>
+      <tr><td>Removing an enum value from a request, or adding one to a response that clients switch on</td><td>Adding a new error response with a documented <code>type</code></td></tr>
+      <tr><td>Changing the success status code or the media type</td><td>Relaxing a constraint (longer <code>maxLength</code>)</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>Commit the generated spec (or publish it as a build artifact) so reviewers see the contract diff next to the code diff.</li>
+    <li>A breaking change found by the check is a decision point: redesign it additively, or version the API and deprecate the old one (see <a href="/spring-boot/rest-api-design/#versioning">API versioning</a>).</li>
+    <li>oasdiff is a common alternative to openapi-diff with the same purpose.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "docs in sync" is not about writing better annotations; it is about making drift impossible (contract-first) or detectable (spec exported and diffed in CI on every pull request).</div>
+</div>
+
+<hr>
+
+<div id="springdoc-vs-springfox">
+  <h2>springdoc vs springfox, and migrating</h2>
+  <ul>
+    <li><strong>springfox</strong> (<code>springfox-boot-starter</code>, <code>@EnableSwagger2</code>, <code>Docket</code>) was the dominant library for Boot 1 and 2. Its last release, 3.0.0, dates from 2020.</li>
+    <li>It already broke on Spring Boot 2.6 (<code>PathPatternParser</code> became the default; workaround <code>spring.mvc.pathmatch.matching-strategy=ant_path_matcher</code>) and does not support Spring Boot 3 (Jakarta EE namespaces, Spring Framework 6). For Boot 3 it is dead.</li>
+    <li><strong>springdoc-openapi</strong> is maintained, supports OpenAPI 3, Spring Boot 3, WebFlux, Spring Security, Kotlin and native images, and uses the standard swagger-core annotations.</li>
+  </ul>
+  <table>
+    <thead>
+      <tr><th>springfox (Swagger 2 annotations)</th><th>springdoc (OpenAPI 3 annotations)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>@Api</code></td><td><code>@Tag</code></td></tr>
+      <tr><td><code>@ApiOperation(value = "...", notes = "...")</code></td><td><code>@Operation(summary = "...", description = "...")</code></td></tr>
+      <tr><td><code>@ApiParam</code> / <code>@ApiImplicitParam</code></td><td><code>@Parameter</code></td></tr>
+      <tr><td><code>@ApiModel</code> / <code>@ApiModelProperty</code></td><td><code>@Schema</code></td></tr>
+      <tr><td><code>@ApiResponse(code = 404, message = "...")</code></td><td><code>@ApiResponse(responseCode = "404", description = "...")</code></td></tr>
+      <tr><td><code>@ApiIgnore</code></td><td><code>@Hidden</code> or <code>@Parameter(hidden = true)</code></td></tr>
+      <tr><td><code>Docket</code> bean</td><td><code>GroupedOpenApi</code> bean (plus an <code>OpenAPI</code> bean for info)</td></tr>
+      <tr><td><code>/v2/api-docs</code>, <code>/swagger-ui/</code></td><td><code>/v3/api-docs</code>, <code>/swagger-ui.html</code></td></tr>
+    </tbody>
+  </table>
+  <p>Migration path: remove springfox, add <code>springdoc-openapi-starter-webmvc-ui</code>, replace annotations (mostly mechanical), replace <code>Docket</code> beans with groups, update the security permit rules to the new paths, then diff the old and new specs to catch unintended changes.</p>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet</h2>
+  <table>
+    <thead>
+      <tr><th>Need</th><th>Use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Add docs to a Boot 3 MVC app</td><td><code>springdoc-openapi-starter-webmvc-ui</code></td></tr>
+      <tr><td>Spec / UI URLs</td><td><code>/v3/api-docs</code>, <code>/v3/api-docs.yaml</code>, <code>/swagger-ui.html</code></td></tr>
+      <tr><td>API title, version, contact</td><td><code>@OpenAPIDefinition(info = @Info(...))</code> or an <code>OpenAPI</code> bean</td></tr>
+      <tr><td>Group endpoints in the UI</td><td><code>@Tag</code></td></tr>
+      <tr><td>Describe one endpoint</td><td><code>@Operation</code></td></tr>
+      <tr><td>Document a status code</td><td><code>@ApiResponse(responseCode = "404", content = @Content(...))</code></td></tr>
+      <tr><td>Describe a model field</td><td><code>@Schema</code> (+ Bean Validation annotations)</td></tr>
+      <tr><td>Required field</td><td><code>@NotNull</code> or <code>@Schema(requiredMode = REQUIRED)</code></td></tr>
+      <tr><td>Document errors</td><td><code>application/problem+json</code> + <code>ProblemDetail</code> schema</td></tr>
+      <tr><td>JWT "Authorize" button</td><td><code>@SecurityScheme(type = HTTP, scheme = "bearer", bearerFormat = "JWT")</code></td></tr>
+      <tr><td>Mark an operation as public</td><td>Empty <code>@SecurityRequirements</code></td></tr>
+      <tr><td>Several specs per app</td><td><code>GroupedOpenApi</code> beans, <code>/v3/api-docs/{group}</code></td></tr>
+      <tr><td>Hide an endpoint / parameter</td><td><code>@Hidden</code> / <code>@Parameter(hidden = true)</code></td></tr>
+      <tr><td>Expand <code>Pageable</code> into query params</td><td><code>@ParameterObject</code></td></tr>
+      <tr><td>Disable in prod</td><td><code>springdoc.api-docs.enabled=false</code>, <code>springdoc.swagger-ui.enabled=false</code></td></tr>
+      <tr><td>Contract-first code generation</td><td><code>openapi-generator-maven-plugin</code>, <code>generatorName=spring</code>, <code>interfaceOnly</code></td></tr>
+      <tr><td>Breaking-change check in CI</td><td><code>openapi-diff --fail-on-incompatible</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#overview">What is the difference between OpenAPI, Swagger and springdoc?</a></li>
+    <li><a href="#springdoc-setup">Which dependency do you add for a Spring Boot 3 MVC app, and which URLs does it expose?</a></li>
+    <li><a href="#how-it-works">What does springdoc infer on its own, and what must you annotate?</a></li>
+    <li><a href="#openapi-definition">Where do you put <code>@OpenAPIDefinition</code>, and when do you prefer an <code>OpenAPI</code> bean?</a></li>
+    <li><a href="#tag-operation">What do <code>@Tag</code>, <code>@Operation</code> and <code>@ApiResponse</code> describe?</a></li>
+    <li><a href="#tag-operation">Why are all fields <code>null</code> after adding OpenAPI annotations to a controller?</a></li>
+    <li><a href="#schema">How do records and Bean Validation annotations appear in the schema? What replaced <code>@Schema(required = true)</code>?</a></li>
+    <li><a href="#q2-errors-security">How do you document error responses and security?</a></li>
+    <li><a href="#documenting-errors">How does springdoc pick up responses from a <code>@RestControllerAdvice</code>?</a></li>
+    <li><a href="#security-scheme">How do you add a JWT "Authorize" button, and mark one endpoint as public?</a></li>
+    <li><a href="#grouping">How do you publish separate public and admin specs from one service?</a></li>
+    <li><a href="#hiding-endpoints">How do you hide an endpoint or a framework-injected parameter? Does hiding protect it?</a></li>
+    <li><a href="#q3-swagger-in-prod">Should Swagger UI be exposed in production?</a></li>
+    <li><a href="#q1-code-vs-contract-first">Code-first vs contract-first: which would you choose and why?</a></li>
+    <li><a href="#code-vs-contract-first">How does openapi-generator fit into a Spring Boot build?</a></li>
+    <li><a href="#q4-docs-in-sync">How do you keep docs in sync with the code and catch breaking changes?</a></li>
+    <li><a href="#spec-in-ci">Which API changes are breaking, and which are additive?</a></li>
+    <li><a href="#q5-springdoc-vs-springfox">springdoc vs springfox: why can't you use springfox with Boot 3?</a></li>
+    <li><a href="#q6-swagger-ui-broken">Swagger UI says "Failed to load API definition" or calls the wrong URL. What do you check?</a></li>
+    <li><a href="#q7-schema-accuracy">Why does the generated schema show a required field as optional, or an empty object?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="rest-api-documentation-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-code-vs-contract-first">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">Code-first or contract-first API development: which would you choose and why?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Code-first</strong> writes the controllers and generates the OpenAPI spec from them (springdoc); it is fast and the spec always matches the running code. <strong>Contract-first</strong> designs and reviews the OpenAPI YAML first, then generates server interfaces and clients from it (openapi-generator); it is slower to start but lets consumers work in parallel and makes the contract the reviewed artifact. I choose contract-first for public or partner APIs and APIs with several consumer teams, and code-first for internal services with one consumer, with a CI breaking-change check in both cases.</p>
+      <h4>Decision factors</h4>
+      <table>
+        <thead>
+          <tr><th>Factor</th><th>Points to</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>External partners, SDKs, long-lived public contract</td><td>Contract-first</td></tr>
+          <tr><td>Frontend and backend built in parallel by different teams</td><td>Contract-first (mock server from the spec)</td></tr>
+          <tr><td>Internal service, same team owns both sides, fast iteration</td><td>Code-first</td></tr>
+          <tr><td>Org-wide API governance, style linting (naming, pagination, errors)</td><td>Contract-first (lint the YAML before code exists)</td></tr>
+          <tr><td>Rich existing codebase without a spec</td><td>Code-first now, export the spec, optionally switch later</td></tr>
+        </tbody>
+      </table>
+      <h4>How contract-first looks in a Boot project</h4>
+      <pre>src/main/resources/openapi/employee-api.yaml      # reviewed in its own PR
+  -&gt; openapi-generator (generatorName=spring, interfaceOnly=true, useSpringBoot3=true)
+  -&gt; target/generated-sources/.../EmployeesApi.java  # @GetMapping, @Valid, models
+@RestController class EmployeeController implements EmployeesApi { ... }</pre>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Code-first without discipline documents accidents: entity classes as schemas, missing error responses, no examples.</li>
+        <li>Contract-first with generated models used as JPA entities couples the database to the contract; map them.</li>
+        <li>Editing generated sources: they are regenerated on every build; customize via templates or config options instead.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The real question is where the contract gets reviewed. If consumers outside my team depend on it, I want them reviewing a YAML diff before I write code, so contract-first. Inside a team, code-first is fine as long as CI exports the spec and fails on breaking changes, because then the contract is still reviewed, just later."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-errors-security">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">How do you document error responses and security in an OpenAPI spec?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">For errors, every operation lists the statuses it can really return, each with media type <code>application/problem+json</code> and a <code>ProblemDetail</code>-based schema, plus a stable <code>type</code> per error so clients can branch on it. springdoc adds responses of <code>@ResponseStatus</code> exception handlers from my <code>@RestControllerAdvice</code> automatically; I refine with per-operation <code>@ApiResponse</code>. For security, I declare a scheme once (<code>@SecurityScheme</code> with <code>type = HTTP</code>, <code>scheme = "bearer"</code>, <code>bearerFormat = "JWT"</code>), apply it globally with <code>@SecurityRequirement</code>, and override it with an empty <code>@SecurityRequirements</code> on public operations.</p>
+      <h4>Errors</h4>
+      <pre>@ApiResponse(responseCode = "404", description = "Employee not found",
+             content = @Content(mediaType = "application/problem+json",
+                                schema = @Schema(implementation = ProblemDetail.class)))
+@ApiResponse(responseCode = "400", description = "Validation failed",
+             content = @Content(mediaType = "application/problem+json",
+                                schema = @Schema(implementation = ValidationProblem.class)))</pre>
+      <ul>
+        <li>Show an example body for each important error (<code>@ExampleObject</code> inside <code>@Content</code>), including the <code>type</code> URI.</li>
+        <li>Document extension members (<code>errors</code>, <code>orderId</code>) with an explicit schema; they are invisible in the plain <code>ProblemDetail</code> schema.</li>
+        <li>Include 401 and 403 on protected operations, 409/412 where optimistic locking or <code>If-Match</code> apply, 429 if rate limited.</li>
+      </ul>
+      <h4>Security</h4>
+      <pre>@SecurityScheme(name = "bearerAuth", type = SecuritySchemeType.HTTP,
+                scheme = "bearer", bearerFormat = "JWT")
+@OpenAPIDefinition(info = @Info(title = "Employee API", version = "1.0"),
+                   security = @SecurityRequirement(name = "bearerAuth"))
+@Configuration
+class OpenApiConfig { }</pre>
+      <ul>
+        <li>Swagger UI then shows "Authorize" and sends <code>Authorization: Bearer ...</code> on "Try it out".</li>
+        <li>The spec documents; the <code>SecurityFilterChain</code> enforces. A contract test that calls each operation without a token and expects 401 (except the documented public ones) keeps the two in line.</li>
+        <li>Mention required roles or scopes in the description; for OAuth2 schemes, list scopes in the requirement.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I treat errors as first-class parts of the contract: RFC 9457 bodies, a stable type per error, and only the statuses an operation can really produce. And I never confuse the security scheme in the spec with security itself; it is documentation that I verify against the real filter chain in tests."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-swagger-in-prod">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">Should Swagger UI and /v3/api-docs be exposed in production?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">For internal and partner APIs, usually no: I disable both with <code>springdoc.swagger-ui.enabled=false</code> and <code>springdoc.api-docs.enabled=false</code> in the production profile, and publish the spec generated in CI to a developer portal or the API gateway. If a platform needs to pull specs from running services, I keep <code>/v3/api-docs</code> enabled behind authentication or on the internal network. Only public APIs whose contract is meant to be public expose docs openly, and even then "Try it out" should not hit production data casually.</p>
+      <h4>Why not expose by default</h4>
+      <ul>
+        <li>It hands an attacker a complete map: every path, parameter, internal or admin endpoint that was not hidden, and validation rules to fuzz against.</li>
+        <li>"Try it out" makes it trivial to send real requests with a stolen or leaked token.</li>
+        <li>Extra code paths and static assets increase the attack surface (Swagger UI has had XSS issues in the past).</li>
+      </ul>
+      <pre># application.yml: safe default
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+
+# application-dev.yml
+springdoc:
+  api-docs:
+    enabled: true
+  swagger-ui:
+    enabled: true</pre>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Enabling docs in the base config and disabling them only in <code>prod</code>: a misnamed or missing profile exposes them. Prefer opt-in per environment.</li>
+        <li>Disabling only the UI: <code>/v3/api-docs</code> still serves the full spec.</li>
+        <li>Relying on <code>@Hidden</code> for sensitive endpoints instead of securing them.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The spec is a deliverable of the build, not a feature of the production runtime. I generate it in CI, version it with the release, and publish it where consumers look for it, so production doesn't need to serve docs at all."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-docs-in-sync">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">How do you keep API documentation in sync with the code and catch breaking changes?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Make drift impossible or detectable. Contract-first makes it impossible: controllers implement interfaces generated from the spec, so a mismatch does not compile. Code-first makes it detectable: springdoc derives the spec from the running code, a test exports <code>/v3/api-docs</code> in every build, and <code>openapi-diff</code> compares it with the released contract and fails the pipeline on incompatible changes. The exported spec is committed or published so reviewers see contract diffs in pull requests.</p>
+      <h4>Pipeline</h4>
+      <pre>PR build
+  1. unit + integration tests
+  2. OpenApiSpecExportTest  -&gt; target/openapi.json
+  3. openapi-diff released.json target/openapi.json --fail-on-incompatible
+  4. lint (naming, error format, pagination rules)
+release
+  5. publish openapi.json (portal, gateway, client generation) and tag it as "released"</pre>
+      <h4>Things that still drift and how to stop them</h4>
+      <ul>
+        <li><strong>Descriptions and examples:</strong> keep them next to the code (annotations on DTOs) and review them like code.</li>
+        <li><strong>Error responses:</strong> derive them from the advice (generic responses) and add per-operation ones; test that a 404 body matches the documented schema.</li>
+        <li><strong>Security:</strong> test that undocumented-public endpoints return 401 without a token.</li>
+        <li><strong>Behavior beyond the schema</strong> (idempotency, ordering, rate limits): document in descriptions; consumer-driven contract tests (Spring Cloud Contract, Pact) verify it.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Accurate docs come from the pipeline, not from good intentions. If the build exports the spec and diffs it against what's released, nobody can ship a breaking change by accident; they have to make a visible decision to version or redesign."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-springdoc-vs-springfox">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">springdoc vs springfox: which do you use, and why can't you use springfox with Spring Boot 3?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">springdoc-openapi. springfox has had no release since 3.0.0 in 2020; it already broke on Boot 2.6 when <code>PathPatternParser</code> became the default, and it does not support Spring Boot 3 because it depends on <code>javax.*</code> and Spring Framework 5 internals. springdoc v2 is maintained, targets Boot 3 and Jakarta EE, produces OpenAPI 3 and uses the standard swagger-core annotations.</p>
+      <table>
+        <thead>
+          <tr><th>Aspect</th><th>springfox</th><th>springdoc v2</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Status</td><td>Unmaintained since 2020</td><td>Actively maintained</td></tr>
+          <tr><td>Spring Boot 3 / Jakarta</td><td>No</td><td>Yes</td></tr>
+          <tr><td>Spec version</td><td>Swagger 2 (OAS 3 partially in 3.0.0)</td><td>OpenAPI 3</td></tr>
+          <tr><td>Configuration</td><td><code>Docket</code> bean, <code>@EnableSwagger2</code></td><td>Auto-configured; <code>GroupedOpenApi</code>, <code>OpenAPI</code> bean, properties</td></tr>
+          <tr><td>Annotations</td><td><code>io.swagger.annotations</code> (<code>@Api</code>, <code>@ApiOperation</code>)</td><td><code>io.swagger.v3.oas.annotations</code> (<code>@Tag</code>, <code>@Operation</code>)</td></tr>
+          <tr><td>WebFlux</td><td>Limited</td><td>Dedicated starter</td></tr>
+        </tbody>
+      </table>
+      <h4>Migration in practice</h4>
+      <ol>
+        <li>Remove springfox dependencies, <code>@EnableSwagger2</code> and <code>Docket</code> beans.</li>
+        <li>Add <code>springdoc-openapi-starter-webmvc-ui</code>; replace <code>Docket</code>s with <code>GroupedOpenApi</code> and an <code>OpenAPI</code> bean.</li>
+        <li>Replace annotations (<code>@Api</code> to <code>@Tag</code>, <code>@ApiOperation</code> to <code>@Operation</code>, <code>@ApiModelProperty</code> to <code>@Schema</code>, <code>@ApiIgnore</code> to <code>@Hidden</code>).</li>
+        <li>Update security rules and links from <code>/v2/api-docs</code> to <code>/v3/api-docs</code>.</li>
+        <li>Export old and new specs and diff them: clients generated from the old spec must still work.</li>
+      </ol>
+      <div class="ans-insight">Interview differentiator: "springfox is usually the first thing that breaks in a Boot 2 to 3 migration, so I remove it early. The annotation mapping is mechanical; the part people skip is diffing the old and new specs, which is where renamed operationIds and changed schemas that break generated clients show up."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-swagger-ui-broken">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">Swagger UI shows "Failed to load API definition", or "Try it out" calls the wrong URL. What do you check?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Open <code>/v3/api-docs</code> directly: the UI is only a viewer for that document. If it returns 401/403, Spring Security blocks the docs paths. If it returns something that is not a plain OpenAPI JSON document (wrapped in an envelope, or JSON-encoded as a string), a global <code>ResponseBodyAdvice</code> or a custom message converter setup is rewriting it. If the spec loads but "Try it out" calls <code>http://</code> or an internal host, the app does not see the client-facing URL because forwarded headers are not configured.</p>
+      <h4>Symptoms and causes</h4>
+      <table>
+        <thead>
+          <tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>"Failed to load API definition", <code>/v3/api-docs</code> gives 401/403</td><td>Security rules</td><td>Permit <code>/v3/api-docs/**</code>, <code>/swagger-ui/**</code>, <code>/swagger-ui.html</code> where docs are enabled</td></tr>
+          <tr><td>"Unable to render this definition. The provided definition does not specify a valid version field."</td><td>A <code>ResponseBodyAdvice</code> wraps every response (<code>{"data": ...}</code>), or converters re-encode the JSON as a string</td><td>Restrict the advice with <code>basePackages</code>; do not replace the default converters</td></tr>
+          <tr><td>"Try it out" calls <code>http://10.0.3.17:8080</code></td><td>TLS terminated at the load balancer, forwarded headers ignored</td><td><code>server.forward-headers-strategy</code> (see <a href="/spring-boot/spring-mvc-internals/#forwarded-headers">forwarded headers</a>)</td></tr>
+          <tr><td>Paths miss a prefix added by the gateway</td><td>Gateway strips a prefix the app does not know</td><td><code>framework</code> strategy with <code>X-Forwarded-Prefix</code>, or an explicit server URL</td></tr>
+          <tr><td>404 on <code>/swagger-ui.html</code></td><td>Docs disabled by profile, springfox or springdoc v1 on Boot 3, or a custom <code>springdoc.swagger-ui.path</code></td><td>Check active profile, artifact and properties</td></tr>
+          <tr><td>Endpoints missing from the spec</td><td><code>paths-to-match</code>/<code>packages-to-scan</code> too narrow, <code>@Hidden</code>, or controller not registered at all</td><td>Compare with <code>/actuator/mappings</code></td></tr>
+        </tbody>
+      </table>
+      <div class="ans-insight">Interview differentiator: "I debug the document, not the UI: curl /v3/api-docs and look at status, content type and the first bytes. Nearly every Swagger UI problem is security, a response-wrapping advice, or the proxy setup, and each shows up in that one request."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-schema-accuracy">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">Why does the generated schema show a required field as optional, or a response as an empty object?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">springdoc can only document what it can see in types and annotations. A field is required only if it has <code>@NotNull</code>/<code>@NotBlank</code>/<code>@NotEmpty</code> or <code>@Schema(requiredMode = REQUIRED)</code>; a business rule checked in the service is invisible. A response is an empty object when the declared return type is too generic (<code>ResponseEntity&lt;?&gt;</code>, <code>Object</code>, <code>Map</code>), so springdoc has no class to introspect.</p>
+      <h4>Common causes and fixes</h4>
+      <ul>
+        <li><strong>Validation not on the DTO:</strong> move constraints to the request record (see <a href="/spring-boot/input-validation/">input validation</a>); they then both validate and document.</li>
+        <li><strong>Generic return types:</strong> declare <code>ResponseEntity&lt;EmployeeResponse&gt;</code>, or add <code>@ApiResponse(content = @Content(schema = @Schema(implementation = ...)))</code>.</li>
+        <li><strong>One class for request and response:</strong> <code>id</code> appears as a writable request field. Use separate records, or <code>accessMode = READ_ONLY</code>.</li>
+        <li><strong>Names differ from the JSON:</strong> springdoc follows Jackson, so a global <code>spring.jackson.property-naming-strategy</code> is reflected; a hand-built <code>ObjectMapper</code> that springdoc does not use may not be.</li>
+        <li><strong><code>Pageable</code> shown as one object parameter:</strong> annotate it with <code>@ParameterObject</code>.</li>
+        <li><strong>Deprecated <code>@Schema(required = true)</code>:</strong> replace with <code>requiredMode</code>.</li>
+      </ul>
+      <pre>// Before: empty schema, nothing required
+@PostMapping
+ResponseEntity&lt;?&gt; create(@RequestBody Map&lt;String, Object&gt; body) { ... }
+
+// After: precise request and response schemas, constraints documented and enforced
+@PostMapping
+ResponseEntity&lt;EmployeeResponse&gt; create(@Valid @RequestBody CreateEmployeeRequest request) { ... }</pre>
+      <div class="ans-insight">Interview differentiator: "Good types are good docs. When I use specific request and response records with Bean Validation, springdoc gets the schema right with almost no OpenAPI annotations; the annotations are left for descriptions, examples and errors."</div>
+    </div>
+  </details>
+</div>

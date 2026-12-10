@@ -1,0 +1,730 @@
+---
+title: "Spring Boot Cheat Sheet – Defaults, Properties, Pitfalls & Pattern Drill"
+description: "One-page Spring Boot revision sheet: 10 big ideas, defaults worth remembering, property precedence, essential properties, commands, Actuator endpoints, @Transactional and proxy pitfalls, version facts, an answer framework and a 30-scenario pattern identification drill, each linked to the detailed page."
+heading: "Spring Boot Cheat Sheet: Last-Week Revision"
+nav: "Cheat Sheet"
+---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <p>This page is a map, not a textbook: every row is one line and links to the section that explains it. For annotations, use the <a href="/spring-boot/annotations/">annotation index</a>.</p>
+  <ul>
+    <li><strong>Big ideas:</strong> <a href="#big-ideas">10 sentences</a> that answer about half of all Spring Boot questions.</li>
+    <li><strong>Defaults:</strong> <a href="#defaults">the numbers</a> interviewers expect you to know (Tomcat 200 threads, Hikari 10 connections, OSIV on).</li>
+    <li><strong>Precedence:</strong> <a href="#precedence">which property source wins</a>, and how env var names map to keys.</li>
+    <li><strong>Properties:</strong> <a href="#properties">a production-ready <code>application.yml</code></a> with the reason for each line.</li>
+    <li><strong>Commands:</strong> <a href="#commands">build, run, image, diagnose</a> with Maven, Gradle, <code>java -jar</code>, <code>jcmd</code> and <code>curl</code>.</li>
+    <li><strong>Actuator:</strong> <a href="#actuator">which endpoint answers which question</a>, and which ones are dangerous.</li>
+    <li><strong>Pitfalls:</strong> <a href="#pitfalls">checklists</a> for transactions, proxies, N+1, locking, security, tests, Resilience4j, thread pools, debugging, AWS.</li>
+    <li><strong>Versions:</strong> <a href="#version-facts">what changed in Boot 3.0 to 4.0</a>.</li>
+    <li><strong>Answer framework:</strong> <a href="#answer-framework">define, mechanism, example, trade-off, verify</a>, plus company-type focus and live-coding tasks.</li>
+    <li><strong>Pattern drill:</strong> <a href="#pattern-drill">30 production scenarios</a>: name the pattern and fix in 60 seconds each.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="big-ideas">
+  <h2>Big ideas: 10 sentences that answer half the questions</h2>
+  <ol>
+    <li>Boot is <strong>auto-configuration + starters + embedded server + Actuator</strong> on top of the Spring container. <a href="/spring-boot/spring-framework-introduction/#spring-vs-boot">Spring vs Boot</a></li>
+    <li>Auto-configuration is a set of <code>@Conditional</code> classes listed in <code>AutoConfiguration.imports</code>; <strong>your beans win</strong> because of <code>@ConditionalOnMissingBean</code>. <a href="/spring-boot/auto-configuration/#conditions">Conditions</a></li>
+    <li><code>@Transactional</code>, <code>@Cacheable</code>, <code>@Async</code>, <code>@PreAuthorize</code> and <code>@Retryable</code> are <strong>proxies</strong>: self-invocation, private/final methods and <code>new</code> bypass them. <a href="/spring-boot/aspect-oriented-programming/#proxy-limitations">Proxy limits</a></li>
+    <li>Singletons are shared by all request threads, so they are <strong>thread-safe only if stateless</strong>. <a href="/spring-boot/bean-scopes/#thread-safety">Thread safety</a></li>
+    <li>Use <strong>constructor injection</strong>: final fields, testable without Spring, cycles fail fast. <a href="/spring-boot/autowiring/#injection-types">Injection types</a></li>
+    <li>JPA: make associations LAZY, fetch per use case, turn OSIV off, watch for N+1. <a href="/spring-boot/spring-data-jpa/#fetching">Fetching</a></li>
+    <li>Transactions: keep them short, no remote calls inside, and remember they roll back only on unchecked exceptions by default. <a href="/spring-boot/transactions/#rollback-rules">Rollback rules</a></li>
+    <li>Every outbound call needs a <strong>timeout</strong>; retry only idempotent operations; put circuit breakers around dependencies. <a href="/spring-boot/spring-cloud-microservices/#resilience4j">Resilience4j</a></li>
+    <li>Liveness checks the process only, readiness checks "can I serve"; add graceful shutdown and a preStop delay. <a href="/spring-boot/actuator-observability/#health-probes">Health probes</a></li>
+    <li>On AWS: <strong>IAM roles, not access keys</strong>; secrets via <code>spring.config.import</code>; at-least-once messaging needs idempotent consumers. <a href="/spring-boot/aws-integration/#credentials">Credentials</a></li>
+  </ol>
+  <div class="tip-box"><b>Interview tip:</b> when stuck, locate the layer first (container, auto-config, proxy, filter chain, connection pool, infrastructure), then reason inside it. Most "it doesn't work" questions are idea 2, 3 or 7.</div>
+</div>
+
+<hr>
+
+<div id="defaults">
+  <h2>Defaults worth remembering</h2>
+  <table>
+    <thead>
+      <tr><th>Setting</th><th>Default</th><th>Details</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Server port</td><td>8080</td><td><a href="/spring-boot/externalized-configuration/#precedence">Config</a></td></tr>
+      <tr><td>Tomcat max threads / accept-count / max-connections</td><td>200 / 100 / 8192</td><td><a href="/spring-boot/production-readiness/#throughput-tuning">Throughput tuning</a></td></tr>
+      <tr><td>Hikari max pool / connection-timeout</td><td>10 / 30 s</td><td><a href="/spring-boot/spring-data-jpa/#connection-pool">Connection pool</a></td></tr>
+      <tr><td>Bean scope</td><td>singleton</td><td><a href="/spring-boot/bean-scopes/#singleton-scope">Singleton</a></td></tr>
+      <tr><td>Circular references</td><td>prohibited (since Boot 2.6)</td><td><a href="/spring-boot/spring-beans/#circular-dependencies">Circular deps</a></td></tr>
+      <tr><td>Lazy initialization</td><td>off (all singletons created at startup)</td><td><a href="/spring-boot/production-readiness/#startup-time">Startup time</a></td></tr>
+      <tr><td>Open Session in View</td><td><strong>on</strong>, with a startup warning: turn it off</td><td><a href="/spring-boot/transactions/#open-session-in-view">OSIV</a></td></tr>
+      <tr><td><code>spring.jpa.hibernate.ddl-auto</code></td><td><code>create-drop</code> for an embedded DB with no Flyway/Liquibase, else <code>none</code></td><td><a href="/spring-boot/spring-data-jpa/#schema-migrations">Migrations</a></td></tr>
+      <tr><td><code>@Transactional</code> rollback</td><td><code>RuntimeException</code> and <code>Error</code>; checked exceptions commit</td><td><a href="/spring-boot/transactions/#rollback-rules">Rollback rules</a></td></tr>
+      <tr><td>Propagation / isolation</td><td><code>REQUIRED</code> / database default</td><td><a href="/spring-boot/transactions/#propagation">Propagation</a></td></tr>
+      <tr><td>Fetch type</td><td><code>@ManyToOne</code>/<code>@OneToOne</code> EAGER; <code>@OneToMany</code>/<code>@ManyToMany</code> LAZY</td><td><a href="/spring-boot/spring-data-jpa/#fetching">Fetching</a></td></tr>
+      <tr><td>Pageable size / max</td><td>20 / 2000</td><td><a href="/spring-boot/rest-api-design/#pagination">Pagination</a></td></tr>
+      <tr><td><code>@Async</code> executor core / max / queue</td><td>8 / unbounded / unbounded (so max is never reached)</td><td><a href="/spring-boot/async-scheduling-events/#async-executor">Async executor</a></td></tr>
+      <tr><td><code>@Scheduled</code> threads</td><td>1</td><td><a href="/spring-boot/async-scheduling-events/#scheduled">Scheduling</a></td></tr>
+      <tr><td>Cache provider without a library</td><td><code>ConcurrentHashMap</code> (no TTL, no eviction)</td><td><a href="/spring-boot/caching/#providers">Providers</a></td></tr>
+      <tr><td>Actuator web exposure</td><td><code>health</code> only</td><td><a href="/spring-boot/actuator-observability/#actuator-endpoints">Endpoints</a></td></tr>
+      <tr><td><code>/actuator/env</code> values</td><td>masked (<code>show-values=never</code>)</td><td><a href="/spring-boot/externalized-configuration/#secrets">Secrets</a></td></tr>
+      <tr><td>Tracing sampling probability</td><td>0.1 (10%)</td><td><a href="/spring-boot/actuator-observability/#tracing">Tracing</a></td></tr>
+      <tr><td>Graceful shutdown</td><td>on since Boot 3.4; 30 s per shutdown phase</td><td><a href="/spring-boot/production-readiness/#graceful-shutdown">Graceful shutdown</a></td></tr>
+      <tr><td>JVM max heap in a container</td><td>25% of the memory limit (<code>MaxRAMPercentage</code>)</td><td><a href="/spring-boot/production-readiness/#jvm-containers">JVM in containers</a></td></tr>
+      <tr><td>Security starter on the classpath</td><td>every endpoint authenticated, generated password, CSRF on</td><td><a href="/spring-boot/spring-security/#filter-chain-config">Filter chain config</a></td></tr>
+      <tr><td>Jackson unknown JSON properties</td><td>ignored (<code>FAIL_ON_UNKNOWN_PROPERTIES</code> off in Boot)</td><td><a href="/spring-boot/spring-mvc-internals/#message-converters">Message converters</a></td></tr>
+      <tr><td>RFC 9457 <code>ProblemDetail</code> responses</td><td>off (<code>spring.mvc.problemdetails.enabled=false</code>)</td><td><a href="/spring-boot/exception-handling/#problem-detail">ProblemDetail</a></td></tr>
+      <tr><td>Trailing slash matching</td><td>off since Boot 3 (<code>/orders/</code> is not <code>/orders</code>)</td><td><a href="/spring-boot/spring-mvc-internals/#request-flow">Request flow</a></td></tr>
+      <tr><td>Multipart max file / request size</td><td>1 MB / 10 MB</td><td><a href="/spring-boot/spring-mvc-internals/#file-upload-streaming">File upload</a></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="precedence">
+  <h2>Property precedence (high to low)</h2>
+  <ol>
+    <li>Test overrides: <code>@DynamicPropertySource</code>, <code>@TestPropertySource</code>, <code>@SpringBootTest(properties=...)</code></li>
+    <li>Command-line arguments (<code>--server.port=9090</code>)</li>
+    <li><code>SPRING_APPLICATION_JSON</code></li>
+    <li>Java system properties (<code>-Dserver.port=9090</code>)</li>
+    <li>OS environment variables (<code>SERVER_PORT=9090</code>)</li>
+    <li>External <code>application-{profile}.yml</code>, then external <code>application.yml</code> (next to the jar, <code>./config/</code>)</li>
+    <li>Packaged <code>application-{profile}.yml</code>, then packaged <code>application.yml</code></li>
+    <li><code>@PropertySource</code> on <code>@Configuration</code> classes</li>
+    <li>Default properties (<code>SpringApplication.setDefaultProperties</code>)</li>
+  </ol>
+  <ul>
+    <li><strong>Relaxed binding for env vars:</strong> <code>app.retry-count</code> is <code>APP_RETRYCOUNT</code> (dots to underscores, dashes removed, upper case); list index: <code>APP_SERVERS_0_</code>.</li>
+    <li><strong>Profile files beat the base file</strong> at the same location; a later active profile beats an earlier one.</li>
+    <li><strong>Who won?</strong> <code>/actuator/env/{key}</code> lists every source defining the key, in order.</li>
+  </ul>
+  <p>Full list and origins: <a href="/spring-boot/externalized-configuration/#precedence">Externalized configuration: precedence</a>, <a href="/spring-boot/externalized-configuration/#relaxed-binding">relaxed binding</a>.</p>
+</div>
+
+<hr>
+
+<div id="properties">
+  <h2>Essential properties</h2>
+  <pre>spring:
+  application.name: order-service              # appears in metrics, traces, logs
+  profiles.active: ${ENV:local}
+  threads.virtual.enabled: true                # Java 21+: Tomcat, @Async, schedulers on virtual threads
+  datasource:
+    url: jdbc:postgresql://${DB_HOST}:5432/orders
+    hikari: { maximum-pool-size: 10, connection-timeout: 3000, leak-detection-threshold: 20000 }
+  jpa:
+    open-in-view: false                        # no lazy loading in the web layer
+    hibernate.ddl-auto: validate               # Flyway owns the schema
+    properties.hibernate:
+      default_batch_fetch_size: 50             # N+1 safety net
+      jdbc.batch_size: 50                      # batch inserts (not with IDENTITY ids)
+  lifecycle.timeout-per-shutdown-phase: 30s
+  mvc.problemdetails.enabled: true             # RFC 9457 error bodies
+  config.import: optional:aws-secretsmanager:/prod/order-service
+server:
+  shutdown: graceful                           # default since 3.4; explicit is clearer
+  forward-headers-strategy: framework          # honor X-Forwarded-* behind an ALB
+management:
+  server.port: 8081                            # Actuator off the public port
+  endpoints.web.exposure.include: health,info,prometheus,loggers
+  endpoint.health.probes.enabled: true         # auto-on in Kubernetes
+  tracing.sampling.probability: 0.1
+logging:
+  structured.format.console: ecs               # JSON logs (3.4+)
+  level:
+    org.hibernate.SQL: debug                   # dev only
+    org.springframework.security: trace        # debugging 401/403
+    org.springframework.transaction: trace     # debugging transactions</pre>
+  <table>
+    <thead>
+      <tr><th>Property group</th><th>Owner section</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Profiles, <code>config.import</code>, secrets</td><td><a href="/spring-boot/externalized-configuration/#profiles">Profiles</a>, <a href="/spring-boot/aws-integration/#secrets">AWS secrets</a></td></tr>
+      <tr><td>Hikari pool, leak detection</td><td><a href="/spring-boot/spring-data-jpa/#connection-pool">Connection pool</a></td></tr>
+      <tr><td>OSIV, batch fetch, JDBC batching</td><td><a href="/spring-boot/transactions/#open-session-in-view">OSIV</a>, <a href="/spring-boot/spring-data-jpa/#batch-inserts">Batch inserts</a></td></tr>
+      <tr><td>Virtual threads</td><td><a href="/spring-boot/reactive-and-virtual-threads/#virtual-threads">Virtual threads</a></td></tr>
+      <tr><td>Shutdown, forwarded headers</td><td><a href="/spring-boot/production-readiness/#graceful-shutdown">Graceful shutdown</a>, <a href="/spring-boot/rest-api-design/#hateoas">Links behind a proxy</a></td></tr>
+      <tr><td>Management port, exposure, probes, tracing</td><td><a href="/spring-boot/actuator-observability/#actuator-endpoints">Endpoints</a>, <a href="/spring-boot/actuator-observability/#tracing">Tracing</a></td></tr>
+      <tr><td>Structured logging, log levels</td><td><a href="/spring-boot/actuator-observability/#logging">Logging</a></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="commands">
+  <h2>Commands</h2>
+  <h3>Build and run</h3>
+  <pre>./mvnw spring-boot:run -Dspring-boot.run.profiles=dev
+./gradlew bootRun --args='--spring.profiles.active=dev'
+./mvnw clean verify                          # unit (Surefire) + integration tests (Failsafe)
+./mvnw dependency:tree -Dincludes=org.hibernate.orm:hibernate-core   # who pulls this jar?
+./gradlew dependencyInsight --dependency hibernate-core
+java -jar app.jar --debug                    # condition evaluation report
+java -jar app.jar --server.port=9090 --spring.profiles.active=prod</pre>
+  <h3>Images and startup</h3>
+  <pre>java -Djarmode=tools -jar app.jar extract --layers --launcher   # layered Dockerfile (3.3+)
+./mvnw spring-boot:build-image               # buildpacks OCI image (Gradle: bootBuildImage)
+./mvnw -Pnative native:compile               # GraalVM native (Gradle: nativeCompile)
+java -XX:ArchiveClassesAtExit=app.jsa -Dspring.context.exit=onRefresh -jar app.jar  # CDS training run
+java -XX:SharedArchiveFile=app.jsa -jar app.jar</pre>
+  <h3>Diagnostics</h3>
+  <pre>jcmd &lt;pid&gt; Thread.print                       # thread dump: take 3, a few seconds apart
+jcmd &lt;pid&gt; GC.heap_dump /tmp/heap.hprof       # heap dump (pauses the JVM)
+jcmd &lt;pid&gt; JFR.start duration=60s filename=/tmp/rec.jfr
+jcmd &lt;pid&gt; VM.native_memory summary           # needs -XX:NativeMemoryTracking=summary
+curl localhost:8081/actuator/health/readiness
+curl localhost:8081/actuator/env/app.timeout  # which source set this key
+curl -X POST localhost:8081/actuator/loggers/com.example \
+  -H 'Content-Type: application/json' -d '{"configuredLevel":"DEBUG"}'   # change level live</pre>
+  <p>Details: <a href="/spring-boot/maven/">Maven</a>, <a href="/spring-boot/auto-configuration/#debugging">condition report</a>, <a href="/spring-boot/production-readiness/#docker-images">Docker images</a>, <a href="/spring-boot/production-readiness/#startup-time">startup time</a>, <a href="/spring-boot/debugging-troubleshooting/#thread-dumps">thread dumps</a>.</p>
+</div>
+
+<hr>
+
+<div id="actuator">
+  <h2>Actuator endpoints</h2>
+  <table>
+    <thead>
+      <tr><th>Endpoint</th><th>Answers the question</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>health</code>, <code>health/liveness</code>, <code>health/readiness</code></td><td>Is it up? Should Kubernetes restart it or route traffic to it?</td></tr>
+      <tr><td><code>info</code></td><td>Which build, git commit, Java version is running?</td></tr>
+      <tr><td><code>metrics</code>, <code>prometheus</code></td><td>Request rates, latencies, pools, JVM (Prometheus needs <code>micrometer-registry-prometheus</code>)</td></tr>
+      <tr><td><code>loggers</code></td><td>What is the log level, and can I change it without a restart?</td></tr>
+      <tr><td><code>env</code>, <code>configprops</code></td><td>Which value won, from which source? (secure it; values masked by default)</td></tr>
+      <tr><td><code>beans</code>, <code>conditions</code></td><td>Is my bean there? Why did an auto-configuration match or not?</td></tr>
+      <tr><td><code>mappings</code></td><td>Which handler serves this URL? (first stop for a 404)</td></tr>
+      <tr><td><code>threaddump</code>, <code>heapdump</code></td><td>Where are threads stuck? What fills the heap? (heap dump contains secrets: never expose)</td></tr>
+      <tr><td><code>startup</code></td><td>Which startup steps are slow? (needs <code>BufferingApplicationStartup</code>)</td></tr>
+      <tr><td><code>scheduledtasks</code>, <code>caches</code>, <code>flyway</code></td><td>Which jobs, caches and migrations exist?</td></tr>
+      <tr><td><code>circuitbreakers</code></td><td>Resilience4j breaker states (from the Resilience4j starter)</td></tr>
+      <tr><td><code>sbom</code></td><td>Software bill of materials (3.3+)</td></tr>
+      <tr><td><code>shutdown</code></td><td>Disabled by default; leave it that way</td></tr>
+    </tbody>
+  </table>
+  <p>Exposure, security, probes and custom endpoints: <a href="/spring-boot/actuator-observability/#actuator-endpoints">Actuator endpoints</a>, <a href="/spring-boot/spring-security/#headers-actuator">securing Actuator</a>.</p>
+</div>
+
+<hr>
+
+<div id="pitfalls">
+  <h2>Pitfall checklists</h2>
+
+  <h3><code>@Transactional</code> pitfalls (top 10)</h3>
+  <ol>
+    <li>Self-invocation (<code>this.method()</code>) bypasses the proxy. <a href="/spring-boot/transactions/#self-invocation">Self-invocation</a></li>
+    <li>Private or final methods are not intercepted. <a href="/spring-boot/transactions/#proxy-pitfalls">Proxy pitfalls</a></li>
+    <li>Class is not a Spring bean (<code>new</code>). <a href="/spring-boot/transactions/#proxy-pitfalls">Proxy pitfalls</a></li>
+    <li>Checked exceptions commit unless <code>rollbackFor</code>. <a href="/spring-boot/transactions/#rollback-rules">Rollback rules</a></li>
+    <li>Swallowed exception: catch without rethrow commits, or causes <code>UnexpectedRollbackException</code>. <a href="/spring-boot/transactions/#q-unexpected-rollback">Unexpected rollback</a></li>
+    <li>Annotation on controllers: transaction boundary in the wrong layer. <a href="/spring-boot/transactions/#transaction-design">Transaction design</a></li>
+    <li>Remote calls inside a transaction hold a DB connection. <a href="/spring-boot/transactions/#transaction-design">Transaction design</a></li>
+    <li><code>REQUIRES_NEW</code> under load: pool deadlock. <a href="/spring-boot/transactions/#q-pool-deadlock">Pool deadlock</a></li>
+    <li>Work handed to <code>@Async</code> or another thread is outside the transaction. <a href="/spring-boot/async-scheduling-events/#q10-async-transactional">Async and transactions</a></li>
+    <li>Calling a transactional method on <code>this</code> from <code>@PostConstruct</code>: no proxy yet. <a href="/spring-boot/spring-beans/#q6-postconstruct-transactional">@PostConstruct</a></li>
+  </ol>
+
+  <h3>Proxy feature "doesn't work" checklist</h3>
+  <ol>
+    <li>Is the <code>@Enable*</code> annotation present (<code>@EnableAsync</code>, <code>@EnableCaching</code>, <code>@EnableMethodSecurity</code>, <code>@EnableScheduling</code>)?</li>
+    <li>Is the call coming from another bean, not from <code>this</code>?</li>
+    <li>Is the method public and non-final, and the class non-final?</li>
+    <li>Is the object a Spring-managed bean?</li>
+    <li>Does the injection point type match the proxy (interface vs class with JDK proxies)?</li>
+  </ol>
+  <p>Mechanics and all fix options: <a href="/spring-boot/aspect-oriented-programming/#proxy-limitations">Proxy limits</a>, <a href="/spring-boot/aspect-oriented-programming/#proxies">JDK vs CGLIB</a>, <a href="/spring-boot/debugging-troubleshooting/#proxy-issues">Proxy issues</a>.</p>
+
+  <h3>N+1 fixes</h3>
+  <ul>
+    <li><code>hibernate.default_batch_fetch_size</code>: global safety net, N+1 becomes 1 + N/50.</li>
+    <li><code>join fetch</code> in JPQL or <code>@EntityGraph</code>: one query per use case.</li>
+    <li>DTO projection: select only the columns the endpoint needs.</li>
+    <li>Pagination with collections: page the ids, then fetch-join by ids (two queries).</li>
+  </ul>
+  <p>Details: <a href="/spring-boot/spring-data-jpa/#n-plus-one">N+1</a>, <a href="/spring-boot/spring-data-jpa/#projections">Projections</a>.</p>
+
+  <h3>Locking</h3>
+  <table>
+    <thead>
+      <tr><th>Approach</th><th>When</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>@Version</code> (optimistic)</td><td>Low contention; conflict throws, map to 409 or retry</td></tr>
+      <tr><td><code>@Lock(PESSIMISTIC_WRITE)</code> (<code>SELECT ... FOR UPDATE</code>)</td><td>High contention, short transactions</td></tr>
+      <tr><td>Atomic <code>UPDATE ... SET stock = stock - :q WHERE id = :id AND stock &gt;= :q</code></td><td>Counters and stock; check the updated row count</td></tr>
+    </tbody>
+  </table>
+  <p>Details: <a href="/spring-boot/spring-data-jpa/#locking">Locking</a>, <a href="/spring-boot/transactions/#isolation">Isolation</a>.</p>
+
+  <h3>Security quick facts</h3>
+  <ul>
+    <li><code>DelegatingFilterProxy</code> -&gt; <code>FilterChainProxy</code> -&gt; first matching <code>SecurityFilterChain</code>. <a href="/spring-boot/spring-security/#architecture">Architecture</a></li>
+    <li><code>ExceptionTranslationFilter</code> turns failures into 401 (not authenticated) or 403 (not allowed). <a href="/spring-boot/spring-security/#filter-order">Filter order</a></li>
+    <li><code>hasRole('ADMIN')</code> checks the authority <code>ROLE_ADMIN</code>; JWT scopes become <code>SCOPE_x</code>. <a href="/spring-boot/spring-security/#authorization">Authorization</a></li>
+    <li>Disable CSRF only for stateless bearer-token APIs. <a href="/spring-boot/spring-security/#csrf">CSRF</a></li>
+    <li>Configure CORS in the security chain, or preflight requests get rejected. <a href="/spring-boot/spring-mvc-internals/#cors">CORS</a></li>
+    <li>Passwords: BCrypt (or Argon2) through <code>DelegatingPasswordEncoder</code>. <a href="/spring-boot/spring-security/#password-hashing">Password hashing</a></li>
+    <li>Resource server: set <code>issuer-uri</code>; validate issuer, audience, expiry. <a href="/spring-boot/jwt-oauth2-oidc/#spring-boot-config">Resource server config</a></li>
+    <li>Cognito access tokens carry <code>client_id</code>, not <code>aud</code>. <a href="/spring-boot/aws-integration/#cognito">Cognito</a></li>
+  </ul>
+
+  <h3>Test slices</h3>
+  <table>
+    <thead>
+      <tr><th>Annotation</th><th>Loads</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><a href="/spring-boot/testing/#webmvctest"><code>@WebMvcTest</code></a></td><td>MVC layer: controllers, advice, converters, filters, security</td></tr>
+      <tr><td><a href="/spring-boot/testing/#datajpatest"><code>@DataJpaTest</code></a></td><td>JPA repositories, each test rolled back</td></tr>
+      <tr><td><a href="/spring-boot/testing/#test-slices"><code>@JsonTest</code>, <code>@RestClientTest</code>, <code>@WebFluxTest</code></a></td><td>Jackson; HTTP clients with a mock server; WebFlux controllers</td></tr>
+      <tr><td><a href="/spring-boot/testing/#springboottest"><code>@SpringBootTest(webEnvironment = RANDOM_PORT)</code></a></td><td>Full context on a real port</td></tr>
+      <tr><td><a href="/spring-boot/testing/#testcontainers">Testcontainers + <code>@ServiceConnection</code></a></td><td>Real Postgres, Kafka, Redis; connection properties wired automatically</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Resilience4j order (outer to inner)</h3>
+  <pre>Retry ( CircuitBreaker ( RateLimiter ( TimeLimiter ( Bulkhead ( call ) ) ) ) )</pre>
+  <p>Each retry attempt passes through the breaker, so failed attempts count toward opening it. <a href="/spring-boot/spring-cloud-microservices/#resilience4j">Resilience4j</a></p>
+
+  <h3><code>ThreadPoolExecutor</code> growth</h3>
+  <p>Core threads, then the queue, then up to max threads, then the rejection policy (<code>CallerRunsPolicy</code> gives back-pressure). An unbounded queue means max is never used. <a href="/spring-boot/async-scheduling-events/#thread-pool-growth">Thread pool growth</a></p>
+
+  <h3>Debugging first moves</h3>
+  <table>
+    <thead>
+      <tr><th>Symptom</th><th>First move</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Bean missing or wrong bean</td><td><code>--debug</code>, <code>/actuator/conditions</code>, <code>/actuator/beans</code>. <a href="/spring-boot/debugging-troubleshooting/#startup-failures">Startup failures</a></td></tr>
+      <tr><td>Wrong config value</td><td><code>/actuator/env/{key}</code>. <a href="/spring-boot/externalized-configuration/#precedence">Precedence</a></td></tr>
+      <tr><td>404</td><td><code>/actuator/mappings</code>, scan package, context path, trailing slash. <a href="/spring-boot/debugging-troubleshooting/#web-issues">Web issues</a></td></tr>
+      <tr><td>401 / 403</td><td><code>org.springframework.security</code> at TRACE. <a href="/spring-boot/spring-security/#q9-unexpected-401">Unexpected 401</a></td></tr>
+      <tr><td>Slow with low CPU</td><td>3 thread dumps, Hikari pending threads, trace spans. <a href="/spring-boot/debugging-troubleshooting/#performance-jvm">Performance</a></td></tr>
+      <tr><td>High CPU</td><td><code>top -H</code> + thread dump, or async-profiler. <a href="/spring-boot/debugging-troubleshooting/#thread-dumps">Thread dumps</a></td></tr>
+      <tr><td>Memory growth</td><td>Heap-after-GC metric, heap dump, Eclipse MAT. <a href="/spring-boot/production-readiness/#memory-leaks">Memory leaks</a></td></tr>
+      <tr><td>Exit code 137</td><td>Container limit vs <code>MaxRAMPercentage</code> + native memory. <a href="/spring-boot/production-readiness/#jvm-containers">JVM in containers</a></td></tr>
+      <tr><td>502 during deploys</td><td>Graceful shutdown, preStop, readiness, keep-alive vs ALB idle timeout. <a href="/spring-boot/debugging-troubleshooting/#deployment-issues">Deployment issues</a></td></tr>
+      <tr><td>AWS <code>AccessDenied</code> / no credentials</td><td>Task role, Pod Identity or IRSA; policy ARNs; region. <a href="/spring-boot/aws-integration/#credentials">Credentials</a></td></tr>
+    </tbody>
+  </table>
+  <p>The repeatable method: <a href="/spring-boot/debugging-troubleshooting/#debugging-method">Debugging method</a>.</p>
+
+  <h3>AWS mapping (short)</h3>
+  <table>
+    <thead>
+      <tr><th>Need</th><th>AWS service</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Compute / images</td><td>ECS Fargate, EKS, Lambda / ECR</td></tr>
+      <tr><td>SQL / NoSQL / cache</td><td>RDS or Aurora + RDS Proxy / DynamoDB / ElastiCache</td></tr>
+      <tr><td>Files</td><td>S3</td></tr>
+      <tr><td>Queue / fan-out / streams</td><td>SQS / SNS, EventBridge / MSK, Kinesis</td></tr>
+      <tr><td>Secrets / config</td><td>Secrets Manager / Parameter Store, AppConfig</td></tr>
+      <tr><td>Auth / edge</td><td>Cognito / ALB, API Gateway, CloudFront, WAF</td></tr>
+      <tr><td>Scheduling / workflows</td><td>EventBridge Scheduler / Step Functions</td></tr>
+      <tr><td>Observability / keys / certs</td><td>CloudWatch + ADOT, X-Ray / KMS / ACM</td></tr>
+    </tbody>
+  </table>
+  <p>Spring Cloud AWS: <code>S3Template</code>, <code>SqsTemplate</code> + <code>@SqsListener</code>, <code>SnsTemplate</code>, <code>DynamoDbTemplate</code>, <code>spring.config.import=aws-secretsmanager:...</code> or <code>aws-parameterstore:...</code>. Details: <a href="/spring-boot/aws-integration/#service-mapping">Service mapping</a>, <a href="/spring-boot/aws-integration/#spring-cloud-aws">Spring Cloud AWS</a>.</p>
+</div>
+
+<hr>
+
+<div id="version-facts">
+  <h2>Version facts</h2>
+  <p>Every Boot 3.x and 4.0 release requires Java 17 or later; virtual threads need Java 21.</p>
+  <table>
+    <thead>
+      <tr><th>Boot</th><th>Released</th><th>Framework / Security</th><th>Notable changes</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>2.4</td><td>Nov 2020</td><td>5.3 / 5.4</td><td>Config data API: <code>spring.config.import</code>, new profile-specific file processing</td></tr>
+      <tr><td>2.6</td><td>Nov 2021</td><td>5.3 / 5.6</td><td>Circular references prohibited by default; <code>PathPatternParser</code> default in MVC</td></tr>
+      <tr><td>2.7</td><td>May 2022</td><td>5.3 / 5.7</td><td><code>@AutoConfiguration</code> and the <code>AutoConfiguration.imports</code> file</td></tr>
+      <tr><td>3.0</td><td>Nov 2022</td><td>6.0 / 6.0</td><td>Java 17, <code>javax.*</code> to <code>jakarta.*</code>, AOT + GraalVM native, Observation API, <code>ProblemDetail</code>, <code>spring.factories</code> no longer used for auto-config</td></tr>
+      <tr><td>3.1</td><td>May 2023</td><td>6.0 / 6.1</td><td><code>@ServiceConnection</code>, Docker Compose support, <code>ConnectionDetails</code></td></tr>
+      <tr><td>3.2</td><td>Nov 2023</td><td>6.1 / 6.2</td><td>Virtual threads (<code>spring.threads.virtual.enabled</code>), <code>RestClient</code>, <code>JdbcClient</code>, CRaC</td></tr>
+      <tr><td>3.3</td><td>May 2024</td><td>6.1 / 6.3</td><td>CDS support, <code>sbom</code> endpoint</td></tr>
+      <tr><td>3.4</td><td>Nov 2024</td><td>6.2 / 6.4</td><td>Structured logging, <code>MockMvcTester</code>, <code>@MockitoBean</code>/<code>@MockitoSpyBean</code> (<code>@MockBean</code> deprecated), graceful shutdown on by default</td></tr>
+      <tr><td>3.5</td><td>May 2025</td><td>6.2 / 6.5</td><td>Last 3.x feature release</td></tr>
+      <tr><td>4.0</td><td>Nov 2025</td><td>7.0 / 7.0</td><td>Jakarta EE 11, Jackson 3, modular auto-config jars and starters, JSpecify null-safety, API versioning, <code>@ImportHttpServices</code>, core <code>@Retryable</code>/<code>@ConcurrencyLimit</code>, Undertow dropped, <code>@MockBean</code> removed</td></tr>
+    </tbody>
+  </table>
+  <p>Related: <a href="/java/java-17-25-features/">Java 17-25 features</a>, <a href="/spring-boot/testing/#mockbean-vs-mockitobean"><code>@MockBean</code> vs <code>@MockitoBean</code></a>, <a href="/spring-boot/auto-configuration/#auto-config-import">imports file</a>.</p>
+  <div class="tip-box"><b>Interview tip:</b> for "how do you migrate 2.7 to 3.x?", say: Java 17, latest 2.7 first and fix deprecations, OpenRewrite for <code>javax</code> to <code>jakarta</code>, Security 6 lambda DSL, Hibernate 6 changes, <code>spring-boot-properties-migrator</code> for renamed keys, align the Spring Cloud release train, then test. <a href="/spring-boot/spring-framework-introduction/#q8-boot3-migration">Boot 3 migration</a></div>
+</div>
+
+<hr>
+
+<div id="answer-framework">
+  <h2>How to answer any Spring Boot question</h2>
+  <ol>
+    <li><strong>Define</strong> it in one sentence.</li>
+    <li><strong>Mechanism:</strong> how it works (proxy, condition, filter, pool, property source).</li>
+    <li><strong>Example</strong> from a real project ("in our order service...").</li>
+    <li><strong>Trade-off or pitfall:</strong> this is what separates mid from senior.</li>
+    <li><strong>Verify or debug:</strong> the Actuator endpoint, log category or metric you would check.</li>
+  </ol>
+
+  <h3>Name the pattern first</h3>
+  <p>For scenario questions, classify the symptom before reasoning. The <a href="#pattern-drill">pattern drill</a> uses these families.</p>
+  <table>
+    <thead>
+      <tr><th>Pattern family</th><th>Owner</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Bean wiring, scopes, lifecycle</td><td><a href="/spring-boot/spring-beans/#bean-lifecycle">Beans</a>, <a href="/spring-boot/bean-scopes/">Scopes</a></td></tr>
+      <tr><td>Proxy limitation</td><td><a href="/spring-boot/aspect-oriented-programming/#proxy-limitations">Proxy limits</a></td></tr>
+      <tr><td>Auto-configuration and conditions</td><td><a href="/spring-boot/auto-configuration/#conditions">Conditions</a></td></tr>
+      <tr><td>Configuration, profiles, secrets</td><td><a href="/spring-boot/externalized-configuration/">Externalized configuration</a></td></tr>
+      <tr><td>Web layer: mapping, validation, errors</td><td><a href="/spring-boot/spring-mvc-internals/">MVC internals</a>, <a href="/spring-boot/exception-handling/">Exceptions</a></td></tr>
+      <tr><td>JPA fetching</td><td><a href="/spring-boot/spring-data-jpa/#fetching">Fetching</a></td></tr>
+      <tr><td>Transactions and concurrency</td><td><a href="/spring-boot/transactions/">Transactions</a>, <a href="/spring-boot/spring-data-jpa/#locking">Locking</a></td></tr>
+      <tr><td>Resource exhaustion: pools, threads, timeouts</td><td><a href="/spring-boot/production-readiness/#throughput-tuning">Throughput tuning</a></td></tr>
+      <tr><td>Security</td><td><a href="/spring-boot/spring-security/">Security</a>, <a href="/spring-boot/jwt-oauth2-oidc/">JWT/OAuth2</a></td></tr>
+      <tr><td>Testing strategy</td><td><a href="/spring-boot/testing/#testing-pyramid">Testing pyramid</a></td></tr>
+      <tr><td>Async, caching, scheduling, events</td><td><a href="/spring-boot/async-scheduling-events/">Async</a>, <a href="/spring-boot/caching/">Caching</a></td></tr>
+      <tr><td>Production ops: probes, shutdown, JVM</td><td><a href="/spring-boot/production-readiness/#checklist">Production checklist</a></td></tr>
+      <tr><td>Resilience and distributed patterns</td><td><a href="/spring-boot/spring-cloud-microservices/#resilience4j">Resilience4j</a>, <a href="/spring-boot/spring-cloud-microservices/#messaging">Messaging</a></td></tr>
+      <tr><td>AWS integration</td><td><a href="/spring-boot/aws-integration/#service-mapping">AWS</a></td></tr>
+    </tbody>
+  </table>
+
+  <h3>Company-type focus</h3>
+  <table>
+    <thead>
+      <tr><th>Company type</th><th>They emphasize</th><th>Prepare</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Product / FAANG-style</td><td>Design, scalability, concurrency, trade-offs</td><td><a href="/spring-boot/spring-data-jpa/">JPA</a>, <a href="/spring-boot/reactive-and-virtual-threads/#decision-guide">reactive vs virtual threads</a>, <a href="/spring-boot/spring-cloud-microservices/">microservices</a>, <a href="/spring-boot/aws-integration/">AWS</a></td></tr>
+      <tr><td>Fintech / banking</td><td>Transactions, consistency, idempotency, security, audit</td><td><a href="/spring-boot/transactions/">Transactions</a>, <a href="/spring-boot/spring-data-jpa/#locking">locking</a>, <a href="/spring-boot/rest-api-design/#idempotency">idempotency</a>, <a href="/spring-boot/spring-security/">security</a>, <a href="/spring-boot/spring-cloud-microservices/#messaging">outbox</a></td></tr>
+      <tr><td>Service companies / consultancies</td><td>Fundamentals breadth, annotations, configuration, live CRUD</td><td><a href="/spring-boot/annotations/">Annotation index</a>, <a href="/spring-boot/crud-application/">CRUD app</a>, <a href="/spring-boot/input-validation/">validation</a>, <a href="/spring-boot/testing/">testing</a></td></tr>
+      <tr><td>Startups</td><td>Shipping fast, full ownership, AWS, debugging</td><td><a href="/spring-boot/actuator-observability/">Observability</a>, <a href="/spring-boot/debugging-troubleshooting/">debugging</a>, <a href="/spring-boot/aws-integration/">AWS</a></td></tr>
+      <tr><td>Cloud-native / platform teams</td><td>Kubernetes, observability, startup and performance, native images</td><td><a href="/spring-boot/production-readiness/">Production readiness</a>, <a href="/spring-boot/actuator-observability/">observability</a></td></tr>
+    </tbody>
+  </table>
+
+  <h3>Typical live-coding tasks (45 minutes each)</h3>
+  <ol>
+    <li>CRUD REST API with validation, <code>ProblemDetail</code> errors, pagination and tests. <a href="/spring-boot/crud-application/">CRUD app</a>, <a href="/spring-boot/input-validation/#dto-example">validation</a>, <a href="/spring-boot/exception-handling/#problem-detail">ProblemDetail</a>, <a href="/spring-boot/testing/#webmvctest">@WebMvcTest</a></li>
+    <li>Strategy pattern via DI (payment providers, notification channels). <a href="/spring-boot/autowiring/#collection-injection">List/Map injection</a></li>
+    <li>Custom starter, or <code>@ConfigurationProperties</code> + conditional beans. <a href="/spring-boot/auto-configuration/#custom-starter">Custom starter</a>, <a href="/spring-boot/externalized-configuration/#value-vs-configprops">@ConfigurationProperties</a></li>
+    <li>JWT-protected endpoint with role and ownership checks. <a href="/spring-boot/jwt-oauth2-oidc/#spring-boot-config">Resource server</a>, <a href="/spring-boot/spring-security/#authorization">method security</a></li>
+    <li>Fix an N+1 or transactional bug in given code. <a href="/spring-boot/spring-data-jpa/#n-plus-one">N+1</a>, <a href="/spring-boot/transactions/#proxy-pitfalls">proxy pitfalls</a></li>
+    <li>Rate-limiter filter, or an <code>@Around</code> aspect for timing or auditing. <a href="/spring-boot/spring-mvc-internals/#filters-interceptors-aop">Filters vs interceptors</a>, <a href="/spring-boot/aspect-oriented-programming/#custom-annotation">custom annotation aspect</a></li>
+    <li>Idempotent POST backed by a unique constraint. <a href="/spring-boot/rest-api-design/#idempotency">Idempotency</a></li>
+    <li>Parallel fan-out to 3 downstream services with timeouts. <a href="/spring-boot/spring-cloud-microservices/#http-clients">HTTP clients</a>, <a href="/spring-boot/reactive-and-virtual-threads/#virtual-threads">virtual threads</a>, <a href="/java/multithreading/">CompletableFuture</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div id="study-path">
+  <h2>Study path</h2>
+  <p>Read the pages in this order the first time; on revision, jump straight to each page's Quick revision and checklist.</p>
+  <table>
+    <thead>
+      <tr><th>Stage</th><th>Pages</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>1. Foundations</td><td><a href="/spring-boot/spring-framework-introduction/">Introduction</a>, <a href="/spring-boot/servlets/">Servlets</a>, <a href="/spring-boot/maven/">Maven</a>, <a href="/spring-boot/crud-application/">CRUD app</a></td></tr>
+      <tr><td>2. Container</td><td><a href="/spring-boot/spring-beans/">Beans</a>, <a href="/spring-boot/bean-scopes/">Scopes</a>, <a href="/spring-boot/autowiring/">Autowiring</a>, <a href="/spring-boot/stereotype-annotations/">Stereotypes</a></td></tr>
+      <tr><td>3. Boot internals</td><td><a href="/spring-boot/auto-configuration/">Auto-configuration</a>, <a href="/spring-boot/externalized-configuration/">Externalized configuration</a></td></tr>
+      <tr><td>4. Web</td><td><a href="/spring-boot/controller-annotations/">Controllers</a>, <a href="/spring-boot/spring-mvc-internals/">MVC internals</a>, <a href="/spring-boot/rest-api-design/">REST design</a>, <a href="/spring-boot/exception-handling/">Exceptions</a>, <a href="/spring-boot/input-validation/">Validation</a>, <a href="/spring-boot/rest-api-documentation/">OpenAPI</a></td></tr>
+      <tr><td>5. Data</td><td><a href="/spring-boot/spring-data-jpa/">Spring Data JPA</a>, <a href="/spring-boot/transactions/">Transactions</a></td></tr>
+      <tr><td>6. Security</td><td><a href="/spring-boot/spring-security/">Spring Security</a>, <a href="/spring-boot/jwt-oauth2-oidc/">JWT, OAuth2, OIDC</a></td></tr>
+      <tr><td>7. Testing</td><td><a href="/spring-boot/testing/">Testing</a></td></tr>
+      <tr><td>8. Cross-cutting</td><td><a href="/spring-boot/aspect-oriented-programming/">AOP</a>, <a href="/spring-boot/caching/">Caching</a>, <a href="/spring-boot/async-scheduling-events/">Async, scheduling, events</a>, <a href="/spring-boot/reactive-and-virtual-threads/">Reactive and virtual threads</a></td></tr>
+      <tr><td>9. Production</td><td><a href="/spring-boot/actuator-observability/">Actuator and observability</a>, <a href="/spring-boot/production-readiness/">Production readiness</a></td></tr>
+      <tr><td>10. Distributed and cloud</td><td><a href="/spring-boot/spring-cloud-microservices/">Spring Cloud</a>, <a href="/spring-boot/aws-integration/">AWS</a></td></tr>
+      <tr><td>11. Interview week</td><td><a href="/spring-boot/debugging-troubleshooting/">Debugging playbook</a>, <a href="/spring-boot/annotations/">Annotation index</a>, this page, <a href="/interview-questions/spring-boot/">Spring Boot interview questions</a></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="/spring-boot/auto-configuration/#startup-flow">What happens inside <code>SpringApplication.run()</code>?</a></li>
+    <li><a href="/spring-boot/auto-configuration/#q1-auto-config-decision">How does Boot decide which auto-configurations to apply?</a></li>
+    <li><a href="/spring-boot/auto-configuration/#q8-override-bean">How do you override or disable an auto-configured bean?</a></li>
+    <li><a href="/spring-boot/spring-beans/#q1-bean-lifecycle">Walk through the bean lifecycle.</a></li>
+    <li><a href="/spring-boot/spring-beans/#q2-circular-dependency">How does Spring handle circular dependencies, and why are they prohibited by default?</a></li>
+    <li><a href="/spring-boot/bean-scopes/#q1-default-scope-thread-safety">Is a singleton bean thread-safe?</a></li>
+    <li><a href="/spring-boot/bean-scopes/#q3-prototype-into-singleton">What happens when you inject a prototype into a singleton?</a></li>
+    <li><a href="/spring-boot/autowiring/#q1-constructor-injection">Why prefer constructor injection?</a></li>
+    <li><a href="/spring-boot/externalized-configuration/#q1-precedence">Which property source wins when a key is defined in several places?</a></li>
+    <li><a href="/spring-boot/externalized-configuration/#q2-value-vs-configprops"><code>@Value</code> vs <code>@ConfigurationProperties</code>?</a></li>
+    <li><a href="/spring-boot/spring-mvc-internals/#q1-request-trace">Trace an HTTP request from Tomcat to your controller and back.</a></li>
+    <li><a href="/spring-boot/spring-mvc-internals/#q2-filter-vs-interceptor">Filter vs interceptor vs aspect: when do you use each?</a></li>
+    <li><a href="/spring-boot/exception-handling/#q4-problem-detail">How do you return RFC 9457 <code>ProblemDetail</code> errors?</a></li>
+    <li><a href="/spring-boot/rest-api-design/#q2-idempotent-post">How do you make a POST idempotent?</a></li>
+    <li><a href="/spring-boot/spring-data-jpa/#q-n-plus-one">What is the N+1 problem and how do you fix it?</a></li>
+    <li><a href="/spring-boot/spring-data-jpa/#q-lazy-init">Why does <code>LazyInitializationException</code> happen, and what is the right fix?</a></li>
+    <li><a href="/spring-boot/transactions/#q-self-invocation">Why doesn't <code>@Transactional</code> work on a self-invoked method?</a></li>
+    <li><a href="/spring-boot/transactions/#q-unexpected-rollback">Where does <code>UnexpectedRollbackException</code> come from?</a></li>
+    <li><a href="/spring-boot/aspect-oriented-programming/#q3-proxies">JDK dynamic proxy vs CGLIB?</a></li>
+    <li><a href="/spring-boot/spring-security/#q1-filter-chain-flow">How does the Spring Security filter chain process a request?</a></li>
+    <li><a href="/spring-boot/jwt-oauth2-oidc/#q2-revoke-jwt">How do you revoke a JWT before it expires?</a></li>
+    <li><a href="/spring-boot/testing/#q3-webmvctest-vs-springboottest"><code>@WebMvcTest</code> vs <code>@SpringBootTest</code>?</a></li>
+    <li><a href="/spring-boot/testing/#q6-slow-suite">The test suite takes 20 minutes. What do you check?</a></li>
+    <li><a href="/spring-boot/caching/#q1-cacheable-not-working">Why is <code>@Cacheable</code> not caching?</a></li>
+    <li><a href="/spring-boot/async-scheduling-events/#q1-scheduled-instances">A <code>@Scheduled</code> job runs on every instance. How do you fix it?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="pattern-drill">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Pattern identification drill</h2>
+  </div>
+  <p>No notes, 60 seconds per scenario. Name the pattern family, the root cause and the fix before opening the answer. Count a point only if both cause and fix are right; 27 of 30 means interview-ready.</p>
+
+  <details class="qa-item" id="drill-1">
+    <summary><span class="qa-q-num">1</span><span class="qa-q-text">A <code>@Transactional</code> method called from another method in the same class doesn't roll back.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Proxy limitation.</strong> Self-invocation calls <code>this</code>, not the proxy, so no transaction starts. Move the method to another bean or use <code>TransactionTemplate</code>. <a href="/spring-boot/transactions/#self-invocation">Self-invocation</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-2">
+    <summary><span class="qa-q-num">2</span><span class="qa-q-text">Startup fails with <code>Failed to configure a DataSource: 'url' attribute is not specified</code>, but the service has no database.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Auto-configuration.</strong> A JDBC or JPA starter on the classpath triggers <code>DataSourceAutoConfiguration</code>. Remove the dependency (check <code>dependency:tree</code>) or exclude the auto-configuration. <a href="/spring-boot/debugging-troubleshooting/#startup-failures">Startup failures</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-3">
+    <summary><span class="qa-q-num">3</span><span class="qa-q-text">A singleton service stores the current user in an instance field; users occasionally see each other's data.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Bean scope.</strong> One singleton instance is shared by all request threads, so the field is a race. Keep the bean stateless: pass the user as a parameter or read it from the <code>SecurityContext</code> per call. <a href="/spring-boot/bean-scopes/#thread-safety">Thread safety</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-4">
+    <summary><span class="qa-q-num">4</span><span class="qa-q-text"><code>GET /orders</code> executes 101 SQL queries for 100 orders.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>JPA fetching: N+1.</strong> Each order lazily loads an association in a loop or during serialization. Use a fetch join or <code>@EntityGraph</code>, a DTO projection, or <code>default_batch_fetch_size</code> as a safety net. <a href="/spring-boot/spring-data-jpa/#n-plus-one">N+1</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-5">
+    <summary><span class="qa-q-num">5</span><span class="qa-q-text"><code>LazyInitializationException</code> when the controller returns an entity, after setting <code>spring.jpa.open-in-view=false</code>.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>JPA fetching.</strong> Jackson touches a lazy association after the transaction and session closed. Fetch what the endpoint needs in the service and return DTOs; don't re-enable OSIV. <a href="/spring-boot/spring-data-jpa/#bug-lazy-init">LazyInitializationException</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-6">
+    <summary><span class="qa-q-num">6</span><span class="qa-q-text"><code>HikariPool-1 - Connection is not available</code> under load; the thread dump shows connection holders waiting on HTTP responses.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Resource exhaustion inside transactions.</strong> Remote calls inside <code>@Transactional</code> hold DB connections for the whole HTTP round trip. Move the calls outside the transaction, add timeouts and a circuit breaker. <a href="/spring-boot/spring-data-jpa/#bug-hikari-timeout">Hikari timeout</a>, <a href="/spring-boot/transactions/#transaction-design">transaction design</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-7">
+    <summary><span class="qa-q-num">7</span><span class="qa-q-text">All pods restart whenever the database is briefly unavailable.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Production ops: probes.</strong> The DB health check is part of the liveness probe, so Kubernetes kills healthy processes. Liveness checks the process only; put dependencies in readiness, if anywhere. <a href="/spring-boot/actuator-observability/#health-probes">Health probes</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-8">
+    <summary><span class="qa-q-num">8</span><span class="qa-q-text"><code>POST</code> endpoints return 403 after adding Spring Security; <code>GET</code> works.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Security: CSRF.</strong> CSRF protection is on by default and rejects state-changing requests without a token. Disable it only for stateless bearer-token APIs; keep it for cookie sessions. <a href="/spring-boot/spring-security/#csrf">CSRF</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-9">
+    <summary><span class="qa-q-num">9</span><span class="qa-q-text"><code>hasRole('ROLE_ADMIN')</code> always denies admins.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Security: authorities.</strong> The prefix in the expression is not the bug: SpEL <code>hasRole</code> keeps an existing <code>ROLE_</code> prefix, and the <code>requestMatchers</code> DSL rejects it at startup. The user's authorities lack <code>ROLE_</code>: a JWT maps <code>admin</code> to <code>SCOPE_admin</code>, or a custom claim isn't mapped. Configure <code>JwtGrantedAuthoritiesConverter</code> (claim name and <code>ROLE_</code> prefix) or use <code>hasAuthority</code> with the real value. <a href="/spring-boot/spring-security/#authorization">Authorization</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-10">
+    <summary><span class="qa-q-num">10</span><span class="qa-q-text">A nightly <code>@Scheduled</code> job runs once per pod.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Scheduling.</strong> Every instance has its own scheduler. Use ShedLock, or move the trigger out of the app (Kubernetes CronJob, EventBridge Scheduler). <a href="/spring-boot/async-scheduling-events/#distributed-scheduling">Distributed scheduling</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-11">
+    <summary><span class="qa-q-num">11</span><span class="qa-q-text">An <code>@Async</code> method executes on the HTTP thread.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Proxy limitation.</strong> Either <code>@EnableAsync</code> is missing or the method is self-invoked (or private). Enable async and call it through another bean. <a href="/spring-boot/async-scheduling-events/#async-basics">@Async basics</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-12">
+    <summary><span class="qa-q-num">12</span><span class="qa-q-text"><code>NoSuchMethodError</code> at startup after adding a Spring Cloud dependency.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Dependency alignment.</strong> The Spring Cloud release train doesn't match the Boot version, so binary-incompatible jars meet at runtime. Import the Spring Cloud BOM version that supports your Boot version; don't pin individual Cloud artifacts. <a href="/spring-boot/spring-cloud-microservices/#spring-cloud-map">Spring Cloud map</a>, <a href="/spring-boot/spring-framework-introduction/#bom">BOM</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-13">
+    <summary><span class="qa-q-num">13</span><span class="qa-q-text">Prod uses the wrong DB URL; <code>application-prod.yml</code> has the right value; logs say "No active profile set".</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Configuration: profiles.</strong> The <code>prod</code> profile was never activated, so only <code>application.yml</code> applies. Set <code>SPRING_PROFILES_ACTIVE=prod</code> in the deployment. <a href="/spring-boot/externalized-configuration/#profiles">Profiles</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-14">
+    <summary><span class="qa-q-num">14</span><span class="qa-q-text">Two transactions both read stock = 1 and both sell the item.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Concurrency: lost update.</strong> Read-check-write without a lock. Use an atomic conditional <code>UPDATE ... WHERE stock &gt;= :q</code>, a pessimistic lock, or <code>@Version</code> optimistic locking with retry. <a href="/spring-boot/spring-data-jpa/#locking">Locking</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-15">
+    <summary><span class="qa-q-num">15</span><span class="qa-q-text"><code>UnexpectedRollbackException</code> after catching an exception from an inner transactional call.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Transactions: propagation.</strong> The inner <code>REQUIRED</code> method joined the outer transaction and marked it rollback-only; the outer commit then fails. Use <code>REQUIRES_NEW</code> for the independent part, publish an after-commit event, or let the exception propagate. <a href="/spring-boot/transactions/#q-unexpected-rollback">Unexpected rollback</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-16">
+    <summary><span class="qa-q-num">16</span><span class="qa-q-text"><code>@Cacheable</code> results are stale for minutes after an update on another pod; the cache is Caffeine.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Caching.</strong> Caffeine is a per-pod local cache; <code>@CacheEvict</code> clears only the pod that handled the update. Use Redis, distributed invalidation (pub/sub), or a short TTL for data that tolerates staleness. <a href="/spring-boot/caching/#invalidation">Invalidation</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-17">
+    <summary><span class="qa-q-num">17</span><span class="qa-q-text">Users get 502s during every rolling deployment.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Production ops: shutdown.</strong> The pod stops before the load balancer stops routing to it. Enable graceful shutdown, add a preStop sleep, use a readiness probe, and keep the app keep-alive timeout above the ALB idle timeout. <a href="/spring-boot/production-readiness/#graceful-shutdown">Graceful shutdown</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-18">
+    <summary><span class="qa-q-num">18</span><span class="qa-q-text">The container is killed with exit code 137; no <code>OutOfMemoryError</code> in the logs.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Production ops: JVM in containers.</strong> The kernel OOM killer stopped the process because total RSS (heap + metaspace + thread stacks + direct buffers) exceeded the limit. Lower <code>MaxRAMPercentage</code>, check native memory tracking, or raise the limit. <a href="/spring-boot/production-readiness/#jvm-containers">JVM in containers</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-19">
+    <summary><span class="qa-q-num">19</span><span class="qa-q-text">Trace IDs appear in the gateway logs but not in the downstream service; the client was created with <code>RestClient.create()</code>.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Observability.</strong> A client built with the static factory is not instrumented, so no trace headers are sent. Build it from the injected, auto-configured <code>RestClient.Builder</code>. <a href="/spring-boot/spring-cloud-microservices/#http-clients">HTTP clients</a>, <a href="/spring-boot/actuator-observability/#tracing">Tracing</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-20">
+    <summary><span class="qa-q-num">20</span><span class="qa-q-text">A slow downstream service makes your service unresponsive too.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Resilience: cascading failure.</strong> Request threads pile up waiting on the slow dependency. Add connect and read timeouts, a circuit breaker, and a bulkhead to cap concurrent calls. <a href="/spring-boot/spring-cloud-microservices/#resilience4j">Resilience4j</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-21">
+    <summary><span class="qa-q-num">21</span><span class="qa-q-text">An order is saved but the <code>OrderPlaced</code> event is sometimes never published.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Distributed: dual write.</strong> The DB commit and the broker publish are two separate writes, and a crash between them loses one. Use a transactional outbox table plus a relay or CDC. <a href="/spring-boot/spring-cloud-microservices/#messaging">Messaging and outbox</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-22">
+    <summary><span class="qa-q-num">22</span><span class="qa-q-text">SQS messages are processed twice; processing takes longer than the visibility timeout.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>AWS messaging.</strong> The message becomes visible again before it is deleted, so another consumer receives it. Raise or extend the visibility timeout, make the consumer idempotent, and configure a DLQ. <a href="/spring-boot/aws-integration/#sqs-sns">SQS and SNS</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-23">
+    <summary><span class="qa-q-num">23</span><span class="qa-q-text">The app on ECS gets <code>Unable to load credentials from any of the providers in the chain</code>.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>AWS credentials.</strong> No task role is attached, or the execution role was configured instead of the task role. Attach an ECS task role with a least-privilege policy; never bake in access keys. <a href="/spring-boot/aws-integration/#credentials">Credentials</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-24">
+    <summary><span class="qa-q-num">24</span><span class="qa-q-text">The test suite takes 20 minutes; logs show the Spring context starting 45 times.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Testing: context cache misses.</strong> Varying <code>@MockitoBean</code> sets, <code>@DirtiesContext</code>, profiles or properties each create a new context. Share a base test configuration and prefer slices. <a href="/spring-boot/testing/#context-caching">Context caching</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-25">
+    <summary><span class="qa-q-num">25</span><span class="qa-q-text">A repository test passes on H2 but the query fails on Postgres in prod.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Testing strategy.</strong> A different database engine in tests hides dialect differences. Run repository tests against the production engine with Testcontainers and <code>@ServiceConnection</code>. <a href="/spring-boot/testing/#testcontainers">Testcontainers</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-26">
+    <summary><span class="qa-q-num">26</span><span class="qa-q-text">Redirect URLs use <code>http://</code> although users access the app via <code>https://</code> through an ALB.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Web layer behind a proxy.</strong> TLS ends at the ALB and the app ignores <code>X-Forwarded-*</code> headers. Set <code>server.forward-headers-strategy=framework</code> (or <code>native</code>) and trust only your proxy. <a href="/spring-boot/rest-api-design/#hateoas">Links behind a proxy</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-27">
+    <summary><span class="qa-q-num">27</span><span class="qa-q-text">You need to know which property source set <code>app.timeout</code> in a running prod pod.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Configuration.</strong> Call <code>/actuator/env/app.timeout</code>: it lists every source defining the key in precedence order, and the first one wins. Keep the endpoint secured. <a href="/spring-boot/externalized-configuration/#precedence">Precedence</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-28">
+    <summary><span class="qa-q-num">28</span><span class="qa-q-text">Prometheus memory explodes after adding a <code>userId</code> tag to a custom counter.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Observability: high cardinality.</strong> Every distinct tag value creates a new time series. Remove <code>userId</code>, keep tags bounded (status, endpoint), and use logs or traces for per-user detail. <a href="/spring-boot/actuator-observability/#metrics">Metrics</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-29">
+    <summary><span class="qa-q-num">29</span><span class="qa-q-text">A Spring Boot Lambda function has 6-second cold starts.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Startup time on AWS.</strong> JVM start plus context initialization runs on every cold start. Use SnapStart, trim dependencies, use lazy init, give the function more memory, or build a native image. <a href="/spring-boot/aws-integration/#deployment-targets">Deployment targets</a>, <a href="/spring-boot/production-readiness/#startup-time">startup time</a></p>
+    </div>
+  </details>
+
+  <details class="qa-item" id="drill-30">
+    <summary><span class="qa-q-num">30</span><span class="qa-q-text">A WebFlux service freezes under modest load; the code calls a JPA repository inside <code>Mono.map</code>.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Blocking the event loop.</strong> Blocking JDBC calls tie up the few Netty event-loop threads. Use R2DBC, offload to <code>Schedulers.boundedElastic()</code>, or switch to MVC with virtual threads. <a href="/spring-boot/reactive-and-virtual-threads/#blocking-event-loop">Blocking the event loop</a></p>
+    </div>
+  </details>
+</div>

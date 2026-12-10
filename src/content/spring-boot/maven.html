@@ -1,128 +1,429 @@
 ---
-title: "Maven for Spring Boot – Project Structure, POM & Build Lifecycle"
-description: "Understand Maven project structure, POM configuration, build lifecycle phases, and dependency management for Spring Boot applications with practical examples."
-heading: "Understanding of Mavne Structure"
+title: "Maven for Spring Boot – pom.xml, Parent & BOM, Plugin, Lifecycle, Conflicts"
+description: "Maven for Spring Boot interviews: project structure, pom.xml explained, spring-boot-starter-parent vs importing the BOM, overriding managed versions, dependency scopes, optional dependencies and exclusions, version conflicts and NoSuchMethodError, the enforcer plugin, spring-boot-maven-plugin goals, the build lifecycle, the Maven wrapper, multi-module projects and Maven vs Gradle."
+heading: "Maven for Spring Boot"
 nav: "Maven Build Tool"
 redirectFrom:
   - /design/pages/spring_boot/maven.html
 ---
-<h2 id="maven-intro">Introduction to Maven</h2>
-<ul>
-  <li>
-    <b>Maven</b> is a build automation and project management tool for Java
-    &amp; Spring Boot applications.
-  </li>
-  <li>
-    It uses <b>POM (Project Object Model)</b> to define project configuration.
-  </li>
-  <li><b>Maven</b> → defines <b>what to do</b>.</li>
-  <li><b>Ant</b> → defines <b>what to do and how to do</b>.</li>
-  <li>
-    When you run a Maven command, it looks for <b>pom.xml</b> in the current
-    directory.
-  </li>
-</ul>
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Maven:</strong> a declarative build and dependency tool; <code>pom.xml</code> says <em>what</em> the project is, plugins and conventions decide <em>how</em> to build it.</li>
+    <li><strong>Coordinates:</strong> every artifact is identified by <code>groupId:artifactId:version</code> (plus packaging and classifier).</li>
+    <li><strong><code>spring-boot-starter-parent</code>:</strong> inherits the Boot BOM plus plugin defaults (Java release, UTF-8, <code>-parameters</code>, resource filtering, <code>repackage</code>).</li>
+    <li><strong>No parent possible:</strong> import <code>spring-boot-dependencies</code> with <code>&lt;type&gt;pom&lt;/type&gt;</code> and <code>&lt;scope&gt;import&lt;/scope&gt;</code>, and configure the plugin yourself.</li>
+    <li><strong>Override a managed version:</strong> set a property such as <code>&lt;jackson-bom.version&gt;</code>; works only when you inherit the parent.</li>
+    <li><strong>Scopes:</strong> <code>compile</code> (default), <code>provided</code>, <code>runtime</code>, <code>test</code>, <code>import</code> (BOMs only).</li>
+    <li><strong>Conflicts:</strong> Maven picks the nearest version in the tree; a wrong pick shows up as <code>NoSuchMethodError</code> or <code>ClassNotFoundException</code> at runtime. Diagnose with <code>mvn dependency:tree</code>.</li>
+    <li><strong>Enforcer plugin:</strong> fails the build on divergent versions, wrong Java or Maven versions, banned dependencies.</li>
+    <li><strong><code>spring-boot-maven-plugin</code> goals:</strong> <code>repackage</code>, <code>run</code>, <code>test-run</code>, <code>start</code>/<code>stop</code>, <code>build-image</code>, <code>build-info</code>, <code>process-aot</code>.</li>
+    <li><strong>Lifecycle:</strong> running a phase runs every earlier phase: <code>mvn package</code> = validate, compile, test, package.</li>
+    <li><strong>Maven wrapper:</strong> <code>./mvnw</code> downloads and uses the Maven version pinned in <code>.mvn/wrapper/maven-wrapper.properties</code>.</li>
+    <li><strong>Multi-module:</strong> an aggregator pom with <code>&lt;modules&gt;</code>; only the application module is repackaged into a fat jar.</li>
+  </ul>
+</div>
+
 <hr>
 
-<h2 id="maven-uses">What Maven Provides</h2>
-<ul>
-  <li><b>Build generation</b> → Compile, test, package Spring Boot JAR/WAR.</li>
-  <li>
-    <b>Dependency resolution</b> → Downloads Spring Boot starter dependencies.
-  </li>
-  <li><b>Documentation</b> → Generates Javadocs, project reports.</li>
-</ul>
+<div id="maven-intro">
+  <h2>What Maven is and what it provides</h2>
+  <ul>
+    <li><strong>Build automation and project management</strong> for Java and Spring Boot applications, driven by the <strong>POM</strong> (Project Object Model) in <code>pom.xml</code>.</li>
+    <li><strong>Declarative:</strong> Maven defines <em>what</em> to build (coordinates, dependencies, packaging); the standard lifecycle and plugins define <em>how</em>. Ant, its predecessor, required you to script both what and how.</li>
+    <li><strong>Convention over configuration:</strong> sources in <code>src/main/java</code>, output in <code>target/</code>; you configure only what differs.</li>
+    <li><strong>When you run <code>mvn</code></strong>, it reads <code>pom.xml</code> in the current directory.</li>
+  </ul>
+  <h3>What Maven provides</h3>
+  <ul>
+    <li><strong>Build:</strong> compile, test and package the Spring Boot jar (or WAR).</li>
+    <li><strong>Dependency resolution:</strong> downloads starters and their transitive dependencies from repositories and caches them in <code>~/.m2/repository</code>.</li>
+    <li><strong>Publishing:</strong> installs artifacts locally and deploys them to Nexus or Artifactory.</li>
+    <li><strong>Reports and docs:</strong> Javadoc, test and coverage reports, project site.</li>
+  </ul>
+</div>
+
 <hr>
 
-<h2 id="maven-project-structure">Maven Project Structure</h2>
-<pre>my-springboot-app/
- ├── pom.xml                 (Project Object Model)
- └── src
-     ├── main
-     │   ├── java            (Spring Boot source code)
-     │   │    └── com/example/DemoApplication.java
-     │   └── resources       (application.properties, static/, templates/)
-     └── test
-         ├── java            (Unit &amp; Integration tests)
-         └── resources
-</pre>
-<ul>
-  <li>
-    <b>src/main/java</b> → Application code (Spring Boot controllers, services,
-    repos).
-  </li>
-  <li>
-    <b>src/main/resources</b> → Config (application.yml, logback.xml, static
-    files).
-  </li>
-  <li><b>src/test/java</b> → Unit tests using JUnit/Mockito.</li>
-</ul>
+<div id="maven-project-structure">
+  <h2>Maven project structure</h2>
+  <pre>my-springboot-app/
+ |-- pom.xml                   Project Object Model
+ |-- mvnw, mvnw.cmd, .mvn/     Maven wrapper
+ '-- src
+     |-- main
+     |   |-- java              Spring Boot source code
+     |   |    '-- com/example/DemoApplication.java
+     |   '-- resources         application.yml, static/, templates/, db/migration/
+     '-- test
+         |-- java              unit and integration tests
+         '-- resources         test configuration and fixtures
+ target/                       build output: classes/, test-classes/, the jar</pre>
+  <ul>
+    <li><strong><code>src/main/java</code>:</strong> application code (controllers, services, repositories).</li>
+    <li><strong><code>src/main/resources</code>:</strong> configuration (<code>application.yml</code>, <code>logback-spring.xml</code>), static files and templates; copied to <code>target/classes</code>, so they are on the classpath.</li>
+    <li><strong><code>src/test/java</code>:</strong> JUnit 5 / Mockito tests, compiled to <code>target/test-classes</code> and never packaged.</li>
+  </ul>
+  <p>How a Spring Boot project organizes packages inside <code>src/main/java</code> is on <a href="/spring-boot/crud-application/#project-layout">project layout</a>.</p>
+</div>
+
 <hr>
 
-<h2 id="pom-types">POM Types</h2>
-<ul>
-  <li>
-    <b>Parent POM</b>: Common configs for multi-module Spring Boot projects.
-  </li>
-  <li>
-    <b>Super POM</b>: Default Maven POM (all projects inherit from it
-    implicitly).
-  </li>
-  <li>
-    <b>Repositories</b>:
-    <ul>
-      <li><b>Local repo</b> → <b>~/.m2/repository</b></li>
-      <li><b>Remote repo</b> → Central, Nexus, Artifactory</li>
-    </ul>
-  </li>
-  <li><b>Dependencies</b>: Libraries required by the app.</li>
-</ul>
+<div id="pom-types">
+  <h2>POM inheritance and repositories</h2>
+  <ul>
+    <li><strong>Super POM:</strong> Maven's built-in default POM. Every project inherits it implicitly; it defines the standard directories and Maven Central.</li>
+    <li><strong>Parent POM:</strong> a POM you inherit with <code>&lt;parent&gt;</code> to share configuration, versions and plugins (e.g. <code>spring-boot-starter-parent</code> or a corporate parent).</li>
+    <li><strong>Effective POM:</strong> your pom merged with all parents and the super POM. Print it with <code>mvn help:effective-pom</code> when a setting comes from "nowhere".</li>
+    <li><strong>Dependencies:</strong> libraries required by the app, declared by coordinates.</li>
+  </ul>
+  <h3>Repositories and <code>settings.xml</code></h3>
+  <ul>
+    <li><strong>Local repository:</strong> <code>~/.m2/repository</code>, a cache of everything downloaded or installed.</li>
+    <li><strong>Remote repositories:</strong> Maven Central, or a company Nexus / Artifactory that proxies Central and hosts internal artifacts.</li>
+    <li><strong><code>~/.m2/settings.xml</code></strong> holds machine- or CI-specific settings that must not be committed in the pom: local repository path, server credentials, mirrors (route all downloads through Nexus) and proxies.</li>
+  </ul>
+  <pre>&lt;!-- ~/.m2/settings.xml --&gt;
+&lt;settings&gt;
+  &lt;mirrors&gt;
+    &lt;mirror&gt;
+      &lt;id&gt;company-nexus&lt;/id&gt;
+      &lt;mirrorOf&gt;*&lt;/mirrorOf&gt;                       &lt;!-- every repository goes through Nexus --&gt;
+      &lt;url&gt;https://nexus.company.com/repository/maven-public/&lt;/url&gt;
+    &lt;/mirror&gt;
+  &lt;/mirrors&gt;
+  &lt;servers&gt;
+    &lt;server&gt;
+      &lt;id&gt;company-releases&lt;/id&gt;                    &lt;!-- matches distributionManagement id --&gt;
+      &lt;username&gt;${env.NEXUS_USER}&lt;/username&gt;
+      &lt;password&gt;${env.NEXUS_PASSWORD}&lt;/password&gt;
+    &lt;/server&gt;
+  &lt;/servers&gt;
+&lt;/settings&gt;</pre>
+</div>
 
-<pre>&lt;!-- Example Spring Boot Parent POM --&gt;
-&lt;parent&gt;
-  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
-  &lt;artifactId&gt;spring-boot-starter-parent&lt;/artifactId&gt;
-  &lt;version&gt;3.1.0&lt;/version&gt;
-  &lt;relativePath/&gt; &lt;!-- lookup parent from repository --&gt;
+<hr>
+
+<div id="pom-explained">
+  <h2>A Spring Boot <code>pom.xml</code> explained</h2>
+  <pre>&lt;project&gt;
+  &lt;modelVersion&gt;4.0.0&lt;/modelVersion&gt;
+
+  &lt;parent&gt;                                             &lt;!-- BOM + plugin defaults --&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-parent&lt;/artifactId&gt;
+    &lt;version&gt;3.5.7&lt;/version&gt;
+    &lt;relativePath/&gt;                                    &lt;!-- look the parent up in repositories --&gt;
+  &lt;/parent&gt;
+
+  &lt;groupId&gt;com.example&lt;/groupId&gt;                       &lt;!-- coordinates of this project --&gt;
+  &lt;artifactId&gt;order-service&lt;/artifactId&gt;
+  &lt;version&gt;0.0.1-SNAPSHOT&lt;/version&gt;                    &lt;!-- SNAPSHOT = mutable dev version --&gt;
+
+  &lt;properties&gt;
+    &lt;java.version&gt;21&lt;/java.version&gt;                    &lt;!-- the parent turns this into the compiler release --&gt;
+  &lt;/properties&gt;
+
+  &lt;dependencies&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-boot-starter-web&lt;/artifactId&gt;   &lt;!-- no version: managed by the BOM --&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-boot-starter-actuator&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.postgresql&lt;/groupId&gt;
+      &lt;artifactId&gt;postgresql&lt;/artifactId&gt;
+      &lt;scope&gt;runtime&lt;/scope&gt;                           &lt;!-- not needed to compile --&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.projectlombok&lt;/groupId&gt;
+      &lt;artifactId&gt;lombok&lt;/artifactId&gt;
+      &lt;optional&gt;true&lt;/optional&gt;                        &lt;!-- compile-time only, not transitive --&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-boot-starter-test&lt;/artifactId&gt;
+      &lt;scope&gt;test&lt;/scope&gt;                              &lt;!-- JUnit 5, Mockito, AssertJ, MockMvc --&gt;
+    &lt;/dependency&gt;
+  &lt;/dependencies&gt;
+
+  &lt;build&gt;
+    &lt;plugins&gt;
+      &lt;plugin&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-maven-plugin&lt;/artifactId&gt;   &lt;!-- builds the executable fat jar --&gt;
+      &lt;/plugin&gt;
+    &lt;/plugins&gt;
+  &lt;/build&gt;
+&lt;/project&gt;</pre>
+  <ul>
+    <li><strong>Starters</strong> bring a curated set of libraries for one capability; what they are and why they exist is on <a href="/spring-boot/spring-framework-introduction/#starters">starters</a>.</li>
+    <li><strong>Boot 4 note:</strong> starters are finer-grained (for example <code>spring-boot-starter-webmvc</code> and per-module test starters); the old names remain as deprecated aggregates. Read the 4.0 migration guide before upgrading.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="parent-vs-bom">
+  <h2>Parent POM vs importing the BOM</h2>
+  <p>The BOM (<code>spring-boot-dependencies</code>) is the list of tested versions; the concept is explained on <a href="/spring-boot/spring-framework-introduction/#bom">BOM and dependency management</a>. This section is about wiring it into Maven.</p>
+  <h3>What <code>spring-boot-starter-parent</code> gives you</h3>
+  <ul>
+    <li><strong>Dependency management:</strong> it inherits from <code>spring-boot-dependencies</code>, so managed artifacts need no <code>&lt;version&gt;</code>.</li>
+    <li><strong>Java version:</strong> <code>&lt;java.version&gt;</code> sets the compiler release level.</li>
+    <li><strong>UTF-8</strong> source and reporting encoding.</li>
+    <li><strong>Compiler <code>-parameters</code>:</strong> keeps parameter names in bytecode, which Spring needs for <code>@PathVariable long id</code> without an explicit name.</li>
+    <li><strong>Resource filtering</strong> of <code>application*.yml</code> / <code>application*.properties</code> with the <code>@...@</code> delimiter (for example <code>version: @project.version@</code>), because <code>${...}</code> is reserved for Spring placeholders.</li>
+    <li><strong>Plugin management:</strong> sensible versions and configuration for compiler, Surefire, Failsafe, jar, and the <code>repackage</code> execution of <code>spring-boot-maven-plugin</code>.</li>
+  </ul>
+  <h3>Option 2: import the BOM (you already have a corporate parent)</h3>
+  <pre>&lt;parent&gt;
+  &lt;groupId&gt;com.company&lt;/groupId&gt;
+  &lt;artifactId&gt;company-parent&lt;/artifactId&gt;
+  &lt;version&gt;12&lt;/version&gt;
 &lt;/parent&gt;
 
-&lt;dependencies&gt;
-  &lt;!-- Spring Boot Starter Web --&gt;
-  &lt;dependency&gt;
-    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
-    &lt;artifactId&gt;spring-boot-starter-web&lt;/artifactId&gt;
-  &lt;/dependency&gt;
+&lt;dependencyManagement&gt;
+  &lt;dependencies&gt;
+    &lt;dependency&gt;                                       &lt;!-- declared FIRST: wins over the Boot BOM --&gt;
+      &lt;groupId&gt;com.fasterxml.jackson&lt;/groupId&gt;
+      &lt;artifactId&gt;jackson-bom&lt;/artifactId&gt;
+      &lt;version&gt;2.19.2&lt;/version&gt;
+      &lt;type&gt;pom&lt;/type&gt;
+      &lt;scope&gt;import&lt;/scope&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-boot-dependencies&lt;/artifactId&gt;
+      &lt;version&gt;3.5.7&lt;/version&gt;
+      &lt;type&gt;pom&lt;/type&gt;
+      &lt;scope&gt;import&lt;/scope&gt;
+    &lt;/dependency&gt;
+  &lt;/dependencies&gt;
+&lt;/dependencyManagement&gt;
 
-  &lt;!-- Testing --&gt;
-  &lt;dependency&gt;
-    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
-    &lt;artifactId&gt;spring-boot-starter-test&lt;/artifactId&gt;
-    &lt;scope&gt;test&lt;/scope&gt;
-  &lt;/dependency&gt;
-&lt;/dependencies&gt;
-</pre>
+&lt;build&gt;
+  &lt;plugins&gt;
+    &lt;plugin&gt;
+      &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-boot-maven-plugin&lt;/artifactId&gt;
+      &lt;version&gt;3.5.7&lt;/version&gt;                        &lt;!-- no parent: version needed --&gt;
+      &lt;executions&gt;
+        &lt;execution&gt;
+          &lt;goals&gt;&lt;goal&gt;repackage&lt;/goal&gt;&lt;/goals&gt;       &lt;!-- no parent: bind it yourself --&gt;
+        &lt;/execution&gt;
+      &lt;/executions&gt;
+    &lt;/plugin&gt;
+  &lt;/plugins&gt;
+&lt;/build&gt;</pre>
+  <p>Without the parent you also lose <code>-parameters</code>, the <code>@...@</code> filtering and plugin versions; add them in your corporate parent or in this pom.</p>
+
+  <div id="override-versions">
+    <h3>Overriding a managed version</h3>
+    <pre>&lt;!-- With the parent: one property (names are listed in the Boot docs "Dependency Versions" appendix) --&gt;
+&lt;properties&gt;
+  &lt;jackson-bom.version&gt;2.19.2&lt;/jackson-bom.version&gt;
+  &lt;postgresql.version&gt;42.7.7&lt;/postgresql.version&gt;
+&lt;/properties&gt;</pre>
+    <ul>
+      <li><strong>Properties work only with the parent:</strong> they are inherited through <code>&lt;parent&gt;</code>; an imported BOM resolves its own properties in isolation, so your property is ignored.</li>
+      <li><strong>With an imported BOM:</strong> import the library's own BOM before <code>spring-boot-dependencies</code> (first declaration wins), or add that artifact with an explicit version in <code>&lt;dependencyManagement&gt;</code>.</li>
+      <li><strong>Do it only for a reason</strong> (usually a CVE fix ahead of the next Boot patch), comment why, and delete the override on the next Boot upgrade.</li>
+    </ul>
+    <div class="warn-box"><b>Pitfall:</b> overriding <code>spring-framework.version</code> or <code>hibernate.version</code> to a different minor than the one Boot was tested with is an untested combination. Upgrade Spring Boot instead.</div>
+  </div>
+</div>
+
 <hr>
 
-<h2 id="maven-build-lifecycle">Maven Build Lifecycle (Phases with Spring Boot Examples)
-</h2>
-<ul>
-  <li>Maven lifecycle = <b>sequence of phases</b>.</li>
-  <li>Running a phase executes all <b>previous phases</b>.</li>
-  <li>Each phase has <b>goals</b> (tasks) controlled by plugins.</li>
-</ul>
+<div id="dependency-management">
+  <h2>Dependency scopes, optional dependencies and exclusions</h2>
+  <h3>Scopes</h3>
+  <table>
+    <thead>
+      <tr><th>Scope</th><th>Compile</th><th>Test</th><th>Runtime / packaged</th><th>Transitive</th><th>Typical use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>compile</code> (default)</td><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td><td>Starters, libraries you call</td></tr>
+      <tr><td><code>provided</code></td><td>Yes</td><td>Yes</td><td>No (the platform provides it)</td><td>No</td><td>Servlet API or Tomcat starter in a WAR for an external server</td></tr>
+      <tr><td><code>runtime</code></td><td>No</td><td>Yes</td><td>Yes</td><td>Yes</td><td>JDBC drivers, implementations behind an API</td></tr>
+      <tr><td><code>test</code></td><td>No (main code)</td><td>Yes</td><td>No</td><td>No</td><td><code>spring-boot-starter-test</code>, Testcontainers</td></tr>
+      <tr><td><code>import</code></td><td colspan="4">Only in <code>&lt;dependencyManagement&gt;</code> with <code>&lt;type&gt;pom&lt;/type&gt;</code>: merges a BOM</td><td><code>spring-boot-dependencies</code></td></tr>
+      <tr><td><code>system</code></td><td colspan="4">Jar from a local path; deprecated in practice</td><td>Avoid; install the jar into Nexus</td></tr>
+    </tbody>
+  </table>
+  <h3><code>dependencyManagement</code> vs <code>dependencies</code></h3>
+  <ul>
+    <li><strong><code>&lt;dependencies&gt;</code></strong> actually adds a library to the project.</li>
+    <li><strong><code>&lt;dependencyManagement&gt;</code></strong> only fixes the version (and scope or exclusions) <em>if</em> the library is used, directly or transitively. It adds nothing by itself. A BOM is a pom that only has a <code>dependencyManagement</code> section.</li>
+  </ul>
+  <h3>Optional dependencies</h3>
+  <ul>
+    <li><strong><code>&lt;optional&gt;true&lt;/optional&gt;</code></strong> means "this module uses it, but projects depending on this module do not get it transitively".</li>
+    <li>Typical: Lombok, <code>spring-boot-devtools</code>, <code>spring-boot-configuration-processor</code>, and in a library or starter, integrations that are activated only if the user adds them.</li>
+  </ul>
+  <h3>Exclusions</h3>
+  <pre>&lt;dependency&gt;
+  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-boot-starter-web&lt;/artifactId&gt;
+  &lt;exclusions&gt;
+    &lt;exclusion&gt;                                       &lt;!-- swap Tomcat for Jetty --&gt;
+      &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-boot-starter-tomcat&lt;/artifactId&gt;
+    &lt;/exclusion&gt;
+  &lt;/exclusions&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-boot-starter-jetty&lt;/artifactId&gt;
+&lt;/dependency&gt;</pre>
+  <ul>
+    <li><strong>An exclusion removes a transitive dependency</strong> from the path through that one dependency only; if another path brings it, it is still there.</li>
+    <li>Common uses: swapping the embedded server, removing a second logging backend (<code>commons-logging</code>, <code>log4j-slf4j-impl</code>) that conflicts with Logback, removing an old <code>javax.*</code> artifact after the Jakarta migration.</li>
+  </ul>
+</div>
 
-<b>✅ Phase 1: validate</b>
-<ul>
-  <li>Ensures project structure is valid.</li>
-  <li>
-    In Spring Boot → can run <b>Checkstyle/Spotless plugin</b> for code style
-    validation.
-  </li>
-</ul>
-<pre># Validate project
-mvn validate
-</pre>
-<pre>&lt;plugin&gt;
+<hr>
+
+<div id="version-conflicts">
+  <h2>Version conflicts: <code>NoSuchMethodError</code> and friends</h2>
+  <h3>How Maven picks one version</h3>
+  <ul>
+    <li><strong>Nearest wins:</strong> if a library appears several times in the tree, Maven picks the version closest to your project, not the highest.</li>
+    <li><strong>Tie on depth:</strong> the first declaration in the pom wins.</li>
+    <li><strong><code>dependencyManagement</code> overrides both</strong> for every occurrence, direct or transitive. That is why the Boot BOM prevents most conflicts.</li>
+  </ul>
+  <pre>your-app
+ |- lib-a:1.0
+ |   '- jackson-databind:2.13.0     depth 2: nearest, WINS without a BOM
+ '- lib-b:1.0
+     '- lib-c:1.0
+         '- jackson-databind:2.19.2 depth 3: loses, but lib-c needs a 2.19 method</pre>
+  <h3>Symptoms at runtime</h3>
+  <table>
+    <thead>
+      <tr><th>Error</th><th>Usual cause</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>NoSuchMethodError</code> / <code>NoSuchFieldError</code></td><td>Code compiled against a newer version runs against an older one</td></tr>
+      <tr><td><code>ClassNotFoundException</code> / <code>NoClassDefFoundError</code></td><td>The library or one of its transitive dependencies is missing or excluded, or a class moved between versions</td></tr>
+      <tr><td><code>AbstractMethodError</code></td><td>An implementation compiled against an older interface version</td></tr>
+      <tr><td><code>ClassCastException</code> between <code>javax.*</code> and <code>jakarta.*</code> types, or beans silently not applied</td><td>A pre-Jakarta library on a Boot 3 classpath</td></tr>
+    </tbody>
+  </table>
+  <h3>Diagnose</h3>
+  <pre>./mvnw dependency:tree -Dincludes=com.fasterxml.jackson.core     # who brings Jackson, which version won
+./mvnw dependency:tree -Dverbose                                  # also shows omitted duplicates and why
+./mvnw help:effective-pom                                         # final managed versions and plugins
+./mvnw versions:display-dependency-updates                        # what is outdated</pre>
+  <h3>Fix, in order of preference</h3>
+  <ol>
+    <li>Upgrade Spring Boot (and the offending library) so the BOM manages a consistent set.</li>
+    <li>Pin the version in <code>&lt;dependencyManagement&gt;</code> (or a BOM property with the parent).</li>
+    <li>Exclude the stale transitive copy.</li>
+  </ol>
+
+  <div id="enforcer">
+    <h3>Prevent it: the Maven Enforcer plugin</h3>
+    <pre>&lt;plugin&gt;
+  &lt;groupId&gt;org.apache.maven.plugins&lt;/groupId&gt;
+  &lt;artifactId&gt;maven-enforcer-plugin&lt;/artifactId&gt;      &lt;!-- version managed by the Boot parent --&gt;
+  &lt;executions&gt;
+    &lt;execution&gt;
+      &lt;id&gt;enforce&lt;/id&gt;
+      &lt;goals&gt;&lt;goal&gt;enforce&lt;/goal&gt;&lt;/goals&gt;
+      &lt;configuration&gt;
+        &lt;rules&gt;
+          &lt;requireMavenVersion&gt;&lt;version&gt;3.9&lt;/version&gt;&lt;/requireMavenVersion&gt;
+          &lt;requireJavaVersion&gt;&lt;version&gt;21&lt;/version&gt;&lt;/requireJavaVersion&gt;
+          &lt;dependencyConvergence/&gt;                   &lt;!-- fail if two paths bring different versions --&gt;
+          &lt;bannedDependencies&gt;
+            &lt;excludes&gt;
+              &lt;exclude&gt;commons-logging:commons-logging&lt;/exclude&gt;
+              &lt;exclude&gt;javax.servlet:javax.servlet-api&lt;/exclude&gt;
+            &lt;/excludes&gt;
+          &lt;/bannedDependencies&gt;
+        &lt;/rules&gt;
+      &lt;/configuration&gt;
+    &lt;/execution&gt;
+  &lt;/executions&gt;
+&lt;/plugin&gt;</pre>
+    <p>It runs in the <code>validate</code> phase, so the build fails before compiling. <code>requireUpperBoundDeps</code> is a gentler alternative to <code>dependencyConvergence</code>: it only fails when the resolved version is lower than one that something else requires.</p>
+  </div>
+</div>
+
+<hr>
+
+<div id="spring-boot-maven-plugin">
+  <h2>The <code>spring-boot-maven-plugin</code></h2>
+  <table>
+    <thead>
+      <tr><th>Goal</th><th>Bound to</th><th>What it does</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>repackage</code></td><td><code>package</code> (via the parent)</td><td>Turns the plain jar into an executable fat jar; the original is kept as <code>*.jar.original</code></td></tr>
+      <tr><td><code>run</code></td><td>Command line</td><td>Runs the app from <code>target/classes</code> (<code>./mvnw spring-boot:run</code>)</td></tr>
+      <tr><td><code>test-run</code></td><td>Command line</td><td>Runs the app with the test classpath, for a <code>Test...Application</code> that starts Testcontainers</td></tr>
+      <tr><td><code>start</code> / <code>stop</code></td><td><code>pre-</code> / <code>post-integration-test</code></td><td>Starts the app in the background for Failsafe integration tests, then stops it</td></tr>
+      <tr><td><code>build-image</code></td><td>Command line</td><td>Builds an OCI image with Cloud Native Buildpacks; no Dockerfile needed</td></tr>
+      <tr><td><code>build-info</code></td><td>Explicit execution</td><td>Writes <code>META-INF/build-info.properties</code>; Boot exposes it as a <code>BuildProperties</code> bean and in <code>/actuator/info</code></td></tr>
+      <tr><td><code>process-aot</code></td><td>Explicit execution (native profile)</td><td>Ahead-of-time processing for GraalVM native images and AOT-optimized JVM startup</td></tr>
+    </tbody>
+  </table>
+  <pre>&lt;plugin&gt;
+  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-boot-maven-plugin&lt;/artifactId&gt;
+  &lt;executions&gt;
+    &lt;execution&gt;
+      &lt;goals&gt;&lt;goal&gt;build-info&lt;/goal&gt;&lt;/goals&gt;        &lt;!-- version, time, artifact in /actuator/info --&gt;
+    &lt;/execution&gt;
+  &lt;/executions&gt;
+  &lt;configuration&gt;
+    &lt;excludes&gt;
+      &lt;exclude&gt;                                      &lt;!-- compile-time only: keep it out of the jar --&gt;
+        &lt;groupId&gt;org.projectlombok&lt;/groupId&gt;
+        &lt;artifactId&gt;lombok&lt;/artifactId&gt;
+      &lt;/exclude&gt;
+    &lt;/excludes&gt;
+    &lt;image&gt;
+      &lt;name&gt;registry.company.com/orders/${project.artifactId}:${project.version}&lt;/name&gt;
+    &lt;/image&gt;
+  &lt;/configuration&gt;
+&lt;/plugin&gt;</pre>
+  <pre>./mvnw spring-boot:run -Dspring-boot.run.profiles=dev       # run with a profile
+./mvnw spring-boot:run -Dspring-boot.run.jvmArguments="-Xmx512m"
+./mvnw spring-boot:build-image                              # docker image via buildpacks
+java -jar target/order-service-0.0.1-SNAPSHOT.jar</pre>
+  <ul>
+    <li><strong>Fat jar layout</strong> (<code>BOOT-INF/classes</code>, <code>BOOT-INF/lib</code>, <code>JarLauncher</code>, <code>Start-Class</code>, layers): <a href="/spring-boot/auto-configuration/#fat-jar">fat jar layout</a>.</li>
+    <li><strong>Container images</strong> (layered Dockerfile vs buildpacks vs Jib): <a href="/spring-boot/production-readiness/#docker-images">Docker images</a>.</li>
+    <li><strong>DevTools</strong> is excluded from the repackaged jar by default (<a href="/spring-boot/crud-application/#devtools">DevTools</a>).</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> never repackage a library module. A fat jar keeps classes under <code>BOOT-INF/classes</code>, so another project that depends on it cannot see them. In multi-module builds only the application module gets the plugin.</div>
+</div>
+
+<hr>
+
+<div id="maven-build-lifecycle">
+  <h2>Maven build lifecycle</h2>
+  <ul>
+    <li><strong>Three built-in lifecycles:</strong> <code>clean</code> (delete <code>target/</code>), <code>default</code> (build and publish) and <code>site</code> (documentation).</li>
+    <li><strong>A lifecycle is an ordered sequence of phases.</strong> Running a phase executes every previous phase of that lifecycle.</li>
+    <li><strong>Each phase runs plugin goals bound to it</strong>; a goal is a task such as <code>compiler:compile</code> or <code>spring-boot:run</code>. You can also run a goal directly without a phase.</li>
+    <li><strong>Main phases of <code>default</code>:</strong> validate, (generate/process-resources), compile, (test-compile), test, package, (pre-integration-test, integration-test, post-integration-test), verify, install, deploy.</li>
+  </ul>
+
+  <h3>Phase 1: validate</h3>
+  <ul>
+    <li>Checks the project is correct and all information is available.</li>
+    <li>In Spring Boot projects, a good place for the Enforcer plugin and Checkstyle/Spotless format checks.</li>
+  </ul>
+  <pre>mvn validate</pre>
+  <pre>&lt;plugin&gt;
   &lt;groupId&gt;com.diffplug.spotless&lt;/groupId&gt;
   &lt;artifactId&gt;spotless-maven-plugin&lt;/artifactId&gt;
   &lt;version&gt;2.38.0&lt;/version&gt;
@@ -134,69 +435,47 @@ mvn validate
       &lt;/goals&gt;
     &lt;/execution&gt;
   &lt;/executions&gt;
-&lt;/plugin&gt;
-</pre>
-<hr class="thin-line">
+&lt;/plugin&gt;</pre>
 
-<b>✅ Phase 2: compile</b>
-<ul>
-  <li>Compiles Spring Boot application source code (<b>src/main/java</b>).</li>
-  <li>Output → <b>target/classes</b>.</li>
-</ul>
-<pre># Compile sources
-mvn compile
-</pre>
-<pre>&lt;plugin&gt;
+  <h3>Phase 2: compile</h3>
+  <ul>
+    <li>Compiles <code>src/main/java</code> into <code>target/classes</code> (resources are copied just before, in <code>process-resources</code>).</li>
+    <li>With the Boot parent, set <code>&lt;java.version&gt;</code> instead of configuring the compiler plugin.</li>
+  </ul>
+  <pre>mvn compile</pre>
+  <pre>&lt;!-- only needed without the Boot parent --&gt;
+&lt;plugin&gt;
   &lt;groupId&gt;org.apache.maven.plugins&lt;/groupId&gt;
   &lt;artifactId&gt;maven-compiler-plugin&lt;/artifactId&gt;
-  &lt;version&gt;3.11.0&lt;/version&gt;
   &lt;configuration&gt;
-    &lt;source&gt;17&lt;/source&gt;
-    &lt;target&gt;17&lt;/target&gt;
+    &lt;release&gt;21&lt;/release&gt;                       &lt;!-- release, not source/target: also checks the JDK API --&gt;
+    &lt;parameters&gt;true&lt;/parameters&gt;               &lt;!-- keep parameter names for Spring --&gt;
   &lt;/configuration&gt;
-&lt;/plugin&gt;
-</pre>
-<hr class="thin-line">
+&lt;/plugin&gt;</pre>
 
-<b>✅ Phase 3: test</b>
-<ul>
-  <li>Runs JUnit/Mockito/Spring Boot tests in <b>src/test/java</b>.</li>
-  <li>Uses <b>Surefire Plugin</b>.</li>
-</ul>
-<pre># Run unit tests
-mvn test
-</pre>
-<pre>&lt;plugin&gt;
-  &lt;groupId&gt;org.apache.maven.plugins&lt;/groupId&gt;
-  &lt;artifactId&gt;maven-surefire-plugin&lt;/artifactId&gt;
-  &lt;version&gt;3.1.2&lt;/version&gt;
-&lt;/plugin&gt;
-</pre>
-<hr class="thin-line">
+  <h3>Phase 3: test</h3>
+  <ul>
+    <li>Compiles <code>src/test/java</code> (<code>test-compile</code>) and runs unit tests with the <strong>Surefire</strong> plugin (classes named <code>*Test</code>, <code>*Tests</code>).</li>
+    <li>A test failure stops the build. <code>-DskipTests</code> skips running them; <code>-Dmaven.test.skip=true</code> also skips compiling them.</li>
+  </ul>
+  <pre>mvn test
+mvn test -Dtest=OrderServiceTest#placesOrder       # one test method</pre>
 
-<b>✅ Phase 4: package</b>
-<ul>
-  <li>Creates a JAR/WAR of the Spring Boot app.</li>
-  <li>Spring Boot uses <b>spring-boot-maven-plugin</b> for executable JARs.</li>
-</ul>
-<pre># Create executable jar
-mvn package
-</pre>
-<pre>&lt;plugin&gt;
-  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
-  &lt;artifactId&gt;spring-boot-maven-plugin&lt;/artifactId&gt;
-&lt;/plugin&gt;
-</pre>
-<hr class="thin-line">
+  <h3>Phase 4: package</h3>
+  <ul>
+    <li>Creates the jar or WAR in <code>target/</code>.</li>
+    <li>For Spring Boot, <code>spring-boot-maven-plugin:repackage</code> runs here and makes it executable.</li>
+  </ul>
+  <pre>mvn package
+java -jar target/my-springboot-app-1.0-SNAPSHOT.jar</pre>
 
-<b>✅ Phase 5: verify</b>
-<ul>
-  <li>Runs integration tests, code quality checks (PMD/SpotBugs).</li>
-</ul>
-<pre># Run static analysis
-mvn verify
-</pre>
-<pre>&lt;plugin&gt;
+  <h3>Phase 5: verify</h3>
+  <ul>
+    <li>Runs integration tests with the <strong>Failsafe</strong> plugin (<code>*IT</code> classes, in the <code>integration-test</code> phase) and checks their results, plus quality gates such as PMD, SpotBugs or JaCoCo coverage.</li>
+    <li><code>mvn verify</code> is the right command for CI pull-request builds: everything is checked, nothing is installed or published.</li>
+  </ul>
+  <pre>mvn verify</pre>
+  <pre>&lt;plugin&gt;
   &lt;groupId&gt;org.apache.maven.plugins&lt;/groupId&gt;
   &lt;artifactId&gt;maven-pmd-plugin&lt;/artifactId&gt;
   &lt;version&gt;3.21.2&lt;/version&gt;
@@ -208,35 +487,28 @@ mvn verify
       &lt;/goals&gt;
     &lt;/execution&gt;
   &lt;/executions&gt;
-&lt;/plugin&gt;
-</pre>
-<hr class="thin-line">
+&lt;/plugin&gt;</pre>
+  <p>Surefire vs Failsafe in detail: <a href="/spring-boot/testing/">testing</a>.</p>
 
-<b>✅ Phase 6: install</b>
-<ul>
-  <li>Installs Spring Boot JAR into local repo (<b>~/.m2/repository</b>).</li>
-  <li>Other local projects can depend on it.</li>
-</ul>
-<pre># Install in local repo
-mvn install
-</pre>
-<pre>&lt;dependency&gt;
+  <h3>Phase 6: install</h3>
+  <ul>
+    <li>Copies the artifact into the local repository (<code>~/.m2/repository</code>) so other local projects can depend on it.</li>
+    <li>Needed for shared libraries; unnecessary for a service that nothing depends on.</li>
+  </ul>
+  <pre>mvn install</pre>
+  <pre>&lt;dependency&gt;
   &lt;groupId&gt;com.example&lt;/groupId&gt;
-  &lt;artifactId&gt;my-springboot-app&lt;/artifactId&gt;
+  &lt;artifactId&gt;my-shared-lib&lt;/artifactId&gt;
   &lt;version&gt;1.0-SNAPSHOT&lt;/version&gt;
-&lt;/dependency&gt;
-</pre>
-<hr class="thin-line">
+&lt;/dependency&gt;</pre>
 
-<b>✅ Phase 7: deploy</b>
-<ul>
-  <li>Deploys Spring Boot artifact to remote repo (Nexus, Artifactory).</li>
-  <li>Used for CI/CD pipelines in enterprises.</li>
-</ul>
-<pre># Deploy to remote repo
-mvn deploy
-</pre>
-<pre>&lt;distributionManagement&gt;
+  <h3>Phase 7: deploy</h3>
+  <ul>
+    <li>Uploads the artifact to a remote repository (Nexus, Artifactory) for other teams and CI/CD pipelines.</li>
+    <li>Credentials come from <code>settings.xml</code> <code>&lt;server&gt;</code> entries whose <code>id</code> matches.</li>
+  </ul>
+  <pre>mvn deploy</pre>
+  <pre>&lt;distributionManagement&gt;
   &lt;repository&gt;
     &lt;id&gt;company-releases&lt;/id&gt;
     &lt;url&gt;https://nexus.company.com/repository/maven-releases/&lt;/url&gt;
@@ -245,25 +517,314 @@ mvn deploy
     &lt;id&gt;company-snapshots&lt;/id&gt;
     &lt;url&gt;https://nexus.company.com/repository/maven-snapshots/&lt;/url&gt;
   &lt;/snapshotRepository&gt;
-&lt;/distributionManagement&gt;
-</pre>
+&lt;/distributionManagement&gt;</pre>
+  <div class="tip-box"><b>Interview tip:</b> "<code>mvn clean install</code> is a habit, not a requirement. In CI I run <code>./mvnw verify</code> for pull requests and <code>deploy</code> only on the release pipeline; install is only for sharing a library between local projects."</div>
+</div>
+
 <hr>
 
-<h2 id="maven-key-points">Key Points to Remember</h2>
-<ul>
-  <li>
-    <b>Run mvn test</b> → validate → compile → test (all previous phases
-    included).
-  </li>
-  <li>
-    <b>Goal</b> = task (e.g., <b>compiler:compile</b>, <b>spring-boot:run</b>).
-  </li>
-  <li>
-    <b>settings.xml</b> → Used to define:
-    <ul>
-      <li>Local repo path</li>
-      <li>Remote server credentials</li>
-      <li>Proxies</li>
-    </ul>
-  </li>
-</ul>
+<div id="maven-wrapper">
+  <h2>The Maven wrapper</h2>
+  <ul>
+    <li><strong>What it is:</strong> the scripts <code>mvnw</code> / <code>mvnw.cmd</code> plus <code>.mvn/wrapper/maven-wrapper.properties</code>, which pins the Maven version. On first use it downloads that version.</li>
+    <li><strong>Why:</strong> every developer and every CI agent builds with the same Maven, with no global install. start.spring.io includes it.</li>
+    <li><strong>Commit it</strong> to the repository and always use <code>./mvnw</code>, not <code>mvn</code>.</li>
+    <li><strong>Upgrade it</strong> with <code>./mvnw wrapper:wrapper -Dmaven=3.9.11</code>.</li>
+    <li><strong>Per-project settings</strong> such as JVM options can go in <code>.mvn/jvm.config</code> and default CLI flags in <code>.mvn/maven.config</code>.</li>
+  </ul>
+  <pre># .mvn/wrapper/maven-wrapper.properties
+distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.11/apache-maven-3.9.11-bin.zip</pre>
+</div>
+
+<hr>
+
+<div id="multi-module">
+  <h2>Multi-module projects</h2>
+  <pre>shop/
+|-- pom.xml                  aggregator + parent: &lt;packaging&gt;pom&lt;/packaging&gt;, &lt;modules&gt;
+|-- shop-domain/pom.xml      plain jar: entities, domain services
+|-- shop-api-client/pom.xml  plain jar: DTOs and an HTTP client other teams can use
+'-- shop-app/pom.xml         the Spring Boot application: has spring-boot-maven-plugin</pre>
+  <pre>&lt;!-- shop/pom.xml --&gt;
+&lt;parent&gt;
+  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-boot-starter-parent&lt;/artifactId&gt;
+  &lt;version&gt;3.5.7&lt;/version&gt;
+  &lt;relativePath/&gt;
+&lt;/parent&gt;
+&lt;groupId&gt;com.example.shop&lt;/groupId&gt;
+&lt;artifactId&gt;shop&lt;/artifactId&gt;
+&lt;version&gt;1.4.0-SNAPSHOT&lt;/version&gt;
+&lt;packaging&gt;pom&lt;/packaging&gt;
+
+&lt;modules&gt;
+  &lt;module&gt;shop-domain&lt;/module&gt;
+  &lt;module&gt;shop-api-client&lt;/module&gt;
+  &lt;module&gt;shop-app&lt;/module&gt;
+&lt;/modules&gt;
+
+&lt;dependencyManagement&gt;
+  &lt;dependencies&gt;
+    &lt;dependency&gt;                              &lt;!-- internal modules share one version --&gt;
+      &lt;groupId&gt;com.example.shop&lt;/groupId&gt;
+      &lt;artifactId&gt;shop-domain&lt;/artifactId&gt;
+      &lt;version&gt;${project.version}&lt;/version&gt;
+    &lt;/dependency&gt;
+  &lt;/dependencies&gt;
+&lt;/dependencyManagement&gt;</pre>
+  <ul>
+    <li><strong>Aggregation vs inheritance:</strong> <code>&lt;modules&gt;</code> makes Maven build them together (the <strong>reactor</strong>, in dependency order); <code>&lt;parent&gt;</code> in each module inherits configuration. One pom usually does both.</li>
+    <li><strong>Only the app module is repackaged:</strong> declare <code>spring-boot-maven-plugin</code> in <code>shop-app</code> only, so the other modules stay normal jars that can be used as dependencies.</li>
+    <li><strong>Build part of it:</strong> <code>./mvnw -pl shop-app -am verify</code> builds <code>shop-app</code> and the modules it needs (<code>-am</code> = also make). <code>-T 1C</code> builds independent modules in parallel.</li>
+    <li><strong>Versioning:</strong> keep all modules on one version and change it with <code>./mvnw versions:set -DnewVersion=1.4.0</code>.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> modules are a build-time boundary, not a runtime one. For boundaries inside one deployable, package-by-feature plus Spring Modulith is often lighter than many Maven modules (<a href="/spring-boot/crud-application/#package-structure">package by feature</a>).</div>
+</div>
+
+<hr>
+
+<div id="maven-vs-gradle">
+  <h2>Maven vs Gradle</h2>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>Maven</th><th>Gradle</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Build file</td><td><code>pom.xml</code> (XML, declarative)</td><td><code>build.gradle.kts</code> (Kotlin DSL) or Groovy, programmable</td></tr>
+      <tr><td>Model</td><td>Fixed lifecycle of phases</td><td>Task graph; tasks declare inputs and outputs</td></tr>
+      <tr><td>Speed</td><td>Rebuilds a module's phases each run</td><td>Incremental builds, build cache, daemon: usually faster on large builds</td></tr>
+      <tr><td>Boot plugin</td><td><code>spring-boot-maven-plugin</code></td><td><code>org.springframework.boot</code> plugin: <code>bootJar</code>, <code>bootRun</code>, <code>bootBuildImage</code>, <code>bootTestRun</code></td></tr>
+      <tr><td>Boot BOM</td><td>Parent or imported BOM</td><td><code>io.spring.dependency-management</code> plugin or <code>implementation(platform(...))</code></td></tr>
+      <tr><td>Scopes</td><td><code>compile</code>, <code>provided</code>, <code>runtime</code>, <code>test</code></td><td><code>implementation</code>, <code>api</code>, <code>compileOnly</code>, <code>runtimeOnly</code>, <code>testImplementation</code>, <code>developmentOnly</code></td></tr>
+      <tr><td>Conflict resolution</td><td>Nearest wins</td><td>Highest version wins by default</td></tr>
+      <tr><td>Conflict diagnosis</td><td><code>dependency:tree</code></td><td><code>dependencies</code>, <code>dependencyInsight --dependency jackson-databind</code></td></tr>
+      <tr><td>Wrapper</td><td><code>./mvnw</code></td><td><code>./gradlew</code></td></tr>
+      <tr><td>Learning curve</td><td>Low: conventions, little to customize</td><td>Higher: flexible, easier to write unmaintainable builds</td></tr>
+    </tbody>
+  </table>
+  <pre>// build.gradle.kts
+plugins {
+    java
+    id("org.springframework.boot") version "3.5.7"
+    id("io.spring.dependency-management") version "1.1.7"
+}
+
+java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
+
+dependencies {
+    implementation("org.springframework.boot:spring-boot-starter-web")
+    runtimeOnly("org.postgresql:postgresql")
+    developmentOnly("org.springframework.boot:spring-boot-devtools")
+    testImplementation("org.springframework.boot:spring-boot-starter-test")
+}</pre>
+  <div class="tip-box"><b>Interview tip:</b> "Maven for convention and predictability, Gradle for large multi-module builds where incremental compilation and the build cache pay off. Note that they resolve conflicts differently: Maven takes the nearest version, Gradle the highest, so the same dependency list can produce different classpaths."</div>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet: commands and key points</h2>
+  <table>
+    <thead>
+      <tr><th>Command / item</th><th>One-liner</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>./mvnw test</code></td><td>validate, compile, test (all earlier phases run)</td></tr>
+      <tr><td><code>./mvnw verify</code></td><td>Unit + integration tests + quality gates; use in CI</td></tr>
+      <tr><td><code>./mvnw clean package -DskipTests</code></td><td>Fresh fat jar without running tests</td></tr>
+      <tr><td><code>./mvnw spring-boot:run</code></td><td>Run the app from source</td></tr>
+      <tr><td><code>./mvnw spring-boot:build-image</code></td><td>OCI image via buildpacks</td></tr>
+      <tr><td><code>./mvnw dependency:tree -Dincludes=g:a</code></td><td>Who brings a library, which version won</td></tr>
+      <tr><td><code>./mvnw help:effective-pom</code></td><td>Final merged pom</td></tr>
+      <tr><td><code>./mvnw -pl app -am verify</code></td><td>Build one module plus what it needs</td></tr>
+      <tr><td>Goal vs phase</td><td>Goal = plugin task (<code>compiler:compile</code>); phase = lifecycle step that runs bound goals</td></tr>
+      <tr><td><code>settings.xml</code></td><td>Local repo path, credentials, mirrors, proxies; never in the pom</td></tr>
+      <tr><td>Override managed version</td><td>Property with the parent; earlier BOM import without it</td></tr>
+      <tr><td><code>provided</code> vs <code>runtime</code></td><td>Compile-only (platform supplies it) vs runtime-only (driver)</td></tr>
+      <tr><td><code>&lt;optional&gt;</code></td><td>Not passed on to dependents</td></tr>
+      <tr><td><code>NoSuchMethodError</code></td><td>Older library version won; check <code>dependency:tree</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#maven-intro">What is Maven, and how does it differ from Ant?</a></li>
+    <li><a href="#pom-types">What are the super POM, a parent POM and the effective POM?</a></li>
+    <li><a href="#pom-types">What goes in <code>settings.xml</code> rather than <code>pom.xml</code>?</a></li>
+    <li><a href="#pom-explained">Walk through a Spring Boot <code>pom.xml</code> section by section.</a></li>
+    <li><a href="#q1-starter-parent">What does <code>spring-boot-starter-parent</code> give you?</a></li>
+    <li><a href="#parent-vs-bom">How do you use Boot's dependency management without inheriting the parent?</a></li>
+    <li><a href="#override-versions">How do you override a managed dependency version, and why doesn't the property work with an imported BOM?</a></li>
+    <li><a href="#q3-scopes">Explain compile, provided, runtime and test scopes.</a></li>
+    <li><a href="#dependency-management">What is the difference between <code>dependencyManagement</code> and <code>dependencies</code>?</a></li>
+    <li><a href="#dependency-management">What are optional dependencies and exclusions for?</a></li>
+    <li><a href="#q2-nosuchmethod">The app throws <code>NoSuchMethodError</code> after adding a library. How do you fix it?</a></li>
+    <li><a href="#enforcer">How does the Enforcer plugin prevent version conflicts?</a></li>
+    <li><a href="#q4-boot-plugin">What are the goals of <code>spring-boot-maven-plugin</code>?</a></li>
+    <li><a href="#q5-lifecycle">What is the difference between a phase and a goal? What does <code>mvn package</code> run?</a></li>
+    <li><a href="#maven-build-lifecycle">Surefire vs Failsafe: which phase runs which tests?</a></li>
+    <li><a href="#maven-wrapper">What is the Maven wrapper and why commit it?</a></li>
+    <li><a href="#q7-multi-module">How do you structure a multi-module Spring Boot project?</a></li>
+    <li><a href="#q6-maven-vs-gradle">Maven vs Gradle: which would you choose?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="maven-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-starter-parent">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">What does spring-boot-starter-parent give you, and what changes if you can't use it?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The parent inherits <code>spring-boot-dependencies</code>, so every managed library comes without a version, and it adds build defaults: compiler release from <code>java.version</code>, UTF-8, <code>-parameters</code>, <code>@...@</code> resource filtering for <code>application*.yml</code>, and plugin management including the <code>repackage</code> execution. If a corporate parent is mandatory, you import the BOM with <code>scope=import</code> and re-create the build defaults yourself, and property-based version overrides stop working.</p>
+      <h4>With vs without the parent</h4>
+      <table>
+        <thead>
+          <tr><th></th><th>Parent</th><th>Imported BOM</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Managed versions</td><td>Yes</td><td>Yes</td></tr>
+          <tr><td>Override via <code>&lt;xyz.version&gt;</code></td><td>Yes</td><td>No: import the other BOM first</td></tr>
+          <tr><td><code>repackage</code> bound to package</td><td>Yes</td><td>Add the execution</td></tr>
+          <tr><td>Plugin versions, <code>-parameters</code>, filtering</td><td>Yes</td><td>Configure yourself</td></tr>
+          <tr><td>Keeps your corporate parent</td><td>No</td><td>Yes</td></tr>
+        </tbody>
+      </table>
+      <h4>Why the property trick fails with an import</h4>
+      <p>An imported BOM is resolved as its own model, with its own properties, and only its resulting <code>dependencyManagement</code> entries are merged into your pom. Your <code>&lt;jackson-bom.version&gt;</code> never reaches it. With the parent, the property is part of the inheritance chain and overrides the parent's value.</p>
+      <div class="warn-box"><b>Pitfall:</b> forgetting <code>-parameters</code> without the parent compiles fine, but Spring Framework 6.1+ then fails to resolve unnamed <code>@PathVariable</code> / <code>@RequestParam</code> parameters at runtime.</div>
+      <div class="ans-insight">Interview differentiator: "I use the parent whenever I can. When a company parent is required, I ask the platform team to import the Boot BOM and copy the Boot parent's build defaults into it once, rather than every service rediscovering missing -parameters or a missing repackage execution."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-nosuchmethod">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">Scenario: after adding a library, the app fails at runtime with NoSuchMethodError (or ClassNotFoundException). How do you diagnose and fix it?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">It compiles, so the API existed at compile time; at runtime a different version of the class won. Maven resolves each artifact to one version using "nearest wins" (unless <code>dependencyManagement</code> pins it), so a new library can drag in an older or newer transitive copy. I find the owning artifact from the stack trace, run <code>dependency:tree -Dincludes=...</code> to see which version won and through which path, then align it: upgrade Boot or the library, pin the version in <code>dependencyManagement</code>, or exclude the stale copy.</p>
+      <h4>Step by step</h4>
+      <ol>
+        <li>From the error, identify the class (<code>com.fasterxml.jackson.databind.ObjectMapper.xyz()</code>) and its artifact.</li>
+        <li><code>./mvnw dependency:tree -Dincludes=com.fasterxml.jackson.core -Dverbose</code>: which versions are requested, which one won, and who requested each.</li>
+        <li>Check the jar actually on the classpath at runtime: <code>BOOT-INF/lib</code> in the fat jar, or <code>-verbose:class</code>.</li>
+        <li>Fix with the smallest change, and add the Enforcer <code>dependencyConvergence</code> rule so it can't regress.</li>
+      </ol>
+      <pre>&lt;dependencyManagement&gt;
+  &lt;dependencies&gt;
+    &lt;dependency&gt;                      &lt;!-- pin: applies to every transitive occurrence --&gt;
+      &lt;groupId&gt;com.google.guava&lt;/groupId&gt;
+      &lt;artifactId&gt;guava&lt;/artifactId&gt;
+      &lt;version&gt;33.4.8-jre&lt;/version&gt;
+    &lt;/dependency&gt;
+  &lt;/dependencies&gt;
+&lt;/dependencyManagement&gt;</pre>
+      <h4>Typical Spring Boot culprits</h4>
+      <ul>
+        <li>A library built for Boot 2 (<code>javax.*</code>) on Boot 3: classes not found, or auto-configuration silently not applied.</li>
+        <li>A hard-coded <code>&lt;version&gt;</code> on a managed artifact left behind after a Boot upgrade.</li>
+        <li>An SDK (cloud provider, Kafka client) shading or bringing its own Jackson, Netty or Guava.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "NoSuchMethodError is a classpath problem, not a code problem, so I never fix it in code. I make the version decision explicit in dependencyManagement, and the enforcer rule turns the next drift into a build failure instead of a production incident."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-scopes">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">Explain Maven dependency scopes, optional dependencies and exclusions with Spring Boot examples.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Scope controls on which classpath a dependency appears and whether it is passed on: <code>compile</code> (default) is everywhere and transitive; <code>provided</code> is for compiling only because the runtime platform supplies it; <code>runtime</code> is not needed to compile but must be packaged (JDBC drivers); <code>test</code> is only for tests; <code>import</code> merges a BOM into <code>dependencyManagement</code>. <code>optional</code> keeps a dependency from flowing to your dependents, and an exclusion cuts one transitive dependency out of one path.</p>
+      <h4>Examples</h4>
+      <ul>
+        <li><strong>compile:</strong> <code>spring-boot-starter-web</code>.</li>
+        <li><strong>provided:</strong> <code>spring-boot-starter-tomcat</code> when building a WAR for an external Tomcat.</li>
+        <li><strong>runtime:</strong> <code>org.postgresql:postgresql</code>; code uses only JDBC/JPA interfaces, so a direct import of driver classes fails to compile, which is the point.</li>
+        <li><strong>test:</strong> <code>spring-boot-starter-test</code>, <code>org.testcontainers:postgresql</code>.</li>
+        <li><strong>optional:</strong> Lombok, DevTools, <code>spring-boot-configuration-processor</code>.</li>
+        <li><strong>exclusion:</strong> remove <code>spring-boot-starter-tomcat</code> to use Jetty; remove <code>commons-logging</code>.</li>
+      </ul>
+      <div class="warn-box"><b>Pitfall:</b> a <code>test</code> or <code>provided</code> dependency is not transitive. If a shared test-utility module declares Testcontainers as <code>test</code>, modules that use it won't get Testcontainers; it must be <code>compile</code> in that utility module, which is itself a <code>test</code> dependency of the consumers.</div>
+      <div class="ans-insight">Interview differentiator: "I use runtime scope for drivers deliberately: it makes accidental coupling to vendor classes a compile error. And I treat exclusions as a smell to explain in a comment, because they hide what a library actually needs."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-boot-plugin">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">What does spring-boot-maven-plugin do? Name its goals.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Its main job is <code>repackage</code>: in the <code>package</code> phase it turns the plain jar Maven built into an executable fat jar with all dependencies nested inside and Boot's launcher as the <code>Main-Class</code>, so <code>java -jar</code> works. It also provides <code>run</code> and <code>test-run</code> for local runs, <code>start</code>/<code>stop</code> around integration tests, <code>build-image</code> for an OCI image with buildpacks, <code>build-info</code> for build metadata in <code>/actuator/info</code>, and <code>process-aot</code> for AOT and native images.</p>
+      <h4>Plain jar vs repackaged jar</h4>
+      <table>
+        <thead>
+          <tr><th></th><th>Plain jar (<code>*.jar.original</code>)</th><th>Repackaged jar</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Contents</td><td>Your classes only</td><td>Your classes, every dependency jar, the launcher</td></tr>
+          <tr><td>Run with <code>java -jar</code></td><td>No</td><td>Yes</td></tr>
+          <tr><td>Usable as a dependency</td><td>Yes</td><td>No</td></tr>
+        </tbody>
+      </table>
+      <p>The internal layout is on <a href="/spring-boot/auto-configuration/#fat-jar">fat jar layout</a>.</p>
+      <div class="ans-insight">Interview differentiator: "I always add the build-info goal: /actuator/info then tells me exactly which version and build is running in each environment, which settles 'is the fix deployed?' arguments in seconds."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-lifecycle">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">What is the difference between a Maven phase and a goal? What runs when you type mvn package or mvn clean install?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A <strong>goal</strong> is a concrete task provided by a plugin (<code>compiler:compile</code>, <code>surefire:test</code>, <code>spring-boot:repackage</code>). A <strong>phase</strong> is a named step in a lifecycle; plugins bind goals to phases, and invoking a phase runs all earlier phases of that lifecycle with their bound goals. <code>mvn package</code> therefore validates, processes resources, compiles, compiles and runs tests, and packages (including Boot's repackage). <code>mvn clean install</code> first runs the <code>clean</code> lifecycle, then the default lifecycle up to <code>install</code>, which also includes integration tests and <code>verify</code>.</p>
+      <h4>Common invocations</h4>
+      <pre>mvn package                       # phases up to package
+mvn spring-boot:run               # a goal; it forks the lifecycle up to test-compile itself
+mvn clean verify                  # CI: everything checked, nothing published
+mvn dependency:tree               # a goal of the dependency plugin</pre>
+      <h4>Binding your own goal</h4>
+      <pre>&lt;execution&gt;
+  &lt;phase&gt;validate&lt;/phase&gt;          &lt;!-- runs on every build from validate onwards --&gt;
+  &lt;goals&gt;&lt;goal&gt;check&lt;/goal&gt;&lt;/goals&gt;
+&lt;/execution&gt;</pre>
+      <div class="ans-insight">Interview differentiator: "A goal invoked directly runs no phases unless the plugin asks for them: spring-boot:run compiles because the goal declares that it needs the lifecycle up to test-compile, while dependency:tree compiles nothing. In CI I use verify, not install, because install only matters for sharing artifacts on one machine."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-maven-vs-gradle">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">Maven vs Gradle for a Spring Boot project: which would you choose?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Both are fully supported by Spring Boot through their plugins and the same BOM. Maven is declarative, predictable and easy for any engineer to read, which suits most single-service repositories. Gradle is programmable, with incremental builds, a build cache and a daemon that make large multi-module builds much faster, at the cost of more complex, easier-to-abuse build scripts. I pick by build size and team familiarity, not by features.</p>
+      <h4>Differences that bite in practice</h4>
+      <ul>
+        <li><strong>Conflict resolution:</strong> Maven takes the nearest version, Gradle the highest. The same dependencies can produce different classpaths.</li>
+        <li><strong>Boot integration:</strong> Gradle uses <code>bootJar</code>/<code>bootRun</code> and the <code>developmentOnly</code> configuration for DevTools; Maven uses the plugin goals and <code>optional</code>.</li>
+        <li><strong>API vs implementation:</strong> Gradle's <code>api</code>/<code>implementation</code> split keeps transitive leakage under control in libraries; Maven has no equivalent beyond scopes.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "For a typical microservice I default to Maven because anyone can read the pom in an incident. For a monorepo with dozens of modules, Gradle's build cache can cut CI time dramatically, and that is worth the extra build-logic discipline."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-multi-module">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">How do you structure a multi-module Maven build for a Spring Boot application?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A root pom with <code>&lt;packaging&gt;pom&lt;/packaging&gt;</code> lists the modules and acts as the parent: it inherits (or imports) the Boot BOM and manages internal module versions with <code>${project.version}</code>. Library modules are plain jars; only the application module declares <code>spring-boot-maven-plugin</code>, so it alone is repackaged into a fat jar. Maven's reactor builds modules in dependency order, and <code>-pl</code>/<code>-am</code> builds a subset.</p>
+      <h4>Rules</h4>
+      <ul>
+        <li>Dependencies between modules point one way (app depends on domain, never the reverse).</li>
+        <li>Don't put <code>@SpringBootApplication</code> in library modules; expose configuration with <code>@Configuration</code> classes or an auto-configuration.</li>
+        <li>The main class package must be a parent of the library packages, or the app must import their configuration explicitly.</li>
+        <li>A published client module (DTOs, HTTP interface) should have minimal dependencies so consumers don't inherit your whole stack.</li>
+      </ul>
+      <div class="warn-box"><b>Pitfall:</b> adding <code>spring-boot-maven-plugin</code> in the root <code>&lt;build&gt;&lt;plugins&gt;</code> repackages every module, and the app module then fails to compile against the library because its classes now live in <code>BOOT-INF/classes</code>. Put the plugin in <code>pluginManagement</code> at the root, or only in the app module.</div>
+      <div class="ans-insight">Interview differentiator: "I split Maven modules only where there is a real consumer or a real build-time boundary, such as a client library published to other teams. Inside one deployable, feature packages give me the same structure without the reactor overhead."</div>
+    </div>
+  </details>
+</div>

@@ -1,170 +1,650 @@
 ---
-title: "Servlets & Servlet Containers – Java Web Fundamentals"
-description: "Understand Java Servlets and Servlet Containers like Tomcat. Learn servlet lifecycle, request handling, and how Spring Framework builds on servlet concepts."
-heading: "Servlet & Servlet Container"
+title: "Servlets & Servlet Containers – Lifecycle, Threads, Filters, Jakarta"
+description: "Servlet fundamentals for Spring Boot interviews: the Servlet API, servlet lifecycle (init, service, destroy), servlet container responsibilities, Tomcat's thread-per-request model and thread safety, filters and listeners, how Spring Boot embeds Tomcat and registers the DispatcherServlet, Servlet 6 and the javax to jakarta namespace change, and blocking I/O limits."
+heading: "Servlets & Servlet Containers"
 nav: "Servlet Fundamentals"
 redirectFrom:
   - /design/pages/spring_boot/servlet.html
 ---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Servlet:</strong> a Java class, usually extending <code>HttpServlet</code>, that the container calls to turn an HTTP request into a response.</li>
+    <li><strong>Servlet container:</strong> the runtime (Tomcat, Jetty, Undertow) that manages servlet lifecycles, connections, threads, sessions and the filter chain.</li>
+    <li><strong>Lifecycle:</strong> <code>init()</code> once, <code>service()</code> once per request (dispatching to <code>doGet</code>/<code>doPost</code>), <code>destroy()</code> once at shutdown.</li>
+    <li><strong>One instance, many threads:</strong> the container creates one instance per servlet declaration and calls it concurrently from many worker threads.</li>
+    <li><strong>Thread safety:</strong> servlets and Spring singleton beans must not keep per-request state in fields.</li>
+    <li><strong>Thread-per-request:</strong> Tomcat takes a worker thread from a pool (default max 200) and holds it for the whole request, including blocking I/O.</li>
+    <li><strong>Filter:</strong> intercepts requests before and after the servlet through a <code>FilterChain</code>; Spring Security is a filter.</li>
+    <li><strong>Listeners:</strong> callbacks for context, session and request lifecycle events (<code>ServletContextListener</code>, <code>HttpSessionListener</code>).</li>
+    <li><strong>Spring MVC:</strong> one <code>DispatcherServlet</code> (front controller) receives every request and routes it to <code>@Controller</code> methods.</li>
+    <li><strong>Spring Boot:</strong> no <code>web.xml</code>; Tomcat runs embedded, and the <code>DispatcherServlet</code> and filter beans are registered programmatically.</li>
+    <li><strong>Jakarta:</strong> Boot 3 uses Servlet 6.0 in the <code>jakarta.servlet</code> package (Tomcat 10.1); Boot 2 used <code>javax.servlet</code>.</li>
+    <li><strong>Blocking limit:</strong> concurrency is capped by worker threads; virtual threads lift that cap for I/O-bound apps.</li>
+  </ul>
+</div>
+
+<hr>
+
 <div id="intro">
-    <h2>Introduction : What is servlet and servlet container</h2>
-    <ul>
-        <li><b>Servlet</b>: A Servlet is a Java class that extends the capabilities of a server by handling HTTP requests and generating responses.</li>
-        <li><b>Servlet Container</b>: Lifecycle of a Servlet is managed by Servlet Container</li>
-        <li><b>Responsibilities of a Servlet Container</b>:</li>
-            <ul>
-                <li>Manages Servlet Lifecycle (loading, initialization, execution, and destruction)</li>
-                <li>Handles HTTP Requests &amp; Responses</li>
-                <li>Manages Multithreading (each request is handled in a separate thread)</li>
-                <li>Provides Security (authentication, authorization, HTTPS support)</li>
-                <li>Manages Session Handling (cookies, session tracking)</li>
-                <li>Handles Deployment &amp; Configuration (web.xml or annotations)</li>
-            </ul>
-        <li><b>Popular Servlet Containers</b>: Tomcat, Jetty, GlassFish </li>
-    </ul>
+  <h2>What is a servlet and a servlet container</h2>
+  <ul>
+    <li><strong>Servlet:</strong> a Java class that extends a server's capabilities by handling requests and generating responses. In practice: <code>jakarta.servlet.http.HttpServlet</code>.</li>
+    <li><strong>Servlet container</strong> (web container): the component that hosts servlets and manages their lifecycle. Your code never calls <code>new HelloServlet()</code> or opens sockets; the container does, which makes it a classic example of inversion of control.</li>
+    <li><strong>Popular servlet containers:</strong> Apache Tomcat (Spring Boot's default), Eclipse Jetty, Undertow (supported in Boot 3, dropped in Boot 4). Full Jakarta EE application servers (WildFly, Payara/GlassFish, Open Liberty) include a servlet container plus EJB, JMS and more.</li>
+  </ul>
+  <h3>Responsibilities of a servlet container</h3>
+  <ul>
+    <li><strong>Network and HTTP:</strong> accepts TCP connections, parses HTTP into <code>HttpServletRequest</code>, writes <code>HttpServletResponse</code>, handles keep-alive, TLS and HTTP/2.</li>
+    <li><strong>Servlet lifecycle:</strong> loads, initializes, invokes and destroys servlets.</li>
+    <li><strong>Mapping:</strong> chooses the servlet for a URL from <code>web.xml</code>, <code>@WebServlet</code> or programmatic registration.</li>
+    <li><strong>Multithreading:</strong> runs each request on a thread from its worker pool.</li>
+    <li><strong>Filters and listeners:</strong> builds the filter chain and fires lifecycle events.</li>
+    <li><strong>Session management:</strong> creates <code>HttpSession</code>s, tracks them with the <code>JSESSIONID</code> cookie and expires them.</li>
+    <li><strong>Security:</strong> container-managed authentication, HTTPS, role constraints (Spring apps normally use Spring Security filters instead).</li>
+    <li><strong>Deployment and configuration:</strong> deploys WARs, isolates them with separate class loaders, reads <code>web.xml</code> and annotations.</li>
+    <li><strong>Error handling:</strong> maps exceptions and status codes to error pages (Spring Boot registers <code>/error</code> this way).</li>
+  </ul>
 </div>
+
 <hr>
 
-<div id="manage">
-    <h2>How a Servlet Container Manages Requests</h2>
-    <img src="/images/servlet.png" alt="Servlet diagram"><br>
-    <b>Request Handling Flow:</b>
-    <ul>
-        <li>Client sends a request (e.g., http://example.com/login).</li>
-        <li>Servlet Container receives the request and checks the servlet mapping.</li>
-        <li>Container creates a new thread to handle the request.</li>
-        <li>Servlet’s service() method is called, which delegates the request to doGet() or doPost().</li>
-        <li>Servlet generates a response, which is sent back to the client.</li>
-    </ul>
-    <b>Multithreading in Servlet Containers</b>
-    <ul>
-        <li>Each request is handled in a separate thread.</li>
-        <li>This improves performance and scalability.</li>
-        <li>Servlets must be thread-safe (avoid shared mutable data).</li>
-    </ul>
-</div>
-<hr>
+<div id="servlet-api">
+  <h2>The Servlet API</h2>
+  <table>
+    <thead>
+      <tr><th>Type</th><th>Role</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>Servlet</code></td><td>Core interface: <code>init</code>, <code>service</code>, <code>destroy</code></td></tr>
+      <tr><td><code>GenericServlet</code> / <code>HttpServlet</code></td><td>Base classes; <code>HttpServlet.service()</code> dispatches to <code>doGet</code>, <code>doPost</code>, <code>doPut</code>, <code>doDelete</code>...</td></tr>
+      <tr><td><code>HttpServletRequest</code> / <code>HttpServletResponse</code></td><td>Request (headers, parameters, body stream, attributes) and response (status, headers, body)</td></tr>
+      <tr><td><code>ServletConfig</code></td><td>Per-servlet init parameters, passed to <code>init()</code></td></tr>
+      <tr><td><code>ServletContext</code></td><td>One per web application: shared attributes, resources, programmatic registration</td></tr>
+      <tr><td><code>HttpSession</code></td><td>Per-user server-side state across requests</td></tr>
+      <tr><td><code>Filter</code> / <code>FilterChain</code></td><td>Interceptors around servlets</td></tr>
+      <tr><td>Listeners</td><td><code>ServletContextListener</code>, <code>HttpSessionListener</code>, <code>ServletRequestListener</code> and attribute listeners</td></tr>
+      <tr><td><code>AsyncContext</code></td><td>Servlet 3.0 async processing: release the container thread and complete the response later</td></tr>
+      <tr><td><code>ServletContainerInitializer</code></td><td>Servlet 3.0 hook to register servlets and filters in code instead of <code>web.xml</code></td></tr>
+    </tbody>
+  </table>
 
-<div id="code">
-    <h2>Understand by code</h2>
-    <b>Servlet:</b>
-    <pre>@WebServlet("/hello") // URL Mapping
+  <div id="code">
+    <h3>A servlet in code</h3>
+    <pre>import jakarta.servlet.annotation.WebServlet;
+import jakarta.servlet.http.HttpServlet;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
+
+@WebServlet(urlPatterns = "/hello", loadOnStartup = 1)   // URL mapping; create at startup
 public class HelloServlet extends HttpServlet {
-    
-    protected void <b>doGet</b>(HttpServletRequest request, HttpServletResponse response)
-            throws ServletException, IOException {
-        // Logic - return response
+
+    @Override
+    public void init() {                                  // once, before the first request
+        log("HelloServlet initialized");
     }
-}
-    </pre>
-    <b>web.xml</b>
-    <pre>&lt;web-app xmlns="http://java.sun.com/xml/ns/javaee" version="3.0"&gt;
+
+    @Override
+    protected void doGet(HttpServletRequest request, HttpServletResponse response)
+            throws IOException {
+        String name = request.getParameter("name");       // manual parameter handling
+        response.setContentType("text/plain");
+        response.getWriter().write("Hello, " + (name == null ? "world" : name));
+    }
+
+    @Override
+    public void destroy() {                               // once, at undeploy / shutdown
+        log("HelloServlet destroyed");
+    }
+}</pre>
+    <h3>The same mapping in <code>web.xml</code></h3>
+    <pre>&lt;web-app xmlns="https://jakarta.ee/xml/ns/jakartaee" version="6.0"&gt;
     &lt;servlet&gt;
         &lt;servlet-name&gt;HelloServlet&lt;/servlet-name&gt;
         &lt;servlet-class&gt;com.example.HelloServlet&lt;/servlet-class&gt;
+        &lt;load-on-startup&gt;1&lt;/load-on-startup&gt;
     &lt;/servlet&gt;
 
     &lt;servlet-mapping&gt;
         &lt;servlet-name&gt;HelloServlet&lt;/servlet-name&gt;
         &lt;url-pattern&gt;/hello&lt;/url-pattern&gt;
     &lt;/servlet-mapping&gt;
-&lt;/web-app&gt;
-    </pre>
+&lt;/web-app&gt;</pre>
+    <p>In a Spring Boot app you rarely write servlets. If you must (a legacy servlet, a third-party one), register it as a bean:</p>
+    <pre>@Bean
+ServletRegistrationBean&lt;HelloServlet&gt; helloServlet() {
+    var registration = new ServletRegistrationBean&lt;&gt;(new HelloServlet(), "/hello");
+    registration.setLoadOnStartup(1);
+    return registration;
+}
+// @WebServlet / @WebFilter / @WebListener classes are only picked up with @ServletComponentScan</pre>
+  </div>
 </div>
+
+<hr>
+
+<div id="servlet-lifecycle">
+  <h2>Servlet lifecycle: init, service, destroy</h2>
+  <pre>container starts / web app deployed
+   |
+   |- load class, create ONE instance       at startup if load-on-startup &gt;= 0,
+   |                                        otherwise on the first matching request
+   |- init(ServletConfig)                   once; failure = servlet unavailable
+   |
+   |- service(req, res)  &lt;-- thread 1      once per request, CONCURRENTLY
+   |- service(req, res)  &lt;-- thread 2      HttpServlet.service() dispatches by method:
+   |- service(req, res)  &lt;-- thread N      doGet, doPost, doPut, doDelete, doHead...
+   |
+   '- destroy()                             once, at undeploy or shutdown, after
+                                            in-flight requests finish (or time out)</pre>
+  <ul>
+    <li><strong>Who calls these methods:</strong> only the container. Your code overrides them.</li>
+    <li><strong><code>init()</code></strong> is for one-time setup such as reading <code>ServletConfig</code> parameters. Expensive work here delays the first request if the servlet is lazily loaded.</li>
+    <li><strong><code>service()</code></strong> is called on whichever worker thread handles the request; the same instance serves all of them.</li>
+    <li><strong><code>destroy()</code></strong> releases resources. It is not called if the JVM is killed (<code>kill -9</code>).</li>
+    <li><strong>Unsupported method:</strong> if you don't override <code>doPost</code>, <code>HttpServlet</code> returns 405 Method Not Allowed.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> the Spring <code>DispatcherServlet</code> follows the same lifecycle. Its <code>init()</code> builds the MVC infrastructure. In Spring Boot it is lazy by default (<code>spring.mvc.servlet.load-on-startup=-1</code>), which is why the log shows "Initializing Servlet 'dispatcherServlet'" on the first request; set it to <code>1</code> to initialize at startup.</div>
+</div>
+
+<hr>
+
+<div id="manage">
+  <h2>How a servlet container handles a request</h2>
+  <img src="/images/servlet.png" alt="Servlet diagram">
+  <ol>
+    <li>The client sends a request, for example <code>GET http://example.com/login</code>.</li>
+    <li>The container's connector accepts the connection and parses the HTTP request.</li>
+    <li>It takes a <strong>worker thread from its pool</strong> (it does not create a new thread per request).</li>
+    <li>It maps the URL to a servlet and builds the filter chain for that URL.</li>
+    <li>Filters run in order, then the servlet's <code>service()</code> delegates to <code>doGet()</code> or <code>doPost()</code>.</li>
+    <li>The servlet writes the response; filters can act on the way back.</li>
+    <li>The response is sent, and the thread returns to the pool. The connection may stay open for keep-alive.</li>
+  </ol>
+</div>
+
+<hr>
+
+<div id="thread-per-request">
+  <h2>Thread-per-request and thread safety</h2>
+  <h3>Tomcat's NIO connector</h3>
+  <pre>clients --TCP--&gt; Acceptor thread ---&gt; Poller thread(s) ---&gt; worker pool (http-nio-8080-exec-N)
+                 accepts sockets       watch idle keep-alive     run filters + servlet
+                 up to max-connections connections for data      one request = one thread
+                 (8192); beyond that,  without holding a         until the response is done
+                 the OS backlog        worker thread             (default max 200 threads)
+                 (accept-count, 100)</pre>
+  <ul>
+    <li><strong>Idle connections are cheap:</strong> pollers watch thousands of keep-alive sockets without tying up workers.</li>
+    <li><strong>Active requests are not:</strong> a worker thread is held for the entire request, including every blocking database or HTTP call.</li>
+    <li><strong>Thread-bound context works because of this model:</strong> the transaction, <code>SecurityContextHolder</code> and logging MDC are stored in <code>ThreadLocal</code>s for the duration of the request.</li>
+    <li><strong>Sizing and tuning</strong> of threads, connections and queues: <a href="/spring-boot/production-readiness/#throughput-tuning">throughput tuning</a>. Internals of the embedded server: <a href="/spring-boot/auto-configuration/#embedded-tomcat">embedded web server internals</a>.</li>
+  </ul>
+
+  <h3>What happens when all worker threads are busy</h3>
+  <ol>
+    <li>New requests on accepted connections <strong>queue inside Tomcat</strong> waiting for a free worker; latency rises.</li>
+    <li>Once <code>max-connections</code> is reached, Tomcat stops accepting; new connections wait in the <strong>OS backlog</strong> (<code>accept-count</code>).</li>
+    <li>When the backlog is full, clients get <strong>connection refused or connect timeouts</strong>; load balancers report 502/503/504, and health checks on the same port may fail too.</li>
+  </ol>
+
+  <h3>Thread safety: wrong vs right</h3>
+  <pre>// Wrong: one instance shared by all threads; fields are shared state
+public class OrderServlet extends HttpServlet {
+    private String currentUser;                 // race: thread B overwrites thread A's user
+    private int requestCount;                   // lost updates: ++ is not atomic
+
+    protected void doGet(HttpServletRequest req, HttpServletResponse res) throws IOException {
+        currentUser = req.getRemoteUser();
+        requestCount++;
+        res.getWriter().write("orders of " + currentUser);
+    }
+}
+
+// Right: per-request data in local variables; shared counters thread-safe
+public class OrderServlet extends HttpServlet {
+    private final AtomicLong requestCount = new AtomicLong();
+
+    protected void doGet(HttpServletRequest req, HttpServletResponse res) throws IOException {
+        String user = req.getRemoteUser();      // local: lives on this thread's stack
+        requestCount.incrementAndGet();
+        res.getWriter().write("orders of " + user);
+    }
+}</pre>
+  <ul>
+    <li><strong>The same rule applies to Spring:</strong> controllers and services are singleton beans called concurrently, exactly like servlets. Keep them stateless, keep request data in parameters and locals. See <a href="/spring-boot/bean-scopes/#thread-safety">bean scopes: thread safety</a>.</li>
+    <li><strong><code>SingleThreadModel</code></strong> (one thread per servlet instance) was deprecated in Servlet 2.4 and removed in Servlet 6.0; never a real fix.</li>
+    <li><strong><code>synchronized</code> on <code>doGet</code></strong> makes it thread-safe by serializing all requests, which destroys throughput.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="blocking-io">
+  <h2>The blocking I/O limit</h2>
+  <ul>
+    <li><strong>Concurrency is capped by threads:</strong> with 200 workers and requests that spend 500 ms waiting on a downstream service, the server handles at most about 400 requests per second, no matter how idle the CPU is.</li>
+    <li><strong>Platform threads are expensive:</strong> each has an OS thread and a stack reserved up to about 1 MB by default, so "just raise max threads to 5000" costs memory and context switching.</li>
+    <li><strong>Ways out, from smallest to largest change:</strong>
+      <ul>
+        <li><strong>Virtual threads</strong> (Java 21, Boot 3.2+): <code>spring.threads.virtual.enabled=true</code> runs each request on a cheap virtual thread, keeping the blocking programming model. See <a href="/spring-boot/reactive-and-virtual-threads/#virtual-threads">virtual threads</a>.</li>
+        <li><strong>Servlet async</strong> (<code>AsyncContext</code>, or <code>DeferredResult</code>/<code>CompletableFuture</code> return types in Spring MVC): release the container thread while waiting.</li>
+        <li><strong>Reactive (WebFlux on Netty):</strong> a few event-loop threads and non-blocking I/O end to end. See <a href="/spring-boot/reactive-and-virtual-threads/#decision-guide">choosing a concurrency model</a>.</li>
+      </ul>
+    </li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> removing the thread limit moves the bottleneck, it doesn't remove it. With virtual threads, 10,000 concurrent requests now hit a connection pool of 10. Protect downstream resources with pool sizes, timeouts and bulkheads.</div>
+</div>
+
+<hr>
+
+<div id="filters-listeners">
+  <h2>Filters and listeners</h2>
+  <h3>Filters</h3>
+  <ul>
+    <li><strong>A <code>Filter</code></strong> wraps servlet execution: code before <code>chain.doFilter()</code> runs on the way in, code after it on the way out. Not calling <code>doFilter</code> short-circuits the request.</li>
+    <li><strong>Typical uses:</strong> authentication (Spring Security's <code>FilterChainProxy</code> is one servlet filter), CORS, request/response logging, correlation IDs in MDC, compression, character encoding.</li>
+    <li><strong>Filters see raw requests</strong> for every URL they are mapped to, including static resources and error dispatches, before any Spring MVC handler is chosen.</li>
+  </ul>
+  <pre>@Component
+@Order(Ordered.HIGHEST_PRECEDENCE)
+class CorrelationIdFilter extends OncePerRequestFilter {      // Spring base class: once per request,
+                                                              // even across forwards / error dispatches
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
+                                    FilterChain chain) throws ServletException, IOException {
+        String id = Optional.ofNullable(request.getHeader("X-Correlation-Id"))
+                .orElseGet(() -&gt; UUID.randomUUID().toString());
+        MDC.put("correlationId", id);
+        response.setHeader("X-Correlation-Id", id);
+        try {
+            chain.doFilter(request, response);                // on to the next filter / the servlet
+        } finally {
+            MDC.remove("correlationId");                      // pooled thread: always clean up
+        }
+    }
+}</pre>
+  <ul>
+    <li><strong>In Spring Boot,</strong> any <code>Filter</code> bean is registered automatically for all URLs. Use <code>FilterRegistrationBean</code> to restrict URL patterns, set order or disable auto-registration.</li>
+    <li>Filters vs <code>HandlerInterceptor</code>s vs AOP, and which to choose: <a href="/spring-boot/spring-mvc-internals/#filters-interceptors-aop">Spring MVC internals</a>.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> declaring a filter as a <code>@Component</code> <em>and</em> adding it to the Spring Security chain registers it twice, so it runs twice per request. Disable the servlet registration with a <code>FilterRegistrationBean</code> whose <code>setEnabled(false)</code>.</div>
+  <h3>Listeners</h3>
+  <table>
+    <thead>
+      <tr><th>Listener</th><th>Fires on</th><th>Spring Boot equivalent</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>ServletContextListener</code></td><td>Web app start and stop</td><td><code>ApplicationReadyEvent</code>, <code>@PreDestroy</code>, <code>SmartLifecycle</code></td></tr>
+      <tr><td><code>HttpSessionListener</code></td><td>Session created / destroyed</td><td>Still a listener bean (or Spring Session events)</td></tr>
+      <tr><td><code>ServletRequestListener</code></td><td>Each request start / end</td><td>Usually a filter instead</td></tr>
+      <tr><td>Attribute listeners</td><td>Attributes added / removed</td><td>Rarely needed</td></tr>
+    </tbody>
+  </table>
+  <p>Spring's own <code>ContextLoaderListener</code> was how classic (non-Boot) web apps started the root <code>ApplicationContext</code>. In Boot the order is reversed: the Spring context starts first and creates the server.</p>
+</div>
+
 <hr>
 
 <div id="spring">
-    <h2>Problems of Servlets &amp; Servlet Containers Solved by Spring Framework</h2>
-    <ol>
-        <li><b>Manual Object Creation &amp; Dependency Management</b></li>
-            <b>Problem:</b>
-            <ul>
-                <li>Servlets require manual object creation and dependency management using <b>new</b> keyword.</li>
-                <li>Managing dependencies in large applications leads to <b>tight coupling</b> and hard-to-maintain code.</li>
-            </ul>
-            <b>Solution</b>
-            <ul>
-                <li>Spring’s Dependency Injection (DI) allows automatic injection of dependencies using @Autowired, making the application loosely coupled and easy to maintain.</li>
-            </ul>
-            
-        <hr class="thin-line">
-        <li><b>Boilerplate Code in Servlets</b></li>
-            <b>Problem</b>
-            <ul>
-                <li>Servlets require a lot of boilerplate code (e.g., handling request parameters, writing responses, exception handling).</li>
-                <li>Every servlet must extend HttpServlet and override doGet() or doPost().</li>
-                    
-            </ul>
-            <b>Solution</b>
-            <ul>
-                <li>Spring MVC simplifies request handling with @RequestMapping and @RestController</li>
-                <li>No need to override doGet() manually.</li>
-                <li>Response is automatically handled.</li>
-            </ul>
-        <hr class="thin-line">
-        <li><b>Complex Request Handling &amp; Mapping</b></li>
-            <b>Problem</b>
-            <ul>
-                <li>In Servlets, handling different HTTP methods (GET, POST, etc.) requires checking request types manually inside doGet() or doPost().</li>
-                <li>URL mappings are defined in web.xml, making it difficult to manage in large applications.</li>
-            </ul>
-            <b>Solution</b>
-            <ul>
-                <li>Spring MVC simplifies request mapping with @GetMapping, @PostMapping, etc.</li>
-                <li>No need for web.xml or @WebServlet</li>
-            </ul>z
-        <hr class="thin-line">
-        <li><b>Session &amp; State Management Complexity</b></li>
-            <b>Problem</b>
-                <ul>
-                    <li>Managing session attributes (HttpSession) is manual in servlets.</li>
-                    <li>Developers must explicitly store/retrieve session data.</li>
-                </ul>
-            <b>Solution</b>
-                <ul>
-                    <li>Spring provides built-in session management using @SessionAttributes.</li>
-                    <pre>@SessionAttributes("user")
-public class UserController {
-    @ModelAttribute("user")
-    public User setUser() {
-        return new User();
+  <h2>Problems of raw servlets that Spring solves</h2>
+  <table>
+    <thead>
+      <tr><th>Problem with raw servlets</th><th>Spring's solution</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Manual object creation and dependency management</strong> with <code>new</code>: tight coupling, hard-to-maintain code</td><td>Dependency injection: the container wires services and repositories into controllers (<a href="/spring-boot/spring-framework-introduction/#ioc-di">IoC and DI</a>)</td></tr>
+      <tr><td><strong>Boilerplate:</strong> every servlet extends <code>HttpServlet</code>, overrides <code>doGet</code>/<code>doPost</code>, parses parameters and writes the response by hand</td><td><code>@RestController</code> methods with <code>@RequestParam</code>, <code>@PathVariable</code>, <code>@RequestBody</code>; return values are converted to JSON automatically</td></tr>
+      <tr><td><strong>Request mapping:</strong> one servlet per URL in <code>web.xml</code>, HTTP methods checked by hand</td><td>One <code>DispatcherServlet</code> plus <code>@GetMapping</code>, <code>@PostMapping</code>; no <code>web.xml</code> or <code>@WebServlet</code></td></tr>
+      <tr><td><strong>Session and state:</strong> manual <code>HttpSession</code> get/set</td><td><code>@SessionAttributes</code> for multi-step forms, session-scoped beans, Spring Session for clustered sessions in Redis or JDBC</td></tr>
+      <tr><td><strong>Exception handling:</strong> try/catch in every servlet or <code>web.xml</code> error pages</td><td>Centralized <code>@RestControllerAdvice</code> with <code>ProblemDetail</code> responses (<a href="/spring-boot/exception-handling/">exception handling</a>)</td></tr>
+      <tr><td><strong>Hard to test:</strong> needs a running container or heavy mocks of request and response</td><td>Controllers are POJOs; <code>MockMvc</code> and <code>@WebMvcTest</code> test the web layer without a server (<a href="/spring-boot/testing/">testing</a>)</td></tr>
+      <tr><td><strong>No built-in application security</strong> beyond basic container constraints</td><td>Spring Security's filter chain: authentication, authorization, CSRF, OAuth2 (<a href="/spring-boot/spring-security/">Spring Security</a>)</td></tr>
+    </tbody>
+  </table>
+  <pre>// @SessionAttributes keeps a model attribute in the session across requests of one controller
+@Controller
+@SessionAttributes("checkout")
+class CheckoutController {
+
+    @ModelAttribute("checkout")
+    Checkout checkout() { return new Checkout(); }      // created once per session
+
+    @PostMapping("/checkout/address")
+    String address(@ModelAttribute("checkout") Checkout checkout, AddressForm form) {
+        checkout.setAddress(form.toAddress());
+        return "redirect:/checkout/payment";
     }
-}
-                    </pre>
-                    <li>Spring manages session automatically.No need for HttpSession boilerplate code.</li>
-                </ul>
-        <hr class="thin-line">
-        <li><b>Exception Handling</b></li>
-        <b>Problem</b>
-                <ul>
-                    <li>In Servlets, handling exceptions requires try-catch blocks inside every method or web.xml error pages.</li>
-                </ul>
-            <b>Solution</b>
-                <ul>
-                    <li>Spring provides global exception handling using @ControllerAdvice.</li>
-                    <li>Centralized exception handling without modifying every servlet.</li>
-                    <pre>@ControllerAdvice
-public class GlobalExceptionHandler {
-    @ExceptionHandler(Exception.class)
-    public ResponseEntity&lt;String&gt; handleException(Exception e) {
-        return new ResponseEntity&lt;&gt;("Error: " + e.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+
+    @PostMapping("/checkout/confirm")
+    String confirm(@ModelAttribute("checkout") Checkout checkout, SessionStatus status) {
+        orderService.place(checkout);
+        status.setComplete();                           // remove it from the session
+        return "redirect:/orders";
     }
-}
-                        
-                    </pre>
-                </ul>
-        <li><b>Hard-to-Test Servlets</b></li>
-        <li><b>No Built-in Security in Servlets</b></li>
-    </ol>
+}</pre>
 </div>
+
 <hr>
 
 <div id="servlet-spring">
-    <h2>How Spring Uses Servlet Concepts</h2>
-    <img src="/images/servlet-spring.png" alt="Servlet spring diagram">
-    <ul>
-        <li>Spring MVC (Model-View-Controller) is built on top of Servlets.</li>
-        <li>The DispatcherServlet acts as a front controller, processing incoming requests.</li>
-        <li>Spring Boot internally uses Tomcat (or Jetty) as an embedded Servlet Container.</li>
-    </ul>
+  <h2>How Spring MVC builds on servlets</h2>
+  <img src="/images/servlet-spring.png" alt="Servlet spring diagram">
+  <ul>
+    <li><strong>Spring MVC is built on the Servlet API:</strong> it is a servlet (plus filters), running in a servlet container.</li>
+    <li><strong>The <code>DispatcherServlet</code> is a front controller:</strong> a single servlet mapped to <code>/</code> receives every request and delegates to handler mappings, handler adapters, message converters and exception resolvers. See <a href="/spring-boot/spring-mvc-internals/#front-controller">front controller</a>.</li>
+    <li><strong>Spring Boot runs Tomcat (or Jetty) embedded</strong> inside the application instead of deploying the application into a server.</li>
+    <li><strong>WebFlux is different:</strong> it does not need the Servlet API and runs on Reactor Netty by default.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="embedded-container">
+  <h2>How Spring Boot embeds Tomcat and registers the DispatcherServlet</h2>
+  <pre>SpringApplication.run()
+ '- refresh() of AnnotationConfigServletWebServerApplicationContext
+     |- onRefresh(): TomcatServletWebServerFactory.getWebServer(initializers)
+     |     new Tomcat(), connector on server.port, context for the app
+     |     ServletContextInitializer beans register into the ServletContext:
+     |       DispatcherServletRegistrationBean   -&gt; DispatcherServlet mapped to "/"
+     |       Filter beans / FilterRegistrationBean -&gt; filter chain (incl. Spring Security)
+     |       ServletRegistrationBean, listener beans
+     |- singletons are created (controllers, services...)
+     '- finishRefresh(): web server starts accepting connections
+                         "Tomcat started on port 8080 (http)"</pre>
+  <ul>
+    <li><strong>No <code>web.xml</code> and no deployment:</strong> Tomcat is a library; the Spring context creates and starts it.</li>
+    <li><strong><code>DispatcherServletAutoConfiguration</code></strong> creates the <code>DispatcherServlet</code> bean and its registration; <code>spring.mvc.servlet.path</code> changes the mapping.</li>
+    <li><strong>Embedded mode deliberately uses Spring's <code>ServletContextInitializer</code></strong>, not the Servlet <code>ServletContainerInitializer</code> mechanism, so third-party initializers in jars don't run unexpectedly.</li>
+    <li><strong>WAR mode is the reverse:</strong> the external container finds Spring's <code>SpringServletContainerInitializer</code>, which calls your <code>SpringBootServletInitializer</code>, which starts the Spring context.</li>
+    <li>More detail (factory selection, customizers, Jetty): <a href="/spring-boot/auto-configuration/#embedded-tomcat">embedded web server internals</a>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="jakarta-namespace">
+  <h2>Servlet 6 and the javax to jakarta namespace</h2>
+  <ul>
+    <li><strong>History:</strong> Oracle transferred Java EE to the Eclipse Foundation (2017), where it became <strong>Jakarta EE</strong>. Oracle kept the <code>javax</code> trademark, so Jakarta EE 9 (2020) renamed every package from <code>javax.*</code> to <code>jakarta.*</code> with no functional change.</li>
+    <li><strong>Spring Boot 3 / Spring Framework 6</strong> require Jakarta EE 9+ (Boot 3 targets Jakarta EE 10 and Servlet 6.0). Boot 4 / Framework 7 move to Jakarta EE 11 and Servlet 6.1.</li>
+    <li><strong>Only Jakarta EE APIs moved:</strong> <code>javax.servlet</code>, <code>javax.persistence</code>, <code>javax.validation</code>, <code>javax.annotation.PostConstruct</code>, <code>javax.transaction</code>. JDK packages such as <code>javax.sql</code>, <code>javax.crypto</code> and <code>javax.net</code> did not.</li>
+    <li><strong>Servlet 6.0 removed long-deprecated APIs</strong> such as <code>SingleThreadModel</code> and <code>HttpSessionContext</code>.</li>
+  </ul>
+  <table>
+    <thead>
+      <tr><th>Spring Boot</th><th>Servlet spec</th><th>Package</th><th>Tomcat</th><th>Jetty</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>2.x</td><td>4.0 (Java EE 8)</td><td><code>javax.servlet</code></td><td>9.0</td><td>9.4</td></tr>
+      <tr><td>3.x</td><td>6.0 (Jakarta EE 10)</td><td><code>jakarta.servlet</code></td><td>10.1</td><td>12 (Boot 3.2+)</td></tr>
+      <tr><td>4.x</td><td>6.1 (Jakarta EE 11)</td><td><code>jakarta.servlet</code></td><td>11</td><td>12.1</td></tr>
+    </tbody>
+  </table>
+  <table>
+    <thead>
+      <tr><th>Boot 2 (<code>javax</code>)</th><th>Boot 3+ (<code>jakarta</code>)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>javax.servlet.http.HttpServletRequest</code></td><td><code>jakarta.servlet.http.HttpServletRequest</code></td></tr>
+      <tr><td><code>javax.persistence.Entity</code></td><td><code>jakarta.persistence.Entity</code></td></tr>
+      <tr><td><code>javax.validation.constraints.NotNull</code></td><td><code>jakarta.validation.constraints.NotNull</code></td></tr>
+      <tr><td><code>javax.annotation.PostConstruct</code></td><td><code>jakarta.annotation.PostConstruct</code></td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Pitfall:</b> a library still compiled against <code>javax.servlet</code> compiles and starts fine in a Boot 3 app, but its filters, servlets or validators are never invoked, or it fails with <code>ClassNotFoundException: javax.servlet.Filter</code>. Check <code>mvn dependency:tree</code> for <code>javax.*</code> artifacts and use Jakarta versions of every library.</div>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet</h2>
+  <table>
+    <thead>
+      <tr><th>Item</th><th>One-liner</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>init()</code> / <code>service()</code> / <code>destroy()</code></td><td>Once / per request, concurrently / once at shutdown</td></tr>
+      <tr><td>Instances per servlet</td><td>One, shared by all request threads</td></tr>
+      <tr><td><code>load-on-startup</code></td><td>Create at deploy time instead of first request</td></tr>
+      <tr><td>Thread model</td><td>One pooled worker thread per in-flight request</td></tr>
+      <tr><td><code>server.tomcat.threads.max</code></td><td>200 by default; tuning on production-readiness</td></tr>
+      <tr><td>All threads busy</td><td>Queue in Tomcat, then OS backlog, then refused connections</td></tr>
+      <tr><td><code>Filter</code></td><td>Before/after the servlet via <code>chain.doFilter()</code></td></tr>
+      <tr><td><code>OncePerRequestFilter</code></td><td>Spring base class: runs once per request across dispatches</td></tr>
+      <tr><td><code>FilterRegistrationBean</code></td><td>URL patterns, order, disable auto-registration</td></tr>
+      <tr><td><code>DispatcherServlet</code></td><td>Spring MVC's single front-controller servlet, mapped to <code>/</code></td></tr>
+      <tr><td><code>spring.mvc.servlet.load-on-startup</code></td><td><code>-1</code> default: initialized on first request</td></tr>
+      <tr><td><code>@ServletComponentScan</code></td><td>Needed for <code>@WebServlet</code>/<code>@WebFilter</code> in Boot</td></tr>
+      <tr><td>Boot 3</td><td>Servlet 6.0, <code>jakarta.servlet</code>, Tomcat 10.1</td></tr>
+      <tr><td><code>spring.threads.virtual.enabled</code></td><td>Virtual thread per request (Java 21, Boot 3.2+)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#intro">What is a servlet, and what does a servlet container do for you?</a></li>
+    <li><a href="#q7-container-vs-app-server">Web server vs servlet container vs application server?</a></li>
+    <li><a href="#servlet-api">Name the main types of the Servlet API.</a></li>
+    <li><a href="#q1-lifecycle">Describe the servlet lifecycle. How many instances and how many <code>init()</code> calls?</a></li>
+    <li><a href="#manage">Walk through how a container handles one request.</a></li>
+    <li><a href="#q2-thread-safety">Is a servlet thread-safe? Are Spring singleton beans?</a></li>
+    <li><a href="#thread-per-request">How does Tomcat's NIO connector use acceptor, poller and worker threads?</a></li>
+    <li><a href="#q5-max-threads">What happens when all Tomcat worker threads are busy?</a></li>
+    <li><a href="#blocking-io">Why does blocking I/O limit throughput, and what are the options?</a></li>
+    <li><a href="#q3-filter-vs-servlet">What is the difference between a filter and a servlet?</a></li>
+    <li><a href="#filters-listeners">How do you register a filter in Spring Boot and control its order and URL patterns?</a></li>
+    <li><a href="#filters-listeners">Which servlet listeners exist, and what are their Spring Boot equivalents?</a></li>
+    <li><a href="#spring">Which problems of raw servlets does Spring solve?</a></li>
+    <li><a href="#servlet-spring">What is the DispatcherServlet's role?</a></li>
+    <li><a href="#q4-boot-tomcat">How does Spring Boot start Tomcat and register the DispatcherServlet?</a></li>
+    <li><a href="#servlet-lifecycle">Why does the first request after startup log "Initializing Servlet 'dispatcherServlet'"?</a></li>
+    <li><a href="#q6-javax-jakarta">Why did <code>javax</code> become <code>jakarta</code>, and what breaks when you migrate?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="servlets-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-lifecycle">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">Explain the servlet lifecycle. Who calls each method, and how many times?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The container loads the servlet class and creates a single instance, either at startup (<code>load-on-startup</code> &gt;= 0) or on the first matching request. It calls <code>init(ServletConfig)</code> exactly once, then <code>service()</code> once per request, concurrently from many worker threads; <code>HttpServlet.service()</code> dispatches to <code>doGet</code>, <code>doPost</code> and so on. At undeploy or shutdown it calls <code>destroy()</code> once and the instance becomes eligible for garbage collection. Application code never calls these methods.</p>
+      <h4>Details interviewers probe</h4>
+      <ul>
+        <li><strong>Instances:</strong> one per servlet declaration (two mappings to the same class declared twice give two instances).</li>
+        <li><strong>Failure in <code>init()</code>:</strong> throwing <code>ServletException</code> marks the servlet unavailable; requests to it get errors.</li>
+        <li><strong>Lazy loading cost:</strong> without <code>load-on-startup</code>, the first user pays for <code>init()</code>.</li>
+        <li><strong><code>destroy()</code> guarantees:</strong> called on orderly shutdown after in-flight requests complete or time out; never on <code>kill -9</code>.</li>
+      </ul>
+      <h4>Mapping to Spring</h4>
+      <table>
+        <thead>
+          <tr><th>Servlet</th><th>Spring bean equivalent</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Constructor + <code>init()</code></td><td>Constructor + <code>@PostConstruct</code></td></tr>
+          <tr><td><code>service()</code> per request</td><td>Controller method per request</td></tr>
+          <tr><td><code>destroy()</code></td><td><code>@PreDestroy</code></td></tr>
+        </tbody>
+      </table>
+      <p>The full Spring bean lifecycle is on <a href="/spring-boot/spring-beans/#bean-lifecycle">Spring beans: bean lifecycle</a>.</p>
+      <div class="ans-insight">Interview differentiator: "The lifecycle is IoC in its oldest form: the container owns creation and calls my code. The DispatcherServlet follows it too, and in Boot it is lazy by default, which is why the first request after deploy is slower unless spring.mvc.servlet.load-on-startup is set."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-thread-safety">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">Is a servlet thread-safe? What about Spring singleton beans?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">No. The container creates one servlet instance and calls <code>service()</code> on it from many threads at once, so any mutable instance field is shared state with race conditions. The same is true of Spring singleton beans: controllers and services are one instance per context called concurrently, and Spring adds no synchronization. Both are safe only when stateless: per-request data in parameters and local variables, shared data in immutable or thread-safe structures.</p>
+      <h4>Wrong vs right in a Spring controller</h4>
+      <pre>// Wrong: field written per request on a singleton
+@RestController
+class ReportController {
+    private ReportFilter filter;                         // shared by all requests
+
+    @GetMapping("/reports")
+    List&lt;Report&gt; reports(ReportFilter f) {
+        this.filter = f;                                 // thread B overwrites thread A
+        return service.find(this.filter);
+    }
+}
+
+// Right: request data stays local
+@RestController
+class ReportController {
+    private final ReportService service;                 // final, itself stateless: safe
+
+    ReportController(ReportService service) { this.service = service; }
+
+    @GetMapping("/reports")
+    List&lt;Report&gt; reports(ReportFilter filter) {
+        return service.find(filter);
+    }
+}</pre>
+      <h4>Safe shared state</h4>
+      <ul>
+        <li>Final references to stateless collaborators (other beans, <code>ObjectMapper</code>, <code>RestClient</code>).</li>
+        <li><code>AtomicLong</code>, <code>ConcurrentHashMap</code>, immutable collections.</li>
+        <li>Request-scoped beans or <code>ThreadLocal</code> only with cleanup, because threads are pooled.</li>
+      </ul>
+      <div class="warn-box"><b>Pitfall:</b> a <code>ThreadLocal</code> set in a filter and not removed in <code>finally</code> leaks into the next request served by that pooled thread, which can expose one user's data to another.</div>
+      <p>More on scopes and thread safety: <a href="/spring-boot/bean-scopes/#thread-safety">bean scopes</a>.</p>
+      <div class="ans-insight">Interview differentiator: "Thread safety isn't something Spring or Tomcat gives you; it's a design rule: singletons hold only final references to other stateless things. Bugs from breaking it never show in a single-user test and appear as 'random' wrong data under load."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-filter-vs-servlet">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">What is the difference between a filter and a servlet? Where do Spring interceptors fit?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A <strong>servlet</strong> is the endpoint that produces the response for a URL; exactly one servlet handles a request. A <strong>filter</strong> is an interceptor around servlets: many filters form a chain, each can inspect or wrap the request and response, act before and after <code>chain.doFilter()</code>, or short-circuit the request. Spring MVC's <code>HandlerInterceptor</code>s run later, inside the <code>DispatcherServlet</code>, and know which controller method was chosen.</p>
+      <h4>Comparison</h4>
+      <table>
+        <thead>
+          <tr><th></th><th>Filter</th><th>Servlet</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Purpose</td><td>Cross-cutting: auth, logging, CORS, compression</td><td>Produce the response</td></tr>
+          <tr><td>Per request</td><td>Many, in order</td><td>Exactly one</td></tr>
+          <tr><td>Can stop the request</td><td>Yes, by not calling <code>doFilter</code></td><td>It is the end of the chain</td></tr>
+          <tr><td>In Spring Boot</td><td><code>Filter</code> beans, <code>FilterRegistrationBean</code></td><td>Mostly just the <code>DispatcherServlet</code></td></tr>
+        </tbody>
+      </table>
+      <pre>request -&gt; [CorrelationIdFilter] -&gt; [Spring Security FilterChainProxy] -&gt; DispatcherServlet
+                                                                             -&gt; interceptors
+                                                                             -&gt; @Controller</pre>
+      <p>When to choose a filter, an interceptor or an aspect: <a href="/spring-boot/spring-mvc-internals/#filters-interceptors-aop">filters vs interceptors vs AOP</a>.</p>
+      <div class="ans-insight">Interview differentiator: "I pick a filter when the concern must cover every request, including ones that never reach a controller, like 404s, static files or security rejections. That's exactly why Spring Security is a filter and not an interceptor."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-boot-tomcat">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">How does Spring Boot start Tomcat and register the DispatcherServlet without web.xml?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Tomcat is just a library on the classpath. Auto-configuration detects it and defines a <code>TomcatServletWebServerFactory</code>; during <code>refresh()</code>, the <code>onRefresh()</code> step of the servlet web application context asks the factory for a <code>WebServer</code>, passing <code>ServletContextInitializer</code> beans. Those include the <code>DispatcherServletRegistrationBean</code> from <code>DispatcherServletAutoConfiguration</code>, which maps the <code>DispatcherServlet</code> to <code>/</code>, and a registration for every <code>Filter</code> bean. After all singletons are created, <code>finishRefresh()</code> starts the connector on <code>server.port</code>.</p>
+      <h4>Classic WAR vs Boot</h4>
+      <table>
+        <thead>
+          <tr><th></th><th>Classic Spring MVC WAR</th><th>Spring Boot jar</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Who starts first</td><td>The server, then Spring via <code>ContextLoaderListener</code> / initializer</td><td>Spring, which then creates the server</td></tr>
+          <tr><td>Servlet registration</td><td><code>web.xml</code> or <code>WebApplicationInitializer</code></td><td><code>ServletRegistrationBean</code> / <code>DispatcherServletRegistrationBean</code></td></tr>
+          <tr><td>Server config</td><td><code>server.xml</code> of the installed Tomcat</td><td><code>server.*</code> properties, <code>WebServerFactoryCustomizer</code></td></tr>
+        </tbody>
+      </table>
+      <h4>Customizing</h4>
+      <pre>server:
+  port: 8081
+  servlet:
+    context-path: /orders          # every URL now starts with /orders
+spring:
+  mvc:
+    servlet:
+      load-on-startup: 1           # initialize the DispatcherServlet at startup</pre>
+      <p>Factory selection and the internals: <a href="/spring-boot/auto-configuration/#embedded-tomcat">embedded web server internals</a>; what the <code>DispatcherServlet</code> does next: <a href="/spring-boot/spring-mvc-internals/#front-controller">front controller</a>.</p>
+      <div class="ans-insight">Interview differentiator: "Boot inverts the deployment model: the application owns the server, so the server is configured like any other bean. That's why a WAR deployment ignores server.* properties: there, the container owns the lifecycle again and boots Spring through SpringBootServletInitializer."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-max-threads">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">Scenario: Tomcat has max 200 threads and traffic spikes. What happens when the limit is exceeded, and what do you do?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Nothing fails immediately. Requests beyond 200 in flight wait inside Tomcat for a free worker, so latency climbs; once <code>max-connections</code> (8192) is reached, new connections queue in the OS backlog (<code>accept-count</code>, 100), and beyond that clients see connection refused or timeouts, which load balancers report as 5xx. The usual root cause is not "too few threads" but threads blocked on something slow, such as a database pool or downstream API, so I find what the threads are waiting on before changing any number.</p>
+      <h4>Diagnose</h4>
+      <ul>
+        <li><strong>Thread dump</strong> (<code>jstack</code> or <code>/actuator/threaddump</code>): are the <code>http-nio-*-exec-*</code> threads waiting on HikariCP, a socket read or a lock?</li>
+        <li><strong>Metrics:</strong> <code>tomcat.threads.busy</code> vs <code>tomcat.threads.config.max</code>, <code>hikaricp.connections.pending</code>, downstream latency.</li>
+      </ul>
+      <h4>Fix</h4>
+      <ul>
+        <li>Add timeouts on every outbound call and connection acquisition, so blocked threads are released.</li>
+        <li>Fix the slow dependency (query, index, pool size) before raising <code>threads.max</code>.</li>
+        <li>For I/O-bound services on Java 21, consider virtual threads (<a href="/spring-boot/reactive-and-virtual-threads/#virtual-threads">virtual threads</a>), while protecting downstream pools.</li>
+        <li>Shed load early (rate limiting, circuit breakers) rather than queue forever.</li>
+      </ul>
+      <p>Sizing threads, connections and pools together: <a href="/spring-boot/production-readiness/#throughput-tuning">throughput tuning</a>.</p>
+      <div class="ans-insight">Interview differentiator: "Thread exhaustion is a symptom. With 200 threads and a Hikari pool of 10, 190 threads are just waiting for a connection; raising threads.max to 400 only makes 390 wait. I fix the wait, add timeouts so failures are fast, and only then size the pool from Little's law."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-javax-jakarta">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">javax vs jakarta: why the change, and what breaks when you migrate to Spring Boot 3?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">When Java EE moved from Oracle to the Eclipse Foundation as Jakarta EE, Oracle kept the <code>javax</code> name, so Jakarta EE 9 renamed every enterprise API package to <code>jakarta.*</code> with no behavior change. Spring Framework 6 and Boot 3 are built on Jakarta EE (Servlet 6.0, JPA 3.1, Bean Validation 3.0), so all such imports change, and every library that touches these APIs must be a Jakarta-compatible release. JDK packages like <code>javax.sql</code> and <code>javax.crypto</code> are unaffected.</p>
+      <h4>What breaks</h4>
+      <ul>
+        <li><strong>Your code:</strong> imports (<code>javax.servlet</code>, <code>javax.persistence</code>, <code>javax.validation</code>, <code>javax.annotation.PostConstruct</code>) stop compiling.</li>
+        <li><strong>Libraries:</strong> an old filter, validator or JPA extension compiled against <code>javax</code> either fails with <code>ClassNotFoundException</code> or is silently ignored.</li>
+        <li><strong>Server:</strong> you need Tomcat 10.1+ or Jetty 12; Tomcat 9 is <code>javax</code> only (matters for WAR deployments).</li>
+        <li><strong>Config files:</strong> <code>web.xml</code>, <code>persistence.xml</code> namespaces and <code>META-INF/services</code> entries referencing <code>javax</code> types.</li>
+      </ul>
+      <h4>How to migrate</h4>
+      <ol>
+        <li>Upgrade to the latest Boot 2.7 and Java 17 first.</li>
+        <li>Run OpenRewrite's Spring Boot 3 migration recipe (rewrites imports and common APIs).</li>
+        <li><code>mvn dependency:tree | grep javax</code> and replace every <code>javax</code> artifact with its Jakarta version.</li>
+        <li>Run the full integration test suite, not just compilation.</li>
+      </ol>
+      <p>Other Boot 3 migration changes: <a href="/spring-boot/spring-framework-introduction/#q8-boot3-migration">Boot 2 to 3 migration</a>.</p>
+      <div class="ans-insight">Interview differentiator: "The rename is mechanical; the risk is the transitive classpath. A javax library doesn't fail at compile time, it fails at runtime or, worse, is silently skipped, so I ban javax.servlet artifacts with the enforcer plugin after the migration."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-container-vs-app-server">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">Web server vs servlet container vs application server: what is the difference?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A <strong>web server</strong> (Nginx, Apache httpd) serves static content and proxies HTTP; it does not run Java code. A <strong>servlet container</strong> (Tomcat, Jetty, Undertow) implements the Servlet spec (plus a few related ones such as WebSocket) and runs servlets and filters. A full <strong>Jakarta EE application server</strong> (WildFly, Payara, Open Liberty) adds the complete platform: EJB, JMS, JTA, CDI and more. Spring Boot needs only a servlet container, because Spring itself provides DI, transactions and messaging integration.</p>
+      <table>
+        <thead>
+          <tr><th></th><th>Web server</th><th>Servlet container</th><th>Application server</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Examples</td><td>Nginx, httpd</td><td>Tomcat, Jetty, Undertow</td><td>WildFly, Payara, Open Liberty</td></tr>
+          <tr><td>Runs Java</td><td>No</td><td>Servlets, filters, JSP</td><td>Full Jakarta EE</td></tr>
+          <tr><td>Typical role with Boot</td><td>Reverse proxy, TLS, static files</td><td>Embedded in the jar</td><td>Rare; legacy WAR/EAR deployments</td></tr>
+        </tbody>
+      </table>
+      <div class="ans-insight">Interview differentiator: "Spring made the application server optional by providing its services as libraries, and Boot made the servlet container a library too. In production I still put a reverse proxy or load balancer in front for TLS termination and buffering, but the Java side is a single self-contained process."</div>
+    </div>
+  </details>
 </div>

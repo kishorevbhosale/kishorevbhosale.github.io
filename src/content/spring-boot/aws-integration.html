@@ -1,0 +1,922 @@
+---
+title: "Spring Boot on AWS – Spring Cloud AWS, SQS/SNS, Secrets, S3, RDS, ECS & Lambda"
+description: "Spring Boot on AWS interview guide: service mapping table, credentials provider chain and IAM roles, Spring Cloud AWS 3.x, SQS and SNS with SqsTemplate and @SqsListener, Secrets Manager and Parameter Store, S3 presigned URLs, RDS/Aurora with the AWS JDBC wrapper, DynamoDB, Cognito, ECS Fargate vs EKS vs Lambda, CloudWatch and X-Ray, and LocalStack testing."
+heading: "Spring Boot on AWS: Integration & Service Mapping"
+nav: "AWS Integration"
+---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Credentials:</strong> the AWS SDK v2 default credentials provider chain finds an IAM role (ECS task role, EKS Pod Identity / IRSA, Lambda execution role); never put access keys in config or images.</li>
+    <li><strong>ECS roles:</strong> the <em>task execution role</em> is for the ECS agent (pull image, inject secrets, write logs); the <em>task role</em> is what your code uses to call S3 or SQS.</li>
+    <li><strong>Region:</strong> set it explicitly (<code>spring.cloud.aws.region.static</code> or <code>AWS_REGION</code>).</li>
+    <li><strong>Spring Cloud AWS 3.x:</strong> Boot 3 + SDK v2; import the BOM and add per-service starters; every starter also exposes the raw SDK client as a bean.</li>
+    <li><strong>SQS:</strong> at-least-once (standard); a received message is hidden for the visibility timeout and reappears if not deleted, which causes duplicates.</li>
+    <li><strong>SQS FIFO:</strong> ordering per message group ID, deduplication within a 5-minute window, lower throughput.</li>
+    <li><strong><code>@SqsListener</code> default ack (ON_SUCCESS):</strong> the message is deleted only if the method returns normally; an exception means redelivery and eventually the DLQ.</li>
+    <li><strong>Fan-out:</strong> SNS topic to one SQS queue per subscriber, with filter policies; EventBridge for rule-based routing across many event types.</li>
+    <li><strong>Secrets:</strong> <code>spring.config.import=aws-secretsmanager:/path</code> or <code>aws-parameterstore:/path/</code>; Parameter Store for config, Secrets Manager for rotated credentials.</li>
+    <li><strong>S3:</strong> presigned URLs let clients upload and download directly, so large files never pass through your service.</li>
+    <li><strong>RDS:</strong> AWS Advanced JDBC Wrapper for IAM auth and fast Aurora failover; RDS Proxy for Lambda and large fleets; budget instances x pool size against <code>max_connections</code>.</li>
+    <li><strong>Cognito access tokens:</strong> no <code>aud</code> claim; validate <code>client_id</code> and map <code>cognito:groups</code> to authorities.</li>
+    <li><strong>Compute:</strong> ECS Fargate is the default for services; EKS if you are already on Kubernetes; Lambda (with SnapStart) for spiky, event-driven work.</li>
+    <li><strong>Observability:</strong> JSON logs to CloudWatch Logs, Micrometer to CloudWatch or Managed Prometheus (watch metric cardinality cost), OpenTelemetry via ADOT to X-Ray.</li>
+    <li><strong>Local:</strong> LocalStack + Testcontainers, with <code>@ServiceConnection</code> from <code>spring-cloud-aws-testcontainers</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="service-mapping">
+  <h2>Service mapping: Spring concept to AWS service</h2>
+  <p>Interviewers often ask "where would this run on AWS?" for each part of a Spring Boot design. Learn this table well enough to fill it from memory.</p>
+  <table>
+    <thead>
+      <tr><th>Spring Boot concern</th><th>AWS service</th><th>How Spring integrates</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Run the app (containers)</td><td><strong>ECS on Fargate</strong>, <strong>EKS</strong>, Elastic Beanstalk, App Runner</td><td>Docker image in <strong>ECR</strong></td></tr>
+      <tr><td>Run as functions</td><td><strong>Lambda</strong> (+ SnapStart)</td><td>Spring Cloud Function AWS adapter, <code>aws-serverless-java-container</code></td></tr>
+      <tr><td>Relational DB (<code>DataSource</code>, JPA)</td><td><strong>RDS</strong>, <strong>Aurora</strong> (+ Serverless v2), <strong>RDS Proxy</strong></td><td>JDBC URL; AWS Advanced JDBC Wrapper</td></tr>
+      <tr><td>NoSQL</td><td><strong>DynamoDB</strong></td><td>Spring Cloud AWS <code>DynamoDbTemplate</code> (Enhanced Client)</td></tr>
+      <tr><td>Cache (<code>@Cacheable</code>, sessions)</td><td><strong>ElastiCache</strong> (Valkey/Redis), MemoryDB</td><td><code>spring-boot-starter-data-redis</code> + TLS</td></tr>
+      <tr><td>File storage</td><td><strong>S3</strong></td><td><code>S3Template</code>, presigned URLs</td></tr>
+      <tr><td>Queue</td><td><strong>SQS</strong> (standard / FIFO)</td><td><code>SqsTemplate</code>, <code>@SqsListener</code></td></tr>
+      <tr><td>Pub/sub, fan-out</td><td><strong>SNS</strong>, <strong>EventBridge</strong></td><td><code>SnsTemplate</code>; SDK <code>EventBridgeClient</code></td></tr>
+      <tr><td>Event streaming</td><td><strong>MSK</strong> (Kafka), <strong>Kinesis</strong></td><td>Spring for Apache Kafka + <code>aws-msk-iam-auth</code>; Spring Cloud Stream Kinesis binder</td></tr>
+      <tr><td>Secrets</td><td><strong>Secrets Manager</strong></td><td><code>spring.config.import=aws-secretsmanager:</code></td></tr>
+      <tr><td>Config, feature flags</td><td><strong>SSM Parameter Store</strong>, <strong>AppConfig</strong></td><td><code>spring.config.import=aws-parameterstore:</code></td></tr>
+      <tr><td>Email</td><td><strong>SES</strong></td><td>Spring Cloud AWS SES (<code>MailSender</code>)</td></tr>
+      <tr><td>Authentication (OAuth2/JWT)</td><td><strong>Cognito</strong> user pools</td><td><code>spring.security.oauth2.resourceserver.jwt.issuer-uri</code></td></tr>
+      <tr><td>Edge / API gateway</td><td><strong>ALB</strong>, <strong>API Gateway</strong>, CloudFront, <strong>WAF</strong></td><td>Forwarded headers; health check to Actuator</td></tr>
+      <tr><td>Service discovery</td><td><strong>Cloud Map</strong>, ECS Service Connect, Kubernetes DNS on EKS</td><td>Plain hostnames</td></tr>
+      <tr><td>Distributed scheduling (<code>@Scheduled</code> on many instances)</td><td><strong>EventBridge Scheduler</strong> to SQS / Lambda / ECS task</td><td>Replace in-app cron for cluster-wide jobs</td></tr>
+      <tr><td>Workflows, sagas</td><td><strong>Step Functions</strong></td><td>SDK; orchestration saga</td></tr>
+      <tr><td>Metrics</td><td><strong>CloudWatch</strong>, Amazon Managed Prometheus</td><td>Micrometer CloudWatch registry / Prometheus scrape</td></tr>
+      <tr><td>Logs</td><td><strong>CloudWatch Logs</strong> (awslogs / FireLens)</td><td>JSON structured logs to stdout</td></tr>
+      <tr><td>Tracing</td><td><strong>X-Ray</strong>, CloudWatch Application Signals via <strong>ADOT</strong></td><td>Micrometer Tracing OTLP or the OTel Java agent</td></tr>
+      <tr><td>Encryption keys</td><td><strong>KMS</strong></td><td>SDK / envelope encryption; at-rest encryption for S3 and RDS</td></tr>
+      <tr><td>TLS certificates</td><td><strong>ACM</strong></td><td>TLS terminated at ALB / API Gateway</td></tr>
+      <tr><td>CI/CD, infrastructure as code</td><td>CodePipeline/CodeBuild (or GitHub Actions to ECR); CloudFormation, <strong>CDK</strong>, Terraform</td><td>-</td></tr>
+    </tbody>
+  </table>
+  <p>For the generic microservice view of deployment and scaling, see <a href="/microservices/deployment-and-scalability/">Deployment and scalability</a>. For caching on ElastiCache, see <a href="/spring-boot/caching/">Caching</a> and <a href="/databases/redis/">Redis</a>.</p>
+</div>
+
+<hr>
+
+<div id="credentials">
+  <h2>Credentials and region: the number one integration bug</h2>
+  <p>Most "works locally, fails in AWS" problems are credentials or region problems: <code>Unable to load credentials from any of the providers in the chain</code>, <code>AccessDenied</code>, or a client silently talking to the wrong region.</p>
+
+  <h3>Default credentials provider chain (AWS SDK v2)</h3>
+  <p>Spring Cloud AWS uses the SDK's default chain, which tries each source in order and uses the first that returns credentials:</p>
+  <ol>
+    <li>Java system properties (<code>aws.accessKeyId</code>, <code>aws.secretAccessKey</code>).</li>
+    <li>Environment variables (<code>AWS_ACCESS_KEY_ID</code>, <code>AWS_SECRET_ACCESS_KEY</code>, <code>AWS_SESSION_TOKEN</code>).</li>
+    <li>Web identity token (<strong>EKS IRSA</strong>: <code>AWS_ROLE_ARN</code> + <code>AWS_WEB_IDENTITY_TOKEN_FILE</code>).</li>
+    <li>Shared config and credentials files (<code>~/.aws/credentials</code>, SSO profiles): local development.</li>
+    <li><strong>Container credentials</strong> (ECS task role, <strong>EKS Pod Identity</strong>).</li>
+    <li><strong>EC2 instance profile</strong> (instance metadata service).</li>
+  </ol>
+  <table>
+    <thead>
+      <tr><th>Where the app runs</th><th>Credentials come from</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>ECS (Fargate or EC2)</td><td>Task role via the container credentials endpoint</td></tr>
+      <tr><td>EKS</td><td>Pod Identity (container credentials) or IRSA (web identity token) on the pod's service account</td></tr>
+      <tr><td>Lambda</td><td>Execution role, exposed as environment variables</td></tr>
+      <tr><td>EC2 / Beanstalk</td><td>Instance profile</td></tr>
+      <tr><td>Developer laptop</td><td><code>aws sso login</code> + a named profile, or LocalStack</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Rules</h3>
+  <ul>
+    <li>In AWS, use <strong>IAM roles</strong> only. Never put access keys in <code>application.yml</code>, environment variables of a task definition, or the image: they leak and never rotate.</li>
+    <li>Set the region explicitly: <code>spring.cloud.aws.region.static=ap-south-1</code> or <code>AWS_REGION</code>.</li>
+    <li><strong>Least privilege:</strong> scope policies to actions and ARNs (<code>arn:aws:s3:::invoices-prod/*</code>, one queue ARN), not <code>*</code>. Encrypted resources also need permission in the <strong>KMS key policy</strong>.</li>
+  </ul>
+  <pre>spring:
+  cloud:
+    aws:
+      region:
+        static: ap-south-1
+      # local only, never in prod profiles:
+      # credentials:
+      #   profile:
+      #     name: dev-sso</pre>
+  <div class="warn-box"><b>Pitfall:</b> ECS has <strong>two roles</strong>. The <em>task execution role</em> lets the ECS agent pull from ECR, fetch secrets referenced in the task definition and write logs. The <em>task role</em> is what your application code assumes for S3, SQS and so on. Granting S3 access to the execution role produces <code>AccessDenied</code> from the app; it is a classic.</div>
+  <div class="note-box"><b>Note:</b> the deployment-side triage of credentials, <code>AccessDenied</code> and unhealthy targets is owned by <a href="/spring-boot/debugging-troubleshooting/#deployment-issues">Debugging: deployment and cloud issues</a>.</div>
+</div>
+
+<hr>
+
+<div id="spring-cloud-aws">
+  <h2>Spring Cloud AWS 3.x setup</h2>
+  <p><strong>Spring Cloud AWS</strong> (group <code>io.awspring.cloud</code>, a community project, not part of the Spring Cloud release train) auto-configures AWS SDK v2 clients and adds Spring-style templates and listeners. The 3.x line targets Boot 3; the 4.x line targets Boot 4.</p>
+  <pre>&lt;dependencyManagement&gt;
+  &lt;dependencies&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;io.awspring.cloud&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-cloud-aws-dependencies&lt;/artifactId&gt;
+      &lt;version&gt;${spring-cloud-aws.version}&lt;/version&gt;
+      &lt;type&gt;pom&lt;/type&gt;&lt;scope&gt;import&lt;/scope&gt;
+    &lt;/dependency&gt;
+  &lt;/dependencies&gt;
+&lt;/dependencyManagement&gt;
+
+&lt;dependencies&gt;
+  &lt;dependency&gt;&lt;groupId&gt;io.awspring.cloud&lt;/groupId&gt;&lt;artifactId&gt;spring-cloud-aws-starter-s3&lt;/artifactId&gt;&lt;/dependency&gt;
+  &lt;dependency&gt;&lt;groupId&gt;io.awspring.cloud&lt;/groupId&gt;&lt;artifactId&gt;spring-cloud-aws-starter-sqs&lt;/artifactId&gt;&lt;/dependency&gt;
+  &lt;dependency&gt;&lt;groupId&gt;io.awspring.cloud&lt;/groupId&gt;&lt;artifactId&gt;spring-cloud-aws-starter-sns&lt;/artifactId&gt;&lt;/dependency&gt;
+  &lt;dependency&gt;&lt;groupId&gt;io.awspring.cloud&lt;/groupId&gt;&lt;artifactId&gt;spring-cloud-aws-starter-secrets-manager&lt;/artifactId&gt;&lt;/dependency&gt;
+  &lt;dependency&gt;&lt;groupId&gt;io.awspring.cloud&lt;/groupId&gt;&lt;artifactId&gt;spring-cloud-aws-starter-parameter-store&lt;/artifactId&gt;&lt;/dependency&gt;
+  &lt;dependency&gt;&lt;groupId&gt;io.awspring.cloud&lt;/groupId&gt;&lt;artifactId&gt;spring-cloud-aws-starter-dynamodb&lt;/artifactId&gt;&lt;/dependency&gt;
+&lt;/dependencies&gt;</pre>
+  <ul>
+    <li>Common properties: <code>spring.cloud.aws.region.static</code>, <code>spring.cloud.aws.credentials.*</code>, <code>spring.cloud.aws.endpoint</code> (global override, e.g. LocalStack), plus per-service overrides such as <code>spring.cloud.aws.sqs.endpoint</code>.</li>
+    <li>Each starter registers the SDK client (<code>S3Client</code>, <code>SqsAsyncClient</code>, <code>SnsClient</code>, <code>DynamoDbClient</code>...) as a bean; inject it directly when a template does not cover a feature.</li>
+    <li>Templates: <code>S3Template</code>, <code>SqsTemplate</code>, <code>SnsTemplate</code>, <code>DynamoDbTemplate</code>; listener: <code>@SqsListener</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="sqs-sns">
+  <h2>SQS and SNS messaging</h2>
+
+  <h3 id="sqs-concepts">SQS concepts you must know</h3>
+  <table>
+    <thead>
+      <tr><th>Concept</th><th>Meaning</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Standard queue</td><td>Nearly unlimited throughput, <strong>at-least-once</strong>, best-effort ordering</td></tr>
+      <tr><td>FIFO queue</td><td>Ordering per <strong>message group ID</strong>; deduplication by <strong>deduplication ID</strong> (or content hash) within a 5-minute window; lower throughput unless high-throughput mode is enabled</td></tr>
+      <tr><td><strong>Visibility timeout</strong></td><td>After a receive, the message is hidden for N seconds (default 30 s, max 12 h). If it is not deleted in time, it becomes visible again and is <strong>redelivered</strong></td></tr>
+      <tr><td>Long polling</td><td>Receive waits up to 20 s for messages: fewer empty receives, lower cost</td></tr>
+      <tr><td>Batching</td><td>Send, receive and delete up to 10 messages per call</td></tr>
+      <tr><td><strong>DLQ + redrive policy</strong></td><td>After <code>maxReceiveCount</code> receives without deletion, the message moves to a dead-letter queue; redrive moves it back after a fix</td></tr>
+      <tr><td>Message size</td><td>Limited (raised from 256 KiB to 1 MiB in 2025); for large payloads store the body in S3 and send a reference ("claim check")</td></tr>
+      <tr><td>Retention</td><td>1 minute to 14 days (default 4 days)</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="sqs-producer">Producer: SqsTemplate</h3>
+  <pre>@Service
+class OrderEventsPublisher {
+    private final SqsTemplate sqs;
+
+    OrderEventsPublisher(SqsTemplate sqs) { this.sqs = sqs; }
+
+    void publish(OrderPlaced e) {
+        sqs.send(to -&gt; to.queue("order-placed")
+                .payload(e)                                   // serialized to JSON with Jackson
+                .header("eventType", "OrderPlaced"));
+    }
+
+    void publishFifo(OrderPlaced e) {
+        sqs.send(to -&gt; to.queue("order-placed.fifo")
+                .payload(e)
+                .messageGroupId(e.customerId().toString())     // ordering per customer
+                .messageDeduplicationId(e.eventId()));         // producer retries deduped for 5 min
+    }
+}</pre>
+  <p>Publishing to SQS right after a DB commit has the dual-write problem; use the <a href="/spring-boot/spring-cloud-microservices/#messaging">transactional outbox</a>.</p>
+
+  <h3 id="sqs-consumer">Consumer: @SqsListener and acknowledgement</h3>
+  <pre>@Component
+class OrderPlacedListener {
+
+    @SqsListener(value = "order-placed", maxConcurrentMessages = "10", maxMessagesPerPoll = "10")
+    void on(OrderPlaced event, @Header("eventType") String type) {
+        invoiceService.createOnce(event);   // idempotent: dedupe on event.eventId() in the same tx
+        // ON_SUCCESS (default): deleted only if this returns normally.
+        // Throwing: message reappears after the visibility timeout, retried, then DLQ.
+    }
+}</pre>
+  <pre>spring.cloud.aws.sqs.listener:
+  max-concurrent-messages: 10
+  max-messages-per-poll: 10
+  poll-timeout: 20s                         # long polling</pre>
+  <table>
+    <thead>
+      <tr><th>Acknowledgement mode</th><th>Behaviour</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>ON_SUCCESS</code> (default)</td><td>Delete when the listener completes without exception</td></tr>
+      <tr><td><code>ALWAYS</code></td><td>Delete even on failure (only for messages you can afford to lose)</td></tr>
+      <tr><td><code>MANUAL</code></td><td>Call <code>acknowledgement.acknowledge()</code> on an <code>Acknowledgement</code> parameter</td></tr>
+    </tbody>
+  </table>
+  <pre>@SqsListener(value = "invoice-requests", acknowledgementMode = "MANUAL", messageVisibilitySeconds = "120")
+void generate(InvoiceRequest req, Acknowledgement ack, Visibility visibility) {
+    if (req.isLarge()) {
+        visibility.changeTo(600);            // extend for long work instead of a huge default timeout
+    }
+    invoiceService.generateOnce(req);
+    ack.acknowledge();                       // delete only after the work and the DB commit
+}</pre>
+  <p>Batch listeners take a <code>List&lt;Message&lt;T&gt;&gt;</code> (or <code>List&lt;T&gt;</code>) parameter. The idempotent-consumer pattern itself (dedupe table in the same transaction) is owned by <a href="/spring-boot/spring-cloud-microservices/#messaging">Spring Cloud: messaging</a>.</p>
+
+  <h3>Production rules</h3>
+  <ol>
+    <li><strong>Idempotency:</strong> standard queues deliver duplicates, and visibility timeouts expire.</li>
+    <li><strong>Visibility timeout</strong> comfortably above worst-case processing time, or extend it programmatically for long tasks. For Lambda triggers, AWS recommends at least 6x the function timeout.</li>
+    <li>Always configure a <strong>DLQ</strong> with a sensible <code>maxReceiveCount</code> (3-5) and alarm on the DLQ's <code>ApproximateNumberOfMessagesVisible</code>.</li>
+    <li>Scale consumers on <code>ApproximateNumberOfMessagesVisible</code> and <code>ApproximateAgeOfOldestMessage</code>.</li>
+    <li>Limit <code>maxConcurrentMessages</code> to what one instance (and its DB pool) can process.</li>
+    <li>Do not hold a DB transaction across the whole receive loop: process, commit, then acknowledge.</li>
+  </ol>
+
+  <h3 id="duplicates-stuck">Diagnosing duplicates and stuck messages</h3>
+  <table>
+    <thead>
+      <tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Same message processed twice</td><td>Processing longer than the visibility timeout; consumer crashed before delete; standard-queue duplicate</td><td>Longer timeout or <code>Visibility.changeTo</code>; idempotent consumer</td></tr>
+      <tr><td>Valid messages in the DLQ during peaks</td><td>Repeated timeouts count as receives and hit <code>maxReceiveCount</code></td><td>Fix the timeout, reduce concurrency per instance, then redrive</td></tr>
+      <tr><td>Messages "stuck", age of oldest message grows</td><td>Too few consumers; listener blocked on a slow dependency or exhausted DB pool; poison message</td><td>Scale on queue depth; timeouts; DLQ for poison messages</td></tr>
+      <tr><td>FIFO queue stalls</td><td>One failing message blocks its whole message group</td><td>DLQ on the FIFO queue; finer-grained group IDs</td></tr>
+      <tr><td>Nothing received at all</td><td>Wrong region or queue URL; missing <code>sqs:ReceiveMessage</code>/<code>DeleteMessage</code> or KMS permission</td><td>Check task role policy, region, KMS key policy</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="sns-fanout">SNS to SQS fan-out</h3>
+  <pre>OrderService --publish--&gt; SNS topic "order-events"
+                              +--&gt; SQS "invoice-queue"       -&gt; InvoiceService
+                              +--&gt; SQS "notification-queue"  -&gt; NotificationService
+                              +--&gt; SQS "analytics-queue"     (filter policy: eventType = OrderPlaced)</pre>
+  <pre>snsTemplate.sendNotification("arn:aws:sns:ap-south-1:123456789012:order-events",
+        SnsNotification.builder(event).header("eventType", "OrderPlaced").build());</pre>
+  <ul>
+    <li>Each subscriber gets its own queue, so one slow consumer does not affect the others, and each has its own DLQ.</li>
+    <li><strong>Subscription filter policies</strong> deliver only relevant events to each queue.</li>
+    <li>Enable <strong>raw message delivery</strong> to avoid the SNS JSON envelope in SQS, or let Spring Cloud AWS unwrap it with <code>@SnsNotificationMessage</code> on the listener parameter.</li>
+    <li>Use <strong>EventBridge</strong> instead of SNS when you need content-based routing rules, a schema registry, cross-account buses, SaaS sources, or archive and replay.</li>
+  </ul>
+
+  <h3 id="messaging-choice">SQS vs SNS vs EventBridge vs Kinesis vs MSK</h3>
+  <table>
+    <thead>
+      <tr><th>Service</th><th>Model</th><th>Choose for</th><th>Watch out</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>SQS</strong></td><td>Queue, competing consumers, message deleted after processing</td><td>Work queues, decoupling, retries, DLQ</td><td>No replay; one logical consumer per queue</td></tr>
+      <tr><td><strong>SNS</strong></td><td>Push pub/sub</td><td>Fan-out of the same message to many subscribers (+ SQS per subscriber)</td><td>No persistence of its own</td></tr>
+      <tr><td><strong>EventBridge</strong></td><td>Event bus with rules</td><td>Many event types, content-based routing, cross-account, SaaS integrations, archive/replay</td><td>Higher latency than SNS; payload limits</td></tr>
+      <tr><td><strong>Kinesis Data Streams</strong></td><td>Ordered, sharded, replayable stream</td><td>High-throughput ordered streams, multiple consumers reading the same data, AWS-native</td><td>Shard capacity planning</td></tr>
+      <tr><td><strong>MSK</strong></td><td>Managed Apache Kafka</td><td>Kafka ecosystem, Kafka Streams, existing Kafka skills, long retention</td><td>Most operational surface of the five</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="secrets">
+  <h2>Secrets Manager and Parameter Store</h2>
+  <p>General secret-handling rules (never commit secrets, precedence, refresh semantics) are owned by <a href="/spring-boot/externalized-configuration/#secrets">Externalized configuration: secrets</a>. This section covers only the AWS specifics.</p>
+  <pre>spring:
+  config:
+    import:
+      - aws-secretsmanager:/prod/order-service/db              # JSON secret {"username":..,"password":..}
+      - optional:aws-parameterstore:/config/order-service/     # all parameters under the path
+  datasource:
+    url: jdbc:postgresql://${DB_HOST}:5432/orders
+    username: ${username}                                      # keys of the JSON secret
+    password: ${password}</pre>
+  <ul>
+    <li>JSON secret keys become properties. Namespace them with the <code>prefix</code> option: <code>aws-secretsmanager:/prod/db?prefix=db.</code> gives <code>db.username</code>.</li>
+    <li>Parameter Store: <code>/config/order-service/app.payment.timeout</code> imported from <code>/config/order-service/</code> becomes <code>app.payment.timeout</code>.</li>
+    <li>Without <code>optional:</code>, a missing secret or missing permission fails startup, which is usually what you want in production.</li>
+  </ul>
+  <table>
+    <thead>
+      <tr><th></th><th>Parameter Store</th><th>Secrets Manager</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Use for</td><td>Configuration (and simple secrets as <code>SecureString</code>)</td><td>Credentials that must rotate</td></tr>
+      <tr><td>Cost</td><td>Standard tier free</td><td>Per secret and per API call</td></tr>
+      <tr><td>Size</td><td>4 KB standard, 8 KB advanced</td><td>64 KB</td></tr>
+      <tr><td>Rotation</td><td>None built in</td><td>Managed rotation (RDS) or a rotation Lambda</td></tr>
+      <tr><td>Extras</td><td>Hierarchical paths</td><td>Cross-account sharing, replication</td></tr>
+    </tbody>
+  </table>
+  <h3>Rotation without downtime</h3>
+  <ul>
+    <li>Prefer <strong>IAM database authentication</strong> to remove the password entirely (see <a href="#rds">RDS</a>).</li>
+    <li>Use the <strong>alternating-users</strong> rotation strategy so the old credentials keep working while instances pick up the new ones.</li>
+    <li>Pick up the new value with the AWS Advanced JDBC Wrapper's <code>awsSecretsManager</code> plugin (re-fetches on auth failure), Spring Cloud AWS reload (<code>spring.cloud.aws.secretsmanager.reload.strategy</code>) with refresh, or a rolling restart.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> on ECS you can also inject secrets as environment variables through the task definition's <code>secrets</code> block. They are fetched by the <em>execution role</em> at task start, so a rotated value needs a new task (deployment).</div>
+</div>
+
+<hr>
+
+<div id="s3">
+  <h2>S3</h2>
+  <pre>@Service
+class InvoiceStorage {
+    private static final String BUCKET = "invoices-prod";
+    private final S3Template s3;
+
+    InvoiceStorage(S3Template s3) { this.s3 = s3; }
+
+    void store(long orderId, InputStream pdf) {
+        s3.upload(BUCKET, "invoices/%d.pdf".formatted(orderId), pdf,
+                ObjectMetadata.builder().contentType("application/pdf").build());
+    }
+
+    URL downloadLink(long orderId) {                 // browser downloads straight from S3
+        return s3.createSignedGetURL(BUCKET, "invoices/%d.pdf".formatted(orderId), Duration.ofMinutes(10));
+    }
+
+    URL uploadLink(String key) {                     // client uploads straight to S3
+        return s3.createSignedPutURL(BUCKET, key, Duration.ofMinutes(10));
+    }
+}</pre>
+  <ul>
+    <li><code>@Value("s3://bucket/key") Resource file</code> loads an object as a Spring <code>Resource</code>; <code>S3Template.download</code> returns a streaming <code>S3Resource</code>.</li>
+    <li><strong>Presigned URLs</strong> for client uploads and downloads: the file never streams through your service (saves threads, memory and bandwidth). Store the key and metadata in your DB.</li>
+    <li><strong>Large files:</strong> multipart upload, for example with <code>S3TransferManager</code> on the CRT-based async client. Stream (<code>InputStream</code>) rather than loading whole files into memory.</li>
+    <li><strong>Security:</strong> Block Public Access on, SSE-S3 or SSE-KMS encryption, bucket policy restricted to the service role, a VPC gateway endpoint to avoid NAT traffic and cost.</li>
+    <li><strong>Async processing:</strong> S3 event notifications to SQS or EventBridge for thumbnails, virus scans, parsing.</li>
+    <li><strong>Lifecycle rules</strong> move old objects to Infrequent Access or Glacier.</li>
+  </ul>
+  <p>Upload handling inside Spring MVC (multipart limits, streaming) is covered in <a href="/spring-boot/spring-mvc-internals/">Spring MVC internals</a>.</p>
+</div>
+
+<hr>
+
+<div id="rds">
+  <h2>RDS and Aurora from Spring Boot</h2>
+  <pre>spring:
+  datasource:
+    url: jdbc:aws-wrapper:postgresql://orders.cluster-xyz.ap-south-1.rds.amazonaws.com:5432/orders?wrapperPlugins=iam,failover2,efm2
+    username: app_user                       # DB user granted rds_iam: no password
+    driver-class-name: software.amazon.jdbc.Driver
+    hikari:
+      maximum-pool-size: 10
+      max-lifetime: 840000                   # 14 min: below any proxy/firewall connection limit
+      exception-override-class-name: software.amazon.jdbc.util.HikariCPSQLException</pre>
+  <ul>
+    <li><strong>AWS Advanced JDBC Wrapper</strong> wraps the normal driver and adds plugins: <code>iam</code> (short-lived IAM auth tokens instead of passwords), <code>failover</code>/<code>failover2</code> (Aurora failover in seconds instead of waiting for DNS), <code>efm</code>/<code>efm2</code> (enhanced failure monitoring), <code>readWriteSplitting</code>, <code>awsSecretsManager</code>.</li>
+    <li><strong>Hikari and failover:</strong> <code>exception-override-class-name</code> tells Hikari which failover exceptions should not evict the whole pool. Keep <code>max-lifetime</code> a little shorter than any connection limit imposed by RDS Proxy or network devices.</li>
+    <li><strong>Aurora DNS:</strong> the cluster (writer) endpoint moves to the new writer on failover; without the wrapper the app must wait for the DNS change, and the JVM's own DNS cache (<code>networkaddress.cache.ttl</code>) must be short. Use the reader endpoint for read traffic.</li>
+    <li><strong>RDS Proxy</strong> pools connections in front of the database: essential for Lambda (each concurrent invocation opens its own connections) and for large ECS/EKS fleets; it also smooths failovers and supports IAM auth.</li>
+    <li><strong>Connection budget:</strong> instances x <code>maximum-pool-size</code> must stay below <code>max_connections</code> minus headroom, including during deployments when old and new tasks overlap. Pool sizing is owned by <a href="/spring-boot/spring-data-jpa/#connection-pool">Connection pool</a>.</li>
+    <li><strong>Read replicas:</strong> route <code>@Transactional(readOnly = true)</code> to the reader endpoint with a routing <code>DataSource</code>; see <a href="/spring-boot/spring-data-jpa/">Spring Data JPA</a>.</li>
+    <li><strong>Migrations:</strong> Flyway at startup (one instance takes the lock) or as a pre-deploy ECS task / Kubernetes Job; see <a href="/spring-boot/spring-data-jpa/#schema-migrations">Schema migrations</a>.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "Why RDS Proxy with Lambda?" Each concurrent Lambda environment opens its own connections, so a traffic spike exhausts <code>max_connections</code>. The proxy multiplexes them onto a small pool.</div>
+</div>
+
+<hr>
+
+<div id="dynamodb">
+  <h2>DynamoDB</h2>
+  <pre>@DynamoDbBean
+public class CartItem {
+    private String customerId;   // partition key
+    private String sku;          // sort key
+    private int quantity;
+    private Long version;
+
+    @DynamoDbPartitionKey public String getCustomerId() { return customerId; }
+    @DynamoDbSortKey      public String getSku() { return sku; }
+    @DynamoDbVersionAttribute public Long getVersion() { return version; }   // optimistic locking
+    // other getters and setters ...
+}
+
+@Repository
+class CartRepository {
+    private final DynamoDbTemplate dynamo;
+
+    CartRepository(DynamoDbTemplate dynamo) { this.dynamo = dynamo; }
+
+    void save(CartItem item) { dynamo.save(item); }
+
+    List&lt;CartItem&gt; forCustomer(String customerId) {
+        return dynamo.query(QueryEnhancedRequest.builder()
+                        .queryConditional(QueryConditional.keyEqualTo(k -&gt; k.partitionValue(customerId)))
+                        .build(), CartItem.class)
+                .items().stream().toList();
+    }
+}</pre>
+  <ul>
+    <li><code>DynamoDbTemplate</code> wraps the SDK v2 <strong>Enhanced Client</strong>; inject <code>DynamoDbEnhancedClient</code> for anything the template does not expose (batch, transactions).</li>
+    <li>Design tables from <strong>access patterns</strong> (often single-table design), choose a high-cardinality partition key to avoid hot partitions, add GSIs for alternate queries.</li>
+    <li>Conditional writes and <code>@DynamoDbVersionAttribute</code> for optimistic locking; TTL for expiry (idempotency keys, sessions); Streams to Lambda for change data capture; on-demand vs provisioned capacity.</li>
+    <li>No joins and no ad-hoc queries: if you need them, use RDS.</li>
+  </ul>
+  <p>Data modelling (keys, GSIs, single-table design) is covered in <a href="/databases/dynamodb/">DynamoDB</a>.</p>
+</div>
+
+<hr>
+
+<div id="cognito">
+  <h2>Cognito as the identity provider</h2>
+  <pre>spring.security.oauth2.resourceserver.jwt:
+  issuer-uri: https://cognito-idp.ap-south-1.amazonaws.com/ap-south-1_AbCdEf</pre>
+  <ul>
+    <li>Cognito <strong>access tokens have no <code>aud</code> claim</strong>; they carry <code>client_id</code> and <code>token_use=access</code> (ID tokens have <code>aud</code>). Configuring <code>audiences</code> makes every request fail with 401: validate <code>client_id</code> with a custom validator instead.</li>
+    <li>Groups arrive in <code>cognito:groups</code>; map them to authorities.</li>
+    <li>Service-to-service: Cognito supports the <strong>client-credentials</strong> grant with custom resource-server scopes.</li>
+    <li>API Gateway can validate Cognito JWTs before traffic reaches the service; still validate in the service (defence in depth).</li>
+  </ul>
+  <pre>@Bean
+JwtDecoder jwtDecoder(OAuth2ResourceServerProperties props) {
+    String issuer = props.getJwt().getIssuerUri();
+    NimbusJwtDecoder decoder = JwtDecoders.fromIssuerLocation(issuer);
+    OAuth2TokenValidator&lt;Jwt&gt; clientId = new JwtClaimValidator&lt;String&gt;("client_id", "my-app-client-id"::equals);
+    OAuth2TokenValidator&lt;Jwt&gt; accessToken = new JwtClaimValidator&lt;String&gt;("token_use", "access"::equals);
+    decoder.setJwtValidator(new DelegatingOAuth2TokenValidator&lt;&gt;(
+            JwtValidators.createDefaultWithIssuer(issuer), clientId, accessToken));
+    return decoder;
+}
+
+@Bean
+JwtAuthenticationConverter jwtAuthenticationConverter() {
+    var authorities = new JwtGrantedAuthoritiesConverter();
+    authorities.setAuthoritiesClaimName("cognito:groups");   // groups -&gt; ROLE_ADMIN, ROLE_SUPPORT
+    authorities.setAuthorityPrefix("ROLE_");
+    var converter = new JwtAuthenticationConverter();
+    converter.setJwtGrantedAuthoritiesConverter(authorities);
+    return converter;
+}</pre>
+  <p>Resource server configuration and claim validation in general are owned by <a href="/spring-boot/jwt-oauth2-oidc/#spring-boot-config">JWT: Spring Boot configuration</a>.</p>
+</div>
+
+<hr>
+
+<div id="deployment-targets">
+  <h2>Deployment targets</h2>
+  <table>
+    <thead>
+      <tr><th>Target</th><th>Best for</th><th>Spring Boot notes</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>ECS on Fargate</strong></td><td>Most containerized services; no cluster to operate</td><td>Task definition: CPU/memory, task role, awslogs/FireLens, health check, <code>stopTimeout</code>; ALB target group on the readiness path</td></tr>
+      <tr><td><strong>EKS</strong></td><td>Organisation already on Kubernetes; need mesh, operators, GitOps</td><td>Probes, Pod Identity/IRSA, HPA or KEDA (scale on SQS depth), ConfigMaps + External Secrets</td></tr>
+      <tr><td><strong>Lambda</strong></td><td>Event-driven, spiky or low traffic, glue code</td><td>Cold starts: SnapStart, small context, RDS Proxy, or native image</td></tr>
+      <tr><td><strong>Elastic Beanstalk</strong></td><td>Quick lift-and-shift of a JAR</td><td>Java SE platform: nginx proxies to port <strong>5000</strong> by default, so set <code>SERVER_PORT=5000</code></td></tr>
+      <tr><td><strong>EC2</strong></td><td>Full control, special needs</td><td>You own AMIs, patching and scaling</td></tr>
+      <tr><td>App Runner</td><td>Simplest container web apps</td><td>Check the service's current availability for new workloads before choosing it</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="ecs-reference">ECS Fargate reference architecture</h3>
+  <pre>Route 53 -&gt; CloudFront/WAF -&gt; ALB (ACM TLS) --&gt; ECS service (Fargate tasks, private subnets, &gt;= 2 AZs)
+                                                 |  task role -&gt; S3, SQS, SNS, Secrets Manager
+                                                 +--&gt; Aurora (private) via RDS Proxy
+                                                 +--&gt; ElastiCache (Valkey/Redis)
+                                                 +--&gt; SQS / SNS
+Logs -&gt; CloudWatch Logs    Metrics -&gt; CloudWatch / AMP    Traces -&gt; ADOT -&gt; X-Ray
+Images -&gt; ECR (scan on push)    Deploy -&gt; pipeline, rolling or blue/green (CodeDeploy)</pre>
+
+  <h3>Checklist for Spring Boot on ECS</h3>
+  <ol>
+    <li><strong>ALB health check</strong> on <code>/actuator/health/readiness</code> (management port if you use one); thresholds and interval tuned for JVM startup; <code>healthCheckGracePeriodSeconds</code> on the service.</li>
+    <li>Optional container health check on <code>/actuator/health/liveness</code> (needs <code>curl</code> or similar in the image), or rely on ALB health only.</li>
+    <li><strong>Graceful shutdown:</strong> <code>server.shutdown=graceful</code>, ECS <code>stopTimeout</code> longer than Spring's shutdown phase timeout, ALB deregistration delay around 30 s. Mechanics in <a href="/spring-boot/production-readiness/#graceful-shutdown">Graceful shutdown</a>.</li>
+    <li><code>server.forward-headers-strategy=framework</code> so redirects and generated links use the client's scheme and host, not the ALB's.</li>
+    <li>Keep the app's HTTP keep-alive timeout longer than the ALB idle timeout (default 60 s), otherwise the ALB reuses connections the app already closed and returns 502s.</li>
+    <li><code>JAVA_TOOL_OPTIONS=-XX:MaxRAMPercentage=75</code> (see <a href="/spring-boot/production-readiness/#jvm-containers">JVM in containers</a>).</li>
+    <li>Autoscaling on CPU + <code>RequestCountPerTarget</code>, or on SQS backlog per task for workers.</li>
+  </ol>
+  <p>Probe semantics: <a href="/spring-boot/actuator-observability/#health-probes">Health probes</a>. Rolling, blue/green and canary: <a href="/spring-boot/production-readiness/#deployment-strategies">Deployment strategies</a>. Images: <a href="/spring-boot/production-readiness/#docker-images">Docker images</a>.</p>
+
+  <h3 id="lambda">Spring Boot on Lambda</h3>
+  <ol>
+    <li><strong>Spring Cloud Function:</strong> write <code>Function&lt;I, O&gt;</code> beans; handler <code>org.springframework.cloud.function.adapter.aws.FunctionInvoker</code>. Good for SQS, S3 and EventBridge triggers.</li>
+    <li><strong>aws-serverless-java-container</strong> (<code>SpringBootLambdaContainerHandler</code>): run an existing Spring MVC app behind API Gateway proxy integration.</li>
+  </ol>
+  <pre>@Bean
+public Function&lt;SQSEvent, SQSBatchResponse&gt; processOrders(OrderProcessor processor) {
+    return event -&gt; {
+        List&lt;SQSBatchResponse.BatchItemFailure&gt; failures = new ArrayList&lt;&gt;();
+        for (SQSEvent.SQSMessage m : event.getRecords()) {
+            try {
+                processor.handle(m.getBody());
+            } catch (Exception e) {
+                failures.add(new SQSBatchResponse.BatchItemFailure(m.getMessageId()));  // retry only this one
+            }
+        }
+        return new SQSBatchResponse(failures);   // needs ReportBatchItemFailures on the event source mapping
+    };
+}</pre>
+  <ul>
+    <li><strong>Cold-start toolkit:</strong> <strong>SnapStart</strong> (snapshot after init, restore on cold start; use CRaC <code>beforeCheckpoint</code>/<code>afterRestore</code> hooks to refresh connections, credentials and randomness), a small dependency set, <code>spring.main.lazy-initialization=true</code>, more memory (which also gives more CPU), or a GraalVM native image on a custom runtime. Startup techniques in <a href="/spring-boot/production-readiness/#startup-time">Startup time</a>.</li>
+    <li>Use RDS Proxy for database access; one connection per execution environment.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="aws-observability">
+  <h2>Observability on AWS</h2>
+  <p>Actuator, Micrometer and tracing concepts are owned by <a href="/spring-boot/actuator-observability/">Actuator and observability</a>; this section covers where the data goes on AWS.</p>
+  <h3>Metrics</h3>
+  <ul>
+    <li><strong>CloudWatch:</strong> the Micrometer CloudWatch registry (<code>micrometer-registry-cloudwatch2</code>) is auto-configured by Spring Cloud AWS's <code>spring-cloud-aws-starter-metrics</code>, not by Spring Boot itself.</li>
+    <li><strong>Alternative:</strong> expose the Prometheus endpoint and scrape it with an ADOT collector into <strong>Amazon Managed Prometheus</strong>, visualised in <strong>Amazon Managed Grafana</strong>.</li>
+  </ul>
+  <pre>management:
+  cloudwatch:
+    metrics:
+      export:
+        namespace: order-service
+        step: 1m
+  metrics:
+    tags:
+      application: order-service</pre>
+  <div class="warn-box"><b>Pitfall:</b> CloudWatch custom metrics are billed <strong>per metric (name + unique dimension combination)</strong>. A tag such as <code>userId</code> or a raw URI creates thousands of metrics and a large bill. Drop or limit high-cardinality tags with a <code>MeterFilter</code>.</div>
+  <h3>Logs and traces</h3>
+  <ul>
+    <li><strong>Logs:</strong> JSON to stdout, shipped by the <code>awslogs</code> driver or FireLens (Fluent Bit) to CloudWatch Logs; query with <strong>Logs Insights</strong>. Set log retention; avoid DEBUG in production.</li>
+    <li><strong>Traces:</strong> Micrometer Tracing with the OpenTelemetry bridge exports OTLP to an <strong>ADOT collector</strong> (sidecar or DaemonSet), which sends to <strong>X-Ray</strong>. The legacy X-Ray SDK is in maintenance; OpenTelemetry is the recommended path. <strong>CloudWatch Application Signals</strong> builds service maps and SLOs from the same data.</li>
+    <li><strong>Alarms:</strong> p99 latency, ALB 5xx (<code>HTTPCode_Target_5XX_Count</code>), DLQ depth, age of oldest SQS message, RDS CPU and connections, ECS CPU and memory.</li>
+  </ul>
+  <pre>fields @timestamp, level, message, traceId
+| filter level = "ERROR" and service = "order-service"
+| sort @timestamp desc
+| limit 50</pre>
+</div>
+
+<hr>
+
+<div id="localstack">
+  <h2>Local development with LocalStack and Testcontainers</h2>
+  <p><strong>LocalStack</strong> emulates AWS APIs (S3, SQS, SNS, Secrets Manager, DynamoDB...) in a container. With <code>spring-cloud-aws-testcontainers</code>, <code>@ServiceConnection</code> on a <code>LocalStackContainer</code> points all Spring Cloud AWS clients at it (endpoint, region, credentials), with no manual properties.</p>
+  <pre>@Testcontainers
+@SpringBootTest
+class InvoiceFlowIT {
+
+    @Container
+    @ServiceConnection                             // Spring Cloud AWS supplies the connection details
+    static LocalStackContainer localstack =
+            new LocalStackContainer(DockerImageName.parse("localstack/localstack:3.8"));   // pin a version
+
+    @BeforeAll
+    static void createResources() throws Exception {
+        localstack.execInContainer("awslocal", "sqs", "create-queue", "--queue-name", "order-placed");
+        localstack.execInContainer("awslocal", "s3", "mb", "s3://invoices-prod");
+    }
+
+    @Autowired SqsTemplate sqs;
+    @Autowired S3Template s3;
+
+    @Test
+    void placesOrderAndStoresInvoice() {
+        sqs.send("order-placed", new OrderPlaced(UUID.randomUUID().toString(), 42L));
+        await().atMost(Duration.ofSeconds(15))
+               .until(() -&gt; s3.objectExists("invoices-prod", "invoices/42.pdf"));
+    }
+}</pre>
+  <ul>
+    <li>For dev runs, set <code>spring.cloud.aws.endpoint=http://localhost:4566</code> in a <code>local</code> profile only.</li>
+    <li>Create queues and buckets in the test (or with init scripts), the same way your infrastructure code does.</li>
+    <li>Emulators are not AWS: IAM policies are not enforced by default and some behaviours differ. Keep a small smoke test against a real account in the pipeline.</li>
+  </ul>
+  <p>Testcontainers, <code>@ServiceConnection</code> in general and asynchronous assertions are owned by <a href="/spring-boot/testing/#testcontainers">Testing: Testcontainers</a> and <a href="/spring-boot/testing/#async-testing">async testing</a>.</p>
+</div>
+
+<hr>
+
+<div id="cost-security">
+  <h2>Cost and security quick wins</h2>
+  <ol>
+    <li><strong>VPC endpoints:</strong> gateway endpoints for S3 and DynamoDB (free), interface endpoints for SQS, Secrets Manager and ECR: less NAT gateway cost and no internet path.</li>
+    <li><strong>Graviton (ARM64)</strong> Fargate or EC2 is usually cheaper for the same performance; build multi-arch images.</li>
+    <li><strong>Fargate Spot</strong> for workers and non-critical tasks.</li>
+    <li>Right-size tasks with CloudWatch Container Insights.</li>
+    <li>Least-privilege IAM per service, KMS encryption, Secrets Manager rotation, WAF on public endpoints, Security Hub and GuardDuty.</li>
+    <li>Limit log retention and custom-metric cardinality.</li>
+  </ol>
+</div>
+
+<hr>
+
+<div id="traps">
+  <h2>Interview traps</h2>
+  <ul>
+    <li><strong>"How does your app on ECS authenticate to S3?"</strong> Task role through the container credentials provider; no keys anywhere.</li>
+    <li><strong>"SQS message processed twice: why?"</strong> At-least-once delivery, visibility timeout shorter than processing, consumer crash before delete. Fix with idempotency and timeout tuning.</li>
+    <li><strong>"Why RDS Proxy with Lambda?"</strong> Concurrent environments each open connections and exhaust <code>max_connections</code>.</li>
+    <li><strong>"Rotate the DB password without downtime?"</strong> Alternating-users rotation + wrapper re-fetch or refresh, or IAM auth.</li>
+    <li><strong>"Lambda or ECS for a steady REST API?"</strong> ECS/EKS: no cold starts, cheaper at steady load, long-lived pools.</li>
+    <li><strong>"Cognito JWT fails <code>aud</code> validation."</strong> Access tokens carry <code>client_id</code>, not <code>aud</code>.</li>
+    <li><strong>"Granted S3 access but still AccessDenied."</strong> Policy on the execution role instead of the task role, missing KMS key permission, or a bucket policy deny.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet</h2>
+  <table>
+    <thead>
+      <tr><th>Need</th><th>AWS + Spring</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Credentials</td><td>IAM role via default provider chain; region set explicitly</td></tr>
+      <tr><td>Queue</td><td>SQS + <code>SqsTemplate</code> / <code>@SqsListener</code>, DLQ, idempotent consumer</td></tr>
+      <tr><td>Fan-out</td><td>SNS + SQS per subscriber (filter policies), or EventBridge</td></tr>
+      <tr><td>Stream with replay</td><td>Kinesis or MSK</td></tr>
+      <tr><td>Secrets / config</td><td><code>aws-secretsmanager:</code> / <code>aws-parameterstore:</code> in <code>spring.config.import</code></td></tr>
+      <tr><td>Files</td><td>S3 + <code>S3Template</code>, presigned URLs</td></tr>
+      <tr><td>SQL</td><td>Aurora/RDS + AWS JDBC Wrapper (IAM, failover) + RDS Proxy</td></tr>
+      <tr><td>NoSQL</td><td>DynamoDB + <code>DynamoDbTemplate</code></td></tr>
+      <tr><td>Users</td><td>Cognito + resource server <code>issuer-uri</code>, validate <code>client_id</code></td></tr>
+      <tr><td>Compute</td><td>ECS Fargate (default), EKS, Lambda + SnapStart</td></tr>
+      <tr><td>Observability</td><td>CloudWatch Logs, CloudWatch/AMP metrics, ADOT to X-Ray</td></tr>
+      <tr><td>Local tests</td><td>LocalStack + Testcontainers + <code>@ServiceConnection</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#service-mapping">Map 15 Spring Boot concerns to AWS services from memory.</a></li>
+    <li><a href="#q1-ecs-credentials">How does a Spring Boot app on ECS get AWS credentials?</a></li>
+    <li><a href="#credentials">Walk the SDK default credentials chain: what is used on ECS vs EKS vs Lambda?</a></li>
+    <li><a href="#credentials">ECS task role vs task execution role?</a></li>
+    <li><a href="#spring-cloud-aws">How do you set up Spring Cloud AWS, and which beans does it give you?</a></li>
+    <li><a href="#sqs-concepts">What is the SQS visibility timeout, and how does it cause duplicates?</a></li>
+    <li><a href="#sqs-concepts">FIFO vs standard SQS queues?</a></li>
+    <li><a href="#sqs-consumer">Write an idempotent <code>@SqsListener</code> and explain ack, visibility and DLQ behaviour.</a></li>
+    <li><a href="#q2-sqs-duplicates">An SQS listener produces duplicate invoices and fills the DLQ: fix it.</a></li>
+    <li><a href="#q3-messaging-choice">SQS vs SNS vs EventBridge vs Kinesis vs MSK?</a></li>
+    <li><a href="#q4-secrets">How do you load DB credentials from Secrets Manager in Spring Boot, and rotate them?</a></li>
+    <li><a href="#s3">How do you upload large files to S3 from a web app?</a></li>
+    <li><a href="#rds">Why RDS Proxy? How do you handle Aurora failover in Spring Boot?</a></li>
+    <li><a href="#dynamodb">How do you model and access DynamoDB from Spring Boot?</a></li>
+    <li><a href="#q6-cognito-401">JWT works locally but every request is 401 with Cognito: why?</a></li>
+    <li><a href="#q5-lambda-vs-ecs">Lambda vs ECS for a Spring Boot service? How do you reduce cold starts?</a></li>
+    <li><a href="#deployment-targets">How would you deploy a Spring Boot app on AWS?</a></li>
+    <li><a href="#aws-observability">How do you get metrics, logs and traces on AWS, and what drives CloudWatch cost?</a></li>
+    <li><a href="#q7-order-platform">Design <code>order-service</code> on AWS: compute, DB, cache, messaging, files, secrets, auth, observability.</a></li>
+    <li><a href="#q8-local-testing">How do you test AWS integrations locally?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="aws-integration-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-ecs-credentials">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">How does a Spring Boot app on ECS get AWS credentials?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Through the <strong>task role</strong>. ECS exposes temporary credentials for the task's IAM role through a container credentials endpoint (advertised to the container via an environment variable), and the AWS SDK v2 default credentials provider chain, which Spring Cloud AWS uses, picks them up automatically and refreshes them before they expire. No access keys exist in the code, config or image; permissions are controlled entirely by the task role's IAM policy.</p>
+      <h4>How the chain resolves on ECS</h4>
+      <ol>
+        <li>System properties and environment access keys: absent (and they should be).</li>
+        <li>Web identity token: absent on ECS (that is EKS IRSA).</li>
+        <li>Profile files: absent in the container.</li>
+        <li><strong>Container credentials provider:</strong> finds the endpoint and returns the task role's temporary credentials.</li>
+      </ol>
+      <h4>Two roles, two purposes</h4>
+      <table>
+        <thead>
+          <tr><th>Role</th><th>Used by</th><th>Typical permissions</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Task execution role</td><td>ECS agent</td><td>ECR pull, CloudWatch Logs write, read secrets referenced in the task definition</td></tr>
+          <tr><td>Task role</td><td>Your application</td><td><code>s3:PutObject</code> on <code>invoices-prod/*</code>, <code>sqs:ReceiveMessage</code> on one queue...</td></tr>
+        </tbody>
+      </table>
+      <h4>Elsewhere</h4>
+      <ul>
+        <li><strong>EKS:</strong> Pod Identity (container credentials) or IRSA (web identity token) bound to the pod's service account.</li>
+        <li><strong>Lambda:</strong> the execution role, injected as environment variables.</li>
+        <li><strong>Laptop:</strong> <code>aws sso login</code> and a profile, never long-lived keys.</li>
+      </ul>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li><code>Unable to load credentials from any of the providers in the chain</code>: no task role attached, or a custom client built with a hard-coded provider.</li>
+        <li><code>AccessDenied</code>: policy on the execution role, wrong resource ARN, missing KMS key permission, or bucket policy deny.</li>
+        <li>Region not set: the client calls the wrong region or fails to start.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Credentials are an infrastructure concern, not an application one. My app contains zero credential code: the default chain finds the task role, IAM decides what it can do, and CloudTrail tells me what it did. If I see an access key in a config file, that is an incident, not a setting."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-sqs-duplicates">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">An @SqsListener generates invoices (about 45 s for big orders) with a 30 s visibility timeout. You see duplicate invoices and the DLQ fills with valid messages during peaks. Fix it.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Processing (45 s) is longer than the visibility timeout (30 s), so the message becomes visible again while the first consumer is still working and a second consumer processes it: duplicate invoice. Each of these extra receives increments the receive count, so during peaks valid messages hit <code>maxReceiveCount</code> and are moved to the DLQ. The fix is to make the timeout fit the work, make processing idempotent, and limit concurrency to what an instance can handle.</p>
+      <h4>Fixes</h4>
+      <ol>
+        <li><strong>Visibility timeout</strong> comfortably above the worst case (for example 5-10 minutes here), or extend it per message with <code>Visibility.changeTo(...)</code> for big orders.</li>
+        <li><strong>Idempotency:</strong> dedupe on the order ID (unique constraint on <code>invoice.order_id</code>), and check whether the S3 object already exists before generating.</li>
+        <li><strong>Concurrency:</strong> lower <code>maxConcurrentMessages</code> so that CPU-heavy PDF generation does not slow every message down, and scale out on queue depth and age of oldest message.</li>
+        <li><strong>DLQ hygiene:</strong> alarm on DLQ depth, and after the fix <strong>redrive</strong> the valid messages back to the source queue.</li>
+      </ol>
+      <pre>@SqsListener(value = "invoice-requests", maxConcurrentMessages = "4", messageVisibilitySeconds = "300")
+void generate(InvoiceRequest req, Visibility visibility) {
+    if (invoices.existsByOrderId(req.orderId())) {
+        return;                                        // duplicate delivery: ack and skip
+    }
+    if (req.lineCount() &gt; 500) {
+        visibility.changeTo(900);                      // very large order: buy more time
+    }
+    byte[] pdf = pdfRenderer.render(req);
+    storage.store(req.orderId(), new ByteArrayInputStream(pdf));
+    invoices.save(Invoice.of(req.orderId()));          // unique(order_id) is the real guard
+}</pre>
+      <h4>General diagnosis order</h4>
+      <ul>
+        <li>Compare processing time (p99) with the visibility timeout.</li>
+        <li>Check <code>ApproximateReceiveCount</code> on DLQ messages and the listener logs for the same message ID.</li>
+        <li>Check what the listener waits on: DB pool, downstream HTTP timeouts, CPU.</li>
+        <li>For FIFO queues, one failing message blocks its message group.</li>
+      </ul>
+      <p>The idempotent-consumer pattern in general is owned by <a href="/spring-boot/spring-cloud-microservices/#messaging">Spring Cloud: messaging</a>.</p>
+      <div class="ans-insight">Interview differentiator: "On SQS the visibility timeout is a lease. If your work outlives the lease, someone else gets the message. So I size the lease to the work, extend it for outliers, and still make the consumer idempotent, because a crash after the upload but before the delete will redeliver anyway."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-messaging-choice">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">SQS vs SNS vs EventBridge vs Kinesis vs MSK: how do you choose?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">They solve different problems: <strong>SQS</strong> is a work queue (competing consumers, retries, DLQ, message deleted once processed); <strong>SNS</strong> is push fan-out of one message to many subscribers; <strong>EventBridge</strong> is an event bus with rule-based routing across many event types and accounts; <strong>Kinesis</strong> and <strong>MSK</strong> are ordered, replayable streams that several consumers read independently. I pick by whether I need a queue, fan-out, routing or a replayable log.</p>
+      <h4>Decision questions</h4>
+      <ol>
+        <li>Does each message need to be processed by one worker, then disappear? <strong>SQS</strong>.</li>
+        <li>Does the same event go to several independent services? <strong>SNS + one SQS queue per subscriber</strong> (buffering, retries and DLQ per consumer).</li>
+        <li>Many event types, routing on content, cross-account or SaaS sources, archive and replay? <strong>EventBridge</strong>.</li>
+        <li>High-throughput ordered stream, replay from a point in time, several consumers reading the same data? <strong>Kinesis</strong> (AWS-native) or <strong>MSK</strong> (Kafka ecosystem, Kafka Streams, existing Kafka skills).</li>
+      </ol>
+      <p>Full comparison table in <a href="#messaging-choice">SQS vs SNS vs EventBridge vs Kinesis vs MSK</a>.</p>
+      <h4>Spring integration</h4>
+      <ul>
+        <li>SQS / SNS: Spring Cloud AWS <code>SqsTemplate</code>, <code>@SqsListener</code>, <code>SnsTemplate</code>.</li>
+        <li>EventBridge: SDK <code>EventBridgeClient.putEvents</code>; targets are often SQS queues consumed with <code>@SqsListener</code>.</li>
+        <li>MSK: Spring for Apache Kafka with <code>aws-msk-iam-auth</code>; Kinesis: Spring Cloud Stream Kinesis binder or KCL.</li>
+      </ul>
+      <h4>Common to all</h4>
+      <p>Every option is at-least-once from the consumer's point of view, so consumers are idempotent, and publishing after a DB write needs an outbox.</p>
+      <div class="ans-insight">Interview differentiator: "My default for service-to-service events on AWS is SNS to SQS with an outbox on the producer and idempotent consumers. I move to EventBridge when routing rules start to look like code, and to MSK or Kinesis only when I need replay or ordered high-volume streams, because the operational cost is real."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-secrets">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">How do you manage secrets for a Spring Boot app on AWS?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Credentials live in <strong>Secrets Manager</strong>, configuration in <strong>Parameter Store</strong>, and the app loads both at startup with <code>spring.config.import=aws-secretsmanager:/prod/order-service/db</code> and <code>aws-parameterstore:/config/order-service/</code> via Spring Cloud AWS. Access is granted by the task role, scoped to those secret ARNs (and the KMS key). Where possible I avoid database passwords entirely with IAM database authentication.</p>
+      <h4>Options compared</h4>
+      <table>
+        <thead>
+          <tr><th>Approach</th><th>Pros</th><th>Cons</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>spring.config.import</code> (Spring Cloud AWS)</td><td>Read by the app's task role; works with reload; JSON keys become properties</td><td>Dependency on Spring Cloud AWS; startup needs network to AWS</td></tr>
+          <tr><td>ECS task definition <code>secrets</code></td><td>No library; injected as env vars by the execution role</td><td>Rotation needs a new task</td></tr>
+          <tr><td>EKS External Secrets / CSI driver</td><td>Kubernetes-native</td><td>Extra operator</td></tr>
+          <tr><td>IAM DB auth (JDBC wrapper <code>iam</code> plugin)</td><td>No password at all; short-lived tokens</td><td>Connection rate limits on token generation; DB user setup</td></tr>
+        </tbody>
+      </table>
+      <h4>Rotation</h4>
+      <ul>
+        <li>Managed RDS rotation with the alternating-users strategy, so old and new credentials overlap.</li>
+        <li>The app picks up the new value through the wrapper's <code>awsSecretsManager</code> plugin (re-fetch on auth failure), Spring Cloud AWS reload with refresh, or a rolling restart.</li>
+      </ul>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Secrets in <code>application.yml</code>, in plain env vars in the task definition, or baked into the image.</li>
+        <li>Logging the <code>Environment</code> or exposing <code>/actuator/env</code> unsanitized.</li>
+        <li>Forgetting KMS <code>Decrypt</code> permission for secrets encrypted with a customer-managed key.</li>
+      </ul>
+      <p>General secret handling and refresh semantics: <a href="/spring-boot/externalized-configuration/#secrets">Externalized configuration: secrets</a>.</p>
+      <div class="ans-insight">Interview differentiator: "The best secret is the one that doesn't exist: IAM roles for AWS APIs and IAM auth for the database. For the secrets that remain, they live in Secrets Manager, are read by the task role with least privilege, and rotate without a deploy."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-lambda-vs-ecs">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">Lambda vs ECS for a Spring Boot service: which and why?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">For a REST API with steady traffic I choose <strong>ECS Fargate</strong> (or EKS): no cold starts, long-lived connection pools and caches, predictable latency, and cheaper at sustained load. <strong>Lambda</strong> wins for event-driven, spiky or low-volume work (SQS, S3 or EventBridge triggers, scheduled glue), where paying per invocation and scaling to zero matter more than JVM warm-up. Spring on Lambda is viable with SnapStart and a small context, but it fights the framework's strengths.</p>
+      <table>
+        <thead>
+          <tr><th></th><th>ECS Fargate</th><th>Lambda</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Startup</td><td>Once per task</td><td>Per new execution environment (cold start)</td></tr>
+          <tr><td>Connections</td><td>Pooled per task</td><td>Per environment: needs RDS Proxy</td></tr>
+          <tr><td>Cost model</td><td>Per vCPU/GB-hour, cheap at steady load</td><td>Per request and duration, cheap when idle or spiky</td></tr>
+          <tr><td>Limits</td><td>Long-running fine</td><td>Max 15 min per invocation; payload limits</td></tr>
+          <tr><td>Spring fit</td><td>Full Spring Boot as usual</td><td>Spring Cloud Function or serverless container; cold-start tuning</td></tr>
+        </tbody>
+      </table>
+      <h4>If you do run Spring on Lambda</h4>
+      <ul>
+        <li><strong>SnapStart</strong> with CRaC hooks to re-establish connections and refresh credentials after restore.</li>
+        <li>Minimal dependencies, lazy initialization, more memory (more CPU), or a native image.</li>
+        <li>RDS Proxy; partial batch responses for SQS triggers (<code>SQSBatchResponse</code>).</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I decide on the traffic shape, not on fashion. Steady APIs go to containers where the JVM and pools stay warm; bursty event handlers go to Lambda. Often it's both: the API on ECS and the S3 or SQS side jobs as Lambda functions."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-cognito-401">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">The resource server works locally with Keycloak, but in AWS with Cognito every request returns 401 ("The aud claim is not valid"). Fix it.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Cognito <strong>access tokens have no <code>aud</code> claim</strong>; they carry <code>client_id</code> (only ID tokens have <code>aud</code>). With <code>audiences</code> configured, Spring Security's audience validator rejects every token. Remove <code>audiences</code> and add a custom validator for <code>client_id</code> (and <code>token_use=access</code>), keeping the default issuer and expiry validation.</p>
+      <p>The decoder and the <code>cognito:groups</code> authority mapping are shown in <a href="#cognito">Cognito</a>.</p>
+      <h4>Other things to check</h4>
+      <ul>
+        <li>The client sends the <strong>access token</strong>, not the ID token.</li>
+        <li><code>issuer-uri</code> matches the user pool exactly (region and pool ID).</li>
+        <li>The task can reach the JWKS endpoint (egress / NAT / proxy).</li>
+        <li>Enable TRACE logging for <code>org.springframework.security</code> to see which validator fails.</li>
+      </ul>
+      <p>JWT validation in general: <a href="/spring-boot/jwt-oauth2-oidc/">JWT, OAuth2 and OIDC</a>.</p>
+      <div class="ans-insight">Interview differentiator: "Every IdP has its own claim quirks. I validate issuer, expiry and signature with the defaults, then add explicit validators for whatever claim proves the token was meant for my API: aud for most providers, client_id for Cognito access tokens."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-order-platform">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">Design an order platform on AWS (2k orders/min peak, 99.9% availability, external payments, PDF invoices, email notifications, admin reporting).</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Spring Boot services on <strong>ECS Fargate</strong> across at least two AZs behind CloudFront, WAF and an ALB; <strong>Aurora PostgreSQL</strong> with RDS Proxy; ElastiCache for caching and idempotency keys; S3 for invoices. <code>POST /orders</code> saves the order and an <strong>outbox</strong> row in one transaction; a relay publishes to <strong>SNS</strong>, which fans out to SQS queues for payment, invoice and notification workers, all idempotent with DLQs. Payments use timeouts, retries with jitter, a circuit breaker and provider idempotency keys, inside a saga with compensation.</p>
+      <h4>Talk track</h4>
+      <ol>
+        <li><strong>Edge:</strong> Route 53, CloudFront + WAF, ALB with ACM TLS. Cognito for users; JWT resource server in each service.</li>
+        <li><strong>Compute:</strong> ECS Fargate (or EKS), at least 2 AZs, minimum 3 tasks, autoscale on CPU and request count; Boot 3.5 with virtual threads.</li>
+        <li><strong>Data:</strong> Aurora PostgreSQL writer + reader, RDS Proxy, Flyway expand/contract migrations; ElastiCache for product cache and idempotency keys; S3 for invoice PDFs.</li>
+        <li><strong>Order flow:</strong> <code>POST /orders</code> with an idempotency key, then reserve stock with an atomic conditional update, then save order + outbox in one transaction, then return 201. The relay publishes <code>OrderPlaced</code> to SNS <code>order-events</code>, fanned out to SQS queues for payment, invoice and notification workers.</li>
+        <li><strong>Payments:</strong> timeouts, retries with jitter only for idempotent calls, circuit breaker, provider idempotency key. On failure, a saga compensates (release stock, cancel order), choreographed by events or orchestrated with Step Functions.</li>
+        <li><strong>Invoices and email:</strong> worker renders the PDF to S3 (presigned download links), notifications via SES.</li>
+        <li><strong>Reporting:</strong> reader endpoint or CDC into an analytics store; no heavy queries on the writer.</li>
+        <li><strong>Security:</strong> task roles per service, Secrets Manager or IAM DB auth, KMS, private subnets, VPC endpoints, Actuator on a separate management port.</li>
+        <li><strong>Observability:</strong> Micrometer to CloudWatch or AMP, OpenTelemetry via ADOT to X-Ray, JSON logs with trace IDs, SLO alerts on p99 latency, 5xx, DLQ depth and outbox lag.</li>
+        <li><strong>Delivery:</strong> CI builds a layered image, ECR scan, blue/green or canary deploy; graceful shutdown + readiness; feature flags in AppConfig.</li>
+      </ol>
+      <h4>Capacity sanity check</h4>
+      <p>2k orders/min is about 33 orders/s; even at 10x that per task count is small. The real constraints are the payment provider's latency and rate limits (bulkhead + rate limiter) and DB connections (tasks x pool size below <code>max_connections</code>).</p>
+      <h4>Failure modes and answers</h4>
+      <table>
+        <thead>
+          <tr><th>Failure</th><th>Design response</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Payment provider outage</td><td>Circuit opens; accept order as <code>PENDING_PAYMENT</code>, retry from the queue later</td></tr>
+          <tr><td>AZ loss</td><td>Multi-AZ tasks and Aurora; ALB routes around</td></tr>
+          <tr><td>DB failover</td><td>JDBC wrapper failover plugin; retries for idempotent operations</td></tr>
+          <tr><td>Poison message</td><td>DLQ + alarm + redrive after fix</td></tr>
+          <tr><td>Duplicate request or message</td><td>Idempotency key on the API, idempotent consumers</td></tr>
+          <tr><td>Deploy causes 502s</td><td>Graceful shutdown, deregistration delay, readiness checks</td></tr>
+        </tbody>
+      </table>
+      <p>Related: <a href="/spring-boot/spring-cloud-microservices/#messaging">outbox and idempotent consumers</a>, <a href="/spring-boot/spring-cloud-microservices/#resilience4j">Resilience4j</a>, <a href="/spring-boot/rest-api-design/">idempotent POST design</a>.</p>
+      <div class="ans-insight">Interview differentiator: "I design for the failure modes first: the payment provider will be slow, messages will be duplicated, an AZ will disappear and a deploy will kill tasks mid-request. Each of those has an explicit answer in the design: circuit breaker and pending state, idempotency everywhere, multi-AZ, and graceful shutdown with readiness."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-local-testing">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">How do you test AWS integrations locally?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Integration tests run against <strong>LocalStack</strong> started by <strong>Testcontainers</strong>. With <code>spring-cloud-aws-testcontainers</code>, <code>@ServiceConnection</code> on the <code>LocalStackContainer</code> wires all Spring Cloud AWS clients to it automatically. The test creates the queues and buckets it needs, sends real messages through <code>SqsTemplate</code> and asserts the outcome (for example an S3 object exists) with Awaitility. Unit tests mock my own ports, not the AWS SDK.</p>
+      <h4>Test layers</h4>
+      <table>
+        <thead>
+          <tr><th>Layer</th><th>Tooling</th><th>Checks</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Unit</td><td>Mockito on your own interfaces (<code>InvoiceStorage</code>)</td><td>Business logic</td></tr>
+          <tr><td>Integration</td><td>LocalStack + Testcontainers + <code>@ServiceConnection</code></td><td>Serialization, listener wiring, ack/DLQ behaviour, presigned URLs</td></tr>
+          <tr><td>Local dev runs</td><td>LocalStack container + <code>local</code> profile with <code>spring.cloud.aws.endpoint</code></td><td>Manual end-to-end</td></tr>
+          <tr><td>Smoke in a real account</td><td>Ephemeral stack in CI</td><td>IAM policies, KMS, networking</td></tr>
+        </tbody>
+      </table>
+      <p>The full test is in <a href="#localstack">LocalStack and Testcontainers</a>.</p>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Emulators do not enforce IAM by default, so <code>AccessDenied</code> bugs only show up in a real account.</li>
+        <li><code>Thread.sleep</code> in asynchronous tests: use Awaitility with a timeout.</li>
+        <li>Using <code>latest</code> image tags: pin versions for reproducible builds.</li>
+        <li>Mocking <code>S3Client</code> deeply: brittle and proves nothing about real behaviour.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I test the integration where it can actually break: serialization, acknowledgement and retries against LocalStack in every build, and IAM and networking in a small real-account smoke test, because no emulator will catch a missing policy."</div>
+    </div>
+  </details>
+</div>

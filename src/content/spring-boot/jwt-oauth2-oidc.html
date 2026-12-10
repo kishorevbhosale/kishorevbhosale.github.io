@@ -1,0 +1,1323 @@
+---
+title: "JWT, OAuth2 & OIDC with Spring Security – Validation, PKCE, JWKS, Gateway"
+description: "JWT, OAuth2 and OpenID Connect interview guide for Spring Boot 3: JWT anatomy and algorithms, the claim validation checklist, JWKS key rotation, authorization code with PKCE, client credentials, refresh tokens, ID vs access tokens, opaque tokens, revocation strategies, attacks and mitigations, rolling your own JWT login with JwtEncoder, Cognito specifics, production 401 troubleshooting, and API gateway token validation design."
+heading: "JWT, OAuth2 & OIDC with Spring Security"
+nav: "JWT, OAuth2 & OIDC"
+---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>JWT:</strong> <code>header.payload.signature</code>, each part base64url-encoded. It is <strong>signed, not encrypted</strong>: anyone can read the claims.</li>
+    <li><strong>Registered claims:</strong> <code>iss</code> (who issued), <code>sub</code> (who it is about), <code>aud</code> (who it is for), <code>exp</code>, <code>nbf</code>, <code>iat</code>, <code>jti</code> (unique id).</li>
+    <li><strong>HS256 vs RS256/ES256:</strong> HMAC uses one shared secret, so every verifier can also mint tokens. Asymmetric algorithms sign with a private key and verify with a public key: the right choice for distributed systems.</li>
+    <li><strong>Validation order:</strong> pin the algorithm, find the key by <code>kid</code>, verify the signature, then check <code>exp</code>/<code>nbf</code>, <code>iss</code>, <code>aud</code>, token type and scopes.</li>
+    <li><strong>JWKS:</strong> the authorization server publishes public keys at a JWK Set URI; the <code>kid</code> header picks one, which makes key rotation possible without downtime.</li>
+    <li><strong>OAuth2 is delegated authorization;</strong> OIDC adds authentication on top with the <code>id_token</code> and the <code>openid</code> scope.</li>
+    <li><strong>Authorization code + PKCE:</strong> the flow for every user-facing client. PKCE binds the code to the client instance that started the flow; OAuth 2.1 requires it for all clients and drops the implicit and password grants (tokens in URLs, apps handling user passwords).</li>
+    <li><strong>Client credentials:</strong> machine-to-machine, no user, no refresh token.</li>
+    <li><strong>Token types:</strong> the ID token is for the client (<code>aud</code> = client id); the access token is for the API (<code>aud</code> = API); the refresh token goes only to the authorization server.</li>
+    <li><strong>Revocation:</strong> short-lived access tokens plus revocable, rotating refresh tokens; a <code>jti</code> denylist in Redis for instant cut-off.</li>
+    <li><strong>Opaque tokens:</strong> require introspection (RFC 7662) on each use, but can be revoked instantly; JWTs are validated locally.</li>
+    <li><strong>Gateway pattern:</strong> validate locally with cached JWKS at the edge, apply coarse authorization and rate limits, strip spoofable headers, and still validate in every service.</li>
+    <li><strong>Spring Boot:</strong> <code>spring-boot-starter-oauth2-resource-server</code> + <code>issuer-uri</code> + <code>audiences</code>; scopes become <code>SCOPE_xxx</code> authorities. Cognito access tokens have no <code>aud</code>: validate <code>client_id</code>.</li>
+    <li><strong>Own JWT login:</strong> <code>AuthenticationManager</code> checks the password, <code>NimbusJwtEncoder</code> signs with an RSA key, <code>oauth2ResourceServer().jwt()</code> validates; no custom JWT filter.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="jwt-anatomy">
+  <h2>JWT anatomy</h2>
+  <p>A <strong>JSON Web Token</strong> (RFC 7519) is a compact, URL-safe set of claims. In practice almost every JWT is a <strong>JWS</strong> (JSON Web Signature, RFC 7515): readable by anyone, tamper-evident thanks to the signature. A <strong>JWE</strong> (RFC 7516) is encrypted and has five parts; it is used only when the claims themselves must stay confidential from the client.</p>
+  <pre>eyJhbGciOiJSUzI1NiIs...  .  eyJpc3MiOiJodHRwczovL...  .  kX9b3V0tQ2...
+\______ header ______/      \______ payload ______/      \__ signature __/
+   base64url(JSON)             base64url(JSON)            base64url(bytes)</pre>
+  <h3>Decoded</h3>
+  <pre>// Header: how it was signed and with which key
+{
+  "alg": "RS256",                 // signature algorithm
+  "typ": "at+jwt",  // RFC 9068: this is an access token (ID tokens use "JWT")
+  "kid": "2026-11-rsa"            // which key in the JWK Set
+}
+
+// Payload: the claims
+{
+  "iss": "https://idp.example.com/realms/shop",   // issuer: must match exactly
+  "sub": "user-7f3a91",                           // subject: stable id, not an email
+  "aud": "orders-api",                            // audience: the API this token is for
+  "exp": 1796813100,                              // expiry (seconds since epoch)
+  "nbf": 1796812200,                              // not valid before
+  "iat": 1796812200,                              // issued at
+  "jti": "b8e1f4c2-5d0a-4c39-9f11-2a7e6c0d3b55",  // unique token id: enables denylisting
+  "client_id": "shop-web",
+  "scope": "orders:read orders:write",  // space-separated (some IdPs use "scp" array)
+  "roles": ["CUSTOMER"],                          // custom claim
+  "tenant": "in-west"                             // custom claim
+}</pre>
+  <h3>How the signature is computed</h3>
+  <pre>signingInput = base64url(headerJson) + "." + base64url(payloadJson)
+
+HS256:  signature = HMAC-SHA256(sharedSecret, signingInput)
+RS256:  signature = RSASSA-PKCS1-v1_5-Sign(privateKey, SHA-256(signingInput))
+// 64 bytes (R || S)
+ES256:  signature = ECDSA-P256-Sign(privateKey, SHA-256(signingInput))
+
+token = signingInput + "." + base64url(signature)</pre>
+  <p>Changing a single character of the header or payload invalidates the signature. That is all the signature guarantees: <strong>integrity and origin</strong>, not secrecy.</p>
+  <h3>Design rules for the payload</h3>
+  <ul>
+    <li><strong>Base64url is an encoding, not encryption:</strong> never put passwords, secrets, or personal data (national id, address, full email if avoidable) in a JWT. Tokens end up in logs, browser storage and debugging tools such as jwt.io.</li>
+    <li><strong>Keep tokens small:</strong> they travel on every request and many proxies cap headers at around 8 KB. Do not embed hundreds of permissions; use coarse scopes and look up fine-grained permissions in the service.</li>
+    <li><strong>Use a stable, opaque <code>sub</code>:</strong> emails change and are personal data.</li>
+    <li><strong>Claims are a snapshot:</strong> a role removed in the database stays in already-issued tokens until they expire.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="algorithms">
+  <h2>Signing algorithms: HS256 vs RS256 vs ES256 vs EdDSA</h2>
+  <table>
+    <thead>
+      <tr><th>Algorithm</th><th>Type</th><th>Sign with</th><th>Verify with</th><th>Notes</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>HS256</strong></td><td>HMAC, symmetric</td><td>Shared secret</td><td>Same shared secret</td><td>Every verifier can also <strong>mint</strong> tokens. Key must be at least 256 bits of randomness</td></tr>
+      <tr><td><strong>RS256</strong></td><td>RSA, asymmetric</td><td>Private key (auth server only)</td><td>Public key (JWKS)</td><td>Most widely supported; 2048-bit+ keys, 256-byte signatures; verification is fast, signing is slower</td></tr>
+      <tr><td><strong>PS256</strong></td><td>RSA-PSS, asymmetric</td><td>Private key</td><td>Public key</td><td>Modern RSA padding; preferred over PKCS#1 v1.5 where supported</td></tr>
+      <tr><td><strong>ES256</strong></td><td>ECDSA P-256, asymmetric</td><td>Private key</td><td>Public key</td><td>Small keys and 64-byte signatures, fast signing; needs a good random source per signature</td></tr>
+      <tr><td><strong>EdDSA</strong> (Ed25519)</td><td>Edwards curve, asymmetric</td><td>Private key</td><td>Public key</td><td>Fast, deterministic, hard to misuse; support across IdPs and libraries is still uneven</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>HS256 is acceptable only when the issuer and the verifier are the same trusted party</strong> (for example a monolith issuing and checking its own tokens). With ten microservices sharing the secret, a compromise of any one of them lets the attacker forge tokens for all of them, and rotating the secret means redeploying everyone.</li>
+    <li><strong>A weak HMAC secret is brute-forceable offline:</strong> an attacker with one token can test candidate secrets locally at GPU speed. Use 32+ random bytes, never a human-chosen string like <code>"secret"</code>.</li>
+    <li><strong>Recommendation:</strong> RS256 (universal) or ES256 (smaller, faster) for any distributed system; the public key can be shared freely through JWKS.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "The question is not which algorithm is stronger, it is who holds the key. With asymmetric signatures only the authorization server can mint tokens, and services need nothing secret to verify them."</div>
+</div>
+
+<hr>
+
+<div id="validation-checklist">
+  <h2>JWT validation checklist (resource server)</h2>
+  <p>Validation must be complete and in the right order: nothing in the token can be trusted until the signature is verified, and a correctly signed token is still useless if it was meant for someone else.</p>
+  <ol>
+    <li><strong>Extract</strong> the token from <code>Authorization: Bearer</code> only (not query parameters), and reject absurdly large tokens.</li>
+    <li><strong>Parse</strong> the three parts; reject malformed input and unexpected JWE.</li>
+    <li><strong>Pin the algorithm:</strong> accept only the configured list (for example <code>RS256</code>). Reject <code>alg: none</code> and any HMAC algorithm when you expect RSA.</li>
+    <li><strong>Select the key by <code>kid</code></strong> from the issuer's JWK Set, cached locally; the key type must match the algorithm. Never fetch keys from URLs in the token (<code>jku</code>, <code>x5u</code>).</li>
+    <li><strong>Verify the signature.</strong> From here on the claims are trustworthy.</li>
+    <li><strong><code>exp</code>:</strong> reject if expired, with a small clock skew allowance (Spring's default is 60 seconds).</li>
+    <li><strong><code>nbf</code>:</strong> reject if not yet valid (same skew).</li>
+    <li><strong><code>iat</code> sanity:</strong> not far in the future; optionally reject tokens issued before a per-user revocation cutoff.</li>
+    <li><strong><code>iss</code>:</strong> exact string match with the expected issuer (no prefix or "contains" matching).</li>
+    <li><strong><code>aud</code>:</strong> must contain this API's identifier. Without it, any token from the same IdP (issued to another app) is accepted.</li>
+    <li><strong>Token type:</strong> <code>typ: at+jwt</code> for access tokens (RFC 9068); never accept an ID token as an access token.</li>
+    <li><strong>Authorities:</strong> map scopes and roles, then authorize the request (scope per endpoint, ownership per object).</li>
+    <li><strong>Optional:</strong> <code>jti</code> denylist lookup for sensitive operations; sender-constraint check (<code>cnf</code> claim with DPoP or mTLS).</li>
+  </ol>
+  <p>In Spring Boot, steps 3 to 10 are mostly configuration: <code>issuer-uri</code>, <code>jws-algorithms</code> and <code>audiences</code> cover the algorithm pin, key lookup, signature, timestamps, issuer and audience, and a custom <code>JwtDecoder</code> adds the rest. See <a href="#spring-boot-config">Spring Boot configuration</a>.</p>
+</div>
+
+<hr>
+
+<div id="jwks-rotation">
+  <h2>JWKS and key rotation</h2>
+  <pre>GET https://idp.example.com/.well-known/openid-configuration
+{
+  "issuer": "https://idp.example.com",
+  "authorization_endpoint": "https://idp.example.com/authorize",
+  "token_endpoint": "https://idp.example.com/oauth/token",
+  "jwks_uri": "https://idp.example.com/.well-known/jwks.json",
+  "id_token_signing_alg_values_supported": ["RS256", "ES256"],
+  ...
+}
+
+GET https://idp.example.com/.well-known/jwks.json
+{
+  "keys": [
+    { "kty": "RSA", "kid": "2026-11-rsa", "use": "sig", "alg": "RS256", "n": "0vx7ag...", "e": "AQAB" },
+    { "kty": "RSA", "kid": "2026-08-rsa", "use": "sig", "alg": "RS256", "n": "xjlCRB...", "e": "AQAB" }
+  ]
+}</pre>
+  <ul>
+    <li><strong>Discovery:</strong> <code>issuer-uri</code> lets Spring read <code>/.well-known/openid-configuration</code> (or the OAuth2 metadata endpoint, RFC 8414) to find <code>jwks_uri</code> and verify that the advertised issuer matches.</li>
+    <li><strong>Key selection:</strong> the token's <code>kid</code> header names the key. Several keys are published at once, which is what makes rotation seamless.</li>
+    <li><strong>Caching:</strong> verifiers cache the JWK Set (Spring's Nimbus-based decoder caches it, and you can plug in a Spring <code>Cache</code>). On an <strong>unknown <code>kid</code></strong>, the decoder refetches once, so a newly published key is picked up without a restart.</li>
+    <li><strong>Rate-limit refetching:</strong> an attacker can send tokens with random <code>kid</code> values to make every request trigger a JWKS download. Libraries enforce a minimum refetch interval; a gateway should do the same.</li>
+  </ul>
+  <h3>Zero-downtime rotation procedure</h3>
+  <pre>time ------------------------------------------------------------------------------&gt;
+JWKS:     [K1]       [K1, K2]            [K1, K2]              [K2]
+signing:   K1           K1                  K2                   K2
+          | 1. publish K2 | 2. wait for caches | 3. sign with K2 | 4. remove K1 after
+          | (not used yet)| to refresh (TTL)   |                 | max token lifetime</pre>
+  <ol>
+    <li><strong>Publish</strong> the new public key (K2) in the JWKS next to the old one, but keep signing with K1.</li>
+    <li><strong>Wait</strong> at least the verifiers' JWKS cache TTL, so every service knows K2 before it sees a token signed with it.</li>
+    <li><strong>Switch signing</strong> to K2. Tokens signed with K1 still verify because K1 is still published.</li>
+    <li><strong>Remove K1</strong> once the longest-lived token signed with K1 has expired (access token lifetime, or longer for anything else signed with it).</li>
+  </ol>
+  <p><strong>Emergency rotation</strong> (private key leaked): remove the compromised key immediately and accept that every token signed with it becomes invalid. This is also the bluntest form of mass revocation.</p>
+</div>
+
+<hr>
+
+<div id="oauth2-roles-flows">
+  <h2>OAuth2 roles and flows</h2>
+  <p><strong>OAuth 2.0</strong> (RFC 6749) is a framework for <strong>delegated authorization</strong>: a user lets an application call an API on their behalf without giving it their password.</p>
+  <table>
+    <thead>
+      <tr><th>Role</th><th>Who it is</th><th>Example</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Resource owner</strong></td><td>The user who owns the data</td><td>A customer</td></tr>
+      <tr><td><strong>Client</strong></td><td>The application requesting access</td><td>Shop SPA, mobile app, BFF</td></tr>
+      <tr><td><strong>Authorization server</strong></td><td>Authenticates the user, issues tokens</td><td>Keycloak, Okta, Auth0, Entra ID, Spring Authorization Server</td></tr>
+      <tr><td><strong>Resource server</strong></td><td>The API that accepts access tokens</td><td><code>orders-api</code> (Spring Boot resource server)</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Confidential clients</strong> run on a server and can keep a <code>client_secret</code> (or a private key). <strong>Public clients</strong> (SPAs, mobile and desktop apps) cannot: anything shipped to a device can be extracted.</p>
+
+  <h3 id="auth-code-pkce">Authorization code flow with PKCE</h3>
+  <pre>Browser / App (client)        Authorization server                 Resource server (API)
+      |                                |                                      |
+ 1.   | code_verifier = random 43-128 chars (kept in memory/session)          |
+      | code_challenge = BASE64URL(SHA256(code_verifier))                     |
+      | state = random (CSRF), nonce = random (OIDC)                          |
+      |                                |                                      |
+ 2.   |--- GET /authorize? ------------&gt;|                                      |
+      |    response_type=code          |                                      |
+      |    client_id=shop-web          |                                      |
+      |    redirect_uri=https://shop.example.com/callback                     |
+      |    scope=openid orders:read    |                                      |
+      |    state=af0ifjsldkj  nonce=n-0S6_WzA2Mj                              |
+      |    code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM          |
+      |    code_challenge_method=S256  |                                      |
+      |                                |                                      |
+ 3.   |&lt;-- login page, MFA, consent --&gt;|  stores code_challenge with the code  |
+      |                                |                                      |
+ 4.   |&lt;-- 302 redirect_uri?code=SplxlOBeZQQYbYS6WxSbIA&amp;state=af0ifjsldkj ----|
+      |    client checks: state equals the value it sent                      |
+      |                                |                                      |
+ 5.   |--- POST /token ----------------&gt;|  back channel, not via the browser   |
+      |    grant_type=authorization_code                                      |
+      |    code=SplxlOBeZQQYbYS6WxSbIA |                                      |
+      |    redirect_uri=(same as step 2)                                      |
+      |    client_id=shop-web          |                                      |
+      |    code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk           |
+      |    (+ client authentication if confidential)                          |
+      |                                |  checks BASE64URL(SHA256(verifier))  |
+      |                                |  == stored challenge; code single-use|
+ 6.   |&lt;-- access_token, id_token, refresh_token, expires_in ------------------|
+      |    client validates id_token (sig, iss, aud=client_id, exp, nonce)    |
+      |                                |                                      |
+ 7.   |--- GET /api/orders  Authorization: Bearer &lt;access_token&gt; ------------&gt;|
+      |&lt;-- 200 -----------------------------------------------------------------|</pre>
+  <h3 id="why-pkce">Why PKCE exists</h3>
+  <ul>
+    <li><strong>The attack: authorization code interception.</strong> On mobile, a malicious app can register the same custom URL scheme (<code>shopapp://callback</code>) and receive the redirect with the code. Codes can also leak through browser history, logs, referrer headers or a misconfigured redirect.</li>
+    <li><strong>Why a secret does not help:</strong> a public client has no <code>client_secret</code> it can protect, so anyone holding the code could redeem it at the token endpoint.</li>
+    <li><strong>How PKCE fixes it (RFC 7636):</strong> the client creates a one-time secret (<code>code_verifier</code>) per login and sends only its SHA-256 hash in the front channel. The code is redeemable only with the original verifier, which never left the client. An interceptor has the code but not the verifier.</li>
+    <li><strong>Always <code>S256</code>, never <code>plain</code>:</strong> with <code>plain</code> the challenge equals the verifier, so whoever sees the authorization request sees the secret.</li>
+    <li><strong>For confidential clients too:</strong> PKCE also prevents authorization code injection (an attacker getting their own code redeemed in the victim's session). The OAuth 2.0 Security BCP (RFC 9700) recommends it for all clients, and the OAuth 2.1 draft makes it mandatory.</li>
+  </ul>
+  <h3>state vs nonce vs PKCE</h3>
+  <table>
+    <thead>
+      <tr><th>Parameter</th><th>Protects against</th><th>Checked by</th><th>Bound to</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>state</code></td><td>CSRF on the redirect (attacker's code injected into victim's session); also carries app state</td><td>Client, on the callback</td><td>The user's browser session</td></tr>
+      <tr><td><code>nonce</code> (OIDC)</td><td>ID token replay / injection</td><td>Client, inside the <code>id_token</code></td><td>The authentication request</td></tr>
+      <tr><td>PKCE</td><td>Code interception and code injection</td><td>Authorization server, at the token endpoint</td><td>The client instance that started the flow</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="client-credentials">Client credentials flow</h3>
+  <pre>orders-service                            Authorization server
+     |--- POST /token ---------------------------&gt;|
+     |    grant_type=client_credentials           |
+     |    scope=inventory:read                    |
+     |    (client_id + client_secret, or a signed |
+     |     JWT assertion, or mTLS)                |
+     |&lt;-- access_token (aud=inventory-api), expires_in=300   (no refresh token)
+     |
+     |--- GET /inventory  Authorization: Bearer ... --&gt; inventory-service</pre>
+  <ul>
+    <li><strong>No user:</strong> the client is the resource owner. <code>sub</code> is usually the client id, and authorization is based on the client's scopes.</li>
+    <li><strong>No refresh token:</strong> the client can simply request a new token; cache it until shortly before <code>exp</code>.</li>
+    <li><strong>Client authentication:</strong> prefer <code>private_key_jwt</code> or mTLS over shared secrets; rotate secrets otherwise.</li>
+  </ul>
+
+  <h3>Refresh token flow</h3>
+  <pre>POST /token  grant_type=refresh_token  refresh_token=RT1  client_id=shop-web
+-&gt; new access_token + new refresh_token RT2   (RT1 is now invalid: rotation)
+
+Later, someone presents RT1 again:
+-&gt; reuse detected: revoke RT2 and the whole token family, force re-login</pre>
+  <ul>
+    <li><strong>Purpose:</strong> keep access tokens short-lived (5 to 15 minutes) without asking the user to log in again.</li>
+    <li><strong>Only sent to the authorization server,</strong> never to APIs.</li>
+    <li><strong>Rotation with reuse detection:</strong> each refresh returns a new refresh token; reuse of an old one means it was stolen, so the server revokes the whole chain.</li>
+    <li><strong>Sender-constrained refresh tokens</strong> (DPoP, RFC 9449, or mTLS): the token is useless without the client's private key. RFC 9700 requires either this or rotation for public clients.</li>
+    <li><strong>Lifetimes:</strong> an idle timeout (for example 30 days) plus an absolute maximum; revoke on logout and password change.</li>
+    <li><strong>Storage:</strong> server-side in a BFF, or in platform secure storage (Keychain, Android Keystore) on mobile; never in <code>localStorage</code>.</li>
+  </ul>
+
+  <h3>Other flows</h3>
+  <ul>
+    <li><strong>Device authorization (RFC 8628):</strong> for TVs and CLIs without a browser. The device shows a short code, the user approves on a phone, and the device polls the token endpoint.</li>
+    <li><strong>Token exchange (RFC 8693):</strong> a service exchanges an incoming token for a new one with a different audience, optionally acting on behalf of the user.</li>
+    <li><strong>Implicit (deprecated):</strong> returned the access token in the URL fragment. Tokens leaked through history, referrers and logs, and there was no way to bind the token to the client. Replaced by code + PKCE.</li>
+    <li><strong>Resource owner password credentials (deprecated):</strong> the app collects the user's password itself. It trains users to type passwords into third-party apps, cannot support MFA or SSO properly, and defeats the purpose of delegation. Both are removed in OAuth 2.1.</li>
+  </ul>
+
+  <h3 id="bff">Backend for Frontend (BFF) for SPAs</h3>
+  <pre>Browser (SPA) --(HttpOnly, Secure, SameSite cookie)--&gt; BFF (Spring Boot, oauth2Login)
+                                                         | holds access + refresh tokens
+                                                         | server-side, refreshes them
+                                                         v
+                                                   APIs (Bearer token)</pre>
+  <p>The BFF is a confidential client that runs the code flow, keeps the tokens on the server, and gives the browser only a session cookie. JavaScript never sees a token, so XSS cannot exfiltrate one (it can still act while the user's page is open). CSRF protection is required because the session is a cookie. Spring Cloud Gateway's <code>TokenRelay</code> filter forwards the user's access token from the session to downstream APIs.</p>
+</div>
+
+<hr>
+
+<div id="oidc">
+  <h2>OpenID Connect: ID token vs access token vs refresh token</h2>
+  <p><strong>OpenID Connect (OIDC)</strong> is an identity layer on top of OAuth2. OAuth2 alone tells the client "you may call this API"; OIDC tells the client <strong>who the user is and how they logged in</strong>. A request with the <code>openid</code> scope returns an <code>id_token</code>; <code>profile</code> and <code>email</code> scopes add standard claims, and the <strong>UserInfo endpoint</strong> returns them for an access token.</p>
+  <table>
+    <thead>
+      <tr><th></th><th>ID token</th><th>Access token</th><th>Refresh token</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Defined by</strong></td><td>OIDC</td><td>OAuth2</td><td>OAuth2</td></tr>
+      <tr><td><strong>Audience</strong></td><td>The client (<code>aud</code> = client id)</td><td>The API (<code>aud</code> = resource)</td><td>The authorization server</td></tr>
+      <tr><td><strong>Purpose</strong></td><td>Proves to the client that the user authenticated</td><td>Authorizes API calls</td><td>Gets new access tokens</td></tr>
+      <tr><td><strong>Format</strong></td><td>Always a signed JWT</td><td>JWT or opaque</td><td>Usually opaque</td></tr>
+      <tr><td><strong>Key claims</strong></td><td><code>sub</code>, <code>auth_time</code>, <code>nonce</code>, <code>amr</code>, <code>acr</code>, <code>azp</code></td><td><code>scope</code>, <code>aud</code>, <code>client_id</code></td><td>None the client should read</td></tr>
+      <tr><td><strong>Lifetime</strong></td><td>Short; consumed at login</td><td>Short (5 to 15 min)</td><td>Long (days to weeks), revocable</td></tr>
+      <tr><td><strong>Sent to</strong></td><td>Nobody (stays in the client)</td><td>Resource servers</td><td>Only the token endpoint</td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Pitfall:</b> never send an <code>id_token</code> to an API as a bearer token. Its audience is the client, it carries no scopes, and an API that accepts it would also accept ID tokens issued to <em>any other</em> client of the same IdP. The audience check and the <code>typ: at+jwt</code> check exist to reject this.</div>
+</div>
+
+<hr>
+
+<div id="opaque-vs-jwt">
+  <h2>Opaque tokens and introspection vs JWT</h2>
+  <p>An <strong>opaque token</strong> is a random reference string. The resource server learns what it means by calling the authorization server's <strong>introspection endpoint</strong> (RFC 7662), which returns <code>{"active": true, "sub": ..., "scope": ..., "exp": ...}</code>.</p>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>JWT (self-contained)</th><th>Opaque + introspection</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Validation</strong></td><td>Local: signature + claims</td><td>Network call per token (cacheable)</td></tr>
+      <tr><td><strong>Latency / availability</strong></td><td>No dependency on the IdP per request</td><td>IdP on the hot path</td></tr>
+      <tr><td><strong>Revocation</strong></td><td>Hard (until <code>exp</code>)</td><td>Instant (<code>active: false</code>)</td></tr>
+      <tr><td><strong>Privacy</strong></td><td>Claims readable by the client</td><td>Nothing readable</td></tr>
+      <tr><td><strong>Size</strong></td><td>Large</td><td>Small</td></tr>
+      <tr><td><strong>Spring config</strong></td><td><code>oauth2ResourceServer(rs -&gt; rs.jwt(...))</code></td><td><code>oauth2ResourceServer(rs -&gt; rs.opaqueToken(...))</code></td></tr>
+    </tbody>
+  </table>
+  <pre>spring:
+  security:
+    oauth2:
+      resourceserver:
+        opaquetoken:
+          introspection-uri: https://idp.example.com/oauth2/introspect
+          client-id: orders-api  # the resource server authenticates to introspect
+          client-secret: ${INTROSPECTION_SECRET}</pre>
+  <h3>Phantom token pattern</h3>
+  <pre>Client --(opaque token)--&gt; Gateway --introspect / cache--&gt; IdP
+                              |
+                              +--(short-lived JWT with claims)--&gt; internal services</pre>
+  <p>External clients only see opaque tokens (nothing to read, instant revocation), while internal services get JWTs they can validate locally. The gateway caches introspection results for a short time to keep the IdP off the hot path.</p>
+</div>
+
+<hr>
+
+<div id="spring-boot-config">
+  <h2>Spring Boot configuration</h2>
+  <p>This section is the single reference for resource server configuration; the filter chain around it is explained in <a href="/spring-boot/spring-security/#filter-chain-config">Spring Security configuration</a>.</p>
+  <h3>Resource server: dependency and properties</h3>
+  <pre>&lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-oauth2-resource-server&lt;/artifactId&gt;
+&lt;/dependency&gt;</pre>
+  <pre># application.yml: the property-only version covers validation steps 3 to 10
+spring:
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          # iss check + discovery of jwks_uri (Keycloak, Okta, Auth0, Entra ID, Cognito)
+          issuer-uri: https://idp.example.com/realms/shop
+          jwk-set-uri: https://idp.example.com/realms/shop/protocol/openid-connect/certs
+          jws-algorithms: RS256                                  # algorithm allow-list
+          audiences: orders-api                                  # aud check</pre>
+  <p>With these properties Boot creates a <code>NimbusJwtDecoder</code> that, on first use, reads the OIDC discovery document to find the JWKS, then for every token verifies the signature with the key named by <code>kid</code>, checks <code>exp</code>/<code>nbf</code> (60 seconds of skew), <code>iss</code> and <code>aud</code>, and maps the <code>scope</code>/<code>scp</code> claim to <code>SCOPE_*</code> authorities. <code>oauth2ResourceServer(rs -&gt; rs.jwt(...))</code> in the chain switches it on.</p>
+  <div class="warn-box"><b>Pitfall:</b> with only <code>issuer-uri</code> configured, the service must reach the IdP's discovery endpoint before it can validate its first token. Setting <code>jwk-set-uri</code> too avoids the discovery call; keys are still fetched on demand and cached.</div>
+  <h3>Custom JwtDecoder: extra validators</h3>
+  <pre>@Configuration
+class JwtConfig {
+
+    @Bean
+    JwtDecoder jwtDecoder(@Value("${spring.security.oauth2.resourceserver.jwt.jwk-set-uri}") String jwkSetUri,
+                          @Value("${spring.security.oauth2.resourceserver.jwt.issuer-uri}") String issuer) {
+        NimbusJwtDecoder decoder = NimbusJwtDecoder.withJwkSetUri(jwkSetUri)
+                .jwsAlgorithm(SignatureAlgorithm.RS256)  // pin: no "none", no HS256
+                .build();
+
+        OAuth2TokenValidator&lt;Jwt&gt; audience = new JwtClaimValidator&lt;List&lt;String&gt;&gt;(
+                JwtClaimNames.AUD, aud -&gt; aud != null &amp;&amp; aud.contains("orders-api"));
+
+        OAuth2TokenValidator&lt;Jwt&gt; accessTokenType = jwt -&gt;
+                "at+jwt".equalsIgnoreCase(String.valueOf(jwt.getHeaders().get("typ")))
+                        ? OAuth2TokenValidatorResult.success()
+                        : OAuth2TokenValidatorResult.failure(
+                                new OAuth2Error("invalid_token", "not an access token", null));
+
+        decoder.setJwtValidator(new DelegatingOAuth2TokenValidator&lt;&gt;(
+                JwtValidators.createDefaultWithIssuer(issuer),  // exp, nbf (60s skew) + iss
+                audience,
+                accessTokenType));  // only if your IdP sets typ
+        return decoder;
+    }
+}</pre>
+  <ul>
+    <li>Defining your own <code>JwtDecoder</code> bean replaces Boot's, so the <code>audiences</code> and <code>jws-algorithms</code> properties no longer apply: put every check in the bean.</li>
+    <li>Failures return 401 with <code>WWW-Authenticate: Bearer error="invalid_token", error_description="..."</code>; log the reason server-side, not the token.</li>
+  </ul>
+  <h3>Mapping roles claims to authorities</h3>
+  <pre>@Bean
+JwtAuthenticationConverter jwtAuthenticationConverter() {
+    JwtGrantedAuthoritiesConverter scopes = new JwtGrantedAuthoritiesConverter();  // scope/scp -&gt; SCOPE_x
+
+    JwtGrantedAuthoritiesConverter roles = new JwtGrantedAuthoritiesConverter();
+    roles.setAuthoritiesClaimName("roles");
+    roles.setAuthorityPrefix("ROLE_");  // roles: ["CUSTOMER"] -&gt; ROLE_CUSTOMER
+
+    JwtAuthenticationConverter converter = new JwtAuthenticationConverter();
+    converter.setJwtGrantedAuthoritiesConverter(jwt -&gt; {
+        List&lt;GrantedAuthority&gt; all = new ArrayList&lt;&gt;(scopes.convert(jwt));
+        all.addAll(roles.convert(jwt));
+        return all;
+    });
+    converter.setPrincipalClaimName("sub");  // authentication.getName()
+    return converter;
+}</pre>
+  <ul>
+    <li>A <code>JwtAuthenticationConverter</code> bean is picked up by <code>oauth2ResourceServer(rs -&gt; rs.jwt(Customizer.withDefaults()))</code>; or set it explicitly with <code>jwt.jwtAuthenticationConverter(...)</code>.</li>
+    <li>Keycloak puts roles under <code>realm_access.roles</code> (a nested claim): write a small converter that reads <code>jwt.getClaimAsMap("realm_access")</code>.</li>
+    <li>Use the identity in controllers with <code>@AuthenticationPrincipal Jwt jwt</code> and <code>jwt.getSubject()</code> (example below).</li>
+  </ul>
+  <h3 id="cognito">Amazon Cognito as the issuer</h3>
+  <ul>
+    <li><strong>Issuer:</strong> <code>https://cognito-idp.&lt;region&gt;.amazonaws.com/&lt;userPoolId&gt;</code>; discovery and JWKS work with <code>issuer-uri</code> as usual.</li>
+    <li><strong>No <code>aud</code> in access tokens:</strong> Cognito access tokens carry <code>client_id</code> instead (ID tokens have <code>aud</code>). Configuring <code>audiences</code> therefore rejects every access token with "The aud claim is not valid". Validate <code>client_id</code> with a custom validator instead, and check <code>token_use</code> so ID tokens are refused.</li>
+    <li><strong>Groups:</strong> the <code>cognito:groups</code> claim holds the user's groups; map it to <code>ROLE_*</code>. Scopes from resource servers defined in the user pool appear in <code>scope</code> as usual, which is also what client credentials tokens carry.</li>
+  </ul>
+  <pre>@Bean
+JwtDecoder jwtDecoder(OAuth2ResourceServerProperties props) {
+    String issuer = props.getJwt().getIssuerUri();
+    NimbusJwtDecoder decoder = JwtDecoders.fromIssuerLocation(issuer);
+    decoder.setJwtValidator(new DelegatingOAuth2TokenValidator&lt;&gt;(
+            JwtValidators.createDefaultWithIssuer(issuer),
+            new JwtClaimValidator&lt;String&gt;("client_id", "orders-app-client-id"::equals),
+            new JwtClaimValidator&lt;String&gt;("token_use", "access"::equals)));  // not an ID token
+    return decoder;
+}
+
+@Bean
+JwtAuthenticationConverter cognitoAuthenticationConverter() {
+    JwtGrantedAuthoritiesConverter groups = new JwtGrantedAuthoritiesConverter();
+    groups.setAuthoritiesClaimName("cognito:groups");
+    groups.setAuthorityPrefix("ROLE_");  // group "ADMIN" -&gt; ROLE_ADMIN
+    JwtAuthenticationConverter converter = new JwtAuthenticationConverter();
+    converter.setJwtGrantedAuthoritiesConverter(groups);
+    return converter;
+}</pre>
+  <p>If you need scopes as well as groups, combine two converters as in the previous example. AWS-side setup (user pools, app clients, API Gateway authorizers) is on <a href="/spring-boot/aws-integration/#cognito">AWS integration: Cognito</a>.</p>
+  <h3>Resource server: scopes and the current user</h3>
+  <p>In the chain, protect endpoints with <code>hasAuthority("SCOPE_orders:read")</code> per method and path, keep it <code>STATELESS</code> and CSRF-free, and enable <code>oauth2ResourceServer(rs -&gt; rs.jwt(Customizer.withDefaults()))</code>; the full chain is in <a href="/spring-boot/spring-security/#filter-chain-config">Spring Security configuration</a>. In controllers, inject the validated token:</p>
+  <pre>@GetMapping("/api/orders")
+List&lt;OrderView&gt; myOrders(@AuthenticationPrincipal Jwt jwt) {
+    // ownership from the token, not a parameter
+    return orders.findByCustomer(jwt.getSubject());
+}</pre>
+  <p>Ownership checks built on <code>sub</code> are in <a href="/spring-boot/spring-security/#ownership">Spring Security: object-level authorization</a>.</p>
+  <h3>Multi-tenant issuers</h3>
+  <pre>JwtIssuerAuthenticationManagerResolver resolver = JwtIssuerAuthenticationManagerResolver
+        .fromTrustedIssuers("https://idp.example.com/realms/tenant-a",
+                            "https://idp.example.com/realms/tenant-b");
+http.oauth2ResourceServer(rs -&gt; rs.authenticationManagerResolver(resolver));
+// reads iss (unverified) only to choose the issuer, then fully validates against that issuer's keys</pre>
+  <h3>OAuth2 client: login with OIDC</h3>
+  <pre># spring-boot-starter-oauth2-client
+spring:
+  security:
+    oauth2:
+      client:
+        registration:
+          keycloak:
+            client-id: shop-web
+            client-secret: ${KEYCLOAK_CLIENT_SECRET}
+            scope: openid, profile, email
+            # authorization-grant-type defaults to authorization_code for oauth2Login
+            # redirect-uri defaults to {baseUrl}/login/oauth2/code/{registrationId}
+          google:  # well-known provider: endpoints are built in
+            client-id: ${GOOGLE_CLIENT_ID}
+            client-secret: ${GOOGLE_CLIENT_SECRET}
+            scope: openid, email
+        provider:
+          keycloak:
+            # discovery fills in all endpoints
+            issuer-uri: https://idp.example.com/realms/shop</pre>
+  <pre>@Bean
+SecurityFilterChain web(HttpSecurity http, ClientRegistrationRepository registrations) throws Exception {
+    DefaultOAuth2AuthorizationRequestResolver resolver =
+            new DefaultOAuth2AuthorizationRequestResolver(registrations, "/oauth2/authorization");
+    resolver.setAuthorizationRequestCustomizer(OAuth2AuthorizationRequestCustomizers.withPkce());
+                                                    // PKCE for a confidential client too
+    http.authorizeHttpRequests(auth -&gt; auth.anyRequest().authenticated())
+        .oauth2Login(login -&gt; login.authorizationEndpoint(a -&gt; a.authorizationRequestResolver(resolver)));
+    return http.build();  // principal is an OidcUser; CSRF stays on
+}</pre>
+  <p>Spring Security applies PKCE automatically for public clients (<code>client-authentication-method: none</code>), and validates the ID token (signature, <code>iss</code>, <code>aud</code>, <code>exp</code>, <code>nonce</code>) for you.</p>
+  <h3>Calling another service with client credentials (RestClient)</h3>
+  <pre>spring:
+  security:
+    oauth2:
+      client:
+        registration:
+          inventory:
+            provider: keycloak
+            client-id: orders-service
+            client-secret: ${ORDERS_CLIENT_SECRET}
+            authorization-grant-type: client_credentials
+            scope: inventory:read</pre>
+  <pre>@Configuration
+class InventoryClientConfig {
+
+    @Bean
+    OAuth2AuthorizedClientManager authorizedClientManager(ClientRegistrationRepository registrations,
+                                                          OAuth2AuthorizedClientService clients) {
+        var manager = new AuthorizedClientServiceOAuth2AuthorizedClientManager(registrations, clients);
+        manager.setAuthorizedClientProvider(OAuth2AuthorizedClientProviderBuilder.builder()
+                .clientCredentials()
+                .build());  // works outside an HTTP request (jobs, listeners)
+        return manager;
+    }
+
+    @Bean
+    RestClient inventoryClient(RestClient.Builder builder, OAuth2AuthorizedClientManager manager) {
+        return builder.baseUrl("https://inventory.internal")
+                // Spring Security 6.4+
+                .requestInterceptor(new OAuth2ClientHttpRequestInterceptor(manager))
+                .build();
+    }
+}
+
+// usage: the interceptor obtains, caches and renews the token for the "inventory" registration
+StockLevel stock = inventoryClient.get().uri("/stock/{sku}", sku)
+        .attributes(clientRegistrationId("inventory"))
+        .retrieve().body(StockLevel.class);
+// static import: RequestAttributeClientRegistrationIdResolver.clientRegistrationId</pre>
+  <p>Before 6.4, the same was done with <code>ServletOAuth2AuthorizedClientExchangeFilterFunction</code> on a <code>WebClient</code>, or a hand-written interceptor calling <code>manager.authorize(...)</code>. To run your own authorization server, use the <strong>Spring Authorization Server</strong> project.</p>
+</div>
+
+<hr>
+
+<div id="own-jwt-login">
+  <h2>Rolling your own JWT login (common interview coding task)</h2>
+  <p>"Implement JWT authentication in Spring Boot" is a classic live-coding task. The correct answer uses only Spring Security building blocks: a login endpoint authenticates through the <code>AuthenticationManager</code>, issues an RS256-signed JWT with <code>JwtEncoder</code>, and the same (or another) service validates it with the standard resource server support. <strong>No hand-written JWT filter</strong>, no JWT parsing library calls in your code.</p>
+  <pre>POST /api/auth/login {username, password}
+   -&gt; AuthenticationManager (DaoAuthenticationProvider: UserDetailsService + PasswordEncoder)
+   -&gt; JwtEncoder signs claims with the RSA private key (kid in header)
+   &lt;- { accessToken, tokenType: "Bearer", expiresIn: 900 }
+
+GET /api/orders   Authorization: Bearer eyJ...
+   -&gt; BearerTokenAuthenticationFilter -&gt; JwtDecoder (RSA public key): signature, exp, iss, aud
+   -&gt; JwtAuthenticationToken in the SecurityContext -&gt; authorization rules</pre>
+  <h3>1. Keys, encoder and decoder</h3>
+  <pre>@Configuration
+class JwtKeyConfig {
+
+    static final String ISSUER = "https://orders.example.com";
+
+    // Demo: generated at startup. Production: load from a keystore, KMS or Secrets Manager,
+    // otherwise every restart invalidates all tokens and each instance signs with a different key.
+    @Bean
+    RSAKey rsaKey() throws NoSuchAlgorithmException {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        KeyPair pair = generator.generateKeyPair();
+        return new RSAKey.Builder((RSAPublicKey) pair.getPublic())
+                .privateKey((RSAPrivateKey) pair.getPrivate())
+                .keyID(UUID.randomUUID().toString())  // written to the kid header
+                .build();
+    }
+
+    @Bean
+    JwtEncoder jwtEncoder(RSAKey rsaKey) {
+        // com.nimbusds.jose.proc.SecurityContext, not Spring Security's SecurityContext
+        JWKSource&lt;SecurityContext&gt; jwks = new ImmutableJWKSet&lt;&gt;(new JWKSet(rsaKey));
+        return new NimbusJwtEncoder(jwks);
+    }
+
+    @Bean
+    JwtDecoder jwtDecoder(RSAKey rsaKey) throws JOSEException {
+        NimbusJwtDecoder decoder = NimbusJwtDecoder.withPublicKey(rsaKey.toRSAPublicKey()).build();  // RS256
+        decoder.setJwtValidator(new DelegatingOAuth2TokenValidator&lt;&gt;(
+                JwtValidators.createDefaultWithIssuer(ISSUER),  // exp, nbf, iss
+                new JwtClaimValidator&lt;List&lt;String&gt;&gt;(JwtClaimNames.AUD,
+                        aud -&gt; aud != null &amp;&amp; aud.contains("orders-api"))));
+        return decoder;
+    }
+}</pre>
+  <h3>2. Security configuration</h3>
+  <pre>@Configuration
+@EnableWebSecurity
+class SecurityConfig {
+
+    @Bean
+    SecurityFilterChain api(HttpSecurity http) throws Exception {
+        http.authorizeHttpRequests(auth -&gt; auth
+                .requestMatchers(HttpMethod.POST, "/api/auth/login").permitAll()
+                .requestMatchers("/error").permitAll()
+                .anyRequest().authenticated())
+            .csrf(csrf -&gt; csrf.disable())  // bearer header only
+            .sessionManagement(s -&gt; s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .oauth2ResourceServer(rs -&gt; rs.jwt(Customizer.withDefaults()));  // uses the JwtDecoder bean
+        return http.build();
+    }
+
+    // Exposed as a bean so the login controller can call it; the JWT provider is separate
+    @Bean
+    AuthenticationManager authenticationManager(UserDetailsService users, PasswordEncoder encoder) {
+        DaoAuthenticationProvider provider = new DaoAuthenticationProvider();
+        provider.setUserDetailsService(users);  // e.g. the JPA-backed one on the Spring Security page
+        provider.setPasswordEncoder(encoder);
+        return new ProviderManager(provider);
+    }
+
+    @Bean
+    PasswordEncoder passwordEncoder() {
+        return PasswordEncoderFactories.createDelegatingPasswordEncoder();
+    }
+}</pre>
+  <h3>3. Login endpoint issuing the token</h3>
+  <pre>@RestController
+@RequestMapping("/api/auth")
+class AuthController {
+
+    private static final Duration ACCESS_TOKEN_TTL = Duration.ofMinutes(15);
+
+    private final AuthenticationManager authenticationManager;
+    private final JwtEncoder encoder;
+
+    AuthController(AuthenticationManager authenticationManager, JwtEncoder encoder) {
+        this.authenticationManager = authenticationManager;
+        this.encoder = encoder;
+    }
+
+    record LoginRequest(@NotBlank String username, @NotBlank @Size(max = 128) String password) {}
+    record TokenResponse(String accessToken, String tokenType, long expiresIn) {}
+
+    @PostMapping("/login")
+    TokenResponse login(@Valid @RequestBody LoginRequest request) {
+        Authentication auth = authenticationManager.authenticate(
+                UsernamePasswordAuthenticationToken.unauthenticated(request.username(), request.password()));
+
+        List&lt;String&gt; roles = auth.getAuthorities().stream()
+                .map(GrantedAuthority::getAuthority)
+                .filter(a -&gt; a.startsWith("ROLE_"))
+                .map(a -&gt; a.substring("ROLE_".length()))
+                .toList();
+
+        Instant now = Instant.now();
+        JwtClaimsSet claims = JwtClaimsSet.builder()
+                .issuer(JwtKeyConfig.ISSUER)
+                .audience(List.of("orders-api"))
+                .subject(auth.getName())  // a stable user id is better than an email
+                .issuedAt(now)
+                .expiresAt(now.plus(ACCESS_TOKEN_TTL))
+                .id(UUID.randomUUID().toString())  // jti: enables denylisting
+                .claim("roles", roles)
+                .build();
+        JwsHeader header = JwsHeader.with(SignatureAlgorithm.RS256).build();  // kid added from the JWK
+        String token = encoder.encode(JwtEncoderParameters.from(header, claims)).getTokenValue();
+        return new TokenResponse(token, "Bearer", ACCESS_TOKEN_TTL.toSeconds());
+    }
+
+    @ExceptionHandler(AuthenticationException.class)
+    ResponseEntity&lt;ProblemDetail&gt; loginFailed(AuthenticationException e) {
+        // same message for unknown user, wrong password, locked: no user enumeration
+        return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                .body(ProblemDetail.forStatusAndDetail(HttpStatus.UNAUTHORIZED, "Invalid credentials"));
+    }
+}</pre>
+  <h3>4. Using the token</h3>
+  <ul>
+    <li><strong>Authorities:</strong> the resource server maps <code>scope</code> to <code>SCOPE_*</code> by default; for the <code>roles</code> claim above register the roles converter from <a href="#spring-boot-config">Spring Boot configuration</a>, so <code>hasRole("ADMIN")</code> works.</li>
+    <li><strong>Other services verifying the token</strong> should get the public key from a JWKS endpoint rather than a copied PEM, so keys can rotate: publish <code>new JWKSet(rsaKey.toPublicJWK()).toJSONObject()</code> at <code>/.well-known/jwks.json</code> (permitted) and point their <code>jwk-set-uri</code> at it.</li>
+    <li><strong>Refresh tokens:</strong> random opaque values, stored hashed server-side with a user and expiry, rotated on every use with reuse detection, revoked on logout. Never a second long-lived JWT. See <a href="#revocation">Revocation</a>.</li>
+    <li><strong>Access token lifetime:</strong> 5 to 15 minutes; a <code>jti</code> denylist only where instant revocation matters.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> the popular tutorial pattern (a custom <code>OncePerRequestFilter</code> that parses the header with a JWT library, often with an HS256 secret in <code>application.properties</code>) tends to miss algorithm pinning, audience checks, proper 401 responses with <code>WWW-Authenticate</code>, and error handling. <code>oauth2ResourceServer().jwt()</code> already does all of it; say so in the interview.</div>
+  <h3>Why you would still prefer an identity provider in production</h3>
+  <ul>
+    <li><strong>Everything around login is the hard part:</strong> MFA, passkeys, password reset, email verification, account lockout, social login and SSO across apps.</li>
+    <li><strong>Token lifecycle:</strong> refresh token rotation, revocation endpoints, key rotation with JWKS, consent, logout across clients.</li>
+    <li><strong>Security and compliance:</strong> audited implementations of OAuth2/OIDC, brute-force protection, audit logs.</li>
+    <li><strong>Separation:</strong> your services become pure resource servers that only validate tokens; changing the IdP is a configuration change.</li>
+  </ul>
+  <p>Options: Keycloak, Okta, Auth0, Entra ID, Amazon Cognito, or <strong>Spring Authorization Server</strong> if you must run your own standards-compliant authorization server. Hand-rolled login is acceptable for a small single application, internal tools, or as the interview exercise itself.</p>
+  <div class="tip-box"><b>Interview tip:</b> "I'd write it this way to show I know the pieces: AuthenticationManager for the credentials check, JwtEncoder with an RSA key, the built-in resource server for validation. Then I'd say that in production I'd put an IdP in front and keep only the resource server part, because login flows, MFA and key rotation are where home-grown auth breaks."</div>
+</div>
+
+<hr>
+
+<div id="revocation">
+  <h2>Token revocation strategies</h2>
+  <p>A JWT is valid until <code>exp</code> by design: that is the price of stateless validation. Every revocation strategy adds back some state; the skill is putting it only where it is needed.</p>
+  <table>
+    <thead>
+      <tr><th>Strategy</th><th>How</th><th>Revocation delay</th><th>Cost</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Short-lived access tokens</strong></td><td>5 to 15 min <code>exp</code></td><td>Up to the lifetime</td><td>More refresh traffic</td></tr>
+      <tr><td><strong>Revocable refresh tokens</strong></td><td>Stored in DB/Redis, rotated, revoked on logout (RFC 7009 revocation endpoint)</td><td>Next refresh</td><td>Lookup on refresh only</td></tr>
+      <tr><td><strong><code>jti</code> denylist</strong></td><td>Redis key per revoked token, TTL = remaining lifetime</td><td>Instant</td><td>Redis lookup per request</td></tr>
+      <tr><td><strong>Per-user cutoff</strong></td><td>Store "tokens issued before T are invalid" (or a token version) per user; compare with <code>iat</code></td><td>Instant</td><td>Lookup per request (cacheable)</td></tr>
+      <tr><td><strong>Key rotation</strong></td><td>Remove the signing key from JWKS</td><td>After JWKS cache refresh</td><td>Logs out <em>everyone</em></td></tr>
+      <tr><td><strong>Opaque tokens + introspection</strong></td><td>IdP marks the token inactive</td><td>Instant (or cache TTL)</td><td>IdP call per request</td></tr>
+    </tbody>
+  </table>
+  <pre>// Denylist entry when a user logs out or an admin revokes a token
+void revoke(Jwt jwt) {
+    Duration ttl = Duration.between(Instant.now(), jwt.getExpiresAt());
+    if (!ttl.isNegative()) {
+        // expires with the token
+        redis.opsForValue().set("revoked:jti:" + jwt.getId(), "1", ttl);
+    }
+}
+
+// Validator added to the JwtDecoder (fail closed if Redis is down for sensitive APIs)
+class RevocationValidator implements OAuth2TokenValidator&lt;Jwt&gt; {
+    private final StringRedisTemplate redis;
+    RevocationValidator(StringRedisTemplate redis) { this.redis = redis; }
+
+    @Override
+    public OAuth2TokenValidatorResult validate(Jwt jwt) {
+        if (jwt.getId() != null &amp;&amp; Boolean.TRUE.equals(redis.hasKey("revoked:jti:" + jwt.getId()))) {
+            return OAuth2TokenValidatorResult.failure(new OAuth2Error("invalid_token", "revoked", null));
+        }
+        String cutoff = redis.opsForValue().get("revoked-before:" + jwt.getSubject());
+        if (cutoff != null &amp;&amp; jwt.getIssuedAt().isBefore(Instant.parse(cutoff))) {
+            return OAuth2TokenValidatorResult.failure(new OAuth2Error("invalid_token", "session revoked", null));
+        }
+        return OAuth2TokenValidatorResult.success();
+    }
+}</pre>
+  <ul>
+    <li><strong>Logout</strong> = revoke the refresh token at the authorization server + clear the client session (+ RP-initiated OIDC logout to end the IdP session) + optionally denylist the current access token.</li>
+    <li><strong>Password change or account compromise:</strong> set the per-user cutoff, which kills every outstanding token for that user in one write.</li>
+    <li><strong>The denylist is small:</strong> it only holds revoked, not-yet-expired tokens, which is why short lifetimes and the denylist work well together.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "Stateless and instantly revocable are a trade-off, not something you get together. I keep access tokens short, make refresh tokens the revocable part, and add a Redis denylist only for routes where minutes of exposure are unacceptable, such as payments or admin."</div>
+</div>
+
+<hr>
+
+<div id="attacks">
+  <h2>Common attacks and mitigations</h2>
+  <table>
+    <thead>
+      <tr><th>Attack</th><th>What happens</th><th>Mitigation</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong><code>alg: none</code></strong></td><td>Attacker removes the signature and sets <code>alg</code> to <code>none</code>; a naive library accepts it</td><td>Algorithm allow-list; Spring rejects unsigned JWTs</td></tr>
+      <tr><td><strong>Algorithm / key confusion</strong></td><td>Token switched to HS256 and signed with the server's RSA <em>public</em> key as the HMAC secret</td><td>Pin the algorithm per key; typed keys (RSA key cannot be an HMAC secret)</td></tr>
+      <tr><td><strong>Weak HMAC secret</strong></td><td>Offline brute force from a single captured token</td><td>32+ random bytes, or asymmetric signing</td></tr>
+      <tr><td><strong>Missing <code>aud</code> / <code>iss</code> check</strong></td><td>A token issued for another app (same IdP) is accepted</td><td>Exact issuer match, audience must contain this API</td></tr>
+      <tr><td><strong><code>kid</code> / <code>jku</code> / <code>x5u</code> injection</strong></td><td><code>kid</code> used in SQL or file paths; <code>jku</code> points to the attacker's JWKS</td><td>Treat <code>kid</code> as a lookup key only; keys come only from the configured JWKS URI</td></tr>
+      <tr><td><strong>Token leakage</strong></td><td>Tokens in URLs, logs, referrer headers, <code>localStorage</code> read by XSS</td><td>Header only, never log tokens (log <code>jti</code>/<code>sub</code>), BFF or memory storage, CSP</td></tr>
+      <tr><td><strong>CSRF with JWT cookies</strong></td><td>Cookie sent automatically on cross-site requests</td><td>CSRF tokens, <code>SameSite</code>, or bearer header</td></tr>
+      <tr><td><strong>Replay of a stolen token</strong></td><td>Bearer token used from another machine</td><td>Short <code>exp</code>; sender-constrained tokens (DPoP RFC 9449, mTLS RFC 8705)</td></tr>
+      <tr><td><strong>Refresh token theft</strong></td><td>Long-lived access for the attacker</td><td>Rotation with reuse detection, sender constraint, secure storage</td></tr>
+      <tr><td><strong><code>redirect_uri</code> manipulation / open redirect</strong></td><td>Code or token sent to an attacker-controlled URL</td><td>Exact-match registered redirect URIs (no wildcards), PKCE</td></tr>
+      <tr><td><strong>Mix-up attack</strong></td><td>Client using several IdPs is tricked into sending a code to the wrong one</td><td>Per-IdP redirect URIs, check the <code>iss</code> authorization response parameter (RFC 9207)</td></tr>
+      <tr><td><strong>Long-lived access tokens</strong></td><td>Stolen token valid for days</td><td>Minutes, plus refresh tokens</td></tr>
+      <tr><td><strong>PII in the payload</strong></td><td>Personal data readable by anyone holding the token</td><td>Opaque ids; JWE or opaque tokens if needed</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="token-storage">Token storage on clients</h3>
+  <table>
+    <thead>
+      <tr><th>Storage</th><th>XSS</th><th>CSRF</th><th>Survives reload</th><th>Verdict</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>HttpOnly; Secure; SameSite</code> cookie (BFF session)</td><td>Not readable by script</td><td>Needs CSRF protection</td><td>Yes</td><td>Preferred for browser apps</td></tr>
+      <tr><td>In-memory (JS variable, web worker)</td><td>Readable while the page runs</td><td>Not exposed</td><td>No (silent re-auth needed)</td><td>Acceptable for SPAs without a BFF</td></tr>
+      <tr><td><code>localStorage</code> / <code>sessionStorage</code></td><td>Any injected script can steal it</td><td>Not exposed</td><td>Yes</td><td>Avoid for tokens</td></tr>
+      <tr><td>Mobile secure storage (Keychain, Keystore)</td><td>n/a</td><td>n/a</td><td>Yes</td><td>Standard for native apps</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="gateway-design">
+  <h2>API gateway token validation design</h2>
+  <p>This is the design you should be able to draw and explain in three minutes: validate at the edge for efficiency and consistency, and validate again in each service because the network inside is not trusted.</p>
+  <pre>                        +-------------------- Authorization server ------------------+
+                        |  /token   /authorize   /.well-known/jwks.json  (key rotation) |
+                        +--------------------------------------------------------------+
+                                                     | JWKS fetched + cached (refresh on
+                                                     | unknown kid, rate-limited)
+Client                                               v
+  | Authorization: Bearer &lt;JWT&gt;        +-------- Edge gateway ---------+
+  +-----------------------------------&gt;| 1. strip X-User-Id, X-Scopes   |
+                                        | 2. validate JWT locally:      |
+                                        |    alg pin, kid, signature,   |
+                                        |    exp/nbf (+60s), iss, aud   |
+                                        | 3. route scope check          |   Redis
+                                        | 4. denylist (sensitive routes)|&lt;--&gt; revoked:jti
+                                        | 5. rate limit per sub/client  |&lt;--&gt; buckets
+                                        | 6. forward token (or exchange)|
+                                        |    + X-User-Id, X-Request-Id  |
+                                        +---------------+---------------+
+                                                        | mTLS (mesh)
+                         +------------------------------+------------------------+
+                         v                                                       v
+                  orders-service                                        payments-service
+         validates the JWT again (aud=orders-api)             validates exchanged token
+         fine-grained authz: owner, tenant, amount            (aud=payments-api)</pre>
+  <h3>Responsibilities at the gateway</h3>
+  <ul>
+    <li><strong>Local validation with cached JWKS:</strong> signature with a pinned algorithm, <code>exp</code>/<code>nbf</code> with small skew, exact <code>iss</code>, <code>aud</code> for the public API. No call to the IdP per request.</li>
+    <li><strong>Coarse-grained authorization:</strong> required scope per route and method (<code>POST /orders/**</code> needs <code>orders:write</code>). Business rules stay in services.</li>
+    <li><strong>Rate limiting</strong> keyed by <code>sub</code> or <code>client_id</code> (not only IP), so one abusive client cannot starve others.</li>
+    <li><strong>Strip incoming internal headers</strong> such as <code>X-User-Id</code>, <code>X-Scopes</code>, <code>X-Tenant</code> on every request, then set them from the verified token. Otherwise a client can simply send <code>X-User-Id: admin</code>.</li>
+    <li><strong>Forward</strong> the original token, or <strong>exchange</strong> it (RFC 8693) for an internal token with a narrower audience per downstream service. Opaque external tokens follow the phantom token pattern.</li>
+    <li><strong>Revocation check</strong> against a Redis <code>jti</code> denylist on sensitive routes only, to keep the common path stateless.</li>
+    <li><strong>Fail closed:</strong> if the JWKS endpoint is down, keep validating with the cached keys; reject tokens with unknown <code>kid</code> values rather than accepting them. Never fall back to "allow".</li>
+    <li><strong>Clock skew:</strong> NTP everywhere, and at most about 60 seconds of tolerance.</li>
+    <li><strong>Observability:</strong> log <code>jti</code>, <code>sub</code>, <code>client_id</code> and the rejection reason (expired, bad audience, bad signature) with metrics per reason. <strong>Never log the token.</strong></li>
+  </ul>
+  <h3>Why services validate again (zero trust)</h3>
+  <ul>
+    <li>Traffic can bypass the gateway: internal callers, misconfigured ingress, a compromised pod.</li>
+    <li>A plain <code>X-User-Id</code> header is trivially forgeable inside the network; a signed token is not.</li>
+    <li>Only the service knows fine-grained rules: ownership, tenant, amount limits. Validation is cheap with cached keys.</li>
+  </ul>
+  <h3>Spring Cloud Gateway (WebFlux) configuration</h3>
+  <pre>// dependencies: Spring Cloud Gateway (WebFlux) + spring-boot-starter-oauth2-resource-server
+@Configuration
+@EnableWebFluxSecurity
+class GatewaySecurityConfig {
+
+    @Bean
+    SecurityWebFilterChain gatewaySecurity(ServerHttpSecurity http) {
+        return http
+                .csrf(ServerHttpSecurity.CsrfSpec::disable)  // bearer tokens only
+                .authorizeExchange(ex -&gt; ex
+                        .pathMatchers("/actuator/health").permitAll()
+                        .pathMatchers(HttpMethod.GET, "/orders/**").hasAuthority("SCOPE_orders:read")
+                        .pathMatchers(HttpMethod.POST, "/orders/**").hasAuthority("SCOPE_orders:write")
+                        .anyExchange().authenticated())
+                .oauth2ResourceServer(rs -&gt; rs.jwt(Customizer.withDefaults()))
+                .build();
+    }
+
+    @Bean
+    ReactiveJwtDecoder jwtDecoder(@Value("${idp.jwk-set-uri}") String jwkSetUri,
+                                  @Value("${idp.issuer}") String issuer) {
+        NimbusReactiveJwtDecoder decoder = NimbusReactiveJwtDecoder.withJwkSetUri(jwkSetUri)
+                .jwsAlgorithm(SignatureAlgorithm.RS256)
+                .build();
+        decoder.setJwtValidator(new DelegatingOAuth2TokenValidator&lt;&gt;(
+                JwtValidators.createDefaultWithIssuer(issuer),
+                new JwtClaimValidator&lt;List&lt;String&gt;&gt;(JwtClaimNames.AUD,
+                        aud -&gt; aud != null &amp;&amp; aud.contains("shop-api"))));
+        return decoder;
+    }
+
+    private static final List&lt;String&gt; INTERNAL_HEADERS = List.of("X-User-Id", "X-Client-Id", "X-Scopes");
+
+    @Bean
+    GlobalFilter identityHeaders() {  // strip first, then set from the token
+        return (exchange, chain) -&gt; {
+            ServerWebExchange cleaned = exchange.mutate()
+                    .request(r -&gt; r.headers(h -&gt; INTERNAL_HEADERS.forEach(h::remove)))
+                    .build();
+            return cleaned.getPrincipal()
+                    .filter(JwtAuthenticationToken.class::isInstance)
+                    .cast(JwtAuthenticationToken.class)
+                    .map(auth -&gt; cleaned.mutate().request(r -&gt; r.headers(h -&gt; {
+                        h.set("X-User-Id", auth.getToken().getSubject());
+                        h.set("X-Client-Id", auth.getToken().getClaimAsString("client_id"));
+                    })).build())
+                    .defaultIfEmpty(cleaned)
+                    .flatMap(chain::filter);
+        };
+    }
+
+    @Bean
+    KeyResolver principalKeyResolver() {  // rate limit per user / client
+        return exchange -&gt; exchange.getPrincipal().map(Principal::getName).defaultIfEmpty("anonymous");
+    }
+}</pre>
+  <pre>spring:
+  cloud:
+    gateway:
+      routes:
+        - id: orders
+          uri: lb://orders-service
+          predicates:
+            - Path=/orders/**
+          filters:
+            - name: RequestRateLimiter                 # Redis token bucket
+              args:
+                redis-rate-limiter.replenishRate: 20
+                redis-rate-limiter.burstCapacity: 40
+                key-resolver: "#{@principalKeyResolver}"
+# Spring Cloud 2025.0 moved these properties under spring.cloud.gateway.server.webflux.*</pre>
+  <p>The <code>Authorization</code> header is forwarded unchanged by default, so downstream Spring Boot resource servers validate the same token with their own audience. For a BFF-style gateway using <code>oauth2Login</code>, the <code>TokenRelay</code> filter adds the user's access token instead.</p>
+  <h3 id="three-minute-answer">The 3-minute answer</h3>
+  <ol>
+    <li><strong>Frame it:</strong> "Clients get short-lived JWT access tokens from the IdP via code + PKCE, or client credentials for machines. The gateway is the first enforcement point, not the only one."</li>
+    <li><strong>Validation at the edge:</strong> "The gateway validates locally with a cached JWKS: pinned RS256/ES256, key by <code>kid</code>, signature, <code>exp</code>/<code>nbf</code> with 60 seconds of skew, exact <code>iss</code>, and <code>aud</code> for our API. No IdP call per request."</li>
+    <li><strong>Keys:</strong> "JWKS refreshes on unknown <code>kid</code> with rate limiting; rotation is publish, wait, switch, retire. If the IdP is down we keep using cached keys and fail closed for unknown keys."</li>
+    <li><strong>Coarse authorization and abuse control:</strong> "Required scope per route, rate limits per <code>sub</code>/<code>client_id</code>, request size limits."</li>
+    <li><strong>Identity propagation:</strong> "Strip any incoming identity headers, forward the token (or exchange it per downstream audience with RFC 8693), and add <code>X-User-Id</code> and a request id for convenience and tracing."</li>
+    <li><strong>Zero trust downstream:</strong> "Every service validates the token again with its own audience and does fine-grained authorization: ownership, tenant, limits. Service-to-service traffic is mTLS through the mesh."</li>
+    <li><strong>Revocation:</strong> "Access tokens live 5 to 15 minutes; refresh tokens rotate and are revocable; sensitive routes check a Redis <code>jti</code> denylist and a per-user cutoff."</li>
+    <li><strong>Operations:</strong> "NTP, metrics per rejection reason, log <code>jti</code> and <code>sub</code> but never the token, and alerts on spikes of invalid signatures, which indicate either an attack or a botched key rotation."</li>
+  </ol>
+</div>
+
+<hr>
+
+<div id="production-401">
+  <h2>JWT works locally, 401 in production (AWS)</h2>
+  <p>The typical story: against a local Keycloak everything works; deployed to AWS with Cognito, behind an ALB or CloudFront, every request returns 401. Do not guess. Enable <code>logging.level.org.springframework.security=TRACE</code> on one instance and read the <code>error_description</code> in the <code>WWW-Authenticate</code> header: Spring names the failed check.</p>
+  <table>
+    <thead>
+      <tr><th>What you see</th><th>Cause</th><th>Fix</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>"The aud claim is not valid"</td><td>Cognito access tokens have no <code>aud</code> (they carry <code>client_id</code>), but <code>audiences</code> is configured</td><td>Remove <code>audiences</code>; validate <code>client_id</code> and <code>token_use=access</code> (<a href="#cognito">Cognito</a>)</td></tr>
+      <tr><td>"The iss claim is not valid"</td><td>Issuer string differs: IdP behind a proxy puts its public hostname in <code>iss</code> while the service is configured with an internal URL; http vs https; trailing slash; another region or user pool</td><td>Set <code>issuer-uri</code> to the exact <code>iss</code> value from a real token; fix the IdP's public hostname setting; if keys must be fetched internally, set <code>jwk-set-uri</code> to the internal URL (Boot then uses <code>issuer-uri</code> only for the <code>iss</code> check)</td></tr>
+      <tr><td>"Couldn't retrieve remote JWK set", connect timeouts, first request fails</td><td>JWKS egress blocked: private subnet without NAT gateway, security group or network ACL, corporate proxy; Cognito's JWKS is a public HTTPS endpoint</td><td>Allow egress (NAT or proxy); <code>curl</code> the JWKS URI from inside the task; for a proxy, pass a configured <code>RestOperations</code> to <code>NimbusJwtDecoder.withJwkSetUri(...).restOperations(...)</code></td></tr>
+      <tr><td>"Jwt expired at ..." or "Jwt used before ..." on some hosts only</td><td>Clock skew beyond the 60-second allowance, or a client reusing a token copied from local testing</td><td>NTP everywhere (Amazon Time Sync Service on EC2); keep skew small; fix the client's refresh logic</td></tr>
+      <tr><td>"Another algorithm expected, or no matching key(s) found"</td><td>Token's <code>kid</code> is not in this JWKS (token from another environment's user pool) or algorithm differs from the pinned one</td><td>Compare <code>iss</code>/<code>kid</code> of the token with the configured pool; align <code>jws-algorithms</code></td></tr>
+      <tr><td>401 with a bare <code>WWW-Authenticate: Bearer</code> (no error code)</td><td>No token reached the service: CloudFront does not forward <code>Authorization</code> to the origin unless the origin request policy includes it; an ALB with an OIDC <code>authenticate</code> action passes identity in <code>x-amzn-oidc-*</code> headers instead</td><td>Forward the <code>Authorization</code> header through the CDN or proxy; log its presence (never its value) at the edge</td></tr>
+      <tr><td>Works with one client, 401 with another</td><td>The frontend sends the ID token (<code>token_use=id</code>) instead of the access token</td><td>Send the access token; the <code>token_use</code> validator makes this explicit</td></tr>
+    </tbody>
+  </table>
+  <p>Redirects to <code>http://</code> behind the ALB are a different problem (<code>server.forward-headers-strategy</code>), covered in the <a href="/spring-boot/spring-security/#hardening-checklist">hardening checklist</a>; 401/403 causes unrelated to JWT validation are in <a href="/spring-boot/spring-security/#troubleshooting-401-403">Spring Security troubleshooting</a>.</p>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet</h2>
+  <table>
+    <thead>
+      <tr><th>Situation</th><th>Use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>SPA or mobile user login</td><td>Authorization code + PKCE (S256); BFF for browsers if possible</td></tr>
+      <tr><td>Server-side web app login</td><td><code>oauth2Login</code> (code flow, confidential client, PKCE on)</td></tr>
+      <tr><td>Service calls service, no user</td><td>Client credentials (+ mTLS)</td></tr>
+      <tr><td>Service calls service on behalf of a user</td><td>Token exchange (RFC 8693) or forward the token</td></tr>
+      <tr><td>TV / CLI</td><td>Device authorization grant</td></tr>
+      <tr><td>Who is the user (in the client)?</td><td>ID token (OIDC) / UserInfo</td></tr>
+      <tr><td>May this call hit the API?</td><td>Access token: <code>aud</code>, scopes</td></tr>
+      <tr><td>Signing algorithm</td><td>RS256 or ES256; HS256 only within one trusted party</td></tr>
+      <tr><td>Spring resource server</td><td><code>issuer-uri</code>, <code>jwk-set-uri</code>, <code>audiences</code>, <code>jws-algorithms</code></td></tr>
+      <tr><td>Map a roles claim</td><td><code>JwtGrantedAuthoritiesConverter</code> + <code>JwtAuthenticationConverter</code></td></tr>
+      <tr><td>Cognito access tokens</td><td>No <code>aud</code>: validate <code>client_id</code> + <code>token_use</code>; map <code>cognito:groups</code></td></tr>
+      <tr><td>Issue your own tokens</td><td><code>AuthenticationManager</code> + <code>NimbusJwtEncoder</code> (RSA), validate with the resource server</td></tr>
+      <tr><td>Instant revocation</td><td><code>jti</code> denylist / per-user cutoff, or opaque tokens</td></tr>
+      <tr><td>Stop token replay</td><td>Short <code>exp</code>, DPoP or certificate-bound tokens</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#jwt-anatomy">What are the three parts of a JWT, and is the payload encrypted?</a></li>
+    <li><a href="#jwt-anatomy">What is the difference between JWS and JWE?</a></li>
+    <li><a href="#q4-hs256-vs-rs256">HS256 vs RS256: which would you use in microservices?</a></li>
+    <li><a href="#q5-claim-validation">Which claims must a resource server validate, and in what order?</a></li>
+    <li><a href="#q8-alg-none">What are the <code>alg=none</code> and key confusion attacks?</a></li>
+    <li><a href="#q7-jwks-rotation">How does JWKS key rotation work without downtime?</a></li>
+    <li><a href="#oauth2-roles-flows">Name the four OAuth2 roles.</a></li>
+    <li><a href="#q1-pkce">Walk through the authorization code flow with PKCE.</a></li>
+    <li><a href="#oauth2-roles-flows">What is the difference between <code>state</code>, <code>nonce</code> and PKCE?</a></li>
+    <li><a href="#oauth2-roles-flows">Why are the implicit and password grants deprecated?</a></li>
+    <li><a href="#q9-client-credentials">When do you use client credentials, and how in Spring?</a></li>
+    <li><a href="#oauth2-roles-flows">How do refresh token rotation and reuse detection work?</a></li>
+    <li><a href="#q3-token-types">Access token vs ID token vs refresh token?</a></li>
+    <li><a href="#oidc">What does OIDC add to OAuth2?</a></li>
+    <li><a href="#opaque-vs-jwt">Opaque tokens vs JWTs: trade-offs?</a></li>
+    <li><a href="#q2-revoke-jwt">How do you revoke a JWT?</a></li>
+    <li><a href="#q10-token-storage">Where should a single-page app store tokens?</a></li>
+    <li><a href="#attacks">Name five JWT or OAuth2 attacks and their mitigations.</a></li>
+    <li><a href="#q6-gateway-design">Design token validation at an API gateway.</a></li>
+    <li><a href="#q11-invalid-token-incident">All requests suddenly fail with 401 invalid_token. What do you check?</a></li>
+    <li><a href="#spring-boot-config">How do you configure a Spring Boot resource server and OAuth2 login?</a></li>
+    <li><a href="#cognito">How do you map Cognito groups to Spring roles, and why does the audience check fail?</a></li>
+    <li><a href="#q12-aws-401">JWT works locally but returns 401 in AWS. What are the usual causes?</a></li>
+    <li><a href="#q13-own-jwt-login">Implement a JWT login endpoint with Spring Security.</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="jwt-oauth2-oidc-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-pkce">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">Walk through the OAuth2 authorization code flow with PKCE, and explain why PKCE exists.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The client generates a random <code>code_verifier</code> and sends <code>code_challenge = BASE64URL(SHA256(verifier))</code> with <code>code_challenge_method=S256</code>, plus <code>state</code>, <code>redirect_uri</code> and scopes, to the <code>/authorize</code> endpoint. After login and consent, the authorization server redirects back with a short-lived, single-use <code>code</code>. The client then exchanges the code <em>and the original verifier</em> at the <code>/token</code> endpoint; the server hashes the verifier and compares it with the stored challenge before issuing tokens. PKCE exists because a public client cannot keep a client secret, so an intercepted code would otherwise be redeemable by anyone.</p>
+      <h4>The sequence</h4>
+      <pre>Client                                   Authorization server
+  | verifier = random(32 bytes) -&gt; base64url (43 chars)
+  | challenge = BASE64URL(SHA256(verifier))
+  |-- /authorize?response_type=code&amp;client_id=shop-web
+  |     &amp;redirect_uri=https://shop.example.com/callback
+  |     &amp;scope=openid%20orders:read&amp;state=S&amp;nonce=N
+  |     &amp;code_challenge=C&amp;code_challenge_method=S256 ---------&gt;|
+  |                                      user logs in (MFA), consents
+  |                                      stores (code, client_id, redirect_uri, C)
+  |&lt;-- 302 https://shop.example.com/callback?code=X&amp;state=S -----|
+  | check state == S                                              |
+  |-- POST /token grant_type=authorization_code&amp;code=X          |
+  |      &amp;redirect_uri=...&amp;client_id=shop-web&amp;code_verifier=V --&gt;|
+  |                                      BASE64URL(SHA256(V)) == C ?
+  |                                      redirect_uri same? code unused, not expired?
+  |&lt;-- { access_token, id_token, refresh_token, expires_in } ----|
+  | validate id_token: signature, iss, aud == client_id, exp, nonce == N</pre>
+      <h4>Each parameter's job</h4>
+      <table>
+        <thead>
+          <tr><th>Parameter</th><th>Purpose</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>response_type=code</code></td><td>Return a code, never a token, in the front channel</td></tr>
+          <tr><td><code>redirect_uri</code></td><td>Must exactly match a registered URI; repeated at the token endpoint</td></tr>
+          <tr><td><code>state</code></td><td>Ties the callback to this browser session (CSRF on the redirect)</td></tr>
+          <tr><td><code>nonce</code></td><td>Ties the ID token to this request (replay)</td></tr>
+          <tr><td><code>code_challenge</code> / <code>S256</code></td><td>Commitment to a secret only this client instance knows</td></tr>
+          <tr><td><code>code_verifier</code></td><td>Proves at redemption that the redeemer started the flow</td></tr>
+        </tbody>
+      </table>
+      <h4>Why PKCE</h4>
+      <ul>
+        <li><strong>Interception:</strong> another app on the phone registering the same custom scheme, a malicious browser extension, logs or referrers can capture the code.</li>
+        <li><strong>Public clients have no secret:</strong> SPA and mobile code can be decompiled, so the code alone used to be enough.</li>
+        <li><strong>Code injection:</strong> even for confidential clients, an attacker could inject a stolen code into their own session; PKCE stops that too, which is why RFC 9700 recommends it for all clients and OAuth 2.1 requires it.</li>
+        <li><strong>The hash is the point:</strong> the challenge travels through the untrusted browser; the verifier only travels on the direct TLS connection to the token endpoint.</li>
+      </ul>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Using <code>plain</code> instead of <code>S256</code>.</li>
+        <li>Reusing one verifier across logins, or generating it with a weak random source.</li>
+        <li>Wildcard or prefix matching of <code>redirect_uri</code> at the authorization server.</li>
+        <li>Skipping the <code>state</code> check because "we have PKCE": they protect different things.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "PKCE turns the authorization code from a bearer secret into a proof-of-possession artifact: holding the code is not enough, you must also hold the verifier that never crossed the browser. That's why OAuth 2.1 simply makes it mandatory and drops the implicit grant entirely."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-revoke-jwt">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">How do you revoke a JWT?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Strictly, you cannot revoke a self-contained JWT: it stays valid until <code>exp</code> because verifiers do not ask anyone. So you design for it: <strong>short-lived access tokens</strong> (5 to 15 minutes) plus <strong>revocable, rotating refresh tokens</strong> stored server-side. Where you need instant cut-off, add state back selectively: a <strong>Redis denylist keyed by <code>jti</code></strong> with TTL equal to the token's remaining lifetime, a <strong>per-user "issued before" cutoff</strong> compared with <code>iat</code>, or <strong>opaque tokens with introspection</strong>. Rotating the signing key revokes everything at once.</p>
+      <h4>Strategies and trade-offs</h4>
+      <table>
+        <thead>
+          <tr><th>Strategy</th><th>Speed</th><th>Scope</th><th>Trade-off</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Short <code>exp</code></td><td>Minutes</td><td>All tokens</td><td>Free, but not instant</td></tr>
+          <tr><td>Revoke refresh token</td><td>At next refresh</td><td>One session</td><td>Access token lives on until <code>exp</code></td></tr>
+          <tr><td><code>jti</code> denylist</td><td>Instant</td><td>One token</td><td>Lookup per request; denylist must be HA</td></tr>
+          <tr><td>Per-user cutoff / token version</td><td>Instant</td><td>All tokens of a user</td><td>Lookup per request (cache briefly)</td></tr>
+          <tr><td>Signing key rotation</td><td>JWKS cache TTL</td><td>Everyone</td><td>Mass logout; emergency only</td></tr>
+          <tr><td>Opaque + introspection</td><td>Instant</td><td>One token</td><td>IdP on the hot path</td></tr>
+        </tbody>
+      </table>
+      <h4>Implementation notes</h4>
+      <pre>// revoke one token: the key disappears automatically when the token would have expired anyway
+redis.opsForValue().set("revoked:jti:" + jti, "1", Duration.between(Instant.now(), exp));
+
+// revoke all of a user's tokens (password change, compromised account)
+redis.opsForValue().set("revoked-before:" + userId, Instant.now().toString());
+
+// check in an OAuth2TokenValidator&lt;Jwt&gt; added to the JwtDecoder (see the Revocation section)</pre>
+      <ul>
+        <li><strong>Logout</strong> = revoke refresh token (RFC 7009) + clear the session + IdP logout + optionally denylist the current access token.</li>
+        <li><strong>Where to check:</strong> at the gateway for all routes or only sensitive ones; failing closed when Redis is unavailable is a business decision per route.</li>
+        <li><strong>Propagation:</strong> with local caches in each service, use Redis pub/sub or a short cache TTL so revocations reach every instance quickly.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I first ask how fast revocation must be. For most APIs a 10-minute access token and revocable refresh tokens are enough. For payments or admin actions I add a <code>jti</code> denylist and a per-user cutoff in Redis, which keeps the hot path cheap because the denylist only holds revoked, unexpired tokens."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-token-types">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">Access token vs ID token vs refresh token: what is each for?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The <strong>ID token</strong> (OIDC) is a signed JWT for the <strong>client</strong>: it proves who logged in, when and how (<code>sub</code>, <code>auth_time</code>, <code>nonce</code>, <code>amr</code>), and its audience is the client id. The <strong>access token</strong> is for the <strong>resource server</strong>: it authorizes API calls with scopes and an API audience, and may be a JWT or opaque. The <strong>refresh token</strong> is a long-lived credential sent <strong>only to the authorization server</strong> to obtain new access tokens.</p>
+      <table>
+        <thead>
+          <tr><th></th><th>ID token</th><th>Access token</th><th>Refresh token</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Consumer</td><td>Client app</td><td>API</td><td>Authorization server</td></tr>
+          <tr><td><code>aud</code></td><td>client_id</td><td>API identifier</td><td>n/a</td></tr>
+          <tr><td>Format</td><td>JWT</td><td>JWT or opaque</td><td>Usually opaque</td></tr>
+          <tr><td>Lifetime</td><td>Minutes</td><td>5 to 15 min</td><td>Days to weeks</td></tr>
+          <tr><td>Client should parse it?</td><td>Yes (validate it)</td><td>No, treat as opaque</td><td>No</td></tr>
+        </tbody>
+      </table>
+      <h4>Misuse examples interviewers want to hear</h4>
+      <ul>
+        <li><strong>Sending the ID token to an API as a bearer token:</strong> wrong audience, no scopes; an API that accepts it would accept ID tokens from every client of the IdP.</li>
+        <li><strong>The client reading user identity from the access token:</strong> its format is a contract between the IdP and the API and may change or become opaque; use the ID token or UserInfo.</li>
+        <li><strong>Sending the refresh token to APIs</strong> or storing it in <code>localStorage</code>: a long-lived credential exposed widely.</li>
+        <li><strong>Using the ID token as a session token</strong> that the app keeps renewing: create your own session after validating it.</li>
+        <li><strong>Long-lived access tokens "to avoid refresh complexity":</strong> turns every leak into a long incident.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I explain them by audience: the ID token is a message to the client, the access token is a message to the API, and the refresh token is a message back to the authorization server. Most token bugs I have seen were a token delivered to the wrong audience, which is exactly what the <code>aud</code> and <code>typ</code> checks are there to catch."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-hs256-vs-rs256">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">HS256 vs RS256: which would you use in microservices and why?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">RS256 (or ES256). With HS256 the same secret both signs and verifies, so every service that validates tokens can also forge them, a compromise of any one service compromises all, and rotation means redistributing the secret everywhere. With RS256 only the authorization server holds the private key; services verify with public keys from a JWKS endpoint, which also enables <code>kid</code>-based rotation without redeployments.</p>
+      <ul>
+        <li><strong>HS256 is fine</strong> when issuer and verifier are the same component (one service issuing its own short-lived tokens), with a 256-bit random key from a secrets manager.</li>
+        <li><strong>Performance:</strong> RSA verification is cheap; signing is the expensive part and happens only at the authorization server. ES256 gives smaller tokens and faster signing.</li>
+        <li><strong>Security pitfall either way:</strong> pin the expected algorithm, otherwise mixing them enables key confusion attacks.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Symmetric signing turns verification capability into minting capability. In a microservice estate I want the blast radius of a compromised service to be 'it can read tokens', not 'it can impersonate any user to every service'."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-claim-validation">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">Which claims must a resource server validate, and in what order?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">First establish authenticity: reject <code>alg: none</code> and anything outside the pinned algorithm list, select the key by <code>kid</code> from the trusted JWKS, and verify the signature. Only then trust the claims: <code>exp</code> and <code>nbf</code> with a small clock skew, <code>iat</code> sanity, exact <code>iss</code>, <code>aud</code> containing this API, the token type (<code>at+jwt</code>, not an ID token), and finally scopes and authorities for the specific request, plus an optional <code>jti</code> denylist check.</p>
+      <h4>Why this order</h4>
+      <ul>
+        <li>Claims checked before signature verification are attacker-controlled; checking them first wastes work at best and leads to logic bugs at worst.</li>
+        <li>Cheap time checks reject most expired traffic before more expensive lookups (denylist).</li>
+        <li>Authorization comes last because it needs a trustworthy identity.</li>
+        <li><strong>Exception:</strong> multi-tenant setups read <code>iss</code> unverified only to choose which issuer's keys to use, then verify fully (<code>JwtIssuerAuthenticationManagerResolver</code>).</li>
+      </ul>
+      <h4>Spring mapping</h4>
+      <pre>// alg pin, kid, signature
+NimbusJwtDecoder.withJwkSetUri(uri).jwsAlgorithm(SignatureAlgorithm.RS256)
+JwtValidators.createDefaultWithIssuer(issuer)  // exp, nbf (60s skew), iss
+// aud
+new JwtClaimValidator&lt;List&lt;String&gt;&gt;(JwtClaimNames.AUD, a -&gt; a.contains("orders-api"))
+custom OAuth2TokenValidator&lt;Jwt&gt;  // typ, jti denylist
+JwtAuthenticationConverter + hasAuthority("SCOPE_orders:write")                // scopes</pre>
+      <div class="warn-box"><b>Pitfall:</b> Spring Boot's default validator set checks <code>iss</code> and timestamps, but the audience is only checked if you configure <code>audiences</code> or add a validator. The missing audience check is the most common real-world JWT vulnerability.</div>
+      <div class="ans-insight">Interview differentiator: "Signature proves who issued it; <code>iss</code> and <code>aud</code> prove it was meant for me; <code>exp</code> proves it's still current; scopes prove this specific call is allowed. Skipping any one of those turns a valid token from somewhere else into a key to my API."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-gateway-design">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">Design token validation at an API gateway (3-minute answer).</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The gateway validates every JWT locally using a cached JWKS (pinned algorithm, <code>kid</code>, signature, <code>exp</code>/<code>nbf</code> with skew, exact <code>iss</code>, <code>aud</code>), enforces coarse scope rules per route and rate limits per <code>sub</code>/<code>client_id</code>, strips spoofable identity headers and forwards the token (or an exchanged, narrower one) with trusted headers. Every downstream service validates the token again and does fine-grained authorization. Revocation uses short lifetimes plus a Redis denylist on sensitive routes, and the gateway fails closed.</p>
+      <h4>Talk track</h4>
+      <ol>
+        <li><strong>Tokens:</strong> JWT access tokens, 5 to 15 minutes, RS256/ES256, from code + PKCE or client credentials.</li>
+        <li><strong>Edge validation:</strong> local, no IdP round trip; JWKS cached and refreshed on unknown <code>kid</code> (rate-limited).</li>
+        <li><strong>Coarse authorization:</strong> scope per route and method; 401 for bad tokens, 403 for missing scopes.</li>
+        <li><strong>Abuse control:</strong> rate limit keyed by <code>sub</code>/<code>client_id</code>; size limits on headers and bodies.</li>
+        <li><strong>Propagation:</strong> strip <code>X-User-Id</code> and similar from the client, set them from the verified token, forward or exchange the token (RFC 8693) for per-service audiences.</li>
+        <li><strong>Defense in depth:</strong> services re-validate with their own <code>aud</code>, enforce ownership and tenant rules; mTLS between services through the mesh.</li>
+        <li><strong>Revocation:</strong> rotating refresh tokens; <code>jti</code> denylist and per-user cutoff in Redis for sensitive routes.</li>
+        <li><strong>Resilience and ops:</strong> cached keys when the IdP is down, fail closed, NTP and 60-second skew, metrics per rejection reason, never log tokens.</li>
+      </ol>
+      <h4>Follow-ups to expect</h4>
+      <ul>
+        <li><strong>"Why not validate only at the gateway?"</strong> Internal traffic can bypass it and headers can be forged; zero trust means each service verifies.</li>
+        <li><strong>"Why not introspect at the gateway?"</strong> Adds IdP latency and a single point of failure to every request; use it only with opaque external tokens (phantom token pattern), with caching.</li>
+        <li><strong>"What if a JWKS fetch fails during rotation?"</strong> Known <code>kid</code> values keep working from cache; unknown ones are rejected and alerted on, which is why rotation publishes keys well before using them.</li>
+      </ul>
+      <p>Diagram and Spring Cloud Gateway code are in <a href="#gateway-design">API gateway token validation design</a>.</p>
+      <div class="ans-insight">Interview differentiator: "The gateway is an efficiency and consistency layer, not the security boundary. I want it to reject garbage early and cheaply, but I design every service as if the gateway did not exist, because one day traffic will reach it some other way."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-jwks-rotation">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">How does JWKS key rotation work without downtime?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The authorization server publishes several public keys in its JWK Set, each with a <code>kid</code>, and every token names its signing key in the header. Rotation is four steps: publish the new key alongside the old one, wait until every verifier's JWKS cache has refreshed, start signing with the new key, and remove the old key only after the longest-lived token signed with it has expired. Verifiers that see an unknown <code>kid</code> refetch the JWKS (rate-limited), so even a short cache refreshes on demand.</p>
+      <h4>What goes wrong in practice</h4>
+      <ul>
+        <li><strong>Signing with the new key immediately after publishing:</strong> services with a stale cache reject tokens until they refetch. Unknown-<code>kid</code> refetch hides this, but gateways with long caches and no refetch break.</li>
+        <li><strong>Removing the old key too early:</strong> users with still-valid tokens get 401s.</li>
+        <li><strong>Hard-coded public keys</strong> in service configuration: every rotation becomes a coordinated redeploy.</li>
+        <li><strong>No refetch rate limit:</strong> random <code>kid</code> values become a denial-of-service against the IdP.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Rotation is a publish-then-use protocol, just like certificate rotation with trust stores: verifiers must learn the new key before anyone uses it, and the old key must outlive every token it signed. I alert on spikes of 'unknown kid' and 'invalid signature' so a broken rotation shows up in minutes."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-alg-none">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">What is the <code>alg=none</code> / key confusion attack, and how does Spring prevent it?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Both attacks abuse a verifier that trusts the token's own <code>alg</code> header. With <strong><code>alg=none</code></strong>, the attacker edits the claims, sets <code>alg</code> to <code>none</code> and drops the signature; a naive library treats the token as valid. With <strong>key confusion</strong>, the server expects RS256 and verifies with its RSA public key; the attacker sets <code>alg</code> to HS256 and signs with that <em>public</em> key as the HMAC secret, and a library that calls <code>verify(token, key)</code> with whatever algorithm the header says accepts it. Spring's <code>NimbusJwtDecoder</code> rejects unsigned (plain) JWTs and accepts only the configured algorithms with keys of the matching type.</p>
+      <h4>Spring's defenses</h4>
+      <ul>
+        <li><strong>Algorithm allow-list:</strong> <code>.jwsAlgorithm(SignatureAlgorithm.RS256)</code> (or the <code>jws-algorithms</code> property; RS256 is the default). A token with any other <code>alg</code> fails key selection.</li>
+        <li><strong>Typed keys:</strong> a JWK Set decoder uses RSA/EC public keys; HMAC needs a separate decoder built with <code>withSecretKey(...)</code>. A public RSA key is never usable as an HMAC secret.</li>
+        <li><strong>No key from the token:</strong> keys come from the configured JWK Set URI, not from <code>jku</code>/<code>x5u</code>/embedded <code>jwk</code> headers.</li>
+      </ul>
+      <h4>Where you can still get it wrong</h4>
+      <ul>
+        <li>Hand-rolled parsing with a low-level library and <code>alg</code> taken from the header.</li>
+        <li>One decoder configured with several algorithm families "for compatibility".</li>
+        <li>Using <code>kid</code> directly in a database query or file path (injection).</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The root cause is letting the attacker choose the verification algorithm. The verifier must decide the algorithm from configuration and the key, never from the token; the <code>alg</code> header is only a hint that must match what I already expect."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q9-client-credentials">
+    <summary><span class="qa-q-num">Q9</span><span class="qa-q-text">Client credentials flow: when and how do you use it between services?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Use client credentials when a service calls another service <strong>as itself</strong>, with no user involved: batch jobs, event consumers, internal integrations. The calling service authenticates to the token endpoint with its own credentials, receives a short-lived access token with the scopes and audience it was granted, caches it until shortly before expiry, and sends it as a bearer token. In Spring Boot, configure a <code>client_credentials</code> registration and attach tokens with <code>OAuth2ClientHttpRequestInterceptor</code> (6.4+) on a <code>RestClient</code>.</p>
+      <h4>Design points</h4>
+      <ul>
+        <li><strong>Least privilege:</strong> one client per service, with only the scopes it needs (<code>inventory:read</code>), and an audience restricted to the target API.</li>
+        <li><strong>Client authentication:</strong> <code>private_key_jwt</code> or mTLS is stronger than a shared <code>client_secret</code>; store secrets in a vault and rotate them.</li>
+        <li><strong>Token caching:</strong> <code>AuthorizedClientServiceOAuth2AuthorizedClientManager</code> caches the token and fetches a new one when it expires; do not request a token per call.</li>
+        <li><strong>On behalf of a user:</strong> client credentials loses the user identity. If the downstream needs it, forward the user's token or use token exchange (RFC 8693).</li>
+        <li><strong>Downstream authorization:</strong> the resource server checks <code>aud</code> and scopes, and can identify the caller by <code>client_id</code>/<code>sub</code>.</li>
+      </ul>
+      <pre>spring.security.oauth2.client.registration.inventory.authorization-grant-type=client_credentials
+spring.security.oauth2.client.registration.inventory.client-id=orders-service
+spring.security.oauth2.client.registration.inventory.scope=inventory:read
+spring.security.oauth2.client.registration.inventory.provider=keycloak
+
+inventoryClient.get().uri("/stock/{sku}", sku)
+        // interceptor adds Authorization: Bearer
+        .attributes(clientRegistrationId("inventory"))
+        .retrieve().body(StockLevel.class);</pre>
+      <p>Full configuration is in <a href="#spring-boot-config">Spring Boot configuration</a>.</p>
+      <div class="ans-insight">Interview differentiator: "Client credentials identifies the workload and limits what it can do through scopes; mTLS (often from the mesh) identifies the connection. I use both, and I never let a service use a broad client credentials token when it is really acting for a user: that is how audit trails lose the 'who'."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q10-token-storage">
+    <summary><span class="qa-q-num">Q10</span><span class="qa-q-text">Where should a single-page application store tokens?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Preferably nowhere in the browser: use a <strong>Backend for Frontend</strong> that runs the code flow as a confidential client, keeps access and refresh tokens server-side, and gives the browser an <code>HttpOnly</code>, <code>Secure</code>, <code>SameSite</code> session cookie, with CSRF protection. If there is no BFF, keep the access token <strong>in memory</strong> only, use code + PKCE, short lifetimes and refresh token rotation. Avoid <code>localStorage</code>, because any XSS can read and exfiltrate it.</p>
+      <ul>
+        <li><strong>XSS is the real threat model:</strong> even with in-memory tokens, injected script can call the API while the page is open. A strict CSP and output encoding matter more than the storage choice.</li>
+        <li><strong>Cookie-based tokens bring CSRF back:</strong> keep CSRF protection and <code>SameSite</code>.</li>
+        <li><strong>Refresh tokens in the browser</strong> must rotate with reuse detection, or be sender-constrained with DPoP.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The safest token in a browser is the one that is not there. A BFF trades a little infrastructure for removing token theft from the threat model entirely; the remaining XSS risk is then limited to the lifetime of the open tab."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q11-invalid-token-incident">
+    <summary><span class="qa-q-num">Q11</span><span class="qa-q-text">Production: all requests suddenly fail with <code>401 invalid_token</code>. What do you check?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Read the <code>WWW-Authenticate</code> <code>error_description</code> and the resource server's DEBUG log, which name the failed check. Then work through the usual causes: a <strong>key rotation</strong> (new <code>kid</code> not yet in the JWKS cache, or the JWKS endpoint unreachable), an <strong>issuer change</strong> (realm renamed, HTTP vs HTTPS, trailing slash, new custom domain), an <strong>audience</strong> change in the IdP client configuration, <strong>clock skew</strong> on a host, or an algorithm change (IdP now signs with ES256 but the service pins RS256).</p>
+      <h4>Checklist</h4>
+      <ol>
+        <li>Decode one failing token (locally, never on a public website for production tokens): compare <code>iss</code>, <code>aud</code>, <code>alg</code>, <code>kid</code> with configuration.</li>
+        <li><code>curl</code> the JWKS URI from the service's network: reachable? Does it contain the <code>kid</code>?</li>
+        <li>Check NTP: an <code>exp</code> / <code>nbf</code> failure on only some instances points at their clocks.</li>
+        <li>Recent deployments: changed <code>issuer-uri</code>, a new custom <code>JwtDecoder</code> bean that dropped validators, or a proxy that strips the <code>Authorization</code> header.</li>
+        <li>Is it every client or one? One client suggests its token request (wrong audience or scopes); everyone suggests keys, issuer or clocks.</li>
+      </ol>
+      <p>Exact log messages and fixes are in <a href="#production-401">JWT works locally, 401 in production</a>.</p>
+      <div class="ans-insight">Interview differentiator: "I want metrics broken down by rejection reason before the incident happens. 'invalid signature' spiking right after an IdP change tells me it is rotation in seconds, instead of an hour of guessing."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q12-aws-401">
+    <summary><span class="qa-q-num">Q12</span><span class="qa-q-text">The resource server works locally with Keycloak, but in AWS with Cognito every request returns 401 and TRACE logs show "The aud claim is not valid". Config has <code>audiences: order-api</code>. Fix it.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Cognito <strong>access tokens have no <code>aud</code> claim</strong>; they carry <code>client_id</code> (only Cognito ID tokens have <code>aud</code>). So the audience validator Boot adds for <code>audiences</code> rejects every access token. Remove the <code>audiences</code> property and define a <code>JwtDecoder</code> that keeps the default issuer and timestamp checks and adds validators for <code>client_id</code> and <code>token_use = access</code>. Then map <code>cognito:groups</code> to roles.</p>
+      <pre>@Bean
+JwtDecoder jwtDecoder(OAuth2ResourceServerProperties props) {
+    String issuer = props.getJwt().getIssuerUri();
+    NimbusJwtDecoder decoder = JwtDecoders.fromIssuerLocation(issuer);
+    decoder.setJwtValidator(new DelegatingOAuth2TokenValidator&lt;&gt;(
+            JwtValidators.createDefaultWithIssuer(issuer),
+            new JwtClaimValidator&lt;String&gt;("client_id", "orders-app-client-id"::equals),
+            new JwtClaimValidator&lt;String&gt;("token_use", "access"::equals)));
+    return decoder;
+}</pre>
+      <h4>Other "works locally, 401 in AWS" causes to rule out</h4>
+      <ul>
+        <li><strong>Issuer mismatch:</strong> <code>iss</code> is the Cognito URL with region and pool id; behind a proxy, a self-hosted IdP may advertise a different hostname than the one configured.</li>
+        <li><strong>JWKS egress blocked:</strong> a private subnet without a NAT gateway cannot download the keys: "Couldn't retrieve remote JWK set".</li>
+        <li><strong>Clock skew:</strong> "Jwt expired at" on some hosts only.</li>
+        <li><strong>Header never arrives:</strong> CloudFront not forwarding <code>Authorization</code>, or an ALB OIDC action replacing it with <code>x-amzn-oidc-*</code> headers: bare 401 without an error code.</li>
+      </ul>
+      <p>Full table in <a href="#production-401">JWT works locally, 401 in production</a>; Cognito mapping in <a href="#cognito">Amazon Cognito as the issuer</a>.</p>
+      <div class="ans-insight">Interview differentiator: "The fix is not to drop audience validation, it is to validate the equivalent claim the IdP actually issues. Without a <code>client_id</code> or audience check, any token from the same user pool, issued to any app, would be accepted by my API."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q13-own-jwt-login">
+    <summary><span class="qa-q-num">Q13</span><span class="qa-q-text">Implement JWT authentication in Spring Boot (login endpoint plus protected API). How do you do it, and would you do it in production?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Expose <code>POST /api/auth/login</code> that calls <code>AuthenticationManager.authenticate(UsernamePasswordAuthenticationToken.unauthenticated(user, password))</code>, backed by a <code>DaoAuthenticationProvider</code> with your <code>UserDetailsService</code> and <code>PasswordEncoder</code>. On success, build a <code>JwtClaimsSet</code> (<code>iss</code>, <code>aud</code>, <code>sub</code>, <code>iat</code>, <code>exp</code> 15 minutes, <code>jti</code>, roles) and sign it with <code>NimbusJwtEncoder</code> using an RSA private key. Protect everything else with <code>oauth2ResourceServer().jwt()</code> and a <code>JwtDecoder</code> built from the public key with issuer and audience validators. In production I would rather use an IdP and keep only the resource server part.</p>
+      <h4>Points that earn credit</h4>
+      <ul>
+        <li><strong>No custom JWT filter:</strong> the resource server already pins the algorithm, validates claims and returns proper 401s.</li>
+        <li><strong>RS256 with a stable key</strong> loaded from a keystore or KMS, a <code>kid</code>, and a JWKS endpoint for other verifiers; not an HS256 string in properties.</li>
+        <li><strong>Stateless chain:</strong> CSRF disabled, <code>STATELESS</code> sessions, login endpoint permitted.</li>
+        <li><strong>Same 401 for every login failure</strong> (no user enumeration), rate limiting on the login endpoint.</li>
+        <li><strong>Refresh tokens</strong> opaque, stored hashed, rotated; short access tokens; <code>jti</code> denylist if needed.</li>
+        <li><strong>Why an IdP in production:</strong> MFA, password reset, lockout, SSO, key rotation and token revocation come built in and audited.</li>
+      </ul>
+      <p>Complete code in <a href="#own-jwt-login">Rolling your own JWT login</a>.</p>
+      <div class="ans-insight">Interview differentiator: "I'd build it from Spring's pieces in twenty minutes, AuthenticationManager, JwtEncoder, resource server, and then tell you I wouldn't ship the login part. Issuing tokens is easy; operating an identity system with MFA, recovery and key rotation is a product of its own."</div>
+    </div>
+  </details>
+</div>

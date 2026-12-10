@@ -1,199 +1,1094 @@
 ---
-title: "Spring Beans – Definition, Configuration & IoC Container"
-description: "Learn about Spring Beans, IoC container management, and bean definition methods including XML, annotations, and Java-based configuration with practical examples."
-heading: "Beans & Autowiring"
-nav: "Spring Beans"
+title: "Spring Beans – BeanDefinition, Full Bean Lifecycle & Circular Dependencies"
+description: "Spring Beans interview guide: BeanDefinition and registration, the full bean lifecycle with every extension point, BeanPostProcessor vs BeanFactoryPostProcessor, extension points, FactoryBean, @Configuration full vs lite mode, circular dependencies and the three-level cache, conditional beans and context events."
+heading: "Spring Beans, Lifecycle & Circular Dependencies"
+nav: "Spring Beans & Lifecycle"
 redirectFrom:
   - /design/pages/spring_boot/spring_beans.html
 ---
-<h2>What is a Spring Bean?</h2>
-            <p>In the Spring Framework, a Spring Bean is a core concept that refers to an object managed by the Spring IoC (Inversion of Control) container. 
-                Essentially, a Spring Bean is a Java object that is instantiated, configured, and managed by the Spring container.
-            </p>
-            <img src="/images/bean1.PNG" alt="Bean 1 diagram">
-            
 
-            <h2>Defining a Spring Bean</h2>
-            Spring beans can be defined in several ways:
-            <ul>
-                <li>Via XML Configuration (legacy approach)</li>
-                <li>Using Annotations (@Component, @Service, @Repository, @Controller)</li>
-                <li>Java-based Configuration (@Configuration and @Bean)</li>
-            </ul>
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Bean:</strong> an object whose creation, wiring, lifecycle and destruction are managed by the Spring IoC container.</li>
+    <li><strong>BeanDefinition:</strong> the recipe for a bean (class or factory method, scope, lazy-init, dependsOn, primary, init/destroy methods); the container builds beans from definitions.</li>
+    <li><strong>Registration:</strong> XML, component scanning, <code>@Bean</code> methods, <code>registerBean(...)</code>, or a <code>BeanDefinitionRegistryPostProcessor</code>.</li>
+    <li><strong>BeanFactoryPostProcessor:</strong> edits bean <em>definitions</em> before any normal bean exists (e.g. <code>PropertySourcesPlaceholderConfigurer</code> resolves <code>${...}</code>).</li>
+    <li><strong>BeanPostProcessor:</strong> works on bean <em>instances</em> around initialization; <code>@Autowired</code>, <code>@PostConstruct</code> and AOP proxies are all implemented as BPPs.</li>
+    <li><strong>Lifecycle order:</strong> instantiate, inject, Aware callbacks, BPP before-init (<code>@PostConstruct</code>), <code>afterPropertiesSet</code>, init-method, BPP after-init (proxy), ready, then <code>@PreDestroy</code>, <code>destroy()</code>, destroy-method.</li>
+    <li><strong>AOP proxies:</strong> created in <code>postProcessAfterInitialization</code>, so during <code>@PostConstruct</code> there is no proxy yet: no <code>@Transactional</code>, no <code>@Async</code>.</li>
+    <li><strong>Prototype beans:</strong> init callbacks run, destroy callbacks never run; the container forgets the instance after handing it out.</li>
+    <li><strong>@Configuration full mode:</strong> CGLIB subclass intercepts inter-bean <code>@Bean</code> calls and returns the singleton; lite mode (<code>proxyBeanMethods = false</code> or <code>@Bean</code> in a <code>@Component</code>) creates a new object per call.</li>
+    <li><strong>Circular dependency:</strong> A needs B and B needs A. Setter/field cycles between singletons can be resolved with the three-level singleton cache; constructor and prototype cycles cannot.</li>
+    <li><strong>Boot 2.6+:</strong> <code>spring.main.allow-circular-references=false</code> by default, so every cycle fails startup unless broken with <code>@Lazy</code>, <code>ObjectProvider</code> or a redesign.</li>
+    <li><strong>Context events:</strong> <code>ContextRefreshedEvent</code> at the end of <code>refresh()</code>, <code>ContextClosedEvent</code> at the start of <code>close()</code>; <code>ContextStarted/StoppedEvent</code> only on explicit <code>start()</code>/<code>stop()</code>.</li>
+    <li><strong>Conditional beans:</strong> <code>@Profile</code> and <code>@Conditional*</code> are evaluated on the definition, before instantiation; a bean whose condition fails never exists.</li>
+    <li><strong>FactoryBean:</strong> <code>getBean("x")</code> returns the product, <code>getBean("&amp;x")</code> the factory itself.</li>
+    <li><strong>Startup hooks:</strong> <code>@PostConstruct</code> (one bean ready), <code>SmartInitializingSingleton</code> (all singletons ready), <code>ApplicationRunner</code> / <code>ApplicationReadyEvent</code> (whole app ready).</li>
+  </ul>
+</div>
 
-                <h2>Example 1: XML-Based Bean Configuration</h2>
-                Traditionally, beans were defined in an XML file. A typical bean configuration in XML looks like this:<br>
-                
-                    <pre>    &lt;bean id="myBean" class="com.example.MyClass"&gt;
-        &lt;property name="property1" value="value1"/&gt;
-    &lt;/bean&gt;
-                    </pre>
-                
-            
-            
-                <h2>Example 2: Annotation-Based Configuration</h2>
-                In modern Spring applications, beans are more commonly defined using annotations. 
-                By using the @Component annotation on a class, you can let Spring know that this class is a bean:<br>
-                
-            <pre>    @Component
-    public class MyBean {
-        // Your code here
+<hr>
+
+<div id="what-is-a-bean">
+  <h2>What is a Spring Bean?</h2>
+  <p>A <strong>Spring Bean</strong> is an object that is instantiated, configured, wired and destroyed by the Spring <strong>IoC (Inversion of Control) container</strong>. "Inversion of control" means your class does not create its own collaborators with <code>new</code>; the container creates them and hands them in (<strong>dependency injection</strong>). An object you create yourself with <code>new</code> is not a bean, even if its class is annotated with <code>@Component</code>: Spring never sees it, so it gets no injection, no proxies and no lifecycle callbacks.</p>
+  <img src="/images/bean1.PNG" alt="Bean 1 diagram">
+  <ul>
+    <li><strong>Container:</strong> the <code>BeanFactory</code> is the basic container; <code>ApplicationContext</code> extends it with events, i18n, resource loading, environment and automatic BPP registration. See <a href="/spring-boot/spring-framework-introduction/">Spring Framework introduction</a> for BeanFactory vs ApplicationContext.</li>
+    <li><strong>Bean name:</strong> every bean has an id (default: decapitalized simple class name for scanned classes, method name for <code>@Bean</code>) and optional aliases.</li>
+    <li><strong>Default scope:</strong> singleton, meaning one instance per container. Other scopes are covered in <a href="/spring-boot/bean-scopes/">Bean scopes</a>.</li>
+  </ul>
+
+  <h3>Accessing beans through ApplicationContext</h3>
+  <p><strong>ApplicationContext</strong> is the central interface for accessing beans and managing their lifecycle (its extras over <code>BeanFactory</code> are on the <a href="/spring-boot/spring-framework-introduction/#ioc-container">introduction page</a>). Common implementations:</p>
+  <ul>
+    <li><strong>AnnotationConfigApplicationContext:</strong> Java/annotation configuration (Boot uses a servlet or reactive web variant of it).</li>
+    <li><strong>ClassPathXmlApplicationContext:</strong> XML configuration loaded from the classpath.</li>
+    <li><strong>FileSystemXmlApplicationContext:</strong> XML configuration loaded from the file system.</li>
+    <li><strong>GenericApplicationContext:</strong> flexible base for programmatic registration with <code>registerBean</code>.</li>
+  </ul>
+  <pre>import org.springframework.context.ApplicationContext;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+
+public class MainApp {
+    public static void main(String[] args) {
+        // create the container from Java configuration
+        ApplicationContext context = new AnnotationConfigApplicationContext(AppConfig.class);
+
+        // by type: preferred, fails with NoUniqueBeanDefinitionException if 2+ candidates
+        MyService myService = context.getBean(MyService.class);
+        myService.performTask();
+
+        // by name (cast needed) or by name and type (no cast)
+        MyBean myBean = (MyBean) context.getBean("myBean");
+        MyBean same = context.getBean("myBean", MyBean.class);
+        myBean.doSomething();
     }
-            </pre>
-            
-                <h2>Example 3: Java-based Configuration</h2>
-                You can also define beans using Java-based configuration with the @Configuration and @Bean annotations:<br>
-                <pre>    @Configuration
-    public class MyConfig {
-    
-        @Bean
-        public MyBean myBean() {
-            return new MyBean();
-        }
-    }    
-                </pre>
-            
-            
-            <h2>Bean Scope</h2>
-            <p>
-                Beans in Spring have different scopes, which define how and when the Spring container creates and manages bean instances.
-                </p><ul>
-                    <li>Singleton: Only one instance of the bean is created per Spring IoC container (default scope).</li>
-                    <li>Prototype: A new bean instance is created every time it is requested.</li>
-                    <li>Request: A bean is created for each HTTP request (only in web applications).</li>
-                    <li>Session: A bean is created for each HTTP session (only in web applications).</li>
-                    <li>Global Session: A bean is created for each global HTTP session (used in Portlet-based web applications).</li>
-                </ul>
-            
-            
-            <h2>Bean Lifecycle</h2>
-            <p>
-                The Spring IoC container is responsible for managing the full lifecycle of a Spring Bean. The lifecycle of a bean includes:
-                </p><ol>
-                    <li>Instantiation: The bean is created.</li>
-                    <li>Dependency Injection: Dependencies (other beans) are injected into the bean.</li>
-                    <li>Initialization: Any custom initialization logic (if needed) is executed.</li>
-                    <li>Usage: The bean is used in the application.</li>
-                    <li>Destruction: If applicable, the bean is destroyed, and any custom cleanup logic is executed.</li>
-                </ol>
-            
-            
-            <h2>How to Access Spring Beans Using ApplicationContext</h2>
-            <p>
-                <b>ApplicationContext</b> is the central interface for accessing Spring beans and managing the lifecycle of beans in a Spring application. It is an advanced container that provides:
-            </p>
-            <ul>
-                <li>Bean factory functionality (retrieving and managing beans).</li>
-                <li>Support for AOP (Aspect-Oriented Programming).</li>
-                <li>Message resource handling for internationalization.</li>
-                <li>Event propagation and other advanced features.</li>
-            </ul>
-            <p>
-                There are several implementations of <b>ApplicationContext</b>, such as:
-            </p>
-            <ul>
-                <li><b>ClassPathXmlApplicationContext</b> (XML-based configuration).</li>
-                <li><b>AnnotationConfigApplicationContext</b> (Java-based configuration).</li>
-                <li><b>FileSystemXmlApplicationContext</b> (loading from file system).</li>
-            </ul>
-            
-            <h2>Example Using AnnotationConfigApplicationContext</h2>
-            <pre>    import org.springframework.context.ApplicationContext;
-    import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> <code>context.getBean(...)</code> belongs at the application edge (a <code>main</code> method, a test, framework glue). From business code it is the service-locator anti-pattern; inject the dependency or an <code>ObjectProvider&lt;T&gt;</code> instead.</div>
+</div>
 
-    public class MainApp {
-        public static void main(String[] args) {
-            // Create application context using Java configuration
-            ApplicationContext context = new AnnotationConfigApplicationContext(AppConfig.class);
+<hr>
 
-            // Accessing bean by type
-            MyService myService = <b>context.getBean(MyService.class);</b>
-            myService.performTask();
+<div id="defining-beans">
+  <h2>Defining and registering beans</h2>
+  <p>Every approach below ends in the same place: a <strong>BeanDefinition</strong> registered in the <code>BeanDefinitionRegistry</code>. Beans are only instantiated later, during <code>refresh()</code>.</p>
+  <ul>
+    <li>Via XML configuration (legacy, still supported).</li>
+    <li>Using stereotype annotations picked up by component scanning (<code>@Component</code>, <code>@Service</code>, <code>@Repository</code>, <code>@Controller</code>); see <a href="/spring-boot/stereotype-annotations/">Stereotype annotations</a> for scanning and <code>@Component</code> vs <code>@Bean</code>.</li>
+    <li>Java-based configuration (<code>@Configuration</code> and <code>@Bean</code>).</li>
+    <li><code>@Import</code> of configuration classes, an <code>ImportSelector</code> (returns class names to import) or an <code>ImportBeanDefinitionRegistrar</code> (registers definitions in code). <code>@Enable*</code> annotations are built this way.</li>
+    <li>Auto-configuration classes, which are ordinary <code>@Configuration</code> classes imported by Boot after your own configuration; see <a href="/spring-boot/auto-configuration/">auto-configuration</a>.</li>
+    <li>Programmatic registration (<code>registerBean</code>, <code>BeanDefinitionRegistryPostProcessor</code>).</li>
+  </ul>
+  <p>Once all definitions are collected, the container instantiates the non-lazy singletons in <strong>dependency order</strong>: a bean's dependencies are created before the bean itself.</p>
 
-            // Accessing bean by name
-            MyBean myBean = (MyBean) context.getBean("myBean");
-            myBean.doSomething();
+  <h3>Example 1: XML-based configuration</h3>
+  <p>Traditionally, beans were defined in an XML file:</p>
+  <pre>&lt;bean id="myBean" class="com.example.MyClass"
+      scope="singleton" lazy-init="false"
+      init-method="start" destroy-method="stop"&gt;
+    &lt;property name="property1" value="value1"/&gt;          &lt;!-- setter injection --&gt;
+    &lt;constructor-arg ref="auditLog"/&gt;                     &lt;!-- constructor injection --&gt;
+&lt;/bean&gt;</pre>
+
+  <h3>Example 2: annotation-based configuration</h3>
+  <p>In modern applications beans are usually declared with a stereotype annotation; component scanning registers a definition for each annotated class:</p>
+  <pre>@Component
+public class MyBean {
+    // your code here
+}</pre>
+
+  <h3>Example 3: Java-based configuration</h3>
+  <p>Use <code>@Bean</code> for third-party classes you cannot annotate, or when construction needs logic:</p>
+  <pre>@Configuration
+public class MyConfig {
+
+    @Bean
+    public MyBean myBean() {
+        return new MyBean();
+    }
+
+    @Bean(initMethod = "start", destroyMethod = "stop")
+    @Lazy
+    @DependsOn("flywayInitializer")                     // force ordering when there is no direct dependency
+    public ReportEngine reportEngine(DataSource dataSource) {   // dependencies come in as parameters
+        return new ReportEngine(dataSource);
+    }
+}</pre>
+
+  <h3>Example 4: registering beans dynamically</h3>
+  <p><code>register(Class...)</code> on an <code>AnnotationConfigApplicationContext</code> adds annotated classes before <code>refresh()</code>:</p>
+  <pre>import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+
+public class DynamicBeanApp {
+    public static void main(String[] args) {
+        AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
+
+        context.register(AppConfig.class);              // configuration class (optional)
+        context.register(MyBean.class);                 // additional bean, registered dynamically
+
+        context.refresh();                              // definitions become beans only now
+
+        MyBean myBean = context.getBean(MyBean.class);
+        myBean.doSomething();
+
+        context.close();                                // runs destroy callbacks
+    }
+}</pre>
+  <p><code>GenericApplicationContext.registerBean</code> registers a bean with a <code>Supplier</code> (no reflection) and optional definition customizers:</p>
+  <pre>GenericApplicationContext ctx = new GenericApplicationContext();
+ctx.registerBean(Clock.class, Clock::systemUTC);
+ctx.registerBean("orderService", OrderService.class, bd -&gt; bd.setLazyInit(true));
+ctx.refresh();</pre>
+
+  <h3>Example 5: BeanDefinitionRegistryPostProcessor</h3>
+  <p>A <code>BeanDefinitionRegistryPostProcessor</code> runs at the very start of <code>refresh()</code> and may add definitions, for example one client bean per configured payment provider. Spring's own <code>ConfigurationClassPostProcessor</code> is one: it is what parses <code>@Configuration</code>, <code>@ComponentScan</code>, <code>@Import</code> and <code>@Bean</code>.</p>
+  <pre>public class PaymentClientsRegistrar implements BeanDefinitionRegistryPostProcessor, EnvironmentAware {
+
+    private Environment environment;
+
+    @Override
+    public void setEnvironment(Environment environment) { this.environment = environment; }
+
+    @Override
+    public void postProcessBeanDefinitionRegistry(BeanDefinitionRegistry registry) {
+        List&lt;String&gt; providers = Binder.get(environment)
+                .bind("payments.providers", Bindable.listOf(String.class))
+                .orElse(List.of());
+        for (String provider : providers) {                  // e.g. stripe, razorpay
+            AbstractBeanDefinition bd = BeanDefinitionBuilder
+                    .genericBeanDefinition(PaymentClient.class, () -&gt; new PaymentClient(provider))
+                    .getBeanDefinition();
+            registry.registerBeanDefinition(provider + "PaymentClient", bd);
         }
     }
-            </pre>
-            
-            <hr>
-            <h2>Example of Registering Beans Dynamically</h2>
-            <pre>        import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 
-        public class DynamicBeanApp {
-            public static void main(String[] args) {
-                // Create a new application context
-                AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
-                
-                // Register configuration class (optional)
-                <b>context.register(AppConfig.class);</b>
-                
-                // Register additional beans dynamically
-                <b>context.register(MyBean.class);</b>
-                
-                // Refresh the context to apply the registrations
-                context.refresh();
-                
-                // Retrieve the dynamically registered bean
-                MyBean myBean = context.getBean(MyBean.class);
-                myBean.doSomething();
-                
-                context.close();
+    @Override
+    public void postProcessBeanFactory(ConfigurableListableBeanFactory beanFactory) { }
+}
+
+@Configuration
+class PaymentConfig {
+    @Bean
+    static PaymentClientsRegistrar paymentClientsRegistrar() {   // static: see the post-processor pitfall
+        return new PaymentClientsRegistrar();
+    }
+}</pre>
+
+  <h3>FactoryBean</h3>
+  <p>A <code>FactoryBean&lt;T&gt;</code> is a bean that produces another bean. <code>getBean("sessionFactory")</code> returns the product of <code>getObject()</code>; <code>getBean("&amp;sessionFactory")</code> returns the factory itself. Use it when creation is complex and you want to hide it behind one bean: <code>LocalContainerEntityManagerFactoryBean</code> produces the JPA <code>EntityManagerFactory</code>, and Spring Data repositories are created by repository factory beans. Injection by type matches the product type (<code>getObjectType()</code>), not the factory class.</p>
+  <pre>public class FxClientFactoryBean implements FactoryBean&lt;FxClient&gt; {
+    private final FxProperties props;
+    public FxClientFactoryBean(FxProperties props) { this.props = props; }
+
+    @Override public FxClient getObject() {             // complex construction hidden here
+        return FxClient.builder().endpoint(props.url()).timeout(props.timeout()).build();
+    }
+    @Override public Class&lt;?&gt; getObjectType() { return FxClient.class; }   // used for by-type matching
+}
+// registered as: @Bean FxClientFactoryBean fxClient(FxProperties props) { ... }
+// context.getBean("fxClient")  -&gt; FxClient
+// context.getBean("&amp;fxClient") -&gt; FxClientFactoryBean</pre>
+</div>
+
+<hr>
+
+<div id="bean-definition">
+  <h2>BeanDefinition: the recipe</h2>
+  <p>A <strong>BeanDefinition</strong> describes how to create a bean. Annotations and XML are only front-ends that produce definitions; post-processors can read and change them before instantiation.</p>
+  <table>
+    <thead><tr><th>Attribute</th><th>Set by</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td>Bean class</td><td>scanned class, XML <code>class</code></td><td>Class to instantiate (null for <code>@Bean</code> factory methods until resolved)</td></tr>
+      <tr><td>Factory bean + method</td><td><code>@Bean</code> method</td><td>Create the bean by calling a method on another bean, or a static method</td></tr>
+      <tr><td>Scope</td><td><code>@Scope</code></td><td>singleton (default), prototype, request, session, custom</td></tr>
+      <tr><td>Lazy-init</td><td><code>@Lazy</code></td><td>Create on first use instead of at startup (singletons only)</td></tr>
+      <tr><td>dependsOn</td><td><code>@DependsOn</code></td><td>Beans that must be initialized first (and destroyed after)</td></tr>
+      <tr><td>Primary / fallback</td><td><code>@Primary</code>, <code>@Fallback</code> (6.2)</td><td>Tie-breakers when several candidates match a type</td></tr>
+      <tr><td>Autowire candidate</td><td><code>@Bean(autowireCandidate = false)</code></td><td>Exclude from by-type injection</td></tr>
+      <tr><td>Init / destroy method</td><td><code>@Bean(initMethod, destroyMethod)</code></td><td>Custom lifecycle methods by name</td></tr>
+      <tr><td>Constructor args / property values</td><td>XML, BFPPs</td><td>Explicit values for injection</td></tr>
+      <tr><td>Role</td><td><code>@Role</code></td><td>Application vs infrastructure bean (affects logging and some processing)</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview tip:</b> "Spring is a two-phase container: first it collects BeanDefinitions (metadata), then it instantiates beans from them. BeanFactoryPostProcessors work in the first phase, BeanPostProcessors in the second. That one sentence explains why <code>${...}</code> placeholders, conditional auto-configuration and component scanning can all happen before a single business bean is created."</div>
+</div>
+
+<hr>
+
+<div id="bean-lifecycle">
+  <h2>The full bean lifecycle</h2>
+  <p>The container manages the bean from definition to destruction. The short version is <strong>instantiate, populate, initialize, use, destroy</strong>; interviewers for senior roles expect the extension points in between. The diagram follows the order of <code>AbstractApplicationContext.refresh()</code> and <code>AbstractAutowireCapableBeanFactory.doCreateBean()</code>.</p>
+  <h3>Lifecycle diagram</h3>
+  <pre>CONTAINER STARTUP: ApplicationContext.refresh()
+  [A] register BeanDefinitions (XML, scanning, @Bean, registerBean)
+  [B] BeanDefinitionRegistryPostProcessor   add/remove definitions
+        (ConfigurationClassPostProcessor parses @Configuration, @ComponentScan, @Import)
+  [C] BeanFactoryPostProcessor              edit definitions
+        (PropertySourcesPlaceholderConfigurer resolves ${...})
+  [D] instantiate and register all BeanPostProcessors (early, before normal beans)
+                                   |
+PER BEAN (all non-lazy singletons now; lazy/prototype on first getBean)
+  +--------------------------------v-----------------------------------------+
+  |  1 InstantiationAwareBPP.postProcessBeforeInstantiation (non-null: skip) |
+  |  2 INSTANTIATE: constructor or factory method  &lt;-- constructor injection  |
+  |  3 MergedBeanDefinitionPostProcessor (cache @Autowired/@PostConstruct)   |
+  |      (singleton: early reference registered for circular references)    |
+  |  4 InstantiationAwareBPP.postProcessAfterInstantiation (false: no inject)|
+  |  5 POPULATE: postProcessProperties  &lt;-- @Autowired fields/setters, @Value |
+  |  6 Aware: BeanNameAware, BeanClassLoaderAware, BeanFactoryAware          |
+  |  7 BPP.postProcessBeforeInitialization                                   |
+  |      ApplicationContextAwareProcessor: EnvironmentAware ...              |
+  |                                        ApplicationContextAware           |
+  |      CommonAnnotationBeanPostProcessor: @PostConstruct                   |
+  |  8 InitializingBean.afterPropertiesSet()                                 |
+  |  9 custom init-method (@Bean(initMethod = "..."))                        |
+  | 10 BPP.postProcessAfterInitialization  &lt;-- AOP proxy created here        |
+  |      (the container stores and injects the returned object, maybe proxy) |
+  +--------------------------------+-----------------------------------------+
+                                   v
+  11 SmartInitializingSingleton.afterSingletonsInstantiated (all singletons done)
+  12 SmartLifecycle.start() by phase (Boot: embedded web server starts here)
+  13 ContextRefreshedEvent  -&gt;  Boot: ApplicationStartedEvent, runners,
+                                      ApplicationReadyEvent
+                                   v
+                            BEAN IN USE
+                                   v
+SHUTDOWN: context.close() / JVM shutdown hook
+  14 ContextClosedEvent
+  15 SmartLifecycle.stop() (reverse phase order; graceful web shutdown)
+  16 @PreDestroy  -&gt;  DisposableBean.destroy()  -&gt;  custom destroy-method
+     (singletons only; dependents are destroyed before their dependencies)</pre>
+
+  <h3>Every hook, in order</h3>
+  <table>
+    <thead><tr><th>#</th><th>Hook</th><th>Typical use / who uses it</th></tr></thead>
+    <tbody>
+      <tr><td>B</td><td><code>BeanDefinitionRegistryPostProcessor.postProcessBeanDefinitionRegistry</code></td><td>Register extra definitions; <code>ConfigurationClassPostProcessor</code></td></tr>
+      <tr><td>C</td><td><code>BeanFactoryPostProcessor.postProcessBeanFactory</code></td><td>Modify definitions; <code>PropertySourcesPlaceholderConfigurer</code></td></tr>
+      <tr><td>1</td><td><code>InstantiationAwareBeanPostProcessor.postProcessBeforeInstantiation</code></td><td>Return a substitute object (e.g. a custom proxy) and skip normal creation</td></tr>
+      <tr><td>2</td><td>Instantiation (constructor / factory method)</td><td>Constructor injection; <code>SmartInstantiationAwareBeanPostProcessor.determineCandidateConstructors</code> picks the constructor</td></tr>
+      <tr><td>3</td><td><code>MergedBeanDefinitionPostProcessor.postProcessMergedBeanDefinition</code></td><td>Scan and cache injection and lifecycle metadata</td></tr>
+      <tr><td>4</td><td><code>InstantiationAwareBeanPostProcessor.postProcessAfterInstantiation</code></td><td>Return <code>false</code> to skip property population</td></tr>
+      <tr><td>5</td><td><code>InstantiationAwareBeanPostProcessor.postProcessProperties</code></td><td><code>AutowiredAnnotationBeanPostProcessor</code> injects <code>@Autowired</code>/<code>@Value</code> fields and methods; <code>CommonAnnotationBeanPostProcessor</code> handles <code>@Resource</code></td></tr>
+      <tr><td>6</td><td><code>BeanNameAware</code>, <code>BeanClassLoaderAware</code>, <code>BeanFactoryAware</code></td><td>Called directly by the bean factory</td></tr>
+      <tr><td>7a</td><td><code>EnvironmentAware</code>, <code>EmbeddedValueResolverAware</code>, <code>ResourceLoaderAware</code>, <code>ApplicationEventPublisherAware</code>, <code>MessageSourceAware</code>, <code>ApplicationContextAware</code></td><td>Called by <code>ApplicationContextAwareProcessor</code>, a BPP, in its before-init step</td></tr>
+      <tr><td>7b</td><td><code>BeanPostProcessor.postProcessBeforeInitialization</code></td><td><code>@PostConstruct</code> via <code>CommonAnnotationBeanPostProcessor</code>; <code>@ConfigurationProperties</code> binding</td></tr>
+      <tr><td>8</td><td><code>InitializingBean.afterPropertiesSet</code></td><td>Validate state, open resources (couples code to Spring)</td></tr>
+      <tr><td>9</td><td>Custom init-method</td><td><code>@Bean(initMethod = "start")</code> for third-party classes</td></tr>
+      <tr><td>10</td><td><code>BeanPostProcessor.postProcessAfterInitialization</code></td><td>Wrap in a proxy: <code>AbstractAutoProxyCreator</code> (<code>@Transactional</code>, <code>@Cacheable</code>, aspects), <code>AsyncAnnotationBeanPostProcessor</code></td></tr>
+      <tr><td>11</td><td><code>SmartInitializingSingleton.afterSingletonsInstantiated</code></td><td>Logic that needs all singletons, e.g. <code>@EventListener</code> method registration</td></tr>
+      <tr><td>12</td><td><code>SmartLifecycle.start</code></td><td>Start background components: web server, message listener containers, schedulers</td></tr>
+      <tr><td>13</td><td><code>ContextRefreshedEvent</code>, then Boot's <code>ApplicationStartedEvent</code>, <code>ApplicationRunner</code>/<code>CommandLineRunner</code>, <code>ApplicationReadyEvent</code></td><td>Warm caches, start consuming, signal readiness</td></tr>
+      <tr><td>14</td><td><code>ContextClosedEvent</code></td><td>First shutdown signal</td></tr>
+      <tr><td>15</td><td><code>SmartLifecycle.stop</code></td><td>Stop accepting work, drain in-flight requests</td></tr>
+      <tr><td>16a</td><td><code>@PreDestroy</code></td><td>Via <code>DestructionAwareBeanPostProcessor</code> (<code>CommonAnnotationBeanPostProcessor</code>)</td></tr>
+      <tr><td>16b</td><td><code>DisposableBean.destroy</code></td><td>Release resources (couples code to Spring)</td></tr>
+      <tr><td>16c</td><td>Custom destroy-method</td><td><code>@Bean(destroyMethod = "...")</code>; by default a public <code>close()</code> or <code>shutdown()</code> is <strong>inferred</strong> for <code>@Bean</code>s, and <code>close()</code> is called on any <code>AutoCloseable</code> bean</td></tr>
+    </tbody>
+  </table>
+  <div class="note-box"><b>Note:</b> for <strong>prototype</strong> beans the container runs steps 1 to 10 on every request and then forgets the instance: <code>@PreDestroy</code>, <code>DisposableBean</code> and destroy-methods are <strong>never</strong> called. The client owns cleanup. Request and session beans get destruction callbacks when the request or session ends.</div>
+
+  <h3>Where proxies enter the lifecycle</h3>
+  <ul>
+    <li><code>@Transactional</code>, <code>@Cacheable</code>, <code>@Async</code>, <code>@Retryable</code>, <code>@PreAuthorize</code>, <code>@Validated</code> and your own aspects are all implemented by proxies created in step 10, <code>postProcessAfterInitialization</code>. The only exception is a circular reference, where the proxy is built early through <code>getEarlyBeanReference</code> (see <a href="#circular-dependencies">circular dependencies</a>).</li>
+    <li>Everything before step 10 (constructor, injection, Aware, all init callbacks) runs on the <strong>raw target</strong>. The container stores and injects the object returned by step 10, so other beans get the proxy while <code>this</code> inside the bean is always the target.</li>
+    <li>JDK vs CGLIB proxies, self-invocation, and why <code>private</code>/<code>final</code> methods are not advised are explained once, on <a href="/spring-boot/aspect-oriented-programming/#proxies">AOP proxies</a> and <a href="/spring-boot/aspect-oriented-programming/#proxy-limitations">proxy-based limits</a>.</li>
+  </ul>
+
+  <h3>Runnable demo: printed order</h3>
+  <p>Plain Spring (no Boot) with <code>spring-context</code> and <code>jakarta.annotation-api</code> on the classpath. The bean implements every callback interface so you can watch the order.</p>
+  <pre>public class PaymentGateway implements BeanNameAware, BeanClassLoaderAware, BeanFactoryAware,
+        ApplicationContextAware, InitializingBean, DisposableBean,
+        SmartInitializingSingleton, SmartLifecycle {
+
+    private final AuditLog auditLog;
+    private Clock clock;
+    private volatile boolean running;
+
+    public PaymentGateway(AuditLog auditLog) {             // 1. constructor injection
+        this.auditLog = auditLog;
+        System.out.println("1  constructor (auditLog injected, clock = " + clock + ")");
+    }
+
+    @Autowired
+    public void setClock(Clock clock) {                     // 2. setter injection (populate)
+        this.clock = clock;
+        System.out.println("2  setter injection: clock");
+    }
+
+    @Override public void setBeanName(String name)      { System.out.println("3  BeanNameAware: " + name); }
+    @Override public void setBeanClassLoader(ClassLoader cl) { System.out.println("4  BeanClassLoaderAware"); }
+    @Override public void setBeanFactory(BeanFactory bf) { System.out.println("5  BeanFactoryAware"); }
+    @Override public void setApplicationContext(ApplicationContext ctx) {
+        System.out.println("6  ApplicationContextAware");
+    }
+
+    @PostConstruct
+    void postConstruct()                     { System.out.println("8  @PostConstruct"); }
+    @Override public void afterPropertiesSet() { System.out.println("9  InitializingBean.afterPropertiesSet"); }
+    void connect()                           { System.out.println("10 @Bean(initMethod) connect"); }
+
+    @Override public void afterSingletonsInstantiated() {
+        System.out.println("12 SmartInitializingSingleton.afterSingletonsInstantiated");
+    }
+    @Override public void start()     { running = true;  System.out.println("13 SmartLifecycle.start"); }
+    @Override public void stop()      { running = false; System.out.println("17 SmartLifecycle.stop"); }
+    @Override public boolean isRunning() { return running; }
+
+    @EventListener(ContextRefreshedEvent.class)
+    void onRefreshed() { System.out.println("14 ContextRefreshedEvent"); }
+
+    @EventListener(ContextClosedEvent.class)
+    void onClosed()    { System.out.println("16 ContextClosedEvent"); }
+
+    @PreDestroy
+    void preDestroy()                  { System.out.println("18 @PreDestroy"); }
+    @Override public void destroy()    { System.out.println("19 DisposableBean.destroy"); }
+    void disconnect()                  { System.out.println("20 @Bean(destroyMethod) disconnect"); }
+}
+
+class LoggingBeanPostProcessor implements BeanPostProcessor {
+    @Override
+    public Object postProcessBeforeInitialization(Object bean, String name) {
+        if (bean instanceof PaymentGateway) System.out.println("7  BPP before init");
+        return bean;
+    }
+    @Override
+    public Object postProcessAfterInitialization(Object bean, String name) {
+        if (bean instanceof PaymentGateway) System.out.println("11 BPP after init (proxies happen here)");
+        return bean;
+    }
+}
+
+@Configuration
+class AppConfig {
+    @Bean static LoggingBeanPostProcessor loggingBpp() { return new LoggingBeanPostProcessor(); }
+    @Bean AuditLog auditLog() { return new AuditLog(); }
+    @Bean Clock clock()       { return Clock.systemUTC(); }
+
+    @Bean(initMethod = "connect", destroyMethod = "disconnect")
+    PaymentGateway paymentGateway(AuditLog auditLog) { return new PaymentGateway(auditLog); }
+}
+
+public class LifecycleDemo {
+    public static void main(String[] args) {
+        try (var ctx = new AnnotationConfigApplicationContext(AppConfig.class)) {
+            System.out.println("15 -- context refreshed, bean in use --");
+        }                                                    // close(): shutdown callbacks
+    }
+}</pre>
+  <p>Output:</p>
+  <pre>1  constructor (auditLog injected, clock = null)
+2  setter injection: clock
+3  BeanNameAware: paymentGateway
+4  BeanClassLoaderAware
+5  BeanFactoryAware
+6  ApplicationContextAware
+7  BPP before init
+8  @PostConstruct
+9  InitializingBean.afterPropertiesSet
+10 @Bean(initMethod) connect
+11 BPP after init (proxies happen here)
+12 SmartInitializingSingleton.afterSingletonsInstantiated
+13 SmartLifecycle.start
+14 ContextRefreshedEvent
+15 -- context refreshed, bean in use --
+16 ContextClosedEvent
+17 SmartLifecycle.stop
+18 @PreDestroy
+19 DisposableBean.destroy
+20 @Bean(destroyMethod) disconnect</pre>
+  <ul>
+    <li>Line 1 proves field and setter dependencies (and <code>@Value</code> fields) are <strong>not available in the constructor</strong>; use constructor injection or <code>@PostConstruct</code> for logic that needs them. All causes of a null dependency are listed in <a href="/spring-boot/autowiring/#q6-null-autowired">why is an @Autowired field null</a>.</li>
+    <li>Do not do heavy work in the constructor or in init callbacks: no proxies exist yet and it blocks startup. Work that needs the whole application belongs in an <code>ApplicationRunner</code> or an <code>ApplicationReadyEvent</code> listener (<a href="#q8-startup-hooks">startup hooks</a>).</li>
+    <li>Line 7 runs before line 8 because <code>@PostConstruct</code> is itself just a <code>postProcessBeforeInitialization</code> callback of <code>CommonAnnotationBeanPostProcessor</code>, which Spring registers among the last processors.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="post-processors">
+  <h2>BeanFactoryPostProcessor and BeanPostProcessor</h2>
+  <table>
+    <thead><tr><th></th><th>BeanFactoryPostProcessor (BFPP)</th><th>BeanPostProcessor (BPP)</th></tr></thead>
+    <tbody>
+      <tr><td>Works on</td><td>Bean <strong>definitions</strong> (metadata)</td><td>Bean <strong>instances</strong></td></tr>
+      <tr><td>When</td><td>Once, after definitions are loaded, before any normal bean is created</td><td>For every bean, around initialization</td></tr>
+      <tr><td>Methods</td><td><code>postProcessBeanFactory(ConfigurableListableBeanFactory)</code></td><td><code>postProcessBeforeInitialization</code>, <code>postProcessAfterInitialization</code></td></tr>
+      <tr><td>Can</td><td>Change class, scope, lazy-init, property values; register definitions (registry variant)</td><td>Inject, validate, call callbacks, return a wrapper or proxy</td></tr>
+      <tr><td>Examples</td><td><code>PropertySourcesPlaceholderConfigurer</code>, <code>ConfigurationClassPostProcessor</code>, <code>CustomScopeConfigurer</code></td><td><code>AutowiredAnnotationBeanPostProcessor</code>, <code>CommonAnnotationBeanPostProcessor</code>, <code>AbstractAutoProxyCreator</code></td></tr>
+    </tbody>
+  </table>
+
+  <h3>Custom BeanFactoryPostProcessor</h3>
+  <p>Make every bean in the reports package lazy, without touching the classes:</p>
+  <pre>public class LazyReportsPostProcessor implements BeanFactoryPostProcessor {
+    @Override
+    public void postProcessBeanFactory(ConfigurableListableBeanFactory beanFactory) {
+        for (String name : beanFactory.getBeanDefinitionNames()) {
+            BeanDefinition bd = beanFactory.getBeanDefinition(name);
+            String className = bd.getBeanClassName();        // null for @Bean factory-method definitions
+            if (className != null &amp;&amp; className.startsWith("com.shop.reports.")) {
+                bd.setLazyInit(true);
             }
         }
-            </pre>
-            
-            <h2>What is NoUniqueBeanDefinitionException in Spring</h2>
-            <p>
-                <b>NoUniqueBeanDefinitionException</b> is a runtime exception in Spring that occurs when the application context contains multiple beans of the same type, and you try to retrieve a bean by type without specifying the bean's name or any further qualifier.
-                In this case, Spring gets confused because there are multiple matching beans and it does not know which one to inject or retrieve. This can happen, for example, when multiple beans of the same class or interface are defined in the Spring container.</p>
-        
-            <h2>When Does This Exception Occur?</h2>
-            <p>This exception occurs in the following scenarios:</p>
-            <ul>
-                <li>When multiple beans of the same type exist in the application context, and</li>
-                <li>When Spring is asked to inject or retrieve a bean based solely on its type (without any qualifiers or explicit bean names).</li>
-            </ul>
-            <hr>
-            <h2>Exception Message</h2>
-            <p>The exception message typically looks like this:</p>
-            <div class="example">
-            <code>
-                org.springframework.beans.factory.NoUniqueBeanDefinitionException: <br>
-                No qualifying bean of type 'com.example.MyService' available: <br>
-                expected single matching bean but found 2: myService1,myService2
-            </code>
-            </div>
-            <p>
-                This message tells you that Spring expected one matching bean of type <b>MyService</b>, but it found two beans: <b>myService1</b> and <b>myService2</b>.
-            </p>
-            <img src="/images/bean5.PNG" alt="Bean 5 diagram">
-            
-            <hr>
-            <h2>How to Resolve This Exception?</h2>
-            <p>To resolve this exception, you can take the following steps:</p>
-            <ul>
-                <li>
-                    <b>Specify a Qualifier:</b> Use the <b>@Qualifier</b> annotation to specify the name of the bean you want to inject or retrieve. This helps Spring distinguish between multiple beans of the same type.
-                    For example:
-                <div class="example">
-                    <pre>    @Autowired
-    @Qualifier("myService1")
-    private MyService myService;
-                    </pre>
-                </div>
-                </li>
-                
-                <li><b>@Primary annotation</b>: You can also use the <b>@Primary</b> annotation to indicate that a particular bean should be considered the primary candidate when multiple beans of the same type are present.
-                    <br>
-                    <img src="/images/bean6.PNG" alt="Bean 6 diagram">
-                </li>
-                <br>
-                
-                <h2>What is Circular Dependency in Spring</h2>
-                <p>A <b>circular dependency</b> in Spring occurs when two or more beans depend on each other, creating a loop. For example, if Bean A depends on Bean B, and Bean B depends on Bean A, 
-                    neither bean can be fully created because each requires the other to be initialized first.</p>
-                    <img src="/images/wiring12.PNG" alt="Wiring 12 diagram">
+    }
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> never call <code>beanFactory.getBean(...)</code> inside a BFPP. It instantiates the bean before other post-processors are registered, so that bean misses <code>@Autowired</code>, proxies and placeholders.</div>
 
-        </ul>
+  <h3>Custom BeanPostProcessor: wrap beans in a timing proxy</h3>
+  <pre>@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE)
+public @interface TimedService { }
+
+public class TimingBeanPostProcessor implements BeanPostProcessor {
+
+    private static final Logger log = LoggerFactory.getLogger(TimingBeanPostProcessor.class);
+
+    @Override
+    public Object postProcessAfterInitialization(Object bean, String beanName) {
+        Class&lt;?&gt; targetClass = AopUtils.getTargetClass(bean);       // bean may already be a proxy
+        if (AnnotationUtils.findAnnotation(targetClass, TimedService.class) == null) {
+            return bean;
+        }
+        ProxyFactory factory = new ProxyFactory(bean);
+        factory.setProxyTargetClass(true);                            // CGLIB: works without interfaces
+        factory.addAdvice((MethodInterceptor) invocation -&gt; {
+            long start = System.nanoTime();
+            try {
+                return invocation.proceed();
+            } finally {
+                log.info("{}.{} took {} us", beanName, invocation.getMethod().getName(),
+                         (System.nanoTime() - start) / 1_000);
+            }
+        });
+        return factory.getProxy();                                    // container stores the proxy
+    }
+}
+
+@Configuration
+class InfrastructureConfig {
+    @Bean
+    static TimingBeanPostProcessor timingBeanPostProcessor() {        // static: no early config instance
+        return new TimingBeanPostProcessor();
+    }
+}</pre>
+  <p>Wrapping is done in the <strong>after</strong> callback so init methods run on the real object. A before-init BPP suits validation, for example failing startup if a bean annotated with a custom marker has a missing property.</p>
+
+  <h3>Why post-processors are declared as static @Bean methods</h3>
+  <ul>
+    <li>BFPPs and BPPs are instantiated <strong>early</strong>, before ordinary beans. A non-static <code>@Bean</code> method needs its <code>@Configuration</code> instance first, so the configuration class (and everything it injects) is created early too.</li>
+    <li>For a BFPP, Spring warns that a non-static <code>@Bean</code> method returning a <code>BeanFactoryPostProcessor</code> may break <code>@Autowired</code>/<code>@Value</code> processing in the declaring class.</li>
+    <li>Beans created while BPPs are still being registered (because a BPP depends on them) are not processed by later BPPs. The log shows: <em>Bean 'orderRepository' of type [...] is not eligible for getting processed by all BeanPostProcessors (for example: not eligible for auto-proxying)</em>. Such a bean silently loses <code>@Transactional</code>, <code>@Async</code> or <code>@Cacheable</code>.</li>
+    <li>Fix: <code>static</code> <code>@Bean</code> methods, few dependencies in BPPs, and inject dependencies lazily (<code>ObjectProvider</code>, <code>@Lazy</code>) when a BPP needs a business bean.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "If I ever see 'not eligible for getting processed by all BeanPostProcessors' for an application bean, I treat it as a bug: some BPP or BFPP is pulling that bean in early, and its proxies may be missing."</div>
+</div>
+
+<hr>
+
+<div id="extension-points">
+  <h2>Extension points map: from earliest to latest</h2>
+  <p>Senior interviews often ask "where would you hook in to do X?". The answer depends on what already exists at that moment: the <code>Environment</code>, the bean definitions, the bean instances, or the whole running application.</p>
+  <table>
+    <thead><tr><th>Extension point</th><th>When it runs</th><th>Typical use</th><th>How it is registered</th></tr></thead>
+    <tbody>
+      <tr><td><code>EnvironmentPostProcessor</code> (Boot)</td><td>Very early, before the context exists</td><td>Add or decrypt property sources</td><td><code>META-INF/spring.factories</code></td></tr>
+      <tr><td><code>ApplicationContextInitializer</code></td><td>Context created, before definitions are loaded and before <code>refresh()</code></td><td>Programmatic property sources, context tweaks</td><td><code>spring.factories</code>, <code>SpringApplication.addInitializers</code>, <code>context.initializer.classes</code></td></tr>
+      <tr><td><code>BeanDefinitionRegistryPostProcessor</code></td><td>First step of <code>refresh()</code></td><td>Register new definitions (<code>ConfigurationClassPostProcessor</code> processes <code>@Configuration</code>)</td><td>Bean (static <code>@Bean</code>)</td></tr>
+      <tr><td><code>BeanFactoryPostProcessor</code></td><td>After all definitions are loaded, before any normal bean is instantiated</td><td>Modify definitions (<code>PropertySourcesPlaceholderConfigurer</code>)</td><td>Bean (static <code>@Bean</code>)</td></tr>
+      <tr><td><code>BeanPostProcessor</code></td><td>Around initialization of every bean</td><td>Proxies (AOP), annotation processing (<code>@Autowired</code> via <code>AutowiredAnnotationBeanPostProcessor</code>)</td><td>Bean (static <code>@Bean</code>)</td></tr>
+      <tr><td><code>FactoryBean&lt;T&gt;</code></td><td>When the product bean is requested</td><td>Complex object creation; <code>&amp;name</code> returns the factory</td><td>Bean</td></tr>
+      <tr><td><code>SmartInitializingSingleton</code></td><td>After all non-lazy singletons exist</td><td>Logic that inspects other beans</td><td>Bean</td></tr>
+      <tr><td><code>SmartLifecycle</code></td><td>End of refresh (start) and start of close (stop), by phase</td><td>Background components: web server, message listeners</td><td>Bean</td></tr>
+      <tr><td><code>ApplicationListener</code> / <code>@EventListener</code></td><td>On events</td><td>React to <code>ApplicationReadyEvent</code>, <code>ContextClosedEvent</code></td><td>Bean, or <code>spring.factories</code> for pre-refresh events</td></tr>
+      <tr><td><code>CommandLineRunner</code> / <code>ApplicationRunner</code> (Boot)</td><td>After the context is refreshed, before <code>ApplicationReadyEvent</code></td><td>One-off startup tasks</td><td>Bean</td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Pitfall:</b> the first two run before any bean exists, so they cannot use <code>@Autowired</code> or be declared as beans; registering an <code>EnvironmentPostProcessor</code> with <code>@Component</code> does nothing. How Boot's startup sequence calls them is on <a href="/spring-boot/auto-configuration/#startup-flow">startup flow</a>.</div>
+</div>
+
+<hr>
+
+<div id="init-destroy-options">
+  <h2>Init and destroy options compared</h2>
+  <table>
+    <thead><tr><th>Option</th><th>Order</th><th>Coupling</th><th>When to use</th></tr></thead>
+    <tbody>
+      <tr><td><code>@PostConstruct</code> / <code>@PreDestroy</code> (<code>jakarta.annotation</code>)</td><td>1st</td><td>Jakarta standard, no Spring import</td><td>Default choice for your own classes</td></tr>
+      <tr><td><code>InitializingBean</code> / <code>DisposableBean</code></td><td>2nd</td><td>Spring interfaces</td><td>Framework/library code that must not depend on annotation processing</td></tr>
+      <tr><td><code>@Bean(initMethod, destroyMethod)</code></td><td>3rd</td><td>None in the class</td><td>Third-party classes you cannot annotate (pools, clients)</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>If all three are configured, all run once in the order above. The same method configured twice is called once.</li>
+    <li>Init callbacks run <strong>after</strong> all injection, on the raw (unproxied) object, in the calling thread of <code>refresh()</code>: keep them fast, and do not start long work there.</li>
+    <li>Using <code>@PostConstruct</code>/<code>@PreDestroy</code> (jakarta imports, typical uses) is covered on <a href="/spring-boot/stereotype-annotations/#lifecycle-annotations">stereotype annotations</a>.</li>
+    <li>An exception thrown from an init callback fails context startup (fail fast). An exception in a destroy callback is logged and shutdown continues.</li>
+    <li>Destroy-method inference: <code>@Bean</code>'s default <code>destroyMethod</code> infers a public no-arg <code>close()</code> or <code>shutdown()</code>. Use <code>@Bean(destroyMethod = "")</code> to stop Spring closing a shared resource it does not own.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="configuration-proxying">
+  <h2>@Configuration proxying: full mode vs lite mode</h2>
+  <p>In <strong>full mode</strong> (<code>@Configuration</code>, default <code>proxyBeanMethods = true</code>), Spring replaces the configuration class with a <strong>CGLIB subclass</strong> generated by <code>ConfigurationClassEnhancer</code>. Each <code>@Bean</code> method is intercepted: a call from another <code>@Bean</code> method goes to the container and returns the existing singleton instead of running the method body again.</p>
+  <p>In <strong>lite mode</strong> (<code>@Configuration(proxyBeanMethods = false)</code>, or <code>@Bean</code> methods in a <code>@Component</code> or plain class) there is no subclass. <code>@Bean</code> methods are ordinary factory methods, and calling one from another is a plain Java call.</p>
+  <pre>@Configuration                                        // full mode: CGLIB subclass
+public class DataConfig {
+
+    @Bean
+    public DataSource dataSource() { return new HikariDataSource(hikariConfig()); }
+
+    @Bean
+    public JdbcTemplate jdbcTemplate() { return new JdbcTemplate(dataSource()); }       // container singleton
+
+    @Bean
+    public OrderRepository orderRepository() { return new OrderRepository(dataSource()); } // same instance
+}
+
+@Configuration(proxyBeanMethods = false)              // lite mode: no subclass
+public class DataConfigLite {
+
+    @Bean
+    public DataSource dataSource() { return new HikariDataSource(hikariConfig()); }
+
+    @Bean                                             // WRONG in lite mode: a second, unmanaged pool
+    public JdbcTemplate jdbcTemplate() { return new JdbcTemplate(dataSource()); }
+
+    @Bean                                             // RIGHT: ask for the bean as a parameter
+    public OrderRepository orderRepository(DataSource dataSource) { return new OrderRepository(dataSource); }
+}</pre>
+  <ul>
+    <li><strong>What breaks in lite mode:</strong> inter-bean method calls create new instances. The extra instance is not a bean: no BPPs, no proxies, no destroy callback (a leaked connection pool), and the singleton guarantee is gone.</li>
+    <li><strong>Why Boot auto-configurations use <code>proxyBeanMethods = false</code>:</strong> no CGLIB class generation at startup, which lowers startup time and memory, and is simpler for AOT processing and GraalVM native images. They wire dependencies through method parameters, so they do not need interception.</li>
+    <li><strong>Full mode restrictions:</strong> the class must not be <code>final</code>, and <code>@Bean</code> methods must not be <code>private</code> or <code>final</code>, because CGLIB overrides them. <code>static</code> <code>@Bean</code> methods are never intercepted.</li>
+    <li><strong>Rule of thumb:</strong> always inject through parameters; then <code>proxyBeanMethods = false</code> is safe and you can choose it for speed.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> <code>getBean(DataConfig.class).getClass()</code> prints something like <code>DataConfig$$SpringCGLIB$$0</code> in full mode, which is a quick way to show the proxy in an interview.</div>
+</div>
+
+<hr>
+
+<div id="primary-qualifier">
+  <h2>Choosing between candidates: @Primary and @Qualifier</h2>
+  <p>On the definition side, <code>@Primary</code> and <code>@Fallback</code> (Spring 6.2) are just flags in the BeanDefinition, and <code>@Qualifier</code> metadata is stored with it. They are used only when an injection point matches several beans by type: Spring narrows the candidates by <code>@Qualifier</code>, then <code>@Primary</code>, then the parameter or field name, and otherwise fails with <code>NoUniqueBeanDefinitionException</code>. The full resolution algorithm, the exact error messages and every fix are on <a href="/spring-boot/autowiring/#qualifier">Autowiring: @Qualifier and @Primary</a>.</p>
+</div>
+
+<hr>
+
+<div id="circular-dependencies">
+  <h2>Circular dependencies</h2>
+  <p>A <strong>circular dependency</strong> occurs when two or more beans depend on each other, creating a loop. If <code>OrderService</code> depends on <code>PaymentService</code> and <code>PaymentService</code> depends on <code>OrderService</code>, neither can be fully created first, because each requires the other. Longer loops (A to B to C to A) behave the same way.</p>
+  <img src="/images/wiring12.PNG" alt="Wiring 12 diagram">
+
+  <h3>How Spring resolves singleton setter/field cycles: the three-level cache</h3>
+  <p><code>DefaultSingletonBeanRegistry</code> keeps three maps:</p>
+  <table>
+    <thead><tr><th>Level</th><th>Map</th><th>Contains</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td><code>singletonObjects</code></td><td>Fully initialized singletons (the normal cache)</td></tr>
+      <tr><td>2</td><td><code>earlySingletonObjects</code></td><td>Early references already handed out during a cycle (instantiated, not yet initialized)</td></tr>
+      <tr><td>3</td><td><code>singletonFactories</code></td><td>An <code>ObjectFactory</code> per bean in creation that, when called, returns <code>getEarlyBeanReference(...)</code>: the raw object, or an early AOP proxy</td></tr>
+    </tbody>
+  </table>
+  <pre>getBean(orderService)
+ 1. instantiate OrderService (raw object, fields still null)
+ 2. put ObjectFactory(() -&gt; getEarlyBeanReference(orderService)) into singletonFactories
+ 3. populate OrderService: needs PaymentService
+      getBean(paymentService)
+       a. instantiate PaymentService, register its ObjectFactory
+       b. populate PaymentService: needs OrderService
+            getSingleton(orderService): not in level 1, but "currently in creation"
+            -&gt; level 2? no -&gt; level 3: call factory -&gt; early reference
+               (SmartInstantiationAwareBPP.getEarlyBeanReference: the auto-proxy
+                creator builds the proxy NOW if OrderService needs one)
+            -&gt; move it to earlySingletonObjects, remove the factory
+       c. PaymentService initialized -&gt; singletonObjects
+ 4. OrderService initialized; postProcessAfterInitialization sees the proxy was
+    already created early and does not wrap again
+ 5. container checks the final object == the early reference, stores it in singletonObjects</pre>
+  <ul>
+    <li><strong>Why a factory level and not just two maps:</strong> proxy creation is deferred. If no cycle happens, the factory is never called and proxies are created at the normal place (after-init). The early proxy is only built when someone actually needs the half-built bean.</li>
+    <li>This only works because the object already <strong>exists</strong> before its dependencies are injected, which is true only for field and setter injection.</li>
+  </ul>
+
+  <h3>When it fails</h3>
+  <ul>
+    <li><strong>Constructor injection cycle:</strong> neither object can be instantiated without the other, so there is no early reference to expose. Failure: <code>BeanCurrentlyInCreationException: Error creating bean with name 'orderService': Requested bean is currently in creation: Is there an unresolvable circular reference?</code></li>
+    <li><strong>Prototype beans in the cycle:</strong> prototypes are never cached, so there is nothing to hand out early; the same exception is thrown.</li>
+    <li><strong>Spring Boot 2.6+ default:</strong> <code>spring.main.allow-circular-references=false</code>. Even field/setter cycles fail at startup, and the failure analyzer prints:</li>
+  </ul>
+  <pre>***************************
+APPLICATION FAILED TO START
+***************************
+Description:
+The dependencies of some of the beans in the application context form a cycle:
+
+┌─────┐
+|  orderService (field private com.shop.PaymentService com.shop.OrderService.paymentService)
+↑     ↓
+|  paymentService (field private com.shop.OrderService com.shop.PaymentService.orderService)
+└─────┘
+
+Action:
+Relying upon circular references is discouraged and they are prohibited by default. Update your
+application to remove the dependency cycle between beans. As a last resort, it may be possible
+to break the cycle automatically by setting spring.main.allow-circular-references to true.</pre>
+  <ul>
+    <li><strong>A bean wrapped late in a cycle (<code>@Async</code>):</strong> <code>AsyncAnnotationBeanPostProcessor</code> creates its proxy in after-init but does not take part in <code>getEarlyBeanReference</code>. The other bean already got the raw object, then the final bean becomes a proxy, so the two differ. Spring refuses: <code>BeanCurrentlyInCreationException: Bean with name 'orderService' has been injected into other beans [paymentService] in its raw version as part of a circular reference, but has eventually been wrapped.</code> (<code>@Transactional</code> proxies avoid this because <code>AbstractAutoProxyCreator</code> does provide early proxies.)</li>
+  </ul>
+
+  <h3>Fixes, best first</h3>
+  <p><strong>1. Redesign (preferred).</strong> A cycle usually means one class has two responsibilities. Extract the shared logic into a third bean both depend on, or invert one direction with an event.</p>
+  <pre>// before: OrderService -&gt; PaymentService -&gt; OrderService (to mark the order paid)
+
+@Service
+public class PaymentService {
+    private final ApplicationEventPublisher events;
+    public PaymentService(ApplicationEventPublisher events) { this.events = events; }
+
+    public void capture(Payment payment) {
+        // ... charge the card ...
+        events.publishEvent(new PaymentCapturedEvent(payment.orderId()));   // no OrderService dependency
+    }
+}
+
+@Service
+public class OrderService {
+    private final PaymentService paymentService;
+    public OrderService(PaymentService paymentService) { this.paymentService = paymentService; }
+
+    @EventListener
+    void on(PaymentCapturedEvent event) { markPaid(event.orderId()); }
+}</pre>
+  <p><strong>2. <code>@Lazy</code> on one injection point.</strong> Spring injects a lazy-resolution proxy; the real bean is looked up on first method call, after both beans exist. Works with constructor injection and with <code>allow-circular-references=false</code>.</p>
+  <pre>@Service
+public class PaymentService {
+    private final OrderService orderService;
+    public PaymentService(@Lazy OrderService orderService) {   // proxy now, real bean on first use
+        this.orderService = orderService;
+    }
+}</pre>
+  <p><strong>3. <code>ObjectProvider&lt;T&gt;</code>.</strong> Explicit, lazy lookup with no proxy magic:</p>
+  <pre>@Service
+public class PaymentService {
+    private final ObjectProvider&lt;OrderService&gt; orderService;
+    public PaymentService(ObjectProvider&lt;OrderService&gt; orderService) { this.orderService = orderService; }
+
+    public void refund(String orderId) {
+        orderService.getObject().markRefunded(orderId);      // resolved at call time
+    }
+}</pre>
+  <p><strong>4. Setter injection</strong> on one side lets the three-level cache resolve the cycle, but in Boot 2.6+ only if circular references are allowed. <strong>5. Last resort:</strong></p>
+  <pre>spring.main.allow-circular-references=true    # hides a design smell; use while refactoring legacy code</pre>
+  <div class="tip-box"><b>Interview tip:</b> "I use constructor injection everywhere precisely because it makes cycles fail fast. When one appears, I first look for the missing third abstraction or an event; <code>@Lazy</code> is my tactical fix, and turning circular references back on is only a migration crutch."</div>
+</div>
+
+<hr>
+
+<div id="conditional-beans">
+  <h2>Conditional and profile-based beans</h2>
+  <p>A condition is evaluated on the <strong>bean definition</strong>, while configuration classes are parsed (before any business bean is instantiated). If it does not match, the definition is never registered, so the bean simply does not exist and any required injection of it fails with <code>NoSuchBeanDefinitionException</code>.</p>
+  <pre>@Configuration
+class EmailConfig {
+
+    @Bean
+    @Profile("dev")                                            // only when the dev profile is active
+    EmailSender fakeEmailSender() { return new LoggingEmailSender(); }
+
+    @Bean
+    @ConditionalOnProperty(name = "app.email.provider", havingValue = "ses")
+    EmailSender sesEmailSender(SesClient ses) { return new SesEmailSender(ses); }
+}</pre>
+  <ul>
+    <li><code>@Profile</code> is itself a <code>@Conditional</code> (backed by <code>ProfileCondition</code>); it accepts expressions such as <code>"!prod"</code> or <code>"dev &amp; local"</code>.</li>
+    <li>Boot's <code>@ConditionalOnProperty</code>, <code>@ConditionalOnClass</code>, <code>@ConditionalOnMissingBean</code> and friends power auto-configuration. Every condition, its evaluation order and the conditions report are on <a href="/spring-boot/auto-configuration/#conditions">auto-configuration conditions</a>; activating profiles is on <a href="/spring-boot/externalized-configuration/#profiles">profiles</a>.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> <code>@ConditionalOnMissingBean</code> only sees definitions registered <em>so far</em>. It is reliable in auto-configuration classes, which Boot processes after your configuration, but on your own <code>@Bean</code> methods the result depends on registration order. In application code, use <code>@Profile</code>, <code>@ConditionalOnProperty</code> or <code>@Fallback</code> instead.</div>
+</div>
+
+<hr>
+
+<div id="application-events">
+  <h2>Built-in context events</h2>
+  <p>The <code>ApplicationContext</code> is also an event bus: it publishes its own lifecycle events through the <code>ApplicationEventMulticaster</code>, and you can publish your own with <code>ApplicationEventPublisher</code>. This section covers only the container's own events; publishing custom events, <code>@EventListener</code>, <code>@Async</code> listeners and <code>@TransactionalEventListener</code> are on <a href="/spring-boot/async-scheduling-events/#application-events">application events</a>.</p>
+  <table>
+    <thead><tr><th>Event</th><th>Published when</th><th>Typical use</th></tr></thead>
+    <tbody>
+      <tr><td><code>ContextRefreshedEvent</code></td><td>End of <code>refresh()</code>: all non-lazy singletons created, <code>SmartLifecycle</code> beans started</td><td>Plain Spring "context ready" signal; can fire again for child or re-refreshed contexts</td></tr>
+      <tr><td><code>ContextStartedEvent</code></td><td>Only on an explicit <code>context.start()</code></td><td>Rare; Boot never calls <code>start()</code>, so do not wait for it</td></tr>
+      <tr><td><code>ContextStoppedEvent</code></td><td>Only on an explicit <code>context.stop()</code></td><td>Rare; a normal shutdown goes through <code>close()</code></td></tr>
+      <tr><td><code>ContextClosedEvent</code></td><td>Start of <code>close()</code>, before <code>SmartLifecycle.stop</code> and before beans are destroyed</td><td>First shutdown signal; all beans still usable</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Order in a Boot app:</strong> <code>ContextRefreshedEvent</code>, then Boot's <code>ApplicationStartedEvent</code>, the runners and <code>ApplicationReadyEvent</code>; on shutdown <code>ContextClosedEvent</code> comes first. Boot's earlier events (starting, environment prepared, context initialized, prepared) and the full sequence are on <a href="/spring-boot/auto-configuration/#startup-flow">Boot startup flow</a>.</li>
+    <li>In Boot, prefer <code>ApplicationReadyEvent</code> over <code>ContextRefreshedEvent</code> for warm-up work: it fires once, after runners, when the app reports ready.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> events fired before the context is refreshed cannot reach <code>@EventListener</code> beans, because those beans do not exist yet. Register such listeners with <code>SpringApplication.addListeners(...)</code> or in <code>META-INF/spring.factories</code>.</div>
+</div>
+
+<hr>
+
+<div id="environment">
+  <h2>Environment and PropertySources</h2>
+  <p>The <code>Environment</code> is a container-level object that holds the active <strong>profiles</strong> and an ordered list of <strong>PropertySources</strong>; the first source that has a key wins. It exists before any bean, which is why a <code>BeanDefinitionRegistryPostProcessor</code> can read it (as in the registrar example) and why <code>${...}</code> placeholders in definitions are resolved by a BFPP. Precedence, profiles, <code>@Value</code> vs <code>@ConfigurationProperties</code> and binding are on <a href="/spring-boot/externalized-configuration/#environment">Externalized configuration</a>.</p>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet: which hook do I use?</h2>
+  <table>
+    <thead><tr><th>I need to...</th><th>Use</th></tr></thead>
+    <tbody>
+      <tr><td>Add bean definitions conditionally or in a loop</td><td><code>BeanDefinitionRegistryPostProcessor</code> / <code>ImportBeanDefinitionRegistrar</code></td></tr>
+      <tr><td>Change definitions (scope, lazy, properties) before creation</td><td><code>BeanFactoryPostProcessor</code> (static <code>@Bean</code>)</td></tr>
+      <tr><td>Wrap or decorate many beans</td><td><code>BeanPostProcessor.postProcessAfterInitialization</code></td></tr>
+      <tr><td>Validate one bean after injection</td><td><code>@PostConstruct</code></td></tr>
+      <tr><td>Initialize a third-party class</td><td><code>@Bean(initMethod = "...")</code></td></tr>
+      <tr><td>Run logic once all singletons exist</td><td><code>SmartInitializingSingleton</code></td></tr>
+      <tr><td>Start/stop a background component with ordering</td><td><code>SmartLifecycle</code> (with <code>getPhase()</code>)</td></tr>
+      <tr><td>Run a task when the app has started</td><td><code>ApplicationRunner</code> or <code>@EventListener(ApplicationReadyEvent.class)</code></td></tr>
+      <tr><td>Call <code>@Transactional</code> code at startup</td><td><code>ApplicationRunner</code> / <code>ApplicationReadyEvent</code>, calling another bean</td></tr>
+      <tr><td>Release a resource</td><td><code>@PreDestroy</code> (singletons only)</td></tr>
+      <tr><td>Break a dependency cycle</td><td>Redesign, then <code>@Lazy</code> or <code>ObjectProvider</code></td></tr>
+      <tr><td>Add or decrypt property sources before the context exists</td><td><code>EnvironmentPostProcessor</code> (<code>spring.factories</code>)</td></tr>
+      <tr><td>Hide complex construction behind one bean</td><td><code>FactoryBean&lt;T&gt;</code></td></tr>
+      <tr><td>Register a bean only in some environments</td><td><code>@Profile</code> / <code>@ConditionalOnProperty</code></td></tr>
+      <tr><td>Decouple modules</td><td>Application events (<a href="/spring-boot/async-scheduling-events/#application-events">details</a>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#what-is-a-bean">What is a Spring bean, and is an object created with <code>new</code> a bean?</a></li>
+    <li><a href="#bean-definition">What does a BeanDefinition contain, and why is the container two-phase?</a></li>
+    <li><a href="#defining-beans">What are the ways to register a bean, including programmatically?</a></li>
+    <li><a href="#defining-beans">What is a <code>FactoryBean</code>, and what does <code>&amp;name</code> return?</a></li>
+    <li><a href="#q1-bean-lifecycle">Recite the bean lifecycle step by step. At which step are proxies created?</a></li>
+    <li><a href="#bean-lifecycle">Which Aware callbacks exist, and which are called by a BeanPostProcessor?</a></li>
+    <li><a href="#init-destroy-options">In what order do <code>@PostConstruct</code>, <code>afterPropertiesSet</code> and init-method run? Which do you prefer?</a></li>
+    <li><a href="#bean-lifecycle">Does Spring call <code>@PreDestroy</code> on prototype beans?</a></li>
+    <li><a href="#q4-bpp-vs-bfpp">What is the difference between BeanPostProcessor and BeanFactoryPostProcessor?</a></li>
+    <li><a href="#post-processors">Why should post-processor <code>@Bean</code> methods be static?</a></li>
+    <li><a href="#extension-points">Where would you hook in to add a property source, register definitions, or wrap beans?</a></li>
+    <li><a href="#q5-aop-proxy-lifecycle">Where in the lifecycle are AOP proxies created, and why does it matter?</a></li>
+    <li><a href="#q6-postconstruct-transactional">Does a <code>@Transactional</code> method called from <code>@PostConstruct</code> run in a transaction?</a></li>
+    <li><a href="#q3-proxy-bean-methods">Explain <code>proxyBeanMethods = false</code> and why Boot's auto-configurations use it.</a></li>
+    <li><a href="#q2-circular-dependency">How does Spring resolve circular dependencies, and when does it fail?</a></li>
+    <li><a href="#circular-dependencies">Why are constructor circular dependencies impossible to resolve?</a></li>
+    <li><a href="#circular-dependencies">Why does a cycle that worked in Boot 2.5 fail in Boot 2.6+?</a></li>
+    <li><a href="#circular-dependencies">Why can an <code>@Async</code> bean in a cycle fail with "injected in its raw version"?</a></li>
+    <li><a href="#q9-two-singletons">You see two instances of a "singleton" bean. What are the possible causes?</a></li>
+    <li><a href="#conditional-beans">When are <code>@Profile</code> and <code>@Conditional</code> evaluated, and why is <code>@ConditionalOnMissingBean</code> risky in your own config?</a></li>
+    <li><a href="#q8-startup-hooks">How do you run code at startup, and which hook would you pick?</a></li>
+    <li><a href="#application-events">Which events does the context itself publish, and when does <code>ContextStartedEvent</code> fire?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="spring-beans-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-bean-lifecycle">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">Explain the full bean lifecycle with its extension points.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">At the container level, Spring first loads BeanDefinitions and runs <strong>BeanDefinitionRegistryPostProcessors</strong> and <strong>BeanFactoryPostProcessors</strong> on them, then registers all <strong>BeanPostProcessors</strong>. For each bean it then <strong>instantiates</strong> (constructor injection), <strong>populates</strong> (field/setter injection), calls <strong>Aware</strong> callbacks, runs BPP <strong>before-init</strong> (<code>@PostConstruct</code>), <code>afterPropertiesSet</code>, the custom <strong>init-method</strong>, and BPP <strong>after-init</strong>, where AOP proxies are created. After all singletons exist come <code>SmartInitializingSingleton</code>, <code>SmartLifecycle.start</code> and the refreshed/ready events. On shutdown: <code>ContextClosedEvent</code>, <code>SmartLifecycle.stop</code>, <code>@PreDestroy</code>, <code>DisposableBean.destroy</code>, destroy-method (singletons only).</p>
+      <h4>Diagram</h4>
+      <pre>refresh()
+ definitions -&gt; BDRPP (add defs) -&gt; BFPP (edit defs, ${...}) -&gt; register BPPs
+                                                                     |
+ per bean:                                                           v
+ [before-instantiation BPP] -&gt; new / factory method (constructor injection)
+   -&gt; merged-definition BPP -&gt; [after-instantiation BPP]
+   -&gt; populate (@Autowired fields/setters, @Value, @Resource)
+   -&gt; BeanNameAware, BeanClassLoaderAware, BeanFactoryAware
+   -&gt; BPP before-init: EnvironmentAware ... ApplicationContextAware, @PostConstruct
+   -&gt; InitializingBean.afterPropertiesSet -&gt; init-method
+   -&gt; BPP after-init (AOP / @Async proxy)  =&gt; object stored in singleton cache
+                                                                     |
+ all singletons done: SmartInitializingSingleton -&gt; SmartLifecycle.start
+   -&gt; ContextRefreshedEvent -&gt; ApplicationStartedEvent -&gt; runners -&gt; ApplicationReadyEvent
+                                                                     |
+ close(): ContextClosedEvent -&gt; SmartLifecycle.stop
+   -&gt; @PreDestroy -&gt; DisposableBean.destroy -&gt; destroy-method (inferred close/shutdown)</pre>
+      <h4>Why each phase exists</h4>
+      <table>
+        <thead><tr><th>Phase</th><th>What really happens</th><th>Interview-worthy consequence</th></tr></thead>
+        <tbody>
+          <tr><td>BDRPP / BFPP</td><td>Metadata only; <code>ConfigurationClassPostProcessor</code> does scanning and <code>@Bean</code> parsing</td><td>Auto-configuration conditions are evaluated before any business bean exists</td></tr>
+          <tr><td>Instantiation</td><td>Constructor chosen by <code>AutowiredAnnotationBeanPostProcessor</code> (single constructor needs no <code>@Autowired</code>)</td><td>Field-injected values are null inside the constructor</td></tr>
+          <tr><td>Early reference</td><td>Singleton factory placed in the third-level cache</td><td>Enables setter/field cycle resolution</td></tr>
+          <tr><td>Populate</td><td><code>postProcessProperties</code> injects annotated members</td><td><code>@Autowired</code> is not magic, it is a BPP</td></tr>
+          <tr><td>Aware</td><td>Three direct, the rest from <code>ApplicationContextAwareProcessor</code></td><td>Aware interfaces couple to Spring; prefer injecting <code>Environment</code>, <code>ApplicationEventPublisher</code></td></tr>
+          <tr><td>Init</td><td><code>@PostConstruct</code>, <code>afterPropertiesSet</code>, init-method on the raw object</td><td>No proxy yet: self-calls to <code>@Transactional</code>/<code>@Async</code> methods are plain calls</td></tr>
+          <tr><td>After-init</td><td>Auto-proxy creators return a proxy</td><td>Injected references point to the proxy, <code>this</code> does not</td></tr>
+          <tr><td>Destroy</td><td>Registered <code>DisposableBeanAdapter</code> runs callbacks in reverse dependency order</td><td>Prototypes never destroyed; <code>kill -9</code> runs nothing</td></tr>
+        </tbody>
+      </table>
+      <h4>Short code reminder</h4>
+      <pre>@Component
+public class InventoryCache implements InitializingBean, DisposableBean {
+    private final ProductRepository repo;
+    public InventoryCache(ProductRepository repo) { this.repo = repo; }   // instantiate + inject
+
+    @PostConstruct void validate()            { /* 1st init */ }
+    @Override public void afterPropertiesSet() { /* 2nd init */ }
+    @PreDestroy void flush()                  { /* 1st destroy */ }
+    @Override public void destroy()            { /* 2nd destroy */ }
+}</pre>
+      <h4>Pitfalls interviewers probe</h4>
+      <ul>
+        <li>Lazy and prototype beans go through the per-bean steps on first <code>getBean</code>, not at startup.</li>
+        <li>If <code>postProcessBeforeInstantiation</code> returns an object, the normal creation path (injection, init callbacks) is skipped and only after-init BPPs run.</li>
+        <li>Destroy callbacks need a graceful close: the JVM shutdown hook Boot registers runs on SIGTERM, not on SIGKILL.</li>
+        <li>Long work in <code>@PostConstruct</code> blocks the main thread and delays readiness; move it to an <code>ApplicationReadyEvent</code> listener or a <code>SmartLifecycle</code>.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I think of the lifecycle as two phases and three kinds of processors: registry and factory post-processors shape the metadata, then bean post-processors shape each instance. <code>@Autowired</code>, <code>@PostConstruct</code>, <code>@ConfigurationProperties</code> and every AOP proxy are just BPPs at specific points, which is why I can predict things like 'no transaction in @PostConstruct' or 'not eligible for auto-proxying' without memorizing them."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-circular-dependency">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">How does Spring resolve a circular dependency, and when does it fail?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">For <strong>singleton</strong> beans with <strong>field or setter injection</strong>, Spring creates the raw object, registers an <code>ObjectFactory</code> for it in a <strong>third-level cache</strong>, and starts injecting. When the dependency asks for the half-built bean, Spring calls that factory (which may create an early AOP proxy via <code>getEarlyBeanReference</code>), moves the result to the second-level <code>earlySingletonObjects</code> cache and injects it. It fails for <strong>constructor</strong> cycles and <strong>prototype</strong> cycles (<code>BeanCurrentlyInCreationException</code>), for beans wrapped late such as <code>@Async</code> ("injected in its raw version"), and in <strong>Spring Boot 2.6+</strong> for every cycle by default because <code>spring.main.allow-circular-references</code> is <code>false</code>.</p>
+      <h4>The three caches</h4>
+      <ul>
+        <li><code>singletonObjects</code>: finished beans.</li>
+        <li><code>earlySingletonObjects</code>: early references already handed out.</li>
+        <li><code>singletonFactories</code>: <code>ObjectFactory</code> per bean in creation, so the early proxy is only created if a cycle actually needs it.</li>
+      </ul>
+      <h4>Failure cases</h4>
+      <table>
+        <thead><tr><th>Case</th><th>Why</th><th>Error</th></tr></thead>
+        <tbody>
+          <tr><td>Constructor cycle</td><td>No object exists to expose early</td><td><code>BeanCurrentlyInCreationException</code> ("Requested bean is currently in creation")</td></tr>
+          <tr><td>Prototype cycle</td><td>Prototypes are not cached</td><td>Same</td></tr>
+          <tr><td>Any cycle, Boot 2.6+</td><td>Early references disallowed by default</td><td>"The dependencies of some of the beans in the application context form a cycle"</td></tr>
+          <tr><td><code>@Async</code> (or another late-wrapping BPP) in a cycle</td><td>Early raw reference differs from final proxy</td><td>"has been injected into other beans [...] in its raw version as part of a circular reference, but has eventually been wrapped"</td></tr>
+        </tbody>
+      </table>
+      <h4>Fixes</h4>
+      <pre>// 1. Redesign: extract the shared logic
+@Service class PricingRules { /* used by both OrderService and PaymentService */ }
+
+// 2. @Lazy at one injection point: a lazy-resolution proxy is injected
+public PaymentService(@Lazy OrderService orderService) { this.orderService = orderService; }
+
+// 3. ObjectProvider: resolve at call time
+public PaymentService(ObjectProvider&lt;OrderService&gt; orderService) { this.orderService = orderService; }
+
+// 4. Invert a direction with an event
+publisher.publishEvent(new PaymentCapturedEvent(orderId));
+
+// 5. Last resort (application.properties)
+// spring.main.allow-circular-references=true</pre>
+      <ul>
+        <li><code>@Lazy</code> and <code>ObjectProvider</code> work even with constructor injection and with circular references disallowed, because neither needs a half-built bean during creation.</li>
+        <li>Switching one side to setter injection only helps if circular references are allowed.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The third-level cache exists so Spring can give out an early reference that is already the final proxy, without creating proxies early for beans that are not in a cycle. Boot 2.6 turned the feature off by default because a cycle is a design smell, so in reviews I treat that startup error as a prompt to find the missing abstraction, not as something to silence with a property."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-proxy-bean-methods">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text"><code>@Configuration</code> full vs lite mode: what breaks with <code>proxyBeanMethods = false</code>?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">With the default <code>proxyBeanMethods = true</code>, Spring subclasses the configuration class with CGLIB and intercepts <code>@Bean</code> methods, so calling <code>dataSource()</code> from another <code>@Bean</code> method returns the container's singleton. With <code>proxyBeanMethods = false</code> (lite mode, also the case for <code>@Bean</code> methods in a <code>@Component</code>), that call is a normal Java call: it builds a <strong>new, unmanaged object</strong> each time. Anything that relied on inter-bean method calls breaks; configurations that receive dependencies as method parameters work identically and start faster.</p>
+      <h4>What breaks</h4>
+      <pre>@Configuration(proxyBeanMethods = false)
+class CacheConfig {
+    @Bean RedisConnectionFactory connectionFactory() { return new LettuceConnectionFactory(); }
+
+    @Bean RedisTemplate&lt;String, Object&gt; redisTemplate() {
+        var t = new RedisTemplate&lt;String, Object&gt;();
+        t.setConnectionFactory(connectionFactory());   // NEW factory: never started or closed by Spring
+        return t;
+    }
+}
+
+// fix: parameter injection, correct in both modes
+@Bean RedisTemplate&lt;String, Object&gt; redisTemplate(RedisConnectionFactory cf) { ... }</pre>
+      <ul>
+        <li>Singleton semantics lost: two instances where you expected one (two connection pools, two caches).</li>
+        <li>The extra instance skips the lifecycle: no <code>@PostConstruct</code>, no init/destroy methods, no AOP proxy, no <code>afterPropertiesSet</code>, so resources leak and <code>@Transactional</code> does not apply.</li>
+        <li>No compile or startup error: the bug appears as connection exhaustion or inconsistent state.</li>
+      </ul>
+      <h4>Why lite mode exists</h4>
+      <ul>
+        <li>No CGLIB subclass generation: faster startup and less memory, which is why every Spring Boot auto-configuration declares <code>proxyBeanMethods = false</code>.</li>
+        <li>Simpler for AOT processing and GraalVM native images.</li>
+        <li>Allows <code>final</code> configuration classes and <code>final</code>/<code>private</code> <code>@Bean</code> methods, which full mode rejects.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I write configuration as if it were lite mode: every dependency comes in as a method parameter. Then the proxy is irrelevant, and I can set <code>proxyBeanMethods = false</code> for startup speed like Boot does. The only time I rely on full mode is legacy config with inter-bean calls."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-bpp-vs-bfpp">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">BeanPostProcessor vs BeanFactoryPostProcessor: what is the difference?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A <strong>BeanFactoryPostProcessor</strong> runs once, after bean definitions are loaded and before any normal bean is created, and changes the <strong>definitions</strong> (placeholders, scope, lazy-init, extra definitions via the registry sub-interface). A <strong>BeanPostProcessor</strong> runs for <strong>every bean instance</strong> around initialization and can inject, validate, call callbacks or replace the instance with a proxy.</p>
+      <table>
+        <thead><tr><th></th><th>BFPP</th><th>BPP</th></tr></thead>
+        <tbody>
+          <tr><td>Input</td><td><code>ConfigurableListableBeanFactory</code></td><td>Bean instance + name</td></tr>
+          <tr><td>Runs</td><td>Once per container</td><td>Once per bean (twice: before and after init)</td></tr>
+          <tr><td>Built-ins</td><td><code>PropertySourcesPlaceholderConfigurer</code>, <code>ConfigurationClassPostProcessor</code></td><td><code>AutowiredAnnotationBeanPostProcessor</code>, <code>CommonAnnotationBeanPostProcessor</code>, auto-proxy creators</td></tr>
+          <tr><td>Ordering</td><td><code>PriorityOrdered</code>, <code>Ordered</code>, then the rest</td><td>Same</td></tr>
+        </tbody>
+      </table>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Calling <code>getBean</code> inside a BFPP creates the bean before BPPs exist: no injection, no proxies.</li>
+        <li>Both are created early; declare them as <code>static</code> <code>@Bean</code> methods and keep their dependencies minimal, or you get "not eligible for getting processed by all BeanPostProcessors".</li>
+        <li>Returning <code>null</code> from a BPP callback stops the remaining BPPs from seeing the bean; always return the bean or its wrapper.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "BFPPs edit the blueprint, BPPs edit the building. If I need to change how a bean is defined, I write a BFPP; if I need to decorate many beans at runtime, for example with a metrics proxy, I write a BPP and do the wrapping in the after-initialization callback."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-aop-proxy-lifecycle">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">Where are AOP proxies created in the lifecycle, and why does it matter?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Proxies are created in <code>BeanPostProcessor.postProcessAfterInitialization</code> by <code>AbstractAutoProxyCreator</code> subclasses (for <code>@Transactional</code>, <code>@Cacheable</code>, <code>@Aspect</code>, method security) and by <code>AsyncAnnotationBeanPostProcessor</code> for <code>@Async</code>. Only in a circular reference is the proxy created earlier, through <code>getEarlyBeanReference</code>. It matters because everything before that point, including the constructor and all init callbacks, runs on the <strong>raw</strong> object, and the container injects the <strong>proxy</strong> into other beans.</p>
+      <h4>Consequences</h4>
+      <ul>
+        <li><strong>No advice during init:</strong> <code>@PostConstruct</code> calling <code>this.save()</code> annotated <code>@Transactional</code> gets no transaction (<a href="#q6-postconstruct-transactional">next question</a>).</li>
+        <li><strong>Early beans miss proxies:</strong> a bean created while BPPs are still being registered is never wrapped ("not eligible for auto-proxying").</li>
+        <li><strong>Late-wrapping BPPs and cycles:</strong> <code>@Async</code> beans in a cycle fail with "injected in its raw version".</li>
+        <li><strong>After startup</strong> the general proxy rules apply: self-invocation, <code>private</code>/<code>final</code> methods and JDK vs CGLIB typing. They are covered on <a href="/spring-boot/aspect-oriented-programming/#proxy-limitations">proxy-based limits</a>.</li>
+      </ul>
+      <pre>@Service
+public class OrderService {
+    @Transactional
+    public void place(Order order) { ... }
+
+    @PostConstruct
+    void init() {
+        System.out.println(getClass().getSimpleName());   // OrderService: the raw object
+    }
+}
+
+@RestController
+class OrderController {
+    OrderController(OrderService orderService) {
+        System.out.println(orderService.getClass().getSimpleName());  // OrderService$$SpringCGLIB$$0
+    }
+}</pre>
+      <div class="ans-insight">Interview differentiator: "Proxies are created at the end of initialization and given to other beans, never to the object itself. Once you know that, @Transactional in @PostConstruct, self-invocation, final methods and the @Async circular-reference error are all the same bug."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-postconstruct-transactional">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">Scenario: a <code>@PostConstruct</code> method calls a <code>@Transactional</code> method on the same bean. Does it run in a transaction?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">No. Two independent reasons: the call is a <strong>self-invocation</strong> through <code>this</code>, which never goes through the proxy, and at <code>@PostConstruct</code> time the proxy <strong>does not exist yet</strong> because it is created in after-init. The method runs without a transaction: lazy loading throws <code>LazyInitializationException</code>, and each repository call commits on its own.</p>
+      <pre>@Service
+public class ProductCatalog {
+
+    private final ProductRepository repo;
+    public ProductCatalog(ProductRepository repo) { this.repo = repo; }
+
+    @PostConstruct
+    void warmUp() {
+        loadCatalog();                       // WRONG: self-invocation on the raw object, no transaction
+    }
+
+    @Transactional(readOnly = true)
+    public void loadCatalog() { repo.findAll().forEach(p -&gt; p.getCategories().size()); }
+}</pre>
+      <h4>Fixes</h4>
+      <pre>// 1. Run after startup, through the proxy (preferred)
+@Component
+class CatalogWarmer {
+    private final ProductCatalog catalog;    // injected proxy
+    CatalogWarmer(ProductCatalog catalog) { this.catalog = catalog; }
+
+    @EventListener(ApplicationReadyEvent.class)
+    void warm() { catalog.loadCatalog(); }   // transactional
+}
+
+// 2. Programmatic transaction inside @PostConstruct (no proxy needed)
+@PostConstruct
+void warmUp() {
+    transactionTemplate.executeWithoutResult(status -&gt; loadCatalogInternal());
+}</pre>
+      <ul>
+        <li>Calling a <code>@Transactional</code> method of <em>another</em> bean from <code>@PostConstruct</code> usually works, because injected dependencies are fully initialized proxies. The Spring docs still recommend not relying on the transactional infrastructure in init callbacks; use <code>SmartInitializingSingleton</code>, <code>ApplicationRunner</code> or <code>ApplicationReadyEvent</code>.</li>
+        <li>The same applies to <code>@Async</code>, <code>@Cacheable</code> and <code>@Retryable</code>.</li>
+        <li>Heavy warm-up in <code>@PostConstruct</code> also delays startup and readiness.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "In @PostConstruct I'm holding the raw object and the proxy hasn't been built, so any annotation-driven behavior is off. I move startup work that needs transactions to an ApplicationReadyEvent listener, which also keeps the readiness probe honest."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-startup-hooks">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">How do you run code at startup: <code>@PostConstruct</code>, <code>SmartInitializingSingleton</code>, <code>ApplicationRunner</code>, <code>ApplicationReadyEvent</code> or <code>SmartLifecycle</code>?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Pick by what must already be ready. <code>@PostConstruct</code> means only <em>this</em> bean is injected. <code>SmartInitializingSingleton</code> means all singletons exist. <code>ApplicationRunner</code>/<code>CommandLineRunner</code> and <code>ApplicationReadyEvent</code> mean the context is refreshed and the web server is up. <code>SmartLifecycle</code> is for components you also need to <strong>stop</strong> cleanly, with phase ordering.</p>
+      <table>
+        <thead><tr><th>Hook</th><th>Ready at that point</th><th>Good for</th></tr></thead>
+        <tbody>
+          <tr><td><code>@PostConstruct</code></td><td>This bean and its dependencies</td><td>Validation, cheap setup</td></tr>
+          <tr><td><code>SmartInitializingSingleton</code></td><td>All non-lazy singletons</td><td>Framework code that scans other beans</td></tr>
+          <tr><td><code>SmartLifecycle.start</code></td><td>All singletons, before <code>ContextRefreshedEvent</code></td><td>Consumers, schedulers, servers (with stop)</td></tr>
+          <tr><td><code>ApplicationRunner</code></td><td>Refreshed context, before <code>ApplicationReadyEvent</code></td><td>One-off tasks, data migration, CLI args</td></tr>
+          <tr><td><code>ApplicationReadyEvent</code></td><td>Everything, app reports ready</td><td>Cache warm-up, start listeners</td></tr>
+        </tbody>
+      </table>
+      <ul>
+        <li>An exception thrown synchronously from a runner or a ready listener makes <code>SpringApplication.run</code> fail and closes the context; catch it if the task is best-effort.</li>
+        <li>Runners and ready listeners run on the main thread: long work delays readiness. Use <code>@Async</code> or a <code>SmartLifecycle</code> that starts a thread.</li>
+        <li><code>ContextRefreshedEvent</code> can fire more than once (child contexts, refreshable contexts); guard idempotency.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "My rule: @PostConstruct for self-contained checks, ApplicationRunner for must-succeed startup tasks, ApplicationReadyEvent for best-effort warm-up, SmartLifecycle for anything with a matching stop."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q9-two-singletons">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">Scenario: logs show a "singleton" bean constructed twice. What are the possible causes?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A Spring singleton is one instance <strong>per bean definition per container</strong>, not per class and not per JVM. Two instances therefore mean two definitions, two containers, or an object created outside the container. The usual suspects are: the class is registered twice (scanned <em>and</em> declared with a <code>@Bean</code> method under another name), a lite-mode <code>@Bean</code> method is called directly from another one, there are two application contexts, or someone calls <code>new</code>.</p>
+      <table>
+        <thead><tr><th>Cause</th><th>How to confirm</th><th>Fix</th></tr></thead>
+        <tbody>
+          <tr><td>Registered twice: <code>@Component</code> on the class and a <code>@Bean</code> method with a different name</td><td><code>context.getBeanNamesForType(X.class)</code> returns two names; <code>/actuator/beans</code></td><td>Keep one registration</td></tr>
+          <tr><td>Lite-mode inter-bean call (<code>proxyBeanMethods = false</code> or <code>@Bean</code> in a <code>@Component</code>)</td><td>One registered bean, but the constructor runs twice</td><td>Inject the bean as a <code>@Bean</code> method parameter (<a href="#configuration-proxying">full vs lite</a>)</td></tr>
+          <tr><td>Two contexts: parent/child, a second <code>SpringApplication</code>, several test contexts in the context cache</td><td>Log the context id in the constructor (<code>ApplicationContextAware</code>)</td><td>One context, or put the shared bean only in the parent</td></tr>
+          <tr><td>Prototype scope, or <code>new</code> somewhere</td><td><code>@Scope</code> on the class; grep for <code>new X(</code></td><td>Let the container own the instance</td></tr>
+          <tr><td>A proxy subclass being counted (CGLIB in older Spring versions could invoke the constructor for the proxy)</td><td>The second "instance" is the <code>$$SpringCGLIB$$</code> class</td><td>Nothing to fix; Spring 4+ uses Objenesis and skips the constructor</td></tr>
+        </tbody>
+      </table>
+      <pre>@Component
+public class PricingService { }                  // "pricingService"
+
+@Configuration
+class PricingConfig {
+    @Bean PricingService defaultPricingService() { return new PricingService(); }   // second singleton
+}</pre>
+      <div class="ans-insight">Interview differentiator: "Singleton in Spring is a property of the bean definition, so 'created twice' always has a definition-level or context-level explanation. I list the bean names for the type and the context ids first; that separates double registration from a second context in under a minute."</div>
+    </div>
+  </details>
+</div>

@@ -1,189 +1,967 @@
 ---
-title: "Spring Boot Input Validation – Bean Validation & Custom Validators"
-description: "Learn input data validation in Spring Boot using javax.validation annotations. Covers @Valid, @NotNull, @Size, custom validators, and error handling strategies."
+title: "Spring Boot Input Validation – Jakarta Bean Validation, Groups & Custom Validators"
+description: "Spring Boot input validation interview guide: Jakarta Bean Validation 3 with Hibernate Validator, @NotNull vs @NotEmpty vs @NotBlank, @Valid vs @Validated, nested validation, groups for create vs update, custom and cross-field constraints, method validation (HandlerMethodValidationException, ConstraintViolationException), messages and i18n."
 heading: "Spring Boot Input Data Validation"
 nav: "Input Data Validation"
 redirectFrom:
   - /design/pages/spring_boot/input_data_validation.html
 ---
-<h2>1. Introduction to Input Data Validation in Spring Boot</h2>
-    <p>
-        Input data validation is crucial in ensuring that incoming data to a Spring Boot application is valid, consistent, and safe. Spring Boot provides strong support for handling validation using annotations from the <strong>javax.validation</strong> and <strong>hibernate-validator</strong> packages.
-    </p>
-    <p>Spring Boot allows you to validate data at both the request level (incoming JSON or form data) and at the field level within Java objects (DTOs or Entities).</p>
 
-    
-    <h2>2. Enabling Validation</h2>
-    <p>
-        To enable validation, you must include the <strong>spring-boot-starter-validation</strong> dependency in your <b>pom.xml</b> (for Maven users) or <b>build.gradle</b> (for Gradle users).
-    </p>
-    <pre>&lt;dependency&gt;
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Stack:</strong> Jakarta Bean Validation 3 (<code>jakarta.validation.*</code>) implemented by Hibernate Validator 8; add <code>spring-boot-starter-validation</code> (not included in the web starter).</li>
+    <li><strong><code>@NotNull</code> / <code>@NotEmpty</code> / <code>@NotBlank</code>:</strong> not null / not null and size &gt; 0 / not null and at least one non-whitespace character (strings only).</li>
+    <li><strong>Null is valid:</strong> almost every constraint (<code>@Size</code>, <code>@Email</code>, <code>@Min</code>, <code>@Pattern</code>) accepts <code>null</code>; combine with <code>@NotNull</code>.</li>
+    <li><strong><code>@Valid</code>:</strong> standard annotation; triggers validation and <strong>cascades</strong> into fields, collection elements and return values; no groups.</li>
+    <li><strong><code>@Validated</code>:</strong> Spring annotation; supports <strong>groups</strong>; on a class it enables AOP <strong>method validation</strong>.</li>
+    <li><strong>Nested objects:</strong> validated only when the field is marked <code>@Valid</code> (<code>List&lt;@Valid OrderLine&gt;</code>).</li>
+    <li><strong>Groups:</strong> marker interfaces such as <code>OnCreate</code>/<code>OnUpdate</code>; <code>@Validated(OnCreate.class)</code> does <strong>not</strong> run <code>Default</code>-group constraints unless the group extends <code>Default</code>.</li>
+    <li><strong>Custom constraint:</strong> an annotation with <code>message</code>, <code>groups</code>, <code>payload</code> and <code>@Constraint(validatedBy = ...)</code> plus a <code>ConstraintValidator</code>; class-level for cross-field rules.</li>
+    <li><strong>Validators are Spring-managed:</strong> they can inject beans, but DB checks such as uniqueness are racy; the unique constraint is the real guard.</li>
+    <li><strong>Body failures:</strong> <code>@Valid @RequestBody</code> throws <code>MethodArgumentNotValidException</code> (400).</li>
+    <li><strong>Parameter constraints (6.1+):</strong> <code>@PathVariable @Min(1)</code> is validated natively and throws <code>HandlerMethodValidationException</code> (400), no <code>@Validated</code> needed.</li>
+    <li><strong>AOP method validation:</strong> <code>@Validated</code> on a bean plus constraints on parameters/return values throws <code>ConstraintViolationException</code> (500 unless handled).</li>
+    <li><strong>Programmatic:</strong> inject <code>jakarta.validation.Validator</code> and call <code>validate(obj, groups...)</code> for CSV rows, messages, partial updates.</li>
+    <li><strong>Messages:</strong> <code>message = "{key}"</code> resolved from <code>ValidationMessages.properties</code> (and the app <code>MessageSource</code>), localized by request locale.</li>
+    <li><strong>Validation vs business rules:</strong> shape and format in DTO constraints (400); state-dependent rules in the service (409/422); DB constraints as the last line.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="introduction">
+  <h2>Introduction to input data validation</h2>
+  <p>Input data validation ensures that data entering the application is <strong>valid, consistent and safe</strong> before business logic runs. Spring Boot integrates <strong>Jakarta Bean Validation</strong> (the specification, package <code>jakarta.validation</code>) with <strong>Hibernate Validator</strong> (the reference implementation).</p>
+  <ul>
+    <li>You declare rules as annotations on fields, record components, method parameters and return values.</li>
+    <li>Spring applies them to request bodies (JSON), form/query data, path variables and request parameters, and to method calls on any Spring bean.</li>
+    <li>Validate DTOs (request objects) at the edge of the system. Entities are also validated by Hibernate ORM before insert/update, but that is a late safety net, not an API error mechanism.</li>
+  </ul>
+  <pre>Client-side checks      UX only, never trusted
+       |
+Controller (DTO)        @Valid @RequestBody, @PathVariable @Min(1)      -&gt; 400
+       |
+Service                 @Validated method validation, business rules    -&gt; 409 / 422
+       |
+Database                NOT NULL, UNIQUE, FK, CHECK constraints         -&gt; final guard, 409</pre>
+  <div class="note-box"><b>Note:</b> Spring Boot 3 uses Jakarta EE 10 namespaces. Code from Boot 2 with <code>javax.validation.*</code> imports must be migrated to <code>jakarta.validation.*</code>; the annotation names are unchanged.</div>
+</div>
+
+<hr>
+
+<div id="enabling">
+  <h2>Enabling validation</h2>
+  <p>Include <code>spring-boot-starter-validation</code>. Since Spring Boot 2.3 it is <strong>not</strong> part of <code>spring-boot-starter-web</code>; without it, <code>@Valid</code> compiles (if the API jar is on the classpath transitively) but nothing is validated.</p>
+  <pre>&lt;dependency&gt;
     &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
     &lt;artifactId&gt;spring-boot-starter-validation&lt;/artifactId&gt;
-&lt;/dependency&gt;
-    </pre>
+&lt;/dependency&gt;</pre>
+  <pre>// Gradle
+implementation 'org.springframework.boot:spring-boot-starter-validation'</pre>
+  <p>The starter brings Hibernate Validator and an Expression Language implementation (for message interpolation). Boot then auto-configures:</p>
+  <ul>
+    <li>a <code>LocalValidatorFactoryBean</code> that implements both <code>jakarta.validation.Validator</code> and Spring's <code>org.springframework.validation.Validator</code>;</li>
+    <li>a <code>MethodValidationPostProcessor</code> for <code>@Validated</code> beans;</li>
+    <li>the validator used by Spring MVC for <code>@Valid</code> arguments and built-in method validation.</li>
+  </ul>
+</div>
 
-    
-    <h2>3. Using Validation Annotations</h2>
-    <p>Spring Boot uses standard validation annotations to validate incoming data. These annotations are placed on fields in a class that represents the request body or form data.</p>
-    <p>Common validation annotations:</p>
-    <ul>
-        <li><b>@NotNull</b>: Ensures the field is not null.</li>
-        <li><b>@NotEmpty</b>: Ensures the field is not empty.</li>
-        <li><b>@Size(min, max)</b>: Ensures the field has a size within specified bounds.</li>
-        <li><b>@Min</b>, <b>@Max</b>: Restricts numerical fields to a minimum or maximum value.</li>
-        <li><b>@Email</b>: Ensures the field contains a valid email format.</li>
-        <li><b>@Pattern</b>: Ensures the field matches a regular expression pattern.</li>
-    </ul>
+<hr>
 
-    
-    <h2>4. Sample DTO Class with Validation Annotations</h2>
-    <p>Let's create a simple DTO (Data Transfer Object) class that will hold input data with validation rules:</p>
-    <pre>import javax.validation.constraints.Email;
-import javax.validation.constraints.NotEmpty;
-import javax.validation.constraints.NotNull;
-import javax.validation.constraints.Size;
+<div id="constraint-annotations">
+  <h2>Built-in constraint annotations</h2>
+  <p>Constraints are placed on fields of the class that represents the request body or form data (or on record components, method parameters and return values).</p>
+  <table>
+    <thead>
+      <tr><th>Annotation</th><th>Applies to</th><th>Rule</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>@NotNull</code></td><td>Any type</td><td>Not <code>null</code></td></tr>
+      <tr><td><code>@NotEmpty</code></td><td>String, Collection, Map, array</td><td>Not <code>null</code> and size/length &gt; 0</td></tr>
+      <tr><td><code>@NotBlank</code></td><td>CharSequence</td><td>Not <code>null</code>, at least one non-whitespace char</td></tr>
+      <tr><td><code>@Null</code></td><td>Any type</td><td>Must be <code>null</code> (e.g. <code>id</code> on create)</td></tr>
+      <tr><td><code>@Size(min, max)</code></td><td>String, Collection, Map, array</td><td>Length/size within bounds</td></tr>
+      <tr><td><code>@Min</code> / <code>@Max</code></td><td>Integer types, <code>BigDecimal</code>, <code>BigInteger</code></td><td>Value &gt;= / &lt;= a <code>long</code></td></tr>
+      <tr><td><code>@DecimalMin</code> / <code>@DecimalMax</code></td><td>Numbers, numeric strings</td><td>Bound given as a string, <code>inclusive</code> flag</td></tr>
+      <tr><td><code>@Positive</code> / <code>@PositiveOrZero</code></td><td>Numbers</td><td>&gt; 0 / &gt;= 0</td></tr>
+      <tr><td><code>@Negative</code> / <code>@NegativeOrZero</code></td><td>Numbers</td><td>&lt; 0 / &lt;= 0</td></tr>
+      <tr><td><code>@Digits(integer, fraction)</code></td><td>Numbers, numeric strings</td><td>Max integer and fraction digits (money: <code>integer = 10, fraction = 2</code>)</td></tr>
+      <tr><td><code>@Email</code></td><td>CharSequence</td><td>Well-formed address (lenient; <code>a@b</code> passes)</td></tr>
+      <tr><td><code>@Pattern(regexp)</code></td><td>CharSequence</td><td>Whole value matches the regex</td></tr>
+      <tr><td><code>@Past</code> / <code>@PastOrPresent</code></td><td>Date/time types</td><td>Before now / not after now</td></tr>
+      <tr><td><code>@Future</code> / <code>@FutureOrPresent</code></td><td>Date/time types</td><td>After now / not before now</td></tr>
+      <tr><td><code>@AssertTrue</code> / <code>@AssertFalse</code></td><td>boolean</td><td>Must be true / false (e.g. terms accepted)</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>Every constraint has <code>message</code>, <code>groups</code> and <code>payload</code> attributes.</li>
+    <li>Except for the <code>@Not*</code> family, constraints treat <code>null</code> as <strong>valid</strong>, so they compose: <code>@NotNull @Positive</code>.</li>
+    <li><code>@Min</code>/<code>@Max</code> are not specified for <code>double</code>/<code>float</code> because of rounding; use <code>BigDecimal</code> with <code>@DecimalMin</code>/<code>@Digits</code> for money.</li>
+    <li>Hibernate Validator adds non-standard constraints in <code>org.hibernate.validator.constraints</code> (<code>@Length</code>, <code>@Range</code>, <code>@URL</code>, <code>@UUID</code>...). They tie you to the implementation, which is usually acceptable.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="notnull-notempty-notblank">
+  <h2>@NotNull vs @NotEmpty vs @NotBlank</h2>
+  <table>
+    <thead>
+      <tr><th>Value</th><th><code>@NotNull</code></th><th><code>@NotEmpty</code></th><th><code>@NotBlank</code></th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>null</code></td><td>invalid</td><td>invalid</td><td>invalid</td></tr>
+      <tr><td><code>""</code></td><td>valid</td><td>invalid</td><td>invalid</td></tr>
+      <tr><td><code>"   "</code></td><td>valid</td><td>valid</td><td>invalid</td></tr>
+      <tr><td><code>"Kishor"</code></td><td>valid</td><td>valid</td><td>valid</td></tr>
+      <tr><td>empty <code>List</code></td><td>valid</td><td>invalid</td><td>not applicable</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong><code>@NotNull</code>:</strong> for any non-string value that must be present: IDs, amounts, enums, dates, nested objects.</li>
+    <li><strong><code>@NotEmpty</code>:</strong> for collections and maps that need at least one element (<code>@NotEmpty List&lt;OrderLine&gt; lines</code>).</li>
+    <li><strong><code>@NotBlank</code>:</strong> for required text input (names, titles, usernames). Applying it to a non-<code>CharSequence</code> type fails at runtime with <code>UnexpectedTypeException</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="dto-example">
+  <h2>Sample DTO with validation annotations</h2>
+  <p>A DTO (Data Transfer Object) holds the input data with its validation rules. The original example, migrated to <code>jakarta.validation</code> and with <code>@NotBlank</code> instead of <code>@NotNull</code>/<code>@NotEmpty</code> for text:</p>
+  <pre>import jakarta.validation.constraints.Email;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 
 public class UserDTO {
 
-    <b>@NotNull(message = "Name cannot be null")</b>
-    <b>@Size(min = 2, max = 50, message = "Name must be between 2 and 50 characters")</b>
+    @NotBlank(message = "Name is required")                     // @NotNull would accept "" and "   "
+    @Size(min = 2, max = 50, message = "Name must be between 2 and 50 characters")
     private String name;
 
-    <b>@NotEmpty(message = "Email cannot be empty")</b>
-    <b>@Email(message = "Email should be valid")</b>
+    @NotBlank(message = "Email cannot be empty")
+    @Email(message = "Email should be valid")
     private String email;
 
-    <b>@NotNull(message = "Age is required")</b>
-    <b>@Min(value = 18, message = "Age should be at least 18")</b>
-    <b>@Max(value = 100, message = "Age should be less than or equal to 100")</b>
-    private Integer age;
+    @NotNull(message = "Age is required")
+    @Min(value = 18, message = "Age should be at least 18")
+    @Max(value = 100, message = "Age should be less than or equal to 100")
+    private Integer age;                                         // wrapper: a primitive int can never be null
 
     // Getters and setters
-}
-    </pre>
+}</pre>
+  <h3>Validating records</h3>
+  <p>Records are the idiomatic DTO in Java 17+. Annotations on record components propagate to the generated field and constructor parameter, and Hibernate Validator validates them like fields.</p>
+  <pre>public record CreateUserRequest(
+        @NotBlank @Size(min = 2, max = 50) String name,
+        @NotBlank @Email String email,
+        @NotNull @Min(18) @Max(100) Integer age,
+        @Past LocalDate dateOfBirth,
+        @Pattern(regexp = "^\\+?[0-9]{10,15}$", message = "Invalid phone number") String phone) { }</pre>
+  <div class="note-box"><b>Note:</b> Bean Validation checks an <strong>already constructed</strong> object. Validation in a record's compact constructor runs during JSON deserialization instead, and a failure there surfaces as <code>HttpMessageNotReadableException</code>, not as a field error. Use constraints for input rules and compact constructors for true invariants.</div>
+</div>
 
-    
-    <h2>5. Using @Valid or @Validated in Controller</h2>
-    <p>To trigger validation in the controller, the <strong>@Valid</strong> or <strong>@Validated</strong> annotation is used on the request body parameter. If validation fails, Spring Boot automatically returns a 400 Bad Request response with validation errors.</p>
-    <pre>import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RestController;
-import javax.validation.Valid;
-import org.springframework.http.ResponseEntity;
+<hr>
+
+<div id="valid-vs-validated">
+  <h2>Using @Valid or @Validated in the controller</h2>
+  <p>Put <code>@Valid</code> (or <code>@Validated</code>) on the <code>@RequestBody</code> or <code>@ModelAttribute</code> parameter to trigger validation. On failure Spring throws <code>MethodArgumentNotValidException</code> and responds with <strong>400 Bad Request</strong>.</p>
+  <pre>import jakarta.validation.Valid;
 
 @RestController
+@RequestMapping("/users")
 public class UserController {
 
-    @PostMapping("/users")
-    public ResponseEntity&lt;String&gt; createUser(@Valid @RequestBody UserDTO userDTO) {
-        // Business logic to validate and create the user
-        return ResponseEntity.ok("User is valid and created successfully!");
+    @PostMapping
+    public ResponseEntity&lt;UserResponse&gt; createUser(@Valid @RequestBody CreateUserRequest request) {
+        User user = userService.register(request);             // only reached if the request is valid
+        return ResponseEntity.created(URI.create("/users/" + user.getId())).body(UserResponse.from(user));
+    }
+}</pre>
+  <p>In server-rendered MVC forms, add a <code>BindingResult</code> parameter <strong>directly after</strong> the validated one; Spring then does not throw, and you re-render the form with the errors:</p>
+  <pre>@PostMapping("/register")
+public String register(@Valid @ModelAttribute("form") RegistrationForm form, BindingResult result) {
+    if (result.hasErrors()) {
+        return "register";                                     // Thymeleaf shows th:errors
+    }
+    userService.register(form);
+    return "redirect:/welcome";
+}</pre>
+  <h3>@Valid vs @Validated</h3>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th><code>@Valid</code></th><th><code>@Validated</code></th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Origin</td><td><code>jakarta.validation.Valid</code> (standard)</td><td><code>org.springframework.validation.annotation.Validated</code></td></tr>
+      <tr><td>Validation groups</td><td>No (always <code>Default</code>)</td><td>Yes: <code>@Validated(OnCreate.class)</code></td></tr>
+      <tr><td>Cascade into nested fields / elements</td><td>Yes, this is its main job</td><td>No: cannot be put on fields</td></tr>
+      <tr><td>On a controller parameter</td><td>Triggers validation</td><td>Triggers validation with groups</td></tr>
+      <tr><td>On a class</td><td>No effect</td><td>Enables AOP method validation for that bean</td></tr>
+      <tr><td>On a method parameter of a <code>@Validated</code> bean</td><td>Cascades into the argument object</td><td>Sets groups for that method</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview tip:</b> "<code>@Valid</code> marks <em>what</em> to validate and cascades; <code>@Validated</code> is Spring's switch that adds groups and turns on method validation for a bean. In practice I use <code>@Valid</code> on request bodies and nested fields, and <code>@Validated</code> on service classes or when I need groups."</div>
+</div>
+
+<hr>
+
+<div id="nested-validation">
+  <h2>Nested and cascaded validation</h2>
+  <p>Constraints on a nested object's fields are ignored unless the field holding that object is marked <code>@Valid</code>. This is the most common "validation not triggered" bug.</p>
+  <pre>public record CreateOrderRequest(
+        @NotNull Long customerId,
+        @NotNull @Valid Address shippingAddress,                 // cascade into Address
+        @NotEmpty @Size(max = 50) List&lt;@Valid OrderLine&gt; lines,  // cascade into every element
+        Set&lt;@NotBlank @Size(max = 30) String&gt; tags,              // constraints on container elements
+        Map&lt;@NotBlank String, @Valid GiftOption&gt; giftOptions) { }
+
+public record Address(@NotBlank String street, @NotBlank String city,
+                      @Pattern(regexp = "\\d{6}") String pinCode) { }
+
+public record OrderLine(@NotBlank String sku, @NotNull @Positive Integer quantity) { }</pre>
+  <ul>
+    <li>Error paths reflect the nesting: <code>shippingAddress.city</code>, <code>lines[2].quantity</code>, <code>tags[].&lt;iterable element&gt;</code>.</li>
+    <li><code>@Valid List&lt;OrderLine&gt;</code> (annotation on the field) also cascades into elements; <code>List&lt;@Valid OrderLine&gt;</code> is the Bean Validation 2.0+ style and is more explicit.</li>
+    <li><code>@Valid</code> on a <code>null</code> field does nothing; add <code>@NotNull</code> if the object is required.</li>
+    <li>Always bound collection size (<code>@Size(max = ...)</code>): an attacker can otherwise send a million elements and keep the validator busy.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="validation-groups">
+  <h2>Validation groups: different rules for create and update</h2>
+  <p>A <strong>group</strong> is a marker interface. Each constraint belongs to one or more groups (by default <code>jakarta.validation.groups.Default</code>), and a validation call checks only the requested groups.</p>
+  <pre>public interface OnCreate { }
+public interface OnUpdate { }
+
+public record ProductRequest(
+        @Null(groups = OnCreate.class, message = "id must not be sent on create")
+        @NotNull(groups = OnUpdate.class)
+        Long id,
+
+        @NotBlank(groups = {OnCreate.class, OnUpdate.class})
+        String name,
+
+        @NotNull(groups = OnCreate.class)                        // price required on create only
+        @Positive(groups = {OnCreate.class, OnUpdate.class})
+        BigDecimal price) { }
+
+@RestController
+@RequestMapping("/products")
+class ProductController {
+
+    @PostMapping
+    ResponseEntity&lt;ProductResponse&gt; create(@Validated(OnCreate.class) @RequestBody ProductRequest request) { ... }
+
+    @PutMapping("/{id}")
+    ProductResponse update(@PathVariable long id,
+                           @Validated(OnUpdate.class) @RequestBody ProductRequest request) { ... }
+}</pre>
+  <h3>Default group semantics</h3>
+  <ul>
+    <li>A constraint without <code>groups</code> belongs to <code>Default</code>.</li>
+    <li><code>@Valid</code> and <code>@Validated</code> without arguments validate only <code>Default</code>.</li>
+    <li><code>@Validated(OnCreate.class)</code> validates <strong>only</strong> <code>OnCreate</code>: every constraint without explicit groups is silently skipped. Either list groups on every constraint, or declare <code>interface OnCreate extends Default { }</code> so default constraints run as well.</li>
+    <li>When cascading with <code>@Valid</code>, the requested group is propagated to nested objects; <code>@ConvertGroup(from = ..., to = ...)</code> can translate it.</li>
+  </ul>
+  <h3>@GroupSequence</h3>
+  <p><code>@GroupSequence</code> validates groups in order and stops at the first group that has violations. Use it to run cheap checks before expensive ones (e.g. a format check before a database lookup).</p>
+  <pre>public interface Expensive { }
+
+@GroupSequence({Default.class, Expensive.class})
+public interface OrderedChecks { }
+
+// @Validated(OrderedChecks.class): Expensive constraints run only if all Default constraints passed</pre>
+  <div class="tip-box"><b>Interview tip:</b> groups work, but many teams prefer <strong>separate DTOs</strong> (<code>CreateProductRequest</code>, <code>UpdateProductRequest</code>): each has its own fields and rules, the OpenAPI docs are accurate, and there is no group bookkeeping. Mention both and the trade-off.</div>
+</div>
+
+<hr>
+
+<div id="custom-constraint">
+  <h2>Custom constraints</h2>
+  <p>A custom constraint has two parts: an <strong>annotation</strong> meta-annotated with <code>@Constraint</code>, and a <strong><code>ConstraintValidator&lt;A, T&gt;</code></strong> that implements the rule for type <code>T</code>.</p>
+  <h3>Field-level: @ValidCurrency</h3>
+  <pre>@Documented
+@Constraint(validatedBy = CurrencyCodeValidator.class)
+@Target({ElementType.FIELD, ElementType.METHOD, ElementType.PARAMETER, ElementType.TYPE_USE})
+@Retention(RetentionPolicy.RUNTIME)
+public @interface ValidCurrency {
+    String message() default "{validation.currency.invalid}";   // the three mandatory attributes
+    Class&lt;?&gt;[] groups() default {};
+    Class&lt;? extends Payload&gt;[] payload() default {};
+
+    String[] allowed() default {};                               // optional: restrict to a subset
+}
+
+public class CurrencyCodeValidator implements ConstraintValidator&lt;ValidCurrency, String&gt; {
+
+    private Set&lt;String&gt; allowed;
+
+    @Override
+    public void initialize(ValidCurrency annotation) {           // called once per annotated element
+        allowed = Set.of(annotation.allowed());
+    }
+
+    @Override
+    public boolean isValid(String value, ConstraintValidatorContext context) {
+        if (value == null) {
+            return true;                                         // null is @NotNull's job: keeps constraints composable
+        }
+        if (!allowed.isEmpty()) {
+            return allowed.contains(value);
+        }
+        try {
+            Currency.getInstance(value);                         // ISO 4217 code such as "INR", "EUR"
+            return true;
+        } catch (IllegalArgumentException ex) {
+            return false;
+        }
     }
 }
-    </pre>
 
-    
-    <h2>6. Default Error Response for Validation</h2>
-    <p>If validation fails, Spring Boot returns a default error response in JSON format containing details of the validation errors. Here's an example:</p>
-    <pre>{
-    "timestamp": "2024-09-30T15:30:00.123+00:00",
-    "status": 400,
-    "errors": [
-        "Email should be valid",
-        "Name must be between 2 and 50 characters",
-        "Age should be at least 18"
-    ]
+public record PaymentRequest(
+        @NotNull @Positive BigDecimal amount,
+        @NotBlank @ValidCurrency(allowed = {"INR", "USD", "EUR"}) String currency) { }</pre>
+  <h3>Class-level cross-field: @ValidDateRange</h3>
+  <p>Rules that compare fields (check-out after check-in, password equals confirmation) need the whole object, so the constraint goes on the <strong>type</strong>. Use <code>ConstraintValidatorContext</code> to attach the error to a specific field, otherwise it is a global (object) error that clients cannot map to an input.</p>
+  <pre>@Documented
+@Constraint(validatedBy = DateRangeValidator.class)
+@Target(ElementType.TYPE)
+@Retention(RetentionPolicy.RUNTIME)
+public @interface ValidDateRange {
+    String message() default "{booking.dateRange.invalid}";
+    Class&lt;?&gt;[] groups() default {};
+    Class&lt;? extends Payload&gt;[] payload() default {};
 }
-    </pre>
 
-    
-    <h2>7. Customizing Validation Error Responses</h2>
-    <p>We can create custom validation error responses by handling the <b>MethodArgumentNotValidException</b> in a global exception handler. This gives more control over the structure of the error response.</p>
-    <p><strong>Step 1:</strong> Define a custom error response class.</p>
-    <pre>import java.util.List;
+public class DateRangeValidator implements ConstraintValidator&lt;ValidDateRange, BookingRequest&gt; {
 
-@Getter
-@Setter
-public class ValidationErrorResponse {
-    private String message;
-    private List<string> errors;
-
-    public ValidationErrorResponse(String message, List&lt;String&gt; errors) {
-        this.message = message;
-        this.errors = errors;
+    @Override
+    public boolean isValid(BookingRequest request, ConstraintValidatorContext context) {
+        if (request == null || request.checkIn() == null || request.checkOut() == null) {
+            return true;                                         // missing dates are reported by @NotNull
+        }
+        if (request.checkOut().isAfter(request.checkIn())) {
+            return true;
+        }
+        context.disableDefaultConstraintViolation();             // drop the object-level error
+        context.buildConstraintViolationWithTemplate(context.getDefaultConstraintMessageTemplate())
+               .addPropertyNode("checkOut")                      // report it on the checkOut field
+               .addConstraintViolation();
+        return false;
     }
 }
-    </string></pre>
 
-    <p><strong>Step 2:</strong> Define a global exception handler to customize validation error responses.</p>
-    <pre>import org.springframework.web.bind.annotation.ControllerAdvice;
-import org.springframework.web.bind.annotation.ExceptionHandler;
-import org.springframework.http.ResponseEntity;
-import org.springframework.validation.FieldError;
-import org.springframework.web.bind.MethodArgumentNotValidException;
-import org.springframework.http.HttpStatus;
+@ValidDateRange
+public record BookingRequest(
+        @NotNull Long roomId,
+        @NotNull @FutureOrPresent LocalDate checkIn,
+        @NotNull LocalDate checkOut) { }</pre>
+  <pre># ValidationMessages.properties
+validation.currency.invalid=Unsupported currency
+booking.dateRange.invalid=Check-out date must be after check-in date</pre>
+  <ul>
+    <li>To reuse the cross-field validator for many DTOs, type it against an interface (<code>interface DateRange { LocalDate start(); LocalDate end(); }</code>) that the records implement.</li>
+    <li>Validators must be <strong>thread-safe</strong>: one instance is reused for many validations. Keep state only from <code>initialize</code>.</li>
+    <li>Compose constraints without code: an annotation carrying other constraints plus <code>@Constraint(validatedBy = {})</code>, e.g. <code>@NotBlank @Size(max = 64) @Pattern(...)</code> as <code>@Username</code>.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> never concatenate user input into <code>buildConstraintViolationWithTemplate(...)</code>. The template is interpolated, including Expression Language, so <code>"Invalid value " + value</code> is an injection vector. Use a fixed template and pass values with <code>HibernateConstraintValidatorContext.addMessageParameter</code> if needed.</div>
+</div>
 
-import java.util.List;
-import java.util.stream.Collectors;
+<hr>
 
-@ControllerAdvice
-public class GlobalExceptionHandler {
+<div id="validators-as-beans">
+  <h2>Validators as Spring beans (and the uniqueness trap)</h2>
+  <p>Spring's <code>LocalValidatorFactoryBean</code> creates <code>ConstraintValidator</code> instances through the Spring bean factory (<code>SpringConstraintValidatorFactory</code>), so validators can use constructor injection without being declared as <code>@Component</code>.</p>
+  <pre>@Documented
+@Constraint(validatedBy = UniqueEmailValidator.class)
+@Target({ElementType.FIELD, ElementType.PARAMETER})
+@Retention(RetentionPolicy.RUNTIME)
+public @interface UniqueEmail {
+    String message() default "{user.email.taken}";
+    Class&lt;?&gt;[] groups() default {};
+    Class&lt;? extends Payload&gt;[] payload() default {};
+}
 
-    @ExceptionHandler(MethodArgumentNotValidException.class)
-    public ResponseEntity&lt;ValidationErrorResponse&gt; handleValidationExceptions(MethodArgumentNotValidException ex) {
-        List&lt;String&gt; errors = ex.getBindingResult()
-            .getAllErrors()
-            .stream()
-            .map(error -&gt; ((FieldError) error).getField() + ": " + error.getDefaultMessage())
-            .collect(Collectors.toList());
+public class UniqueEmailValidator implements ConstraintValidator&lt;UniqueEmail, String&gt; {
 
-        ValidationErrorResponse response = new ValidationErrorResponse("Validation failed", errors);
-        return new ResponseEntity&lt;&gt;(response, HttpStatus.BAD_REQUEST);
+    private final UserRepository users;
+
+    public UniqueEmailValidator(UserRepository users) {          // injected by Spring
+        this.users = users;
     }
-}
-    </pre>
 
-    
-    <h2>8. Custom Error Response Example</h2>
-    <p>When validation fails, the custom error response might look like this:</p>
-    <pre>{
-    "message": "Validation failed",
-    "errors": [
-        "email: Email should be valid",
-        "name: Name must be between 2 and 50 characters",
-        "age: Age should be at least 18"
-    ]
-}
-    </pre>
+    @Override
+    public boolean isValid(String email, ConstraintValidatorContext context) {
+        return email == null || !users.existsByEmailIgnoreCase(email);
+    }
+}</pre>
+  <h3>Why this is not enough</h3>
+  <ul>
+    <li><strong>Race condition (check-then-act):</strong> two concurrent requests with the same email both pass the check, then both insert.</li>
+    <li><strong>Extra query on every validation</strong>, including in unit tests of the DTO, which now need a database or mock.</li>
+    <li><strong>Mixed responsibilities:</strong> uniqueness depends on database state; it is a business rule, not a format rule.</li>
+    <li>Put such constraints on request DTOs only, never on entities, which Hibernate ORM also validates during flush.</li>
+  </ul>
+  <p>The robust design: a <strong>unique constraint</strong> in the database (case-insensitive if needed) and translating <code>DataIntegrityViolationException</code> into a 409 Conflict. An early check can stay as a UX nicety. See <a href="#q6-email-uniqueness">Q6</a> and <a href="/spring-boot/exception-handling/">exception handling</a>.</p>
+</div>
 
-    
-    <h2>9. Validating Path Variables and Request Parameters</h2>
-    <p>Spring Boot also supports validation of path variables and request parameters using the same validation annotations. The <b>@Validated</b> annotation is used at the controller method level for such cases.</p>
-    <pre>import javax.validation.constraints.Min;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PathVariable;
-import org.springframework.web.bind.annotation.RestController;
+<hr>
+
+<div id="method-validation">
+  <h2>Validating path variables and request parameters</h2>
+  <p>Constraints can be placed directly on <code>@PathVariable</code>, <code>@RequestParam</code>, <code>@RequestHeader</code> and similar parameters.</p>
+  <h3>Spring Framework 6.1+ (Boot 3.2+): built-in method validation</h3>
+  <p>Spring MVC validates such constraints natively when a <code>Validator</code> is configured (Boot does it when the validation starter is present). No <code>@Validated</code> is needed, and failures raise <code>HandlerMethodValidationException</code>, which Spring maps to <strong>400</strong>.</p>
+  <pre>@RestController
+@RequestMapping("/users")
+public class UserController {                                     // no class-level @Validated
+
+    @GetMapping("/{id}")
+    public UserResponse getUserById(@PathVariable @Min(1) Long id) {
+        return userService.get(id);
+    }
+
+    @GetMapping
+    public List&lt;UserResponse&gt; search(@RequestParam @Size(min = 2, max = 50) String name,
+                                     @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size) {
+        return userService.search(name, size);
+    }
+}</pre>
+  <ul>
+    <li>If any parameter has constraints directly on it, Spring validates the whole method. Errors from a <code>@Valid @RequestBody</code> in the same method are then reported inside the same <code>HandlerMethodValidationException</code> instead of a separate <code>MethodArgumentNotValidException</code>.</li>
+    <li>Constraints on the return value of a controller method also apply; a failure there is a server bug and maps to 500.</li>
+  </ul>
+  <h3>Before 6.1, or with class-level @Validated: AOP method validation</h3>
+  <p>The original approach put <code>@Validated</code> on the controller class. That still works, but validation then runs through an AOP proxy (<code>MethodValidationPostProcessor</code>) and throws <code>jakarta.validation.ConstraintViolationException</code>, which <strong>Spring MVC does not map to 400</strong>: without a handler it becomes a 500.</p>
+  <pre>import jakarta.validation.constraints.Min;
 import org.springframework.validation.annotation.Validated;
 
 @RestController
-@Validated
-public class UserController {
+@Validated                                                        // AOP method validation (legacy style)
+public class LegacyUserController {
 
-    @GetMapping("/users/{id}")
+    @GetMapping("/legacy/users/{id}")
     public ResponseEntity&lt;String&gt; getUserById(@PathVariable("id") @Min(1) Long id) {
-        // If validation passes, return the user
         return ResponseEntity.ok("User with ID: " + id);
     }
-}
-    </pre>
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> on Spring 6.1+, remove class-level <code>@Validated</code> from controllers so the built-in validation (and its <code>HandlerMethodValidationException</code>/400) applies. If you keep it, add an <code>@ExceptionHandler(ConstraintViolationException.class)</code> that returns 400.</div>
+</div>
 
-    
-    <h2>10. Summary</h2>
-    <ul>
-        <li>Validation in Spring Boot is achieved through annotations such as <b>@NotNull</b>, <b>@Size</b>, <b>@Email</b>, etc.</li>
-        <li>Use <b>@Valid</b> in controllers to trigger validation on request bodies or forms.</li>
-        <li>Handle validation errors globally using <b>@ControllerAdvice</b> and <b>MethodArgumentNotValidException</b>.</li>
-        <li>Custom validation error responses can be created for better client interaction.</li>
-        <li>Path variables and request parameters can also be validated using <b>@Validated</b>.</li>
-    </ul>
+<hr>
+
+<div id="service-validation">
+  <h2>Service-layer method validation</h2>
+  <p>Any Spring bean annotated with <code>@Validated</code> at class level gets a proxy from <code>MethodValidationPostProcessor</code> (auto-configured by Boot). Constraints on parameters and return values are checked on every call through the proxy.</p>
+  <pre>@Service
+@Validated
+public class TransferService {
+
+    public @NotNull TransferReceipt transfer(@NotBlank String fromAccount,
+                                             @NotBlank String toAccount,
+                                             @NotNull @DecimalMin("0.01") BigDecimal amount) {
+        ...                                                     // return value validated too
+    }
+
+    public void schedule(@Valid ScheduledTransfer command) { ... }   // @Valid cascades into the object
+
+    @Validated(OnUpdate.class)                                  // groups for one method
+    public void amend(@Valid ScheduledTransfer command) { ... }
+}</pre>
+  <ul>
+    <li>Failure: <code>ConstraintViolationException</code> with property paths like <code>transfer.amount</code>.</li>
+    <li><strong>Proxy rules apply:</strong> self-invocation (<code>this.transfer(...)</code>) bypasses validation, as with <code>@Transactional</code> (see <a href="/spring-boot/aspect-oriented-programming/#proxy-limitations">proxy-based limits</a>).</li>
+    <li><strong>Inheritance rule (Liskov):</strong> an overriding method must not add parameter constraints. Declare them on the interface; Hibernate Validator throws <code>ConstraintDeclarationException</code> otherwise.</li>
+    <li><strong>Only through the proxy:</strong> the class must be a Spring bean; <code>private</code> and <code>final</code> methods (and <code>final</code> classes with CGLIB) are not intercepted, and objects created with <code>new</code> are never validated.</li>
+    <li><strong>Cascading needs <code>@Valid</code>:</strong> constraints inside a command object run only if the parameter is marked <code>@Valid</code>; class-level <code>@Validated</code> alone checks only constraints declared directly on parameters and return values.</li>
+    <li><strong>Return values:</strong> a violated return constraint means the service broke its own contract; it should map to 500, not 400.</li>
+    <li><strong>Error mapping:</strong> no MVC resolver turns <code>ConstraintViolationException</code> into 400; your advice must (see <a href="/spring-boot/exception-handling/#validation-errors">exception handling</a>). Since Spring 6.1, <code>MethodValidationPostProcessor.setAdaptConstraintViolations(true)</code> makes it throw Spring's <code>MethodValidationException</code> instead, with the same result structure as controller method validation.</li>
+    <li>Useful for services called from several entry points (REST, Kafka listeners, batch jobs, <code>@Async</code> methods), so each caller gets the same checks. For a non-HTTP caller, the exception surfaces in the listener or task, so handle it there (dead-letter the message, reject the row).</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "Controller validation protects the HTTP boundary; service method validation protects the service contract for every caller. I put format rules on DTOs, use <code>@Validated</code> services when the same service is reached from Kafka or batch jobs too, and remember that it is proxy-based, so the same self-invocation trap as <code>@Transactional</code> applies."</div>
+</div>
+
+<hr>
+
+<div id="programmatic-validation">
+  <h2>Programmatic validation</h2>
+  <p>When there is no controller argument to annotate (CSV imports, message consumers, merged PATCH state), inject the validator and call it yourself.</p>
+  <pre>@Service
+public class ProductImportService {
+
+    private final Validator validator;                          // jakarta.validation.Validator
+
+    public ProductImportService(Validator validator) {
+        this.validator = validator;
+    }
+
+    public ImportReport importRows(List&lt;ProductRow&gt; rows) {
+        ImportReport report = new ImportReport();
+        for (int i = 0; i &lt; rows.size(); i++) {
+            Set&lt;ConstraintViolation&lt;ProductRow&gt;&gt; violations = validator.validate(rows.get(i));
+            if (violations.isEmpty()) {
+                report.accepted(rows.get(i));
+            } else {
+                int line = i + 1;
+                violations.forEach(v -&gt; report.rejected(line, v.getPropertyPath() + ": " + v.getMessage()));
+            }
+        }
+        return report;
+    }
+}</pre>
+  <ul>
+    <li><code>validate(object, groups...)</code> validates the whole object; <code>validateProperty</code> and <code>validateValue</code> check one property.</li>
+    <li>To fail like a controller would, throw <code>new ConstraintViolationException(violations)</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="validation-not-triggered">
+  <h2>Troubleshooting: validation not triggered</h2>
+  <p><strong>Symptom:</strong> an invalid request (blank name, quantity 0, missing nested address) is accepted with 200/201, and the bad data either reaches the database or fails later as a 500 from a <code>NOT NULL</code> constraint or Hibernate's own entity validation on flush. No <code>MethodArgumentNotValidException</code> appears in the logs.</p>
+  <table>
+    <thead>
+      <tr><th>Cause</th><th>How to confirm</th><th>Fix</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>spring-boot-starter-validation</code> missing (not in the web starter since Boot 2.3)</td><td><code>mvn dependency:tree</code> shows <code>jakarta.validation-api</code> but no <code>hibernate-validator</code></td><td>Add the starter</td></tr>
+      <tr><td><code>@Valid</code> missing on the <code>@RequestBody</code> parameter</td><td>Read the controller signature</td><td><code>@Valid @RequestBody CreateOrderRequest r</code></td></tr>
+      <tr><td>Nested object or list elements without <code>@Valid</code></td><td>Top-level errors work, nested ones never appear</td><td><code>@Valid Address address</code>, <code>List&lt;@Valid OrderLine&gt;</code></td></tr>
+      <tr><td>Path variable / request param constraints on Spring older than 6.1 without class-level <code>@Validated</code></td><td>Framework version below 6.1 (Boot below 3.2)</td><td>Upgrade, or add <code>@Validated</code> on the controller and handle <code>ConstraintViolationException</code></td></tr>
+      <tr><td><code>javax.validation.*</code> imports on Boot 3</td><td>Imports in the DTO</td><td>Migrate to <code>jakarta.validation.*</code></td></tr>
+      <tr><td><code>@Validated(OnCreate.class)</code> while constraints are in the <code>Default</code> group</td><td>Constraints without <code>groups</code> are skipped</td><td>Make the group extend <code>Default</code>, or list groups explicitly</td></tr>
+      <tr><td>A <code>BindingResult</code> parameter after the validated argument, never checked</td><td>Errors are collected, no exception is thrown</td><td>Check <code>hasErrors()</code> or remove the parameter</td></tr>
+      <tr><td>Service method validation bypassed</td><td>Self-invocation, a <code>private</code>/<code>final</code> method, or the class is not a bean / lacks <code>@Validated</code></td><td>See <a href="#service-validation">service-layer validation</a></td></tr>
+      <tr><td>Constraint on a primitive (<code>@NotNull int qty</code>)</td><td>Missing JSON property binds as <code>0</code></td><td>Use <code>Integer</code></td></tr>
+    </tbody>
+  </table>
+  <p>Lock it in with a slice test per endpoint; it catches all of the causes above:</p>
+  <pre>@WebMvcTest(OrderController.class)
+class OrderValidationTest {
+    @Autowired MockMvc mvc;
+    @MockitoBean OrderService orderService;                   // Boot 3.4+: replaces @MockBean
+
+    @Test
+    void rejectsInvalidNestedLine() throws Exception {
+        mvc.perform(post("/api/v1/orders").contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                    {"customerId": 7, "lines": [{"sku": "A-1", "quantity": 0}]}
+                    """))
+           .andExpect(status().isBadRequest());
+        verifyNoInteractions(orderService);                   // the service must never see it
+    }
+
+    @Test
+    void rejectsZeroId() throws Exception {
+        mvc.perform(get("/api/v1/orders/0")).andExpect(status().isBadRequest());
+    }
+}</pre>
+  <div class="note-box"><b>Note:</b> the opposite symptom, a 400 that carries no useful message (malformed JSON, a type mismatch, an unknown enum value), is not a validation problem: it comes from message conversion and argument binding. See <a href="/spring-boot/spring-mvc-internals/">Spring MVC internals</a>.</div>
+</div>
+
+<hr>
+
+<div id="error-responses">
+  <h2>Validation error responses</h2>
+  <ul>
+    <li><strong>Default:</strong> without any handler, a failed <code>@Valid @RequestBody</code> produces a 400 rendered by Boot's <code>/error</code> endpoint with only <code>timestamp</code>, <code>status</code>, <code>error</code> and <code>path</code>. It contains <strong>no field details</strong>; the common claim that Boot returns a list of messages out of the box is only true with <code>server.error.include-binding-errors=always</code>.</li>
+    <li><strong>With <code>spring.mvc.problemdetails.enabled=true</code>:</strong> an RFC 9457 body with <code>"detail": "Invalid request content."</code>, still without field errors.</li>
+    <li><strong>Unhandled <code>ConstraintViolationException</code></strong> (AOP method validation) is a 500, not a 400.</li>
+    <li>So in practice you always add a handler that maps <code>MethodArgumentNotValidException</code>, <code>HandlerMethodValidationException</code> and <code>ConstraintViolationException</code> to one 400 format with a <code>{field, message}</code> list. Rules for good messages and codes are in <a href="#messages-i18n">messages and i18n</a>.</li>
+  </ul>
+  <p>The response format (a <code>ProblemDetail</code> with an <code>errors</code> array) and the handler code for all three exceptions are on <a href="/spring-boot/exception-handling/#validation-errors">exception handling: validation exceptions</a>.</p>
+</div>
+
+<hr>
+
+<div id="messages-i18n">
+  <h2>Messages and i18n</h2>
+  <ul>
+    <li>Default messages come from Hibernate Validator ("must not be blank"), localized by the request locale.</li>
+    <li><code>message = "Name is required"</code> hard-codes text; <code>message = "{user.name.required}"</code> is a key that is <strong>interpolated</strong>.</li>
+    <li>Keys are resolved from <code>ValidationMessages.properties</code> (and <code>ValidationMessages_de.properties</code>...) on the classpath. Spring Boot's auto-configured validator also resolves them from the application <code>MessageSource</code> (<code>messages.properties</code>), so one bundle can hold all texts.</li>
+    <li>Attribute values can be referenced: <code>{min}</code>, <code>{max}</code>, <code>{value}</code>, <code>{regexp}</code>.</li>
+    <li>The locale comes from <code>Accept-Language</code> through Spring's <code>LocaleResolver</code>.</li>
+  </ul>
+  <pre>public record RegisterRequest(
+        @NotBlank(message = "{user.name.required}")
+        @Size(min = 2, max = 50, message = "{user.name.size}") String name) { }</pre>
+  <pre># ValidationMessages.properties
+user.name.required=Name is required
+user.name.size=Name must be between {min} and {max} characters
+
+# ValidationMessages_de.properties
+user.name.required=Name ist erforderlich</pre>
+  <div class="tip-box"><b>Interview tip:</b> clients should not parse messages. Send a stable code per violation as well (the constraint name from <code>FieldError.getCode()</code>, e.g. <code>NotBlank</code>, <code>Size</code>), and treat the message as display text.</div>
+</div>
+
+<hr>
+
+<div id="validation-vs-business-rules">
+  <h2>Validation vs business rules: where each belongs</h2>
+  <table>
+    <thead>
+      <tr><th>Kind of rule</th><th>Example</th><th>Where</th><th>Status</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Syntax / format</td><td>Email format, SKU pattern, not blank</td><td>DTO constraints</td><td>400</td></tr>
+      <tr><td>Range / size</td><td>Quantity 1..100, page size &lt;= 100</td><td>DTO / parameter constraints</td><td>400</td></tr>
+      <tr><td>Cross-field, same request</td><td>Check-out after check-in</td><td>Class-level constraint</td><td>400</td></tr>
+      <tr><td>Depends on stored state</td><td>Stock available, order not shipped, credit limit</td><td>Service / domain model</td><td>409 or 422</td></tr>
+      <tr><td>Uniqueness, referential integrity</td><td>Email unique, customer exists</td><td>DB constraint (+ optional early check)</td><td>409 / 404 / 422</td></tr>
+      <tr><td>Authorization</td><td>User may edit only their own order</td><td>Spring Security / service</td><td>403</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>Bean Validation answers "is this request well-formed?" without I/O. Rules that need the database or the current state of an aggregate belong in the service or domain, expressed as domain exceptions (see <a href="/spring-boot/exception-handling/">exception handling</a>).</li>
+    <li>Domain objects should still protect their own invariants (constructor checks, methods like <code>order.cancel()</code> refusing invalid transitions), because they can be reached without passing through a controller.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="fail-fast">
+  <h2>Fail-fast mode</h2>
+  <p>By default Hibernate Validator collects <strong>all</strong> violations, which is what API clients want (fix all fields in one round trip). Fail-fast mode stops at the first violation; it can help for expensive constraints or high-volume batch validation.</p>
+  <pre>@Configuration
+class ValidationConfig {
+
+    @Bean
+    LocalValidatorFactoryBean validator() {                     // replaces Boot's auto-configured validator
+        LocalValidatorFactoryBean bean = new LocalValidatorFactoryBean();
+        bean.getValidationPropertyMap().put("hibernate.validator.fail_fast", "true");
+        return bean;
+    }
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> fail-fast is global for that validator. Clients then discover errors one at a time, which is poor UX for forms. Prefer a dedicated validator instance for the batch use case, or <code>@GroupSequence</code> to skip only the expensive checks.</div>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet: what triggers validation and what it throws</h2>
+  <table>
+    <thead>
+      <tr><th>Where the constraint is</th><th>What triggers it</th><th>Exception</th><th>Default status</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Fields of a <code>@RequestBody</code> DTO</td><td><code>@Valid</code> / <code>@Validated</code> on the parameter</td><td><code>MethodArgumentNotValidException</code></td><td>400</td></tr>
+      <tr><td>Fields of a <code>@ModelAttribute</code> object</td><td><code>@Valid</code> / <code>@Validated</code> on the parameter</td><td><code>MethodArgumentNotValidException</code></td><td>400</td></tr>
+      <tr><td>Nested object / list elements</td><td><code>@Valid</code> on the field / element type</td><td>Same as parent</td><td>400</td></tr>
+      <tr><td><code>@PathVariable</code> / <code>@RequestParam</code> (6.1+)</td><td>Built-in, automatic</td><td><code>HandlerMethodValidationException</code></td><td>400</td></tr>
+      <tr><td>Parameters of a <code>@Validated</code> bean</td><td>AOP proxy</td><td><code>ConstraintViolationException</code></td><td>500 unless handled</td></tr>
+      <tr><td>Any object</td><td><code>validator.validate(obj)</code></td><td>Returns violations</td><td>-</td></tr>
+      <tr><td>Entity fields</td><td>Hibernate ORM on persist/update</td><td><code>ConstraintViolationException</code> (maybe wrapped)</td><td>500 unless handled</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#enabling">Which dependency enables validation, and why did <code>@Valid</code> stop working after upgrading to Boot 2.3+?</a></li>
+    <li><a href="#q1-notnull-notempty-notblank">What is the difference between <code>@NotNull</code>, <code>@NotEmpty</code> and <code>@NotBlank</code>?</a></li>
+    <li><a href="#constraint-annotations">Why do <code>@Size</code> and <code>@Email</code> accept <code>null</code>?</a></li>
+    <li><a href="#constraint-annotations">How do you validate a money amount?</a></li>
+    <li><a href="#q2-valid-vs-validated">What is the difference between <code>@Valid</code> and <code>@Validated</code>?</a></li>
+    <li><a href="#nested-validation">How do you validate nested objects and list elements?</a></li>
+    <li><a href="#q4-create-vs-update">How do you apply different validation rules for create and update?</a></li>
+    <li><a href="#validation-groups">What happens to constraints without groups when you validate <code>OnCreate</code>?</a></li>
+    <li><a href="#q3-custom-validator">How do you write a custom validator, including a cross-field one?</a></li>
+    <li><a href="#custom-constraint">How do you attach a class-level error to a specific field?</a></li>
+    <li><a href="#q6-email-uniqueness">Should you check email uniqueness in a validator?</a></li>
+    <li><a href="#method-validation">How are <code>@PathVariable</code> and <code>@RequestParam</code> validated in Spring 6.1+?</a></li>
+    <li><a href="#q5-validation-ignored">Why is my <code>@Min</code> on a <code>@RequestParam</code> ignored, or my nested object not validated?</a></li>
+    <li><a href="#validation-not-triggered">An invalid request is accepted with 201 and no validation error is logged. What do you check?</a></li>
+    <li><a href="#service-validation">How do you validate service method parameters and return values?</a></li>
+    <li><a href="#service-validation">Why is service method validation skipped for some calls, and what does it throw?</a></li>
+    <li><a href="#programmatic-validation">How do you validate an object programmatically?</a></li>
+    <li><a href="#error-responses">What does Boot return for a validation error by default, and how do you customize it?</a></li>
+    <li><a href="#messages-i18n">How do you externalize and localize validation messages?</a></li>
+    <li><a href="#validation-vs-business-rules">Which rules belong in Bean Validation and which in the service?</a></li>
+    <li><a href="#q7-patch-validation">How do you validate a partial update (PATCH)?</a></li>
+    <li><a href="#fail-fast">What is fail-fast mode, and when would you use it?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="input-validation-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-notnull-notempty-notblank">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">What is the difference between @NotNull, @NotEmpty and @NotBlank?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>@NotNull</code> rejects only <code>null</code> and works on any type. <code>@NotEmpty</code> rejects <code>null</code> and empty values, meaning length or size 0, and works on strings, collections, maps and arrays. <code>@NotBlank</code> rejects <code>null</code>, empty and whitespace-only strings and works only on <code>CharSequence</code>. For required text use <code>@NotBlank</code>, for required collections <code>@NotEmpty</code>, for everything else <code>@NotNull</code>.</p>
+      <table>
+        <thead>
+          <tr><th>Input</th><th><code>@NotNull</code></th><th><code>@NotEmpty</code></th><th><code>@NotBlank</code></th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>null</code></td><td>fails</td><td>fails</td><td>fails</td></tr>
+          <tr><td><code>""</code></td><td>passes</td><td>fails</td><td>fails</td></tr>
+          <tr><td><code>" "</code></td><td>passes</td><td>passes</td><td>fails</td></tr>
+          <tr><td><code>List.of()</code></td><td>passes</td><td>fails</td><td><code>UnexpectedTypeException</code></td></tr>
+        </tbody>
+      </table>
+      <pre>public record CreateOrderRequest(
+        @NotNull Long customerId,                    // non-string: @NotNull
+        @NotBlank @Size(max = 200) String note,      // text: @NotBlank (+ an upper bound)
+        @NotEmpty List&lt;@Valid OrderLine&gt; lines,      // collection: @NotEmpty
+        @NotNull PaymentMethod paymentMethod) { }    // enum: @NotNull</pre>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li><code>@NotBlank</code> on an <code>Integer</code> or a <code>List</code> fails at runtime with <code>UnexpectedTypeException</code> ("No validator could be found"), not at compile time.</li>
+        <li><code>@NotNull</code> on a primitive <code>int</code> is pointless: a missing JSON property becomes <code>0</code>. Use <code>Integer</code>.</li>
+        <li>Other constraints treat <code>null</code> as valid, so <code>@Email</code> alone accepts a missing email.</li>
+        <li>"Whitespace" for <code>@NotBlank</code> means <code>Character.isWhitespace</code>; it does not trim the value you store.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "They form a ladder of strictness: null, then empty, then blank. I also mention that every other constraint treats null as valid by design, so constraints compose: @NotBlank @Email says 'required and well-formed', while @Email alone says 'optional, but well-formed if present'."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-valid-vs-validated">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">What is the difference between @Valid and @Validated?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>@Valid</code> is the Jakarta standard annotation: it marks an argument, field, container element or return value for validation and is the only way to <strong>cascade</strong> into nested objects, but it does not support groups. <code>@Validated</code> is Spring's annotation: on a parameter it triggers validation <strong>with groups</strong>, and on a class it enables <strong>AOP method validation</strong> for that bean. It cannot be placed on fields, so it cannot cascade.</p>
+      <pre>@Service
+@Validated                                                      // class level: method validation on
+public class OrderService {
+
+    public Order place(@Valid PlaceOrderCommand cmd) { ... }       // @Valid: cascade into the command
+
+    @Validated(OnAmend.class)                                     // method level: which groups
+    public Order amend(@Valid AmendOrderCommand cmd) { ... }
+}
+
+public record PlaceOrderCommand(
+        @NotNull Long customerId,
+        @NotEmpty List&lt;@Valid OrderLine&gt; lines) { }                  // @Valid on elements: cascade
+
+@PostMapping("/orders")
+ResponseEntity&lt;OrderResponse&gt; create(@Validated(OnCreate.class) @RequestBody CreateOrderRequest r) { ... }</pre>
+      <table>
+        <thead>
+          <tr><th>Need</th><th>Use</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Validate a request body</td><td><code>@Valid</code> (or <code>@Validated</code>)</td></tr>
+          <tr><td>Validate with groups</td><td><code>@Validated(Group.class)</code></td></tr>
+          <tr><td>Validate a nested field or list elements</td><td><code>@Valid</code> on the field / element type</td></tr>
+          <tr><td>Validate service method parameters</td><td><code>@Validated</code> on the class + constraints / <code>@Valid</code> on parameters</td></tr>
+          <tr><td>Controller <code>@PathVariable</code> constraints (6.1+)</td><td>Nothing: built in</td></tr>
+        </tbody>
+      </table>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Class-level <code>@Validated</code> on a controller switches parameter validation to AOP and the exception to <code>ConstraintViolationException</code> (500 unless handled).</li>
+        <li>Method validation works through a proxy: self-invocation, <code>private</code> and <code>final</code> methods are not validated.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "@Valid is about what to validate and cascading; @Validated is Spring's extension for groups and for turning a bean into a method-validating proxy. Because @Validated cannot go on fields, nested validation always needs @Valid, even when the top level uses @Validated with groups."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-custom-validator">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">How do you write a custom validator, including a cross-field one?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Create an annotation meta-annotated with <code>@Constraint(validatedBy = MyValidator.class)</code>, <code>@Retention(RUNTIME)</code> and suitable <code>@Target</code>s, with the mandatory <code>message</code>, <code>groups</code> and <code>payload</code> attributes. Implement <code>ConstraintValidator&lt;MyAnnotation, T&gt;</code> and return <code>true</code> for <code>null</code>. For a cross-field rule, target the <strong>type</strong>, validate the whole object, and use <code>ConstraintValidatorContext</code> to attach the violation to a specific property.</p>
+      <h4>Cross-field example: password confirmation</h4>
+      <pre>@Documented
+@Constraint(validatedBy = PasswordsMatchValidator.class)
+@Target(ElementType.TYPE)
+@Retention(RetentionPolicy.RUNTIME)
+public @interface PasswordsMatch {
+    String message() default "{user.password.mismatch}";
+    Class&lt;?&gt;[] groups() default {};
+    Class&lt;? extends Payload&gt;[] payload() default {};
+}
+
+public class PasswordsMatchValidator implements ConstraintValidator&lt;PasswordsMatch, RegisterRequest&gt; {
+    @Override
+    public boolean isValid(RegisterRequest r, ConstraintValidatorContext ctx) {
+        if (r == null || r.password() == null || r.confirmPassword() == null) {
+            return true;                                         // @NotBlank reports missing values
+        }
+        if (r.password().equals(r.confirmPassword())) {
+            return true;
+        }
+        ctx.disableDefaultConstraintViolation();
+        ctx.buildConstraintViolationWithTemplate(ctx.getDefaultConstraintMessageTemplate())
+           .addPropertyNode("confirmPassword")                   // FieldError on confirmPassword
+           .addConstraintViolation();
+        return false;
+    }
+}
+
+@PasswordsMatch
+public record RegisterRequest(
+        @NotBlank @Email String email,
+        @NotBlank @Size(min = 12, max = 128) String password,
+        @NotBlank String confirmPassword) { }</pre>
+      <h4>Checklist for a good custom constraint</h4>
+      <ul>
+        <li><code>null</code> returns <code>true</code>; required-ness stays with <code>@NotNull</code>/<code>@NotBlank</code>.</li>
+        <li>Message as a key (<code>{user.password.mismatch}</code>) in <code>ValidationMessages.properties</code> for i18n.</li>
+        <li>Thread-safe validator; configuration read in <code>initialize</code>.</li>
+        <li>Field-level constraints include <code>TYPE_USE</code> in <code>@Target</code> so they work on container elements (<code>List&lt;@ValidCurrency String&gt;</code>).</li>
+        <li>Never build the message template from user input (EL injection).</li>
+        <li>Unit-test it directly with <code>Validation.buildDefaultValidatorFactory().getValidator()</code>, without starting Spring.</li>
+      </ul>
+      <p>The field-level <code>@ValidCurrency</code> and the class-level <code>@ValidDateRange</code> are shown in <a href="#custom-constraint">custom constraints</a>.</p>
+      <div class="ans-insight">Interview differentiator: "For cross-field rules I use a class-level constraint and then re-target the violation to the field with addPropertyNode, otherwise the client receives a global error it can't show next to an input. I keep validators pure and side-effect free; anything that needs the database is a business rule in the service."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-create-vs-update">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">How do you apply different validation rules for create vs update?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Two options. <strong>Validation groups:</strong> define marker interfaces <code>OnCreate</code> and <code>OnUpdate</code>, assign constraints to them with <code>groups = ...</code>, and trigger them with <code>@Validated(OnCreate.class)</code> on the controller parameter. <strong>Separate DTOs:</strong> <code>CreateProductRequest</code> and <code>UpdateProductRequest</code>, each with plain <code>@Valid</code>. Separate DTOs are usually clearer; groups help when the two shapes are nearly identical.</p>
+      <pre>public interface OnCreate extends Default { }    // extends Default: ungrouped constraints still run
+public interface OnUpdate extends Default { }
+
+public record ProductRequest(
+        @Null(groups = OnCreate.class) @NotNull(groups = OnUpdate.class) Long id,
+        @NotBlank String name,                       // Default: runs for both thanks to "extends Default"
+        @NotNull(groups = OnCreate.class) @Positive BigDecimal price,
+        @Valid List&lt;VariantRequest&gt; variants) { }   // group is propagated into the cascade
+
+@PostMapping
+ResponseEntity&lt;ProductResponse&gt; create(@Validated(OnCreate.class) @RequestBody ProductRequest r) { ... }
+
+@PutMapping("/{id}")
+ProductResponse update(@PathVariable long id, @Validated(OnUpdate.class) @RequestBody ProductRequest r) { ... }</pre>
+      <h4>The classic trap</h4>
+      <p>If <code>OnCreate</code> does not extend <code>Default</code>, <code>@Validated(OnCreate.class)</code> silently skips every constraint without an explicit group, such as <code>@NotBlank String name</code>. Tests that only send invalid IDs will not notice.</p>
+      <h4>Groups vs separate DTOs</h4>
+      <table>
+        <thead>
+          <tr><th>Aspect</th><th>Groups</th><th>Separate DTOs</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Duplication</td><td>Low</td><td>Some fields repeated</td></tr>
+          <tr><td>Readability</td><td>Annotations get noisy</td><td>Each class reads on its own</td></tr>
+          <tr><td>Fields that should not exist (id on create)</td><td>Need <code>@Null</code></td><td>Simply absent</td></tr>
+          <tr><td>OpenAPI docs</td><td>One schema, rules unclear</td><td>Accurate per operation</td></tr>
+          <tr><td>Evolution</td><td>Coupled</td><td>Independent</td></tr>
+        </tbody>
+      </table>
+      <div class="ans-insight">Interview differentiator: "I know groups and the Default-group trap, but my default is separate request records per operation: the id simply isn't a field on create, the API docs are exact, and the two contracts can evolve independently. I reach for groups only when the payloads are genuinely the same."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-validation-ignored">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">Why is my @Min on a @RequestParam ignored? Why is validation not triggered on a nested object?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">For parameters: on Spring Framework 6.1+ (Boot 3.2+) such constraints are validated natively, so if they are ignored the usual cause is a missing <code>spring-boot-starter-validation</code> (no validator), or an older version where the controller needed class-level <code>@Validated</code>. For nested objects: Bean Validation never cascades on its own; the field holding the nested object (or the element type of the list) must be annotated with <code>@Valid</code>.</p>
+      <h4>Parameter constraint ignored</h4>
+      <ul>
+        <li><strong>It is not ignored, it returns 500:</strong> a leftover class-level <code>@Validated</code> switches to AOP validation and <code>ConstraintViolationException</code>, which nothing maps to 400.</li>
+        <li>Otherwise check the starter, the Spring version and <code>jakarta</code> imports; the full list of causes is in <a href="#validation-not-triggered">troubleshooting: validation not triggered</a>.</li>
+      </ul>
+      <h4>Nested object not validated</h4>
+      <pre>// Wrong: constraints inside Address and OrderLine never run
+public record CreateOrderRequest(@NotNull Address address, @NotEmpty List&lt;OrderLine&gt; lines) { }
+
+// Right
+public record CreateOrderRequest(@NotNull @Valid Address address,
+                                 @NotEmpty List&lt;@Valid OrderLine&gt; lines) { }</pre>
+      <ul>
+        <li>The top-level <code>@Valid</code> on the controller parameter validates only that object's own constraints.</li>
+        <li>Groups propagate through <code>@Valid</code>, so check that nested constraints belong to the requested group.</li>
+        <li>In a service, cascading into a method argument also needs <code>@Valid</code> on the parameter, and <code>@Validated</code> on the class.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Cascading is opt-in by design, so nested validation always needs @Valid on the field or the element type. For parameter constraints I check the Spring version: since 6.1 they work natively and throw HandlerMethodValidationException, and a leftover class-level @Validated actually makes things worse by switching to ConstraintViolationException and a 500."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-email-uniqueness">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">Should you check email uniqueness in a validator?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Not as the source of truth. A validator that queries the repository is a check-then-act race: two concurrent registrations both see "not taken" and both insert. Uniqueness must be enforced by a <strong>unique constraint</strong> in the database, with <code>DataIntegrityViolationException</code> translated into a 409 Conflict. A pre-check (in the service or a validator) is acceptable only as an early, friendlier error for the common case.</p>
+      <pre>-- the real guard (case-insensitive in PostgreSQL)
+CREATE UNIQUE INDEX ux_users_email ON users (lower(email));</pre>
+      <pre>@Service
+public class RegistrationService {
+
+    private final UserRepository users;
+
+    public RegistrationService(UserRepository users) { this.users = users; }
+
+    @Transactional
+    public User register(RegisterRequest request) {
+        if (users.existsByEmailIgnoreCase(request.email())) {          // optional fast path, not a guarantee
+            throw new EmailAlreadyRegisteredException(request.email(), null);
+        }
+        try {
+            return users.saveAndFlush(User.from(request));              // flush so the violation surfaces here
+        } catch (DataIntegrityViolationException ex) {                  // concurrent insert won the race
+            throw new EmailAlreadyRegisteredException(request.email(), ex);
+        }
+    }
+}</pre>
+      <h4>Why not in a validator</h4>
+      <ul>
+        <li>Race condition: the check and the insert are not atomic.</li>
+        <li>Bean Validation is meant for stateless input checks; a DB query in a validator runs on every validation, including unit tests and possibly on entities during flush.</li>
+        <li>Wrong status semantics: a well-formed request that conflicts with existing data is a <strong>409</strong>, not a 400.</li>
+        <li><strong>Account enumeration:</strong> "email already registered" tells an attacker which emails have accounts. Some systems return the same response either way and send an email to the address instead.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Only the database can guarantee uniqueness under concurrency, so the unique index is the rule and the exception translation to 409 is the API. A pre-check is an optimization for a nicer message. I also consider whether revealing 'email taken' is acceptable, because it is an account enumeration vector."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-patch-validation">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">How do you validate a partial update (PATCH) where most fields are optional?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Validate in two steps. First, validate the patch DTO with constraints that tolerate <code>null</code> (absent means "do not change"), such as <code>@Size</code>, <code>@Email</code> and <code>@Positive</code> without <code>@NotNull</code>. Then apply the patch to the current state and validate the <strong>merged result</strong> programmatically or through domain invariants, because rules like "end after start" can only be checked on the combined object.</p>
+      <pre>public record UpdateProfileRequest(
+        @Size(min = 2, max = 50) String name,          // null = keep current value
+        @Email String email,
+        @Pattern(regexp = "^\\+?[0-9]{10,15}$") String phone) { }
+
+@PatchMapping("/users/{id}")
+public UserResponse patch(@PathVariable long id, @Valid @RequestBody UpdateProfileRequest patch) {
+    return UserResponse.from(userService.updateProfile(id, patch));
+}
+
+@Transactional
+public User updateProfile(long id, UpdateProfileRequest patch) {
+    User user = users.findById(id).orElseThrow(() -&gt; new NotFoundException("User", id));
+    ProfileState merged = ProfileState.of(user).with(patch);              // apply non-null fields
+    Set&lt;ConstraintViolation&lt;ProfileState&gt;&gt; violations = validator.validate(merged);
+    if (!violations.isEmpty()) {
+        throw new ConstraintViolationException(violations);               // advice maps it to 400
+    }
+    user.apply(merged);
+    return user;
+}</pre>
+      <h4>Things to decide</h4>
+      <ul>
+        <li><strong>Absent vs explicit null:</strong> with a plain record you cannot tell "not sent" from <code>"phone": null</code> (meaning "clear it"). Use JSON Merge Patch (<code>application/merge-patch+json</code>) handled on a <code>JsonNode</code>, or wrapper types, if clearing must be possible.</li>
+        <li><code>@NotBlank</code> on a PATCH field would make it mandatory; use <code>@Pattern(regexp = ".*\\S.*")</code> or a custom constraint if "may be absent, but not blank when present" is the rule.</li>
+        <li>Concurrent PATCHes: combine with optimistic locking (<code>@Version</code>, <code>If-Match</code>/ETag) as discussed on <a href="/spring-boot/rest-api-design/">REST API design</a>.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "A PATCH DTO can only validate the fields that were sent, so I validate the patch for format and then validate the merged state, which is the only place where cross-field rules make sense. The other design decision is how to represent 'clear this field', which a plain record cannot express."</div>
+    </div>
+  </details>
+</div>

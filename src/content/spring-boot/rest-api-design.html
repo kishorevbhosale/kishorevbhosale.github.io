@@ -1,0 +1,1456 @@
+---
+title: "REST API Design with Spring Boot – Status Codes, Idempotency & Pagination"
+description: "REST API design interview guide with Spring Boot: Richardson Maturity Model, URI design, safe and idempotent methods, PUT vs PATCH, status codes, RFC 9457 ProblemDetail, Idempotency-Key, offset vs keyset pagination, versioning, HATEOAS, ETags and optimistic concurrency, long-running operations."
+heading: "REST API Design with Spring Boot"
+nav: "REST API Design"
+---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>REST:</strong> an architectural style of resources identified by URIs, manipulated through a uniform interface (HTTP methods) with stateless requests and self-descriptive representations.</li>
+    <li><strong>Richardson Maturity Model:</strong> level 0 is one endpoint for everything, level 1 adds resources, level 2 adds HTTP verbs and status codes, level 3 adds hypermedia links (HATEOAS). Most good APIs are level 2.</li>
+    <li><strong>URIs:</strong> plural nouns (<code>/orders/{id}</code>), shallow nesting, filters in query parameters, actions as sub-resources (<code>POST /orders/{id}/cancel</code>).</li>
+    <li><strong>Safe vs idempotent:</strong> GET, HEAD and OPTIONS are safe (no side effects); PUT and DELETE are also idempotent (repeating has the same effect); POST and PATCH are not guaranteed idempotent.</li>
+    <li><strong>PUT vs PATCH:</strong> PUT replaces the whole resource; PATCH applies a partial change (JSON Merge Patch, RFC 7396, or JSON Patch, RFC 6902).</li>
+    <li><strong>201 Created:</strong> return it with a <code>Location</code> header; 202 Accepted for async work; 204 No Content for success without a body.</li>
+    <li><strong>401 vs 403:</strong> 401 means "who are you?" (missing or invalid credentials); 403 means "I know you, but you may not".</li>
+    <li><strong>400 vs 422:</strong> 400 for malformed syntax; 422 for well-formed but semantically invalid content. Pick one convention and apply it consistently.</li>
+    <li><strong>409 vs 412:</strong> 409 Conflict for a state conflict (duplicate, invalid transition); 412 Precondition Failed when an <code>If-Match</code> ETag no longer matches.</li>
+    <li><strong>Errors:</strong> RFC 9457 Problem Details (<code>application/problem+json</code>, obsoletes RFC 7807), Spring's <code>ProblemDetail</code>.</li>
+    <li><strong>Idempotency-Key:</strong> the client sends a unique key per logical operation; the server stores key, request hash and response, and replays the stored response on retries.</li>
+    <li><strong>Pagination:</strong> offset is simple but O(offset) and unstable under inserts; keyset/cursor (<code>WHERE (created_at, id) &lt; (?, ?)</code>) is O(page size) with a composite index.</li>
+    <li><strong>Versioning:</strong> URI path (<code>/v1</code>) is the most common; evolve additively and signal retirement with <code>Deprecation</code> and <code>Sunset</code> headers.</li>
+    <li><strong>ETag:</strong> <code>If-None-Match</code> gives 304 Not Modified (caching); <code>If-Match</code> gives 412 on a stale version (optimistic concurrency).</li>
+    <li><strong>Long-running work:</strong> 202 Accepted with a <code>Location</code> of a status resource that clients poll, or webhooks.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="rest-constraints">
+  <h2>REST constraints and the Richardson Maturity Model</h2>
+  <h3>The REST constraints</h3>
+  <p><strong>REST</strong> (Representational State Transfer, Roy Fielding, 2000) is defined by six constraints. HTTP + JSON alone does not make an API RESTful.</p>
+  <ul>
+    <li><strong>Client-server:</strong> UI and data storage evolve independently.</li>
+    <li><strong>Stateless:</strong> each request carries everything needed (for example a bearer token); the server keeps no client session between requests. This is what lets you scale horizontally behind a load balancer.</li>
+    <li><strong>Cacheable:</strong> responses state whether they can be cached (<code>Cache-Control</code>, <code>ETag</code>).</li>
+    <li><strong>Uniform interface:</strong> resources identified by URIs, manipulated through representations, self-descriptive messages (media types, status codes), and hypermedia as the engine of application state (HATEOAS).</li>
+    <li><strong>Layered system:</strong> clients can't tell whether they talk to the server, a gateway, a CDN or a cache.</li>
+    <li><strong>Code on demand</strong> (optional): the server can send executable code (JavaScript).</li>
+  </ul>
+
+  <h3>Richardson Maturity Model</h3>
+  <table>
+    <thead>
+      <tr><th>Level</th><th>Name</th><th>Example</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>0</strong></td><td>The swamp of POX (plain old XML/JSON over one endpoint)</td><td><code>POST /api</code> with <code>{"action":"getOrder","id":42}</code>; always 200 (SOAP, JSON-RPC style)</td></tr>
+      <tr><td><strong>1</strong></td><td>Resources</td><td><code>POST /orders/42</code> with <code>{"action":"cancel"}</code>; separate URIs but one verb</td></tr>
+      <tr><td><strong>2</strong></td><td>HTTP verbs and status codes</td><td><code>GET /orders/42</code> returns 200 or 404; <code>POST /orders</code> returns 201 + <code>Location</code>; caching and idempotency semantics apply</td></tr>
+      <tr><td><strong>3</strong></td><td>Hypermedia controls (HATEOAS)</td><td>The response includes links such as <code>"cancel": {"href": "/orders/42/cancel"}</code>, present only when cancelling is allowed</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview tip:</b> "Level 2 is where most of the practical value is: correct verbs give you safe retries and caching, correct status codes give clients machine-readable outcomes. Level 3 pays off for long-lived public APIs with workflows; for internal APIs consumed by our own front end, a good OpenAPI contract usually gives more value per effort." See <a href="#hateoas">HATEOAS</a>.</div>
+</div>
+
+<hr>
+
+<div id="uri-design">
+  <h2>Resource naming and URI design</h2>
+  <table>
+    <thead>
+      <tr><th>Rule</th><th>Good</th><th>Bad</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Nouns, not verbs: the method is the verb</td><td><code>GET /orders</code></td><td><code>GET /getOrders</code></td></tr>
+      <tr><td>Plural collection names</td><td><code>/orders/42</code></td><td><code>/order/42</code></td></tr>
+      <tr><td>Lowercase, hyphens for multi-word</td><td><code>/shipping-addresses</code></td><td><code>/ShippingAddresses</code>, <code>/shipping_addresses</code></td></tr>
+      <tr><td>Nest only for real containment, max 2 levels</td><td><code>/customers/7/orders</code>, then <code>/orders/42</code></td><td><code>/customers/7/orders/42/items/3/discounts</code></td></tr>
+      <tr><td>Filtering, sorting, paging in query params</td><td><code>/orders?status=SHIPPED&amp;sort=-createdAt&amp;limit=20</code></td><td><code>/orders/shipped/sorted-by-date</code></td></tr>
+      <tr><td>Actions that are not CRUD: sub-resource with POST</td><td><code>POST /orders/42/cancel</code>, <code>POST /payments/9/refunds</code></td><td><code>GET /orders/42/cancel</code></td></tr>
+      <tr><td>No file extensions, use <code>Accept</code></td><td><code>/reports/5</code> + <code>Accept: text/csv</code></td><td><code>/reports/5.csv</code></td></tr>
+      <tr><td>Opaque, stable IDs</td><td><code>/orders/ord_8f3k2</code> or a UUID</td><td>Sequential IDs that leak business volume (sometimes acceptable internally)</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Actions as resources:</strong> "cancel" can be modelled as creating a cancellation (<code>POST /orders/42/cancellations</code>) or as a state change (<code>PATCH /orders/42</code> with <code>{"status":"CANCELLED"}</code>). The sub-resource style is clearer when the action has its own rules, side effects or audit trail.</li>
+    <li><strong>Search with complex criteria:</strong> if the query is too large for a URL, <code>POST /orders/search</code> with a body is acceptable; document that it is safe even though POST is used.</li>
+    <li>Use consistent JSON field casing (camelCase is typical in Java shops), ISO-8601 timestamps in UTC, and money as a decimal string plus currency, never a float.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="http-methods">
+  <h2>HTTP methods: safe, idempotent, PUT vs PATCH</h2>
+  <p>A <strong>safe</strong> method does not change server state (the client asks only for data). An <strong>idempotent</strong> method has the same <em>effect on server state</em> whether it is sent once or N times; the response may differ (a second DELETE can return 404). These properties let clients, proxies and libraries retry automatically.</p>
+  <table>
+    <thead>
+      <tr><th>Method</th><th>Safe</th><th>Idempotent</th><th>Cacheable</th><th>Typical use and responses</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>GET</code></td><td>Yes</td><td>Yes</td><td>Yes</td><td>Read: 200, 304, 404</td></tr>
+      <tr><td><code>HEAD</code></td><td>Yes</td><td>Yes</td><td>Yes</td><td>Headers only (size, ETag): 200, 404</td></tr>
+      <tr><td><code>OPTIONS</code></td><td>Yes</td><td>Yes</td><td>No</td><td>Allowed methods, CORS preflight: 200/204 + <code>Allow</code></td></tr>
+      <tr><td><code>PUT</code></td><td>No</td><td>Yes</td><td>No</td><td>Replace (or create at a client-known URI): 200, 204, 201</td></tr>
+      <tr><td><code>DELETE</code></td><td>No</td><td>Yes</td><td>No</td><td>Remove: 204, then 404 on repeat (state is the same)</td></tr>
+      <tr><td><code>POST</code></td><td>No</td><td><strong>No</strong></td><td>Rarely</td><td>Create in a collection, trigger an action: 201, 202, 200</td></tr>
+      <tr><td><code>PATCH</code></td><td>No</td><td><strong>Not guaranteed</strong></td><td>No</td><td>Partial update: 200, 204</td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Pitfall:</b> "safe" is a contract, not a guarantee the server enforces. A <code>GET /orders/42/cancel</code> will eventually be triggered by a crawler, a link prefetcher or a monitoring probe. Never change state on GET.</div>
+
+  <h3>PUT vs PATCH</h3>
+  <ul>
+    <li><strong>PUT</strong> sends the <em>complete</em> new representation. Fields you omit are reset (to null/default). Idempotent because the final state is fully described by the request.</li>
+    <li><strong>PATCH</strong> sends a description of <em>changes</em>. Two standard formats:
+      <ul>
+        <li><strong>JSON Merge Patch</strong> (RFC 7396, <code>application/merge-patch+json</code>): a partial document; present fields are set, <code>null</code> removes a field, absent fields are untouched. Simple, but cannot set a field to a literal null and replaces arrays wholesale. Idempotent in practice.</li>
+        <li><strong>JSON Patch</strong> (RFC 6902, <code>application/json-patch+json</code>): a list of operations (<code>add</code>, <code>remove</code>, <code>replace</code>, <code>move</code>, <code>copy</code>, <code>test</code>). Precise array edits; <code>test</code> makes it conditional. Not idempotent in general (<code>add</code> to the end of an array appends again).</li>
+      </ul>
+    </li>
+  </ul>
+  <pre>PUT /api/orders/42/shipping-address          Content-Type: application/json
+{ "line1": "12 MG Road", "line2": null, "city": "Pune", "postcode": "411001", "country": "IN" }
+
+PATCH /api/orders/42                          Content-Type: application/merge-patch+json
+{ "notes": "Leave at reception", "giftWrap": null }        // set notes, remove giftWrap
+
+PATCH /api/orders/42                          Content-Type: application/json-patch+json
+[
+  { "op": "test",    "path": "/status",        "value": "PENDING" },   // fail unless still PENDING
+  { "op": "replace", "path": "/items/0/quantity", "value": 3 },
+  { "op": "add",     "path": "/items/-",       "value": { "sku": "B-7", "quantity": 1 } }
+]</pre>
+  <ul>
+    <li>Spring MVC has no built-in JSON Patch engine. Options: Jakarta JSON Processing (<code>Json.createMergePatch</code>, <code>Json.createPatch</code>), or a library such as zjsonpatch / json-patch on Jackson's <code>JsonNode</code>.</li>
+    <li>A simple merge-patch implementation with Jackson: apply the patch onto a <strong>DTO</strong> with <code>objectMapper.readerForUpdating(dto).readValue(patchJson)</code>, validate the DTO, then map to the entity. Never merge directly into a JPA entity (mass assignment of <code>id</code>, <code>role</code>, <code>price</code>).</li>
+  </ul>
+
+  <h3>POST vs PUT for creation</h3>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th><code>POST /orders</code></th><th><code>PUT /orders/{id}</code></th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Who chooses the ID</td><td>Server</td><td>Client (a UUID or natural key)</td></tr>
+      <tr><td>Idempotent</td><td>No: a retry creates a duplicate unless you use an Idempotency-Key</td><td>Yes: a retry overwrites with the same content</td></tr>
+      <tr><td>Responses</td><td>201 + <code>Location</code></td><td>201 if created, 200/204 if replaced</td></tr>
+      <tr><td>Fits</td><td>Most creation flows</td><td>Client-owned identifiers, upserts, config documents</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="status-codes">
+  <h2>HTTP status codes: what to return when</h2>
+  <table>
+    <thead>
+      <tr><th>Code</th><th>Meaning</th><th>Use when</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>200 OK</strong></td><td>Success with body</td><td>GET, PUT/PATCH returning the updated resource, POST actions returning a result</td></tr>
+      <tr><td><strong>201 Created</strong></td><td>Resource created</td><td>POST to a collection or PUT creating; include <code>Location: /orders/42</code> and usually the body</td></tr>
+      <tr><td><strong>202 Accepted</strong></td><td>Accepted, not done yet</td><td>Async processing; include <code>Location</code> of a status resource</td></tr>
+      <tr><td><strong>204 No Content</strong></td><td>Success, no body</td><td>DELETE, PUT/PATCH when you don't return the resource</td></tr>
+      <tr><td><strong>301 / 308</strong></td><td>Moved permanently</td><td>Resource or API moved for good (308 preserves method and body)</td></tr>
+      <tr><td><strong>302 / 307</strong></td><td>Temporary redirect</td><td>Redirect to a pre-signed download URL (307 preserves method)</td></tr>
+      <tr><td><strong>303 See Other</strong></td><td>Look elsewhere with GET</td><td>Async job finished: point to the result resource</td></tr>
+      <tr><td><strong>304 Not Modified</strong></td><td>Cached copy is still valid</td><td>Conditional GET with matching <code>If-None-Match</code>/<code>If-Modified-Since</code>; no body</td></tr>
+      <tr><td><strong>400 Bad Request</strong></td><td>Malformed request</td><td>Invalid JSON, wrong types, missing required parameter or header, bean validation failures (Spring's default)</td></tr>
+      <tr><td><strong>401 Unauthorized</strong></td><td>Not authenticated</td><td>Missing, expired or invalid credentials; include <code>WWW-Authenticate</code></td></tr>
+      <tr><td><strong>403 Forbidden</strong></td><td>Authenticated but not allowed</td><td>Lacks role/scope, or accessing another tenant's data (or 404 to hide existence)</td></tr>
+      <tr><td><strong>404 Not Found</strong></td><td>No such resource</td><td>Unknown ID or URL; also to avoid leaking existence</td></tr>
+      <tr><td><strong>405 Method Not Allowed</strong></td><td>Resource exists, method doesn't</td><td>DELETE on a read-only resource; include <code>Allow</code></td></tr>
+      <tr><td><strong>406 Not Acceptable</strong></td><td>Cannot produce requested format</td><td><code>Accept</code> lists only unsupported types</td></tr>
+      <tr><td><strong>409 Conflict</strong></td><td>Conflicts with current state</td><td>Duplicate unique key, invalid state transition (ship a cancelled order), concurrent request with the same Idempotency-Key</td></tr>
+      <tr><td><strong>410 Gone</strong></td><td>Permanently removed</td><td>Retired API version or deliberately deleted resource</td></tr>
+      <tr><td><strong>412 Precondition Failed</strong></td><td>Conditional header failed</td><td><code>If-Match</code> ETag doesn't match the current version</td></tr>
+      <tr><td><strong>415 Unsupported Media Type</strong></td><td>Cannot read the body's format</td><td>Wrong <code>Content-Type</code></td></tr>
+      <tr><td><strong>422 Unprocessable Content</strong></td><td>Valid syntax, invalid semantics</td><td>Business rule violations (insufficient balance, end date before start date); Idempotency-Key reused with a different body</td></tr>
+      <tr><td><strong>428 Precondition Required</strong></td><td>Conditional request required</td><td>Server demands <code>If-Match</code> on updates to prevent lost updates</td></tr>
+      <tr><td><strong>429 Too Many Requests</strong></td><td>Rate limit exceeded</td><td>Include <code>Retry-After</code></td></tr>
+      <tr><td><strong>500 Internal Server Error</strong></td><td>Unexpected server bug</td><td>Unhandled exceptions; never for client mistakes</td></tr>
+      <tr><td><strong>502 Bad Gateway</strong></td><td>Invalid upstream response</td><td>Gateway/proxy got garbage or a connection reset from the upstream</td></tr>
+      <tr><td><strong>503 Service Unavailable</strong></td><td>Temporarily unable</td><td>Overload, maintenance, circuit breaker open; <code>Retry-After</code> if known</td></tr>
+      <tr><td><strong>504 Gateway Timeout</strong></td><td>Upstream too slow</td><td>Gateway timed out waiting for the upstream</td></tr>
+    </tbody>
+  </table>
+  <h3>Common mistakes</h3>
+  <ul>
+    <li><strong>200 with an error body</strong> (<code>{"success": false}</code>): breaks retries, monitoring, caches and every HTTP client's error handling.</li>
+    <li><strong>500 for validation errors</strong>: pages the on-call engineer for client mistakes and hides real bugs in error-rate dashboards. Map exceptions explicitly.</li>
+    <li><strong>404 for an empty collection</strong>: <code>GET /orders?status=X</code> with no matches is 200 with <code>[]</code>.</li>
+    <li><strong>401 for "forbidden"</strong>: clients will try to re-authenticate in a loop.</li>
+    <li><strong>201 without <code>Location</code></strong>, or 200 for creation.</li>
+    <li>Leaking stack traces or SQL in error bodies (<code>server.error.include-stacktrace=never</code> is Boot's default; keep it).</li>
+    <li><strong>Forwarding a downstream status</strong> (a dependency's 401 or 400) to your client: it describes your call, not theirs. Map it to 502/503/504 (see <a href="/spring-boot/exception-handling/">exception handling</a>, downstream errors).</li>
+  </ul>
+  <h3>Quick scenarios interviewers ask</h3>
+  <ul>
+    <li><strong>Order created:</strong> 201 + <code>Location: /api/v1/orders/42</code>.</li>
+    <li><strong>Validation failure:</strong> 400 (or 422 if your convention uses it for semantic errors), with field errors.</li>
+    <li><strong>Token missing or expired:</strong> 401 + <code>WWW-Authenticate</code>.</li>
+    <li><strong>Valid token, user is not an admin:</strong> 403.</li>
+    <li><strong>Order updated concurrently by someone else:</strong> 409 (optimistic lock failure); 412 if the client sent <code>If-Match</code> with a stale ETag.</li>
+    <li><strong>Downstream inventory timed out:</strong> 504; 503 + <code>Retry-After</code> if you shed load or the circuit breaker is open.</li>
+    <li><strong>Unknown order id:</strong> 404; empty search result: 200 with <code>[]</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="error-format">
+  <h2>Error contract: design guidance</h2>
+  <p>Errors are part of the API contract. Design them once, document them, and make every endpoint and every error source follow the same shape.</p>
+  <ul>
+    <li><strong>One format everywhere:</strong> use RFC 9457 Problem Details (<code>application/problem+json</code>, obsoletes RFC 7807) for every 4xx and 5xx, including the 401/403 written by Spring Security, 404s for unknown URLs and errors raised in filters.</li>
+    <li><strong>Fields:</strong> <code>type</code> (stable URI of the problem type, links to docs), <code>title</code> (constant per type), <code>status</code>, <code>detail</code> (this occurrence, safe to show), <code>instance</code> (request path), plus extensions you document: a machine-readable <code>code</code>, a <code>traceId</code>, and an <code>errors</code> array for field-level validation failures.</li>
+    <li><strong>Clients branch on <code>type</code> or <code>code</code></strong>, never on <code>detail</code> text. Changing a code is a breaking change.</li>
+    <li><strong>Status first:</strong> the status code must be right on its own (see <a href="#status-codes">status codes</a>); the body only adds detail.</li>
+    <li><strong>Never</strong> return stack traces, exception class names, SQL or constraint names, internal hosts or raw downstream bodies. Log them with the <code>traceId</code> instead.</li>
+    <li>Document every problem type and the error schema in OpenAPI.</li>
+  </ul>
+  <p>Implementation (<code>ProblemDetail</code>, <code>ErrorResponseException</code>, <code>ResponseEntityExceptionHandler</code>, the global handler and the validation error format) lives on <a href="/spring-boot/exception-handling/#problem-detail">Exception handling: ProblemDetail</a>.</p>
+</div>
+
+<hr>
+
+<div id="idempotency">
+  <h2>Idempotency and the Idempotency-Key header</h2>
+  <h3>Why it matters</h3>
+  <ul>
+    <li>Networks fail <em>after</em> the server processed the request: the client sees a timeout and does not know whether the order was placed.</li>
+    <li>Retries come from everywhere: HTTP client retry policies, gateways, mobile apps on flaky networks, users double-clicking "Pay".</li>
+    <li>For GET, PUT and DELETE, retries are harmless. For POST (create an order, charge a card, transfer money), a retry without protection creates duplicates. The goal is <strong>exactly-once effect with at-least-once delivery</strong>.</li>
+  </ul>
+
+  <h3>Idempotency-Key design</h3>
+  <p>Popularized by Stripe and being standardized by the IETF (the <code>Idempotency-Key</code> header draft):</p>
+  <ol>
+    <li>The client generates a unique key (UUID v4) per <strong>logical operation</strong> and reuses it on every retry of that operation.</li>
+    <li>The server scopes the key to the caller (<code>clientId + key</code>) so one client can't collide with or read another's results.</li>
+    <li>The server stores the key with a <strong>hash of the request</strong> (method, path, body) and a state: <code>IN_PROGRESS</code>, then <code>COMPLETED</code> with the response (status, headers, body).</li>
+    <li>Records expire after a TTL (for example 24 hours) that is longer than any client retry window.</li>
+  </ol>
+  <table>
+    <thead>
+      <tr><th>Situation</th><th>Server response</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>New key</td><td>Process normally, store the response</td></tr>
+      <tr><td>Same key, same hash, <code>COMPLETED</code></td><td>Replay the stored status, headers and body (no re-execution); optionally mark with <code>Idempotent-Replayed: true</code></td></tr>
+      <tr><td>Same key, still <code>IN_PROGRESS</code></td><td>409 Conflict (with <code>Retry-After</code>): a concurrent duplicate</td></tr>
+      <tr><td>Same key, different hash</td><td>422 Unprocessable Content: key reused for a different request</td></tr>
+      <tr><td>Key missing on an endpoint that requires it</td><td>400 Bad Request</td></tr>
+      <tr><td>Processing failed with an exception</td><td>Release the key so the client can retry (don't cache transient 5xx)</td></tr>
+    </tbody>
+  </table>
+  <pre>Client                       API                               Redis / DB
+  | POST /orders                |                                    |
+  | Idempotency-Key: 7c1e...    |  SET idem:c42:7c1e {IN_PROGRESS,h} |
+  |----------------------------&gt;|  NX EX 30  ------------------------&gt;| OK (acquired)
+  |                             |  create order, commit              |
+  |                             |  SET idem:c42:7c1e {COMPLETED,     |
+  |                             |      201, Location, body} EX 24h --&gt;|
+  |  (response lost: timeout)  &lt;|                                    |
+  | retry, same key             |  SET ... NX  ----------------------&gt;| nil (exists)
+  |----------------------------&gt;|  GET idem:c42:7c1e ----------------&gt;| COMPLETED, same hash
+  |&lt;----------------------------| 201 + same Location + same body (replayed, no new order)</pre>
+
+  <h3>Spring implementation (Redis, service level)</h3>
+  <p>Implementing it as a small service called from the controller (rather than a filter) keeps it explicit per endpoint, avoids buffering raw bodies, and lets you hash the validated DTO.</p>
+  <pre>public enum IdempotencyState { IN_PROGRESS, COMPLETED }
+
+public record IdempotencyRecord(IdempotencyState state, String requestHash,
+                                int status, String location, String body) {
+    static IdempotencyRecord inProgress(String hash) {
+        return new IdempotencyRecord(IdempotencyState.IN_PROGRESS, hash, 0, null, null);
+    }
+}
+
+@Component
+public class IdempotencyService {
+
+    private static final Duration LOCK_TTL = Duration.ofSeconds(30);    // must exceed max processing time
+    private static final Duration RESULT_TTL = Duration.ofHours(24);    // must exceed client retry window
+
+    private final StringRedisTemplate redis;
+    private final ObjectMapper mapper;
+
+    public IdempotencyService(StringRedisTemplate redis, ObjectMapper mapper) {
+        this.redis = redis;
+        this.mapper = mapper;
+    }
+
+    public &lt;T&gt; ResponseEntity&lt;?&gt; execute(String clientId, UUID key, Object request,
+                                         Supplier&lt;ResponseEntity&lt;T&gt;&gt; action) {
+        String redisKey = "idem:" + clientId + ":" + key;
+        String hash = sha256(toJson(request));
+
+        Boolean acquired = redis.opsForValue()                          // SET key value NX EX 30: atomic
+                .setIfAbsent(redisKey, toJson(IdempotencyRecord.inProgress(hash)), LOCK_TTL);
+        if (!Boolean.TRUE.equals(acquired)) {
+            return replay(redisKey, hash);
+        }
+        try {
+            ResponseEntity&lt;T&gt; response = action.get();
+            URI location = response.getHeaders().getLocation();
+            IdempotencyRecord done = new IdempotencyRecord(IdempotencyState.COMPLETED, hash,
+                    response.getStatusCode().value(),
+                    location == null ? null : location.toString(),
+                    toJson(response.getBody()));
+            redis.opsForValue().set(redisKey, toJson(done), RESULT_TTL);
+            return response;
+        } catch (RuntimeException ex) {
+            redis.delete(redisKey);                    // not cached: the client may retry with the same key
+            throw ex;
+        }
+    }
+
+    private ResponseEntity&lt;?&gt; replay(String redisKey, String hash) {
+        String raw = redis.opsForValue().get(redisKey);
+        if (raw == null) {                                              // expired between SETNX and GET
+            throw new IdempotencyInProgressException();
+        }
+        IdempotencyRecord rec = fromJson(raw);
+        if (!rec.requestHash().equals(hash)) {
+            throw new IdempotencyKeyReusedException();                  // 422
+        }
+        if (rec.state() == IdempotencyState.IN_PROGRESS) {
+            throw new IdempotencyInProgressException();                 // 409 + Retry-After
+        }
+        ResponseEntity.BodyBuilder builder = ResponseEntity.status(rec.status())
+                .header("Idempotent-Replayed", "true")
+                .contentType(MediaType.APPLICATION_JSON);
+        if (rec.location() != null) builder.location(URI.create(rec.location()));
+        return builder.body(rec.body());                                // stored JSON string, written as-is
+    }
+
+    private String toJson(Object value) {
+        try { return mapper.writeValueAsString(value); }
+        catch (JsonProcessingException e) { throw new IllegalStateException(e); }
+    }
+
+    private IdempotencyRecord fromJson(String json) {
+        try { return mapper.readValue(json, IdempotencyRecord.class); }
+        catch (JsonProcessingException e) { throw new IllegalStateException(e); }
+    }
+
+    private static String sha256(String s) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}
+
+public class IdempotencyInProgressException extends ErrorResponseException {
+    public IdempotencyInProgressException() {
+        super(HttpStatus.CONFLICT, ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
+                "A request with this Idempotency-Key is still being processed"), null);
+        getHeaders().set(HttpHeaders.RETRY_AFTER, "1");
+    }
+}
+
+public class IdempotencyKeyReusedException extends ErrorResponseException {
+    public IdempotencyKeyReusedException() {
+        super(HttpStatus.UNPROCESSABLE_ENTITY, ProblemDetail.forStatusAndDetail(HttpStatus.UNPROCESSABLE_ENTITY,
+                "Idempotency-Key was already used with a different request body"), null);
+    }
+}</pre>
+  <pre>@PostMapping
+ResponseEntity&lt;?&gt; create(@RequestHeader("Idempotency-Key") UUID idempotencyKey,   // missing -&gt; 400
+                         @Valid @RequestBody CreateOrderRequest request,
+                         @AuthenticationPrincipal Jwt jwt) {
+    return idempotency.execute(jwt.getSubject(), idempotencyKey, request, () -&gt; {
+        OrderResponse order = orders.create(jwt.getSubject(), request);
+        return ResponseEntity.created(URI.create("/api/v1/orders/" + order.id())).body(order);
+    });
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> Redis and the database are two systems. If the process crashes after the order commits but before <code>COMPLETED</code> is written, the lock expires and a retry creates a second order. Close the gap with a database guard: a unique constraint on <code>(customer_id, idempotency_key)</code> in the orders table, or store the idempotency record in the same database transaction (below).</div>
+
+  <h3>Database variant: atomic with the business write</h3>
+  <pre>CREATE TABLE idempotency_keys (
+    client_id      VARCHAR(64)  NOT NULL,
+    idem_key       UUID         NOT NULL,
+    request_hash   CHAR(64)     NOT NULL,
+    state          VARCHAR(16)  NOT NULL,          -- IN_PROGRESS / COMPLETED
+    response_code  INT,
+    response_body  JSONB,
+    created_at     TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    PRIMARY KEY (client_id, idem_key)              -- the unique index is the lock
+);
+
+-- inside the same @Transactional method that inserts the order
+INSERT INTO idempotency_keys (client_id, idem_key, request_hash, state)
+VALUES (:client, :key, :hash, 'IN_PROGRESS')
+ON CONFLICT (client_id, idem_key) DO NOTHING;      -- 0 rows: duplicate, load and replay instead
+-- ... insert order, then:
+UPDATE idempotency_keys SET state = 'COMPLETED', response_code = 201, response_body = :json
+WHERE client_id = :client AND idem_key = :key;</pre>
+  <ul>
+    <li>A concurrent duplicate blocks on the unique index until the first transaction commits or rolls back (PostgreSQL), then sees the conflict. If the first rolls back, its key row disappears too: a clean retry.</li>
+    <li>Expire old rows with a scheduled cleanup job (<code>DELETE ... WHERE created_at &lt; now() - interval '24 hours'</code>) or table partitioning by day.</li>
+  </ul>
+
+  <h3>Duplicate rows on retry or double submit</h3>
+  <p><strong>Symptom:</strong> two identical orders or payments a few milliseconds apart, usually after a timeout-and-retry, a gateway retry or a double click.</p>
+  <ul>
+    <li><strong>Cause:</strong> a non-idempotent POST with no idempotency key and no unique constraint, often guarded only by a "check then insert" (<code>existsBy...</code> then <code>save</code>), which two concurrent requests both pass.</li>
+    <li><strong>API fix:</strong> require an <code>Idempotency-Key</code> on side-effecting POSTs (design above), or switch to <code>PUT /orders/{clientGeneratedId}</code> so creation is naturally idempotent.</li>
+    <li><strong>Data fix:</strong> a unique constraint on the business key or on <code>(customer_id, idempotency_key)</code>, with the violation mapped to 409 or to a replay. See <a href="/spring-boot/spring-data-jpa/#bug-duplicate-rows">duplicate rows on retry</a> and <a href="/spring-boot/spring-data-jpa/#bug-data-integrity">DataIntegrityViolationException</a> in Spring Data JPA.</li>
+    <li>Disabling the submit button in the UI is a UX nicety, not a guarantee: retries also come from HTTP clients, proxies and gateways.</li>
+  </ul>
+
+  <h3>Idempotent consumers</h3>
+  <p>The same idea applies to messaging. Kafka and most brokers deliver at least once, so a consumer must deduplicate by a message or event ID (a <code>processed_messages</code> table with a unique key written in the same transaction as the side effect), or make the operation naturally idempotent (<code>UPDATE ... SET status = 'PAID' WHERE id = ? AND status = 'PENDING'</code>).</p>
+</div>
+
+<hr>
+
+<div id="pagination">
+  <h2>Pagination: offset vs keyset (cursor)</h2>
+  <h3>Offset pagination</h3>
+  <pre>GET /api/v1/orders?page=50000&amp;size=20
+
+SELECT id, customer_id, status, total, created_at
+FROM orders
+WHERE customer_id = 7
+ORDER BY created_at DESC, id DESC
+LIMIT 20 OFFSET 1000000;                     -- reads and throws away 1,000,000 rows
+
+SELECT count(*) FROM orders WHERE customer_id = 7;   -- Page needs this for totalElements</pre>
+  <pre>public interface OrderRepository extends JpaRepository&lt;Order, Long&gt; {
+    Page&lt;Order&gt; findByCustomerId(Long customerId, Pageable pageable);    // data query + count query
+    Slice&lt;Order&gt; findSliceByCustomerId(Long customerId, Pageable pageable); // fetches size + 1, no count
+}
+
+@GetMapping
+Page&lt;OrderSummary&gt; list(@PageableDefault(size = 20, sort = "createdAt", direction = DESC) Pageable pageable) {
+    return orders.findByCustomerId(currentCustomer(), pageable).map(OrderSummary::from);
+}</pre>
+  <ul>
+    <li><strong>Simple and random-access:</strong> "jump to page 7", total count and page numbers come for free.</li>
+    <li><strong>Cost is O(offset + size):</strong> the database must walk past every skipped row, even with an index. Page 1 takes 1 ms, page 50,000 can take seconds.</li>
+    <li><strong>Count query:</strong> <code>Page</code> runs a <code>count(*)</code> on every request, often the most expensive part on a big table. <code>Slice</code> avoids it by fetching <code>size + 1</code> rows to know whether a next page exists.</li>
+    <li><strong>Unstable under writes:</strong> an insert at the top shifts every row, so the next page repeats an item; a delete skips one.</li>
+    <li>Fine for admin screens and small or bounded data sets.</li>
+  </ul>
+
+  <h3>Keyset (cursor) pagination</h3>
+  <p>Instead of "skip N rows", remember the <strong>last row's sort key</strong> and ask for rows after it. With an index on the sort key, the database seeks directly to that point.</p>
+  <pre>CREATE INDEX idx_orders_customer_created_id
+    ON orders (customer_id, created_at DESC, id DESC);
+
+-- first page
+SELECT id, customer_id, status, total, created_at
+FROM orders
+WHERE customer_id = :customerId
+ORDER BY created_at DESC, id DESC
+LIMIT 21;                                         -- page size + 1: is there a next page?
+
+-- next pages: continue after the last row seen (row-value comparison, PostgreSQL)
+SELECT id, customer_id, status, total, created_at
+FROM orders
+WHERE customer_id = :customerId
+  AND (created_at, id) &lt; (:lastCreatedAt, :lastId)
+ORDER BY created_at DESC, id DESC
+LIMIT 21;
+
+-- portable form for databases that don't optimize row values well
+  AND (created_at &lt; :lastCreatedAt OR (created_at = :lastCreatedAt AND id &lt; :lastId))</pre>
+  <ul>
+    <li><strong>Cost is O(log n + size):</strong> an index seek plus reading 21 entries, the same for page 1 and page 1,000,000.</li>
+    <li><strong>Unique tiebreaker:</strong> <code>created_at</code> alone isn't unique; adding <code>id</code> gives a total order, so no row is skipped or repeated.</li>
+    <li><strong>Index must match</strong> the filter columns first, then the sort columns in the same order and direction.</li>
+    <li><strong>Stable under inserts:</strong> new rows appear before the cursor and don't shift later pages.</li>
+    <li><strong>Trade-offs:</strong> no "jump to page N", no cheap total count, sorting is limited to indexed key combinations, and the cursor must be rebuilt if the sort changes.</li>
+  </ul>
+
+  <h3>Opaque cursor and response envelope</h3>
+  <pre>GET /api/v1/orders?limit=20
+GET /api/v1/orders?limit=20&amp;cursor=eyJjIjoiMjAyNi0xMi0wMVQxMDoxNTozMC4xMjM0NTZaIiwiaSI6OTgxMjM0fQ
+
+{
+  "data": [ { "id": 981253, "status": "SHIPPED", "total": "1499.00", "currency": "INR",
+              "createdAt": "2026-12-01T10:16:02.551204Z" }, ... ],
+  "page": {
+    "limit": 20,
+    "nextCursor": "eyJjIjoiMjAyNi0xMi0wMVQxMDoxNTozMC4xMjM0NTZaIiwiaSI6OTgxMjM0fQ",
+    "hasNext": true
+  },
+  "links": { "next": "/api/v1/orders?limit=20&amp;cursor=eyJjIjoi..." }
+}</pre>
+  <ul>
+    <li>The cursor is <strong>base64url of the last row's keys</strong> (<code>{"c":"2026-12-01T10:15:30.123456Z","i":981234}</code>). Opaque means clients must not parse it, so you can change its contents later.</li>
+    <li>Optionally sign it (HMAC) or include a hash of the filters and sort, and reject a cursor used with different filters.</li>
+    <li>Watch timestamp precision: PostgreSQL stores microseconds, Java <code>Instant</code> has nanoseconds; truncate to micros or the comparison can skip rows.</li>
+  </ul>
+
+  <h3>Spring Data support</h3>
+  <pre>// Explicit query (works with any Spring Data JPA version)
+public interface OrderRepository extends JpaRepository&lt;Order, Long&gt; {
+
+    @Query("""
+           select o from Order o
+           where o.customerId = :customerId
+             and (o.createdAt &lt; :createdAt or (o.createdAt = :createdAt and o.id &lt; :id))
+           order by o.createdAt desc, o.id desc
+           """)
+    List&lt;Order&gt; findPageAfter(Long customerId, Instant createdAt, Long id, Pageable limit);
+
+    List&lt;Order&gt; findByCustomerIdOrderByCreatedAtDescIdDesc(Long customerId, Pageable limit);  // first page
+
+    // Spring Data 3.1+: scrolling API with Window and ScrollPosition
+    Window&lt;Order&gt; findFirst20ByCustomerIdOrderByCreatedAtDescIdDesc(Long customerId, ScrollPosition position);
+}
+
+// Scroll API usage
+Window&lt;Order&gt; window = repo.findFirst20ByCustomerIdOrderByCreatedAtDescIdDesc(
+        customerId, ScrollPosition.keyset());                       // first page
+if (window.hasNext()) {
+    ScrollPosition next = window.positionAt(window.size() - 1);     // KeysetScrollPosition {createdAt, id}
+    Window&lt;Order&gt; page2 = repo.findFirst20ByCustomerIdOrderByCreatedAtDescIdDesc(customerId, next);
+}</pre>
+  <ul>
+    <li><code>KeysetScrollPosition.getKeys()</code> returns the key map; serialize it into your cursor and rebuild with <code>ScrollPosition.forward(keys)</code>. Convert the values back to their real types (<code>Instant</code>, <code>Long</code>) after JSON decoding.</li>
+    <li><code>ScrollPosition.offset()</code> is also available; it has the same O(offset) cost as page numbers.</li>
+  </ul>
+
+  <h3>Guardrails</h3>
+  <ul>
+    <li><strong>Max page size:</strong> clamp <code>limit</code> (for example 100). For <code>Pageable</code>: <code>spring.data.web.pageable.max-page-size=100</code> (default 2000) and <code>default-page-size=20</code>. <code>Pageable</code> binds <code>?page=0&amp;size=20&amp;sort=createdAt,desc</code>; page numbers are zero-based unless <code>one-indexed-parameters=true</code>.</li>
+    <li><strong>Sorting whitelist:</strong> only allow sorts backed by an index; map public names (<code>createdAt</code>) to columns explicitly. An arbitrary <code>sort=</code> parameter is a performance and information-disclosure risk.</li>
+    <li><strong>Don't serialize <code>PageImpl</code> directly:</strong> its JSON shape is not a stable contract, and Spring Data 3.3+ logs a warning when you do. Opt into a stable DTO (<code>PagedModel</code>) with <code>spring.data.web.pageable.serialization-mode=via-dto</code> (Boot 3.3+) or <code>@EnableSpringDataWebSupport(pageSerializationMode = VIA_DTO)</code>, or return your own envelope record such as <code>PageResponse&lt;T&gt;(content, page, size, totalElements)</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="filtering-sorting">
+  <h2>Filtering, sorting, field selection and bulk operations</h2>
+  <ul>
+    <li><strong>Filtering:</strong> simple equality as query params (<code>?status=SHIPPED&amp;customerId=7</code>); ranges with explicit names (<code>?createdFrom=2026-01-01&amp;createdTo=2026-02-01</code>); multi-values by repetition (<code>?status=SHIPPED&amp;status=DELIVERED</code>). Bind to a record and validate it.</li>
+    <li><strong>Dynamic filters in Spring:</strong> Spring Data <code>Specification</code>, Querydsl, or SQL built with bound parameters through <code>JdbcClient</code> or jOOQ (see <a href="#q10-filter-sort">Q10</a>).</li>
+    <li><strong>Sorting:</strong> <code>?sort=createdAt,desc</code> (Spring Data style) or <code>?sort=-createdAt</code>; whitelist fields.</li>
+    <li><strong>Field selection:</strong> <code>?fields=id,status,total</code> reduces payload for mobile clients; implement with projections or Jackson filters. GraphQL is the heavyweight alternative if clients need this everywhere.</li>
+    <li><strong>Bulk operations:</strong> <code>POST /orders/bulk</code> with a bounded array (for example max 500). Decide between all-or-nothing (one transaction, 200 or 4xx) and partial success (<code>207 Multi-Status</code> or 200 with per-item results). Large batches should be 202 + async job.</li>
+  </ul>
+  <pre>public record OrderFilter(Set&lt;OrderStatus&gt; status, LocalDate createdFrom, LocalDate createdTo) { }
+
+private static final Map&lt;String, String&gt; SORTABLE = Map.of(
+        "createdAt", "createdAt",
+        "total", "totalAmount");                               // public name -&gt; entity property
+
+@GetMapping
+Page&lt;OrderSummary&gt; search(OrderFilter filter,                  // query params bound to the record
+                          @RequestParam(defaultValue = "createdAt") String sort,
+                          @RequestParam(defaultValue = "desc") String dir,
+                          @RequestParam(defaultValue = "20") int size) {
+    String property = SORTABLE.get(sort);
+    if (property == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported sort: " + sort);
+    Pageable pageable = PageRequest.of(0, Math.min(size, 100),
+            Sort.by(Sort.Direction.fromString(dir), property).and(Sort.by("id")));   // stable tiebreaker
+    return orders.search(filter, pageable);                     // Specification / Querydsl / JOOQ
+}</pre>
+</div>
+
+<hr>
+
+<div id="versioning">
+  <h2>API versioning and evolution</h2>
+  <table>
+    <thead>
+      <tr><th>Strategy</th><th>Example</th><th>Pros</th><th>Cons</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>URI path</strong></td><td><code>/api/v1/orders</code></td><td>Visible, easy routing in gateways, easy to test and cache</td><td>"Same resource, different URI"; whole API versioned at once</td></tr>
+      <tr><td><strong>Query parameter</strong></td><td><code>/orders?version=2</code></td><td>Easy to add</td><td>Easy to forget, caching keys must include it</td></tr>
+      <tr><td><strong>Custom header</strong></td><td><code>X-API-Version: 2</code></td><td>Clean URIs</td><td>Invisible in links and logs; caches need <code>Vary</code></td></tr>
+      <tr><td><strong>Media type</strong></td><td><code>Accept: application/vnd.acme.order.v2+json</code></td><td>Most "RESTful", versions per representation</td><td>Harder for clients and tooling; needs <code>Vary: Accept</code></td></tr>
+    </tbody>
+  </table>
+  <pre>// URI path: the pragmatic default
+@RestController @RequestMapping("/api/v1/orders") class OrderControllerV1 { ... }
+@RestController @RequestMapping("/api/v2/orders") class OrderControllerV2 { ... }
+
+// Header / media type with Spring MVC mapping conditions
+@GetMapping(path = "/api/orders/{id}", headers = "X-API-Version=2")
+OrderV2 getV2(@PathVariable long id) { ... }
+
+@GetMapping(path = "/api/orders/{id}", produces = "application/vnd.acme.order.v2+json")
+OrderV2 getV2Media(@PathVariable long id) { ... }</pre>
+
+  <h3>What counts as a breaking change</h3>
+  <table>
+    <thead>
+      <tr><th>Breaking</th><th>Non-breaking (additive)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Removing or renaming a field, endpoint or parameter</td><td>Adding an optional response field</td></tr>
+      <tr><td>Changing a field's type or format (number to string, date format)</td><td>Adding a new endpoint or resource</td></tr>
+      <tr><td>Making an optional request field required; adding a required parameter</td><td>Adding an optional request parameter with a default</td></tr>
+      <tr><td>Changing status codes, error format or default behavior (sort order, page size)</td><td>Adding a new <code>type</code> of problem detail</td></tr>
+      <tr><td>Adding an enum value, for clients that fail on unknown values</td><td>Adding an enum value, when clients are documented as tolerant readers</td></tr>
+      <tr><td>Tightening validation (shorter max length)</td><td>Relaxing validation</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Tolerant reader:</strong> clients ignore unknown fields (Boot's Jackson already does) and handle unknown enum values; this makes additive change safe.</li>
+    <li><strong>Evolve, don't version:</strong> most changes can be additive. Create a new major version only for real breaking changes, and run old and new side by side, ideally with the old version as an adapter over the new service layer.</li>
+    <li><strong>Deprecation:</strong> announce in docs and changelog, then send headers on the old version: <code>Deprecation</code> (RFC 9745) and <code>Sunset</code> (RFC 8594) with the retirement date and a link to the migration guide. Track usage per client before turning it off; afterwards return 410 Gone.</li>
+  </ul>
+  <pre>HTTP/1.1 200 OK
+Deprecation: @1767225600
+Sunset: Wed, 30 Jun 2027 23:59:59 GMT
+Link: &lt;https://developer.acme.com/migrate-to-v2&gt;; rel="sunset"</pre>
+  <ul>
+    <li><strong>Support policy:</strong> run the current and the previous major version (N-1), and publish how long a deprecated version stays alive.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> Spring Framework 7 / Spring Boot 4 introduce built-in API versioning in Spring MVC and WebFlux: a <code>version</code> attribute on request mappings plus configurable resolution from a header, path segment, query parameter or media type parameter. On Boot 3.x you implement versioning with paths or mapping conditions as above.</div>
+  <pre>// Spring Boot 4 / Framework 7 only
+@GetMapping(path = "/orders/{id}", version = "2")
+OrderV2Response getV2(@PathVariable Long id) { ... }
+
+# application.yaml
+spring.mvc.apiversion:
+  use.header: X-API-Version      # or a path segment, query parameter, media type parameter
+  default: "1"</pre>
+</div>
+
+<hr>
+
+<div id="hateoas">
+  <h2>HATEOAS with Spring HATEOAS</h2>
+  <p><strong>HATEOAS</strong> (Hypermedia as the Engine of Application State) means responses contain links that tell the client what it can do next. The client follows links instead of hard-coding URLs and business rules ("only PENDING orders can be cancelled").</p>
+  <pre>&lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-hateoas&lt;/artifactId&gt;
+&lt;/dependency&gt;</pre>
+  <pre>import static org.springframework.hateoas.server.mvc.WebMvcLinkBuilder.linkTo;
+import static org.springframework.hateoas.server.mvc.WebMvcLinkBuilder.methodOn;
+
+@RestController
+@RequestMapping("/api/v1/orders")
+class OrderHalController {
+
+    @GetMapping("/{id}")
+    EntityModel&lt;OrderResponse&gt; get(@PathVariable long id) {
+        OrderResponse order = orders.find(id);
+        EntityModel&lt;OrderResponse&gt; model = EntityModel.of(order,
+                linkTo(methodOn(OrderHalController.class).get(id)).withSelfRel(),
+                linkTo(methodOn(OrderHalController.class).list(null)).withRel("orders"));
+        if (order.status() == OrderStatus.PENDING) {                  // the link IS the business rule
+            model.add(linkTo(methodOn(OrderHalController.class).cancel(id)).withRel("cancel"));
+        }
+        return model;
+    }
+
+    @GetMapping
+    CollectionModel&lt;EntityModel&lt;OrderResponse&gt;&gt; list(String cursor) { ... }
+
+    @PostMapping("/{id}/cancel")
+    ResponseEntity&lt;Void&gt; cancel(@PathVariable long id) { ... }
+}</pre>
+  <pre>GET /api/v1/orders/42        Accept: application/hal+json
+
+{
+  "id": 42,
+  "status": "PENDING",
+  "total": "1499.00",
+  "_links": {
+    "self":   { "href": "https://api.acme.com/api/v1/orders/42" },
+    "orders": { "href": "https://api.acme.com/api/v1/orders" },
+    "cancel": { "href": "https://api.acme.com/api/v1/orders/42/cancel" }
+  }
+}</pre>
+  <ul>
+    <li><code>linkTo(methodOn(...))</code> builds links from controller mappings, so links stay correct when paths change. Use a <code>RepresentationModelAssembler</code> to keep link logic out of controllers.</li>
+    <li>Behind a proxy, links need the external host and scheme: set <code>server.forward-headers-strategy=framework</code> so <code>X-Forwarded-*</code> headers are honored.</li>
+    <li><strong>Worth it</strong> for public, long-lived APIs with workflows and generic clients. <strong>Rarely worth it</strong> for internal APIs consumed by one front end that ignores the links anyway; there, OpenAPI documentation gives more value.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="caching-etags">
+  <h2>Caching, ETags and conditional requests</h2>
+  <h3>ETag and If-None-Match: 304 Not Modified</h3>
+  <ul>
+    <li>An <strong>ETag</strong> is an opaque validator for one version of a representation: <code>ETag: "v7"</code>.</li>
+    <li><strong>Strong</strong> ETag (<code>"v7"</code>): byte-for-byte identical; required for Range requests. <strong>Weak</strong> ETag (<code>W/"v7"</code>): semantically equivalent (for example the same data, different gzip or whitespace).</li>
+    <li>The client sends it back in <code>If-None-Match</code>; if it still matches, the server answers <strong>304 Not Modified</strong> with no body.</li>
+  </ul>
+  <pre>GET /api/v1/orders/42                 -&gt; 200, ETag: "7", body
+GET /api/v1/orders/42
+If-None-Match: "7"                    -&gt; 304 Not Modified, no body (client reuses its copy)</pre>
+  <pre>@GetMapping("/{id}")
+ResponseEntity&lt;OrderResponse&gt; get(@PathVariable long id) {
+    Order order = orders.find(id);
+    return ResponseEntity.ok()
+            .eTag(Long.toString(order.getVersion()))          // quoted automatically: "7"
+            .cacheControl(CacheControl.noCache().cachePrivate())  // may store, must revalidate
+            .body(OrderResponse.from(order));
+}
+// For GET/HEAD, Spring compares If-None-Match with this ETag and sends 304 itself.
+// Alternative before loading heavy data: if (webRequest.checkNotModified(etag)) return null;</pre>
+
+  <h3>ShallowEtagHeaderFilter</h3>
+  <pre>@Bean
+FilterRegistrationBean&lt;ShallowEtagHeaderFilter&gt; etagFilter() {
+    var reg = new FilterRegistrationBean&lt;&gt;(new ShallowEtagHeaderFilter());
+    reg.addUrlPatterns("/api/v1/catalog/*");
+    return reg;
+}</pre>
+  <ul>
+    <li>It buffers the response, hashes it (MD5) into an ETag, and returns 304 if it matches <code>If-None-Match</code>.</li>
+    <li>It saves <strong>bandwidth, not server work</strong>: the controller, database queries and serialization still run. A "deep" ETag from <code>@Version</code> or <code>updated_at</code> lets you skip work.</li>
+    <li>Don't apply it to large or streaming responses (it buffers the whole body).</li>
+  </ul>
+
+  <h3>Last-Modified and Cache-Control</h3>
+  <ul>
+    <li><code>Last-Modified</code> / <code>If-Modified-Since</code>: the time-based validator, second precision; ETags are preferred for APIs.</li>
+    <li><code>Cache-Control: max-age=300, public</code>: shared caches and CDNs may serve it for 5 minutes without asking (reference data, catalogs).</li>
+    <li><code>Cache-Control: private, no-cache</code>: only the browser may store it, and it must revalidate (user-specific data with ETags).</li>
+    <li><code>Cache-Control: no-store</code>: never store (secrets, payment data). Spring Security sends no-cache headers by default and backs off when your response sets its own.</li>
+    <li>Add <code>Vary: Accept</code> (or the version header) when the representation depends on request headers.</li>
+  </ul>
+
+  <h3>Optimistic concurrency: If-Match and 412</h3>
+  <p>The <strong>lost update</strong> problem: Alice and Bob both GET order 42 (version 7), Alice saves, then Bob saves and silently overwrites Alice's change. With ETags: the client sends <code>If-Match: "7"</code>; the server applies the update only if the current version is still 7, otherwise it returns <strong>412 Precondition Failed</strong>, and the client re-fetches and merges. Requiring the header turns its absence into <strong>428 Precondition Required</strong>.</p>
+  <pre>@Entity
+class Order {
+    @Id Long id;
+    @Version Long version;      // JPA increments it on every update; becomes the ETag
+    ...
+}
+
+@PatchMapping(path = "/{id}", consumes = "application/merge-patch+json")
+ResponseEntity&lt;OrderResponse&gt; patch(@PathVariable long id,
+                                    @RequestHeader(name = HttpHeaders.IF_MATCH, required = false) String ifMatch,
+                                    @RequestBody JsonNode patch) {
+    if (ifMatch == null) {
+        throw new ErrorResponseException(HttpStatus.PRECONDITION_REQUIRED);          // 428
+    }
+    long expectedVersion = Long.parseLong(ifMatch.replace("W/", "").replace("\"", ""));
+    Order updated = orders.applyPatch(id, expectedVersion, patch);                   // may throw 412
+    return ResponseEntity.ok().eTag(Long.toString(updated.getVersion())).body(OrderResponse.from(updated));
+}
+
+@Transactional
+public Order applyPatch(long id, long expectedVersion, JsonNode patch) {
+    Order order = repo.findById(id).orElseThrow(() -&gt; new OrderNotFoundException(id));
+    if (order.getVersion() != expectedVersion) {
+        throw new ErrorResponseException(HttpStatus.PRECONDITION_FAILED);           // 412: stale ETag
+    }
+    order.apply(validatedChanges(patch));
+    return order;      // flush: UPDATE ... WHERE id = ? AND version = ? catches a race after the check
+}</pre>
+  <ul>
+    <li>The explicit comparison handles the common case. The JPA <code>@Version</code> check in the <code>UPDATE ... WHERE version = ?</code> handles a concurrent update between the read and the commit; map <code>ObjectOptimisticLockingFailureException</code> to 412 (or 409).</li>
+    <li>Setting the version field manually on a managed entity does not change Hibernate's check; compare explicitly as shown.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="long-running">
+  <h2>Long-running operations: 202 Accepted</h2>
+  <p>Work that takes longer than a few seconds (report generation, bulk imports, video transcoding) should not hold an HTTP request open. Accept it, return a status resource, and let the client poll or receive a webhook.</p>
+  <pre>POST /api/v1/reports              {"type":"SALES","month":"2026-11"}
+Idempotency-Key: 2b0d...
+-&gt; 202 Accepted
+   Location: /api/v1/report-jobs/913
+   Retry-After: 5
+   {"jobId": 913, "status": "PENDING"}
+
+GET /api/v1/report-jobs/913
+-&gt; 200 {"jobId": 913, "status": "RUNNING", "progress": 40}
+
+GET /api/v1/report-jobs/913
+-&gt; 303 See Other                      (or 200 with "status":"DONE" and a link)
+   Location: /api/v1/reports/5521
+
+GET /api/v1/reports/5521  -&gt; 200 (or 302 to a pre-signed download URL)</pre>
+  <pre>@PostMapping("/reports")
+ResponseEntity&lt;JobResponse&gt; requestReport(@Valid @RequestBody ReportRequest req) {
+    ReportJob job = jobs.create(req);               // persist PENDING job in the DB
+    jobQueue.publish(job.id());                     // Kafka/SQS or @Async worker picks it up
+    return ResponseEntity.accepted()
+            .location(URI.create("/api/v1/report-jobs/" + job.id()))
+            .header(HttpHeaders.RETRY_AFTER, "5")
+            .body(JobResponse.from(job));
+}</pre>
+  <ul>
+    <li>Persist the job state in a database (not only in memory), so restarts and multiple instances work.</li>
+    <li><strong>Webhooks</strong> avoid polling: sign payloads (HMAC header), retry with backoff, include an event ID so receivers can deduplicate.</li>
+    <li>Report failures in the job resource (<code>"status":"FAILED"</code> plus a problem detail), not by failing the status GET itself.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="rate-limiting-security-docs">
+  <h2>Rate limiting, security and documentation</h2>
+  <h3>Rate limiting</h3>
+  <ul>
+    <li>Return <strong>429 Too Many Requests</strong> with <code>Retry-After</code>. Many APIs also send <code>X-RateLimit-Limit</code>, <code>X-RateLimit-Remaining</code>, <code>X-RateLimit-Reset</code> (the IETF is standardizing <code>RateLimit</code> headers).</li>
+    <li>Enforce it at the gateway (Spring Cloud Gateway's Redis rate limiter, an API gateway, Nginx) or in the app with Bucket4j, keyed by API key, user or tenant rather than IP alone.</li>
+    <li>Clients retrying 429/503 should use exponential backoff with jitter and respect <code>Retry-After</code>.</li>
+  </ul>
+  <h3>Security basics</h3>
+  <ul>
+    <li>HTTPS only; bearer tokens (OAuth2/JWT) for APIs; no secrets in URLs (they end up in logs).</li>
+    <li>Authorize at object level: check that order 42 belongs to the caller (broken object-level authorization is OWASP API Security #1).</li>
+    <li>Use DTOs to prevent mass assignment, validate all input, limit request sizes, and return 404 instead of 403 when existence itself is sensitive.</li>
+    <li>Details: <a href="/spring-boot/spring-security/">Spring Security</a> and <a href="/spring-boot/jwt-oauth2-oidc/">JWT, OAuth2 and OIDC</a>.</li>
+  </ul>
+  <h3>Documentation</h3>
+  <p>Publish an OpenAPI contract (springdoc-openapi), document every status code, problem <code>type</code>, header (<code>Idempotency-Key</code>, <code>If-Match</code>) and pagination rule. See <a href="/spring-boot/rest-api-documentation/">REST API documentation</a>.</p>
+</div>
+
+<hr>
+
+<div id="complete-example">
+  <h2>Putting it together: a well-designed OrderController</h2>
+  <p>One controller showing the patterns from this page: idempotent creation with 201 + <code>Location</code>, conditional GET with an ETag, PATCH with <code>If-Match</code>, cursor pagination, and ProblemDetail errors.</p>
+  <pre>@RestController
+@RequestMapping(path = "/api/v1/orders", produces = MediaType.APPLICATION_JSON_VALUE)
+public class OrderController {
+
+    private static final int MAX_LIMIT = 100;
+    private final OrderService orders;
+    private final IdempotencyService idempotency;
+
+    public OrderController(OrderService orders, IdempotencyService idempotency) {
+        this.orders = orders;
+        this.idempotency = idempotency;
+    }
+
+    // POST: 201 + Location + ETag; safe to retry with the same Idempotency-Key
+    @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity&lt;?&gt; create(@RequestHeader("Idempotency-Key") UUID idempotencyKey,
+                                    @Valid @RequestBody CreateOrderRequest request,
+                                    @AuthenticationPrincipal Jwt jwt) {
+        return idempotency.execute(jwt.getSubject(), idempotencyKey, request, () -&gt; {
+            Order order = orders.create(jwt.getSubject(), request);
+            URI location = ServletUriComponentsBuilder.fromCurrentRequest()
+                    .path("/{id}").buildAndExpand(order.getId()).toUri();
+            return ResponseEntity.created(location)
+                    .eTag(Long.toString(order.getVersion()))
+                    .body(OrderResponse.from(order));
+        });
+    }
+
+    // GET by id: ETag enables 304 Not Modified
+    @GetMapping("/{id}")
+    public ResponseEntity&lt;OrderResponse&gt; get(@PathVariable long id, @AuthenticationPrincipal Jwt jwt) {
+        Order order = orders.findOwned(id, jwt.getSubject());          // 404 if missing or not the caller's
+        return ResponseEntity.ok()
+                .eTag(Long.toString(order.getVersion()))
+                .cacheControl(CacheControl.noCache().cachePrivate())
+                .body(OrderResponse.from(order));
+    }
+
+    // PATCH: JSON Merge Patch, If-Match required (428), stale version -&gt; 412
+    @PatchMapping(path = "/{id}", consumes = "application/merge-patch+json")
+    public ResponseEntity&lt;OrderResponse&gt; patch(@PathVariable long id,
+                                               @RequestHeader(name = HttpHeaders.IF_MATCH, required = false) String ifMatch,
+                                               @RequestBody JsonNode patch,
+                                               @AuthenticationPrincipal Jwt jwt) {
+        if (ifMatch == null) throw new ErrorResponseException(HttpStatus.PRECONDITION_REQUIRED);
+        Order updated = orders.applyPatch(id, jwt.getSubject(), parseVersion(ifMatch), patch);
+        return ResponseEntity.ok()
+                .eTag(Long.toString(updated.getVersion()))
+                .body(OrderResponse.from(updated));
+    }
+
+    // GET list: keyset pagination with an opaque cursor
+    @GetMapping
+    public CursorPage&lt;OrderSummary&gt; list(@RequestParam(required = false) String cursor,
+                                         @RequestParam(defaultValue = "20") int limit,
+                                         @RequestParam(required = false) OrderStatus status,
+                                         @AuthenticationPrincipal Jwt jwt) {
+        int size = Math.clamp(limit, 1, MAX_LIMIT);                      // Java 21
+        OrderCursor after = cursor == null ? null : OrderCursor.decode(cursor);   // 400 if tampered
+        List&lt;Order&gt; rows = orders.findPage(jwt.getSubject(), status, after, size + 1);
+        boolean hasNext = rows.size() &gt; size;
+        List&lt;Order&gt; page = hasNext ? rows.subList(0, size) : rows;
+        String next = hasNext ? OrderCursor.of(page.getLast()).encode() : null;
+        return new CursorPage&lt;&gt;(page.stream().map(OrderSummary::from).toList(), size, next, hasNext);
+    }
+
+    private static long parseVersion(String etag) {
+        try {
+            return Long.parseLong(etag.replace("W/", "").replace("\"", "").trim());
+        } catch (NumberFormatException e) {
+            throw new ErrorResponseException(HttpStatus.PRECONDITION_FAILED);
+        }
+    }
+}
+
+public record CursorPage&lt;T&gt;(List&lt;T&gt; data, int limit, String nextCursor, boolean hasNext) { }
+
+public record OrderCursor(Instant createdAt, long id) {
+    private static final ObjectMapper JSON = JsonMapper.builder().findAndAddModules().build();
+
+    static OrderCursor of(Order o) { return new OrderCursor(o.getCreatedAt(), o.getId()); }
+
+    String encode() {
+        try {
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(JSON.writeValueAsBytes(this));
+        } catch (JsonProcessingException e) { throw new IllegalStateException(e); }
+    }
+
+    static OrderCursor decode(String cursor) {
+        try {
+            return JSON.readValue(Base64.getUrlDecoder().decode(cursor), OrderCursor.class);
+        } catch (IllegalArgumentException | IOException e) {
+            throw new ErrorResponseException(HttpStatus.BAD_REQUEST,
+                    ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, "Invalid cursor"), e);
+        }
+    }
+}</pre>
+  <ul>
+    <li>Missing <code>Idempotency-Key</code> raises <code>MissingRequestHeaderException</code> and a malformed UUID a type mismatch: both become 400 ProblemDetails via <code>ResponseEntityExceptionHandler</code>.</li>
+    <li>Errors come from one <code>@RestControllerAdvice</code> extending <code>ResponseEntityExceptionHandler</code> (see <a href="/spring-boot/exception-handling/#global-handler">the global handler</a>). Because this API uses <code>If-Match</code>, it maps <code>ObjectOptimisticLockingFailureException</code> to <strong>412</strong> rather than the generic 409.</li>
+    <li>The service query for <code>findPage</code> is the keyset SQL from <a href="#pagination">Pagination</a>, backed by the <code>(customer_id, created_at DESC, id DESC)</code> index.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet: API design review checklist</h2>
+  <table>
+    <thead>
+      <tr><th>Area</th><th>Check</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>URIs</td><td>Plural nouns, max 2 levels of nesting, actions as POST sub-resources, no verbs</td></tr>
+      <tr><td>Methods</td><td>No state change on GET; PUT replaces; PATCH has a declared media type</td></tr>
+      <tr><td>Create</td><td>201 + <code>Location</code>; Idempotency-Key for POSTs with side effects</td></tr>
+      <tr><td>Errors</td><td>RFC 9457 ProblemDetail, stable <code>type</code> URIs, no stack traces, 4xx vs 5xx correct</td></tr>
+      <tr><td>Lists</td><td>Bounded page size, keyset for large or infinite-scroll data, whitelisted sort, stable tiebreaker</td></tr>
+      <tr><td>Concurrency</td><td>ETag from <code>@Version</code>, <code>If-Match</code> on updates, 412/428</td></tr>
+      <tr><td>Caching</td><td><code>Cache-Control</code> set deliberately, ETag/304 for frequently re-read resources</td></tr>
+      <tr><td>Async</td><td>202 + status resource for work over a few seconds</td></tr>
+      <tr><td>Evolution</td><td>Additive changes, tolerant readers, <code>/v1</code> path, Deprecation/Sunset before removal</td></tr>
+      <tr><td>Protection</td><td>Object-level authorization, 429 + <code>Retry-After</code>, request size limits</td></tr>
+      <tr><td>Contract</td><td>OpenAPI documents status codes, headers and problem types</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#q7-rmm-hateoas">What is the Richardson Maturity Model, and is HATEOAS worth it?</a></li>
+    <li><a href="#rest-constraints">What does "stateless" mean in REST, and why does it matter for scaling?</a></li>
+    <li><a href="#uri-design">How would you design URIs for orders, their items and a cancel action?</a></li>
+    <li><a href="#http-methods">Which HTTP methods are safe, and which are idempotent?</a></li>
+    <li><a href="#q3-put-patch-post">PUT vs PATCH vs POST: which are idempotent and why?</a></li>
+    <li><a href="#http-methods">JSON Merge Patch vs JSON Patch?</a></li>
+    <li><a href="#q4-status-codes">401 vs 403, 400 vs 422, 409 vs 412: how do you choose?</a></li>
+    <li><a href="#status-codes">When do you return 201, 202 and 204?</a></li>
+    <li><a href="#status-codes">Which status for: created order, validation failure, missing token, non-admin user, concurrent update, downstream timeout?</a></li>
+    <li><a href="#error-format">What should a consistent API error contract contain, and what must it never contain?</a></li>
+    <li><a href="#q2-idempotent-post">How do you make POST idempotent, including concurrent retries?</a></li>
+    <li><a href="#q2-idempotent-post">Design an idempotent <code>POST /payments</code> that never double-charges.</a></li>
+    <li><a href="#idempotency">What happens if the server crashes between processing and storing the idempotent response?</a></li>
+    <li><a href="#idempotency">Production shows duplicate orders after retries or double clicks. What is wrong and how do you fix it?</a></li>
+    <li><a href="#q1-pagination-100m">Design pagination for a 100M-row table: offset or keyset?</a></li>
+    <li><a href="#pagination">Page vs Slice in Spring Data: what is the cost difference?</a></li>
+    <li><a href="#pagination">Why shouldn't a controller return <code>Page&lt;T&gt;</code> directly, and how do you cap page size?</a></li>
+    <li><a href="#q10-filter-sort">How do you expose filtering and sorting without slow queries or injection?</a></li>
+    <li><a href="#q5-versioning">How would you version a public REST API and evolve it without breaking clients?</a></li>
+    <li><a href="#versioning">What counts as a breaking change?</a></li>
+    <li><a href="#q6-etags">How do ETags enable caching and optimistic concurrency?</a></li>
+    <li><a href="#caching-etags">What does ShallowEtagHeaderFilter save, and what doesn't it save?</a></li>
+    <li><a href="#q8-long-running">How do you design an API for a report that takes 10 minutes?</a></li>
+    <li><a href="#q9-bulk">How do you design a bulk endpoint with partial failures?</a></li>
+    <li><a href="#rate-limiting-security-docs">How should an API communicate rate limits?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="rest-api-design-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-pagination-100m">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">Design pagination for a 100M-row table: offset or keyset?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Keyset (cursor) pagination. Offset makes the database read and discard every skipped row, so deep pages get linearly slower, and the <code>count(*)</code> that page numbers need scans millions of index entries on every request. Keyset remembers the last row's sort key and seeks to it via a composite index, so every page costs the same, and results stay stable while rows are inserted. I'd expose it as an opaque base64 cursor with <code>limit</code> and a <code>next</code> link, and keep offset only for small, bounded admin views that need "jump to page N".</p>
+      <h4>Why offset breaks down</h4>
+      <pre>-- page 50,000 of 20 rows
+SELECT * FROM orders WHERE customer_id = 7
+ORDER BY created_at DESC, id DESC
+LIMIT 20 OFFSET 1000000;
+-- EXPLAIN: Index Scan ... rows=1000020; the first 1,000,000 are fetched and discarded
+
+SELECT count(*) FROM orders WHERE customer_id = 7;    -- per request, for totalPages</pre>
+      <ul>
+        <li>Cost O(offset + limit). Each page fetch also touches heap pages for the discarded rows unless the index covers the query.</li>
+        <li>Concurrent inserts shift rows: users see duplicates or miss rows when moving to the next page (bad for infinite scroll and for batch exports).</li>
+        <li>Crawlers and scripts hitting <code>?page=99999</code> become a cheap denial-of-service.</li>
+      </ul>
+      <h4>Keyset design</h4>
+      <pre>-- index: filter columns first, then sort columns in the same order and direction
+CREATE INDEX idx_orders_customer_created_id ON orders (customer_id, created_at DESC, id DESC);
+
+SELECT id, status, total, created_at
+FROM orders
+WHERE customer_id = :customerId
+  AND (created_at, id) &lt; (:lastCreatedAt, :lastId)     -- seek past the last row seen
+ORDER BY created_at DESC, id DESC
+LIMIT :limit + 1;                                      -- one extra row tells us hasNext
+-- EXPLAIN: Index Scan using idx_orders_customer_created_id, rows=21</pre>
+      <ul>
+        <li><strong>Tiebreaker:</strong> <code>created_at</code> is not unique; <code>id</code> makes the order total, so no row is skipped or duplicated at page boundaries.</li>
+        <li><strong>Row-value comparison:</strong> PostgreSQL uses the index for <code>(a, b) &lt; (?, ?)</code>; for databases that don't, use <code>a &lt; ? OR (a = ? AND b &lt; ?)</code> and check the plan.</li>
+        <li><strong>Covering index:</strong> if the page shows only a few columns, include them (<code>INCLUDE (status, total)</code> in PostgreSQL) to avoid heap lookups.</li>
+        <li><strong>Previous page:</strong> flip the comparison and the sort (<code>&gt;</code>, <code>ASC</code>), then reverse the result in memory.</li>
+      </ul>
+      <h4>Cursor encoding</h4>
+      <pre>public record OrderCursor(Instant createdAt, long id) {
+    String encode() { /* base64url(JSON {"createdAt":"...","id":981234}) */ }
+    static OrderCursor decode(String s) { /* invalid or tampered -&gt; 400 ProblemDetail */ }
+}
+
+// Response
+{ "data": [...], "page": { "limit": 20, "nextCursor": "eyJjcmVhdGVkQXQiOi...", "hasNext": true } }</pre>
+      <ul>
+        <li>Opaque: clients pass it back unchanged; you can change the encoding later.</li>
+        <li>Bind it to the query: include a hash of the filters and sort, or HMAC-sign it, and reject mismatches.</li>
+        <li>Truncate timestamps to the database precision (microseconds in PostgreSQL) before encoding.</li>
+      </ul>
+      <h4>Spring Data code</h4>
+      <pre>// Option A: explicit JPQL, limit via Pageable (no count query for a List return type)
+@Query("""
+       select o from Order o
+       where o.customerId = :customerId
+         and (o.createdAt &lt; :createdAt or (o.createdAt = :createdAt and o.id &lt; :id))
+       order by o.createdAt desc, o.id desc
+       """)
+List&lt;Order&gt; findPageAfter(Long customerId, Instant createdAt, Long id, Pageable limit);
+
+List&lt;Order&gt; rows = repo.findPageAfter(customerId, cursor.createdAt(), cursor.id(), PageRequest.ofSize(size + 1));
+
+// Option B: Spring Data 3.1+ scrolling
+Window&lt;Order&gt; findFirst20ByCustomerIdOrderByCreatedAtDescIdDesc(Long customerId, ScrollPosition position);
+
+Window&lt;Order&gt; first = repo.findFirst20ByCustomerIdOrderByCreatedAtDescIdDesc(customerId, ScrollPosition.keyset());
+ScrollPosition next = first.positionAt(first.size() - 1);   // KeysetScrollPosition: encode getKeys() as the cursor</pre>
+      <h4>Trade-offs to state</h4>
+      <table>
+        <thead>
+          <tr><th>Aspect</th><th>Offset</th><th>Keyset</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Cost of page N</td><td>O(N x size)</td><td>O(log rows + size)</td></tr>
+          <tr><td>Jump to page N / total pages</td><td>Yes</td><td>No (approximate counts only)</td></tr>
+          <tr><td>Stable under inserts</td><td>No</td><td>Yes</td></tr>
+          <tr><td>Arbitrary sort</td><td>Any column (slowly)</td><td>Only indexed key combinations</td></tr>
+          <tr><td>Client complexity</td><td>Low</td><td>Low with opaque cursors</td></tr>
+        </tbody>
+      </table>
+      <ul>
+        <li>If the UI insists on a total, show an estimate (PostgreSQL <code>reltuples</code> or a cached counter) or "1,000+", not an exact <code>count(*)</code>.</li>
+        <li>For full exports, don't paginate over HTTP at all: stream or run an async export job.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Offset pagination asks the database to count; keyset asks it to seek. On 100M rows that's the difference between a B-tree descent and scanning a million entries per request. I design the index and the cursor together: filter columns, then sort columns, then a unique tiebreaker, and the cursor carries exactly those sort values, encoded opaquely so I can evolve it."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-idempotent-post">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">How do you make POST idempotent (for example POST /payments), including race conditions?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The client sends an <code>Idempotency-Key</code> (a UUID per logical operation, reused on retries). The server atomically claims the key (Redis <code>SET NX</code> or a unique database index) together with a hash of the request, processes the request, and stores the response under the key with a TTL. A retry with the same key and body gets the stored response replayed; a concurrent duplicate while the first is in progress gets 409; the same key with a different body gets 422. The atomic claim is what handles the race, and putting the key in the same database transaction as the business write closes the crash window.</p>
+      <h4>The race conditions</h4>
+      <table>
+        <thead>
+          <tr><th>Race</th><th>Without protection</th><th>Handling</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Two identical requests arrive at the same millisecond (double click, client + gateway retry)</td><td>Both check "key exists?", both see no, both create orders</td><td>Atomic claim: <code>SET NX</code> or <code>INSERT</code> into a unique index; the loser gets 409 or waits and replays</td></tr>
+          <tr><td>Retry arrives while the first is still processing</td><td>Second execution</td><td><code>IN_PROGRESS</code> state, 409 + <code>Retry-After</code></td></tr>
+          <tr><td>Crash after the business commit, before storing the response</td><td>Key lock expires, retry re-executes</td><td>Store the key in the same DB transaction, or a unique <code>(customer_id, idempotency_key)</code> column on the order</td></tr>
+          <tr><td>Processing outlives the Redis lock TTL</td><td>Lock expires, duplicate runs</td><td>TTL well above max processing time, plus the DB constraint as the final guard</td></tr>
+          <tr><td>Same key reused with a different body (client bug)</td><td>Wrong response replayed</td><td>Compare the request hash, return 422</td></tr>
+        </tbody>
+      </table>
+      <h4>Implementation</h4>
+      <p>The full Redis-based <code>IdempotencyService</code> and the database variant are in <a href="#idempotency">Idempotency</a>. The essential part:</p>
+      <pre>Boolean acquired = redis.opsForValue()
+        .setIfAbsent("idem:" + clientId + ":" + key, inProgressJson(hash), Duration.ofSeconds(30));
+if (!Boolean.TRUE.equals(acquired)) {
+    return replayOrReject(key, hash);        // COMPLETED -&gt; replay, IN_PROGRESS -&gt; 409, other hash -&gt; 422
+}
+try {
+    ResponseEntity&lt;T&gt; response = action.get();
+    storeCompleted(key, hash, response, Duration.ofHours(24));
+    return response;
+} catch (RuntimeException ex) {
+    redis.delete(redisKey);                   // failed: allow a retry with the same key
+    throw ex;
+}</pre>
+      <h4>Strongest option: same transaction as the write</h4>
+      <pre>@Transactional
+public Order create(String customerId, UUID key, CreateOrderRequest req) {
+    int inserted = jdbc.sql("""
+            INSERT INTO idempotency_keys (client_id, idem_key, request_hash, state)
+            VALUES (?, ?, ?, 'IN_PROGRESS') ON CONFLICT DO NOTHING
+            """).params(customerId, key, hash(req)).update();   // concurrent duplicate blocks here
+    if (inserted == 0) throw new DuplicateRequestException(key); // caller loads and replays
+    Order order = orderRepo.save(Order.from(customerId, req));
+    markCompleted(customerId, key, order);                       // commits atomically with the order
+    return order;
+}</pre>
+      <h4>Payments: POST /payments with an external provider</h4>
+      <p>When the side effect is a call to a payment provider, you cannot put it in your database transaction. Do not hold a transaction (and a pooled connection) open around a remote call; split the flow and let the provider deduplicate with the same key.</p>
+      <pre>@PostMapping("/payments")
+ResponseEntity&lt;PaymentResponse&gt; pay(@RequestHeader("Idempotency-Key") UUID key,
+                                    @Valid @RequestBody PaymentRequest req,
+                                    @AuthenticationPrincipal Jwt jwt) {
+    return ResponseEntity.ok(payments.payOnce(jwt.getSubject(), key, req));
+}
+
+@Service
+class PaymentService {
+
+    public PaymentResponse payOnce(String clientId, UUID key, PaymentRequest req) {
+        Claim claim = idem.claim(clientId, key, hash(req));        // tx 1: INSERT PENDING (unique PK)
+        if (claim.isReplay()) return claim.storedResponse();       // COMPLETED: replay, no new charge
+        if (claim.isInFlight()) throw new IdempotencyInProgressException();     // 409 + Retry-After
+        if (claim.hashMismatch()) throw new IdempotencyKeyReusedException();    // 422
+
+        ProviderResult result = gateway.charge(req, key.toString());  // no DB tx open; provider dedups by key
+        return idem.complete(clientId, key, result);              // tx 2: payment row + COMPLETED
+    }
+}</pre>
+      <ul>
+        <li>If the process dies between the charge and tx 2, the record stays <code>PENDING</code>. A retry after the in-flight timeout (or a reconciliation job) calls the provider again with the <strong>same key</strong>, and the provider returns the original charge instead of charging twice.</li>
+        <li>The unique primary key on <code>(client_id, idem_key)</code> is what serializes concurrent duplicates; <code>findById</code> followed by <code>save</code> alone is a check-then-act race.</li>
+      </ul>
+      <h4>Design details interviewers probe</h4>
+      <ul>
+        <li><strong>Scope the key</strong> per client/tenant, and hash method + path + body.</li>
+        <li><strong>What to store:</strong> status, important headers (<code>Location</code>), body. Cache deterministic 4xx too (a replay of an invalid request should return the same 400); don't cache 5xx.</li>
+        <li><strong>TTL:</strong> longer than the client's retry window (Stripe keeps keys for 24 hours).</li>
+        <li><strong>Natural idempotency first:</strong> PUT with a client-generated ID, or a unique business key (payment reference), may make the extra machinery unnecessary.</li>
+        <li><strong>Downstream calls:</strong> pass the key on to the payment provider (most support idempotency keys), otherwise your own idempotency stops at your boundary.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The heart of idempotency is an atomic 'claim this key' operation, a unique constraint or SETNX, not a check-then-insert. Redis gives speed, but only the database transaction gives me exactly-once with respect to the order row, so for money I put the key in the same transaction, or at least keep a unique constraint as the backstop. And I propagate the key downstream, because a duplicate charge at the payment provider is the expensive failure."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-put-patch-post">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">PUT vs PATCH vs POST: which are idempotent and why?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>PUT</strong> is idempotent because it sends the complete target state for a known URI: applying it once or five times leaves the same state. <strong>POST</strong> is not idempotent: it asks the server to create a subordinate resource or run a process, so each call can create something new. <strong>PATCH</strong> is not guaranteed idempotent: it depends on the patch semantics. Setting fields (JSON Merge Patch) is idempotent, while relative operations (append to an array, increment a counter) are not.</p>
+      <h4>Examples</h4>
+      <pre>PUT /orders/42/shipping-address {full address}  -&gt; same state after N calls: idempotent
+DELETE /orders/42                               -&gt; 204 then 404, "gone" either way: idempotent
+POST /orders {items}                            -&gt; N calls = N orders: not idempotent
+PATCH /orders/42 {"notes": "ring bell"}         -&gt; idempotent (absolute set)
+PATCH /accounts/9 [{"op":"add","path":"/tags/-","value":"vip"}]
+                                                -&gt; appends each time: not idempotent
+POST /accounts/9/deposits {"amount": 100}       -&gt; deposits again: needs an Idempotency-Key</pre>
+      <h4>Key clarifications</h4>
+      <ul>
+        <li>Idempotency is about <strong>server state</strong>, not identical responses, and not about side effects like logs or metrics.</li>
+        <li>PUT can create: <code>PUT /orders/{client-generated-uuid}</code> returns 201 the first time and 200/204 after; that is a common way to get idempotent creation without an extra header.</li>
+        <li>PUT replaces the whole resource: omitted fields are cleared. Using PUT with partial bodies is a common bug that wipes data.</li>
+        <li>Idempotent does not mean safe from concurrency: two different PUTs still race (last write wins). Use <code>If-Match</code> for that (see <a href="#q6-etags">ETags</a>).</li>
+        <li>HTTP clients and proxies may automatically retry idempotent methods on connection failure; they don't for POST, which is exactly why POST needs an Idempotency-Key.</li>
+      </ul>
+      <h4>Spring mapping</h4>
+      <pre>@PutMapping("/{id}")
+ResponseEntity&lt;OrderResponse&gt; replace(@PathVariable UUID id, @Valid @RequestBody OrderRequest body) {
+    boolean created = orders.upsert(id, body);           // full replacement
+    OrderResponse res = orders.get(id);
+    return created ? ResponseEntity.created(URI.create("/api/v1/orders/" + id)).body(res)
+                   : ResponseEntity.ok(res);
+}
+
+@PatchMapping(path = "/{id}", consumes = "application/merge-patch+json")
+OrderResponse update(@PathVariable UUID id, @RequestBody JsonNode mergePatch) { ... }</pre>
+      <div class="ans-insight">Interview differentiator: "I ask 'what is the final state after N identical requests?'. PUT and DELETE describe an absolute end state, so N equals 1. POST describes an action, so N actions happen. PATCH depends on whether the patch is absolute or relative, so I prefer Merge Patch for simple updates and add an Idempotency-Key or If-Match where relative operations matter."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-status-codes">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">401 vs 403, 400 vs 422, 409 vs 412: how do you choose status codes?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Pick the code that tells the client what to do next. <strong>401</strong>: authenticate (missing or invalid credentials). <strong>403</strong>: you are known but not allowed; re-authenticating won't help. <strong>400</strong>: the request is malformed (bad JSON, wrong types, missing parameters). <strong>422</strong>: the request is well-formed but violates business rules. <strong>409</strong>: conflicts with the current state of the resource. <strong>412</strong>: a precondition the client set (<code>If-Match</code>) failed.</p>
+      <table>
+        <thead>
+          <tr><th>Pair</th><th>First</th><th>Second</th><th>Client reaction</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>401 vs 403</td><td>No/expired/invalid token; send <code>WWW-Authenticate</code></td><td>Valid token, missing scope/role, other tenant's data</td><td>Refresh token and retry vs show "access denied"</td></tr>
+          <tr><td>400 vs 422</td><td>Unparseable JSON, <code>"quantity": "abc"</code>, missing required header</td><td><code>quantity</code> exceeds stock, end date before start date</td><td>Fix the client code vs show the user a business message</td></tr>
+          <tr><td>409 vs 412</td><td>Duplicate email, shipping a cancelled order, concurrent idempotent request</td><td><code>If-Match: "7"</code> but current version is 8</td><td>Resolve the conflict vs re-fetch and merge</td></tr>
+          <tr><td>404 vs 403</td><td>Doesn't exist, or you must not learn that it exists</td><td>Exists and you may know that, but not access it</td><td>Security choice: hide existence of other tenants' resources</td></tr>
+          <tr><td>404 vs 410</td><td>Unknown</td><td>Existed and was intentionally removed (retired API version)</td><td>Stop calling permanently</td></tr>
+          <tr><td>503 vs 500</td><td>Temporary (overload, dependency down); with <code>Retry-After</code></td><td>Bug</td><td>Retry with backoff vs don't retry blindly</td></tr>
+        </tbody>
+      </table>
+      <h4>Notes on 400 vs 422</h4>
+      <ul>
+        <li>Spring's default maps Bean Validation failures (<code>MethodArgumentNotValidException</code>) to 400. Many teams keep 400 for all input validation and use 422 only for business rule violations. Both conventions are defensible; consistency and documentation matter more than the choice.</li>
+        <li>RFC 9110 renamed 422 to "Unprocessable Content" and made it a core HTTP status (it originally came from WebDAV).</li>
+      </ul>
+      <h4>In Spring</h4>
+      <pre>// 401/403 come from Spring Security's filters (AuthenticationEntryPoint / AccessDeniedHandler)
+// 400 for validation: MethodArgumentNotValidException via ResponseEntityExceptionHandler
+// 409/412/422 from domain exceptions
+public class InvalidOrderStateException extends ErrorResponseException {
+    public InvalidOrderStateException(long id, OrderStatus current) {
+        super(HttpStatus.CONFLICT, ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
+                "Order %d is %s and cannot be shipped".formatted(id, current)), null);
+    }
+}</pre>
+      <div class="ans-insight">Interview differentiator: "Status codes are for machines: they drive retries, token refresh, alerts and caches. So I choose by the client's next action: 401 means refresh the token, 403 means stop, 409 means resolve the state conflict, 412 means re-fetch and merge, 503 means retry later. Then the ProblemDetail type and detail carry the human part."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-versioning">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">How would you version a public REST API and evolve it without breaking clients?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Avoid new versions as long as possible by making only <strong>additive, backward-compatible changes</strong> and requiring clients to be tolerant readers. When a breaking change is unavoidable, introduce a new major version, usually in the URI path (<code>/v2</code>) because it is explicit and easy to route, run both versions side by side over the same service layer, announce deprecation with <code>Deprecation</code>/<code>Sunset</code> headers and docs, monitor per-client usage of the old version, and retire it only after migration (then 410 Gone).</p>
+      <h4>Strategy choice</h4>
+      <ul>
+        <li><strong>URI path</strong> (<code>/api/v1</code>): visible in logs, trivial gateway routing, cache-friendly. Most public APIs (Stripe uses date-based versions via a header; many others use paths).</li>
+        <li><strong>Media type</strong> (<code>application/vnd.acme.order.v2+json</code>): per-resource versioning, purist; more client friction and needs <code>Vary: Accept</code>.</li>
+        <li><strong>Header</strong>: clean URIs, but invisible in browser links and easy to forget.</li>
+        <li>Version only <strong>major</strong> (breaking) changes; minor additive changes don't need a new version.</li>
+      </ul>
+      <h4>Evolution rules</h4>
+      <ul>
+        <li>Add fields, never rename or remove; add optional parameters with defaults; add endpoints.</li>
+        <li>Never change field types, formats, default sort orders or error shapes within a version.</li>
+        <li>Document that clients must ignore unknown fields and handle unknown enum values.</li>
+        <li><strong>Expand and contract:</strong> add the new field, populate both old and new, migrate clients, then remove the old field in the next major version.</li>
+        <li>Guard the contract with consumer-driven contract tests (Spring Cloud Contract, Pact) and OpenAPI diff checks in CI.</li>
+      </ul>
+      <h4>Running two versions</h4>
+      <pre>@RestController @RequestMapping("/api/v1/orders")
+class OrderControllerV1 {
+    @GetMapping("/{id}")
+    OrderV1 get(@PathVariable long id) { return OrderV1.from(service.find(id)); }   // adapter over v2 model
+}
+
+@RestController @RequestMapping("/api/v2/orders")
+class OrderControllerV2 {
+    @GetMapping("/{id}")
+    OrderV2 get(@PathVariable long id) { return OrderV2.from(service.find(id)); }
+}
+
+// Deprecation signalling on all v1 responses
+@Component
+class V1DeprecationInterceptor implements HandlerInterceptor {
+    public boolean preHandle(HttpServletRequest req, HttpServletResponse res, Object handler) {
+        res.setHeader("Deprecation", "@1767225600");                  // RFC 9745 structured date
+        res.setHeader("Sunset", "Wed, 30 Jun 2027 23:59:59 GMT");     // RFC 8594
+        res.setHeader("Link", "&lt;https://developer.acme.com/migrate-to-v2&gt;; rel=\"sunset\"");
+        return true;                                                  // set before the body is written
+    }
+}</pre>
+      <p>Register the interceptor for <code>/api/v1/**</code>. Spring Framework 7 / Boot 4 add built-in API versioning support (see <a href="#versioning">versioning</a>); on Boot 3.x the approaches above are the standard way.</p>
+      <div class="ans-insight">Interview differentiator: "The best versioning strategy is needing versions rarely. I treat the API as a contract: additive changes, tolerant readers, contract tests in CI. When I must break it, I use a path version, keep v1 as a thin adapter over the same domain logic, and retire it based on usage metrics per client, not on a calendar alone."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-etags">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">How do ETags enable caching and optimistic concurrency?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">An ETag is a version identifier for a representation. For <strong>caching</strong>, the client sends it back in <code>If-None-Match</code> on a GET; if unchanged, the server returns <strong>304 Not Modified</strong> with no body, saving bandwidth (and server work if the ETag is cheap to compute). For <strong>optimistic concurrency</strong>, the client sends it in <code>If-Match</code> on PUT/PATCH/DELETE; if the resource changed meanwhile, the server returns <strong>412 Precondition Failed</strong> instead of silently overwriting someone else's update. Deriving the ETag from JPA <code>@Version</code> gives both cheaply.</p>
+      <h4>Caching flow</h4>
+      <pre>GET /orders/42                  -&gt; 200, ETag: "7", Cache-Control: private, no-cache
+GET /orders/42  If-None-Match: "7"  -&gt; 304 (nothing changed)
+(order updated, version 8)
+GET /orders/42  If-None-Match: "7"  -&gt; 200, ETag: "8", new body</pre>
+      <h4>Concurrency flow (lost update prevention)</h4>
+      <pre>Alice: GET /orders/42 -&gt; ETag "7"        Bob: GET /orders/42 -&gt; ETag "7"
+Alice: PATCH If-Match: "7" -&gt; 200, ETag "8"
+Bob:   PATCH If-Match: "7" -&gt; 412 Precondition Failed  (re-fetch, merge, retry with "8")
+Client without If-Match    -&gt; 428 Precondition Required (if the API requires it)</pre>
+      <h4>Spring code</h4>
+      <pre>// GET: Spring checks If-None-Match against the ETag of a 200 ResponseEntity and sends 304
+return ResponseEntity.ok().eTag(Long.toString(order.getVersion())).body(OrderResponse.from(order));
+
+// PATCH: compare If-Match with the current @Version
+if (order.getVersion() != expectedVersion) throw new ErrorResponseException(HttpStatus.PRECONDITION_FAILED);
+// plus: JPA's "UPDATE ... WHERE version = ?" catches a race after the check
+//       -&gt; ObjectOptimisticLockingFailureException -&gt; mapped to 412</pre>
+      <h4>Deep vs shallow ETags</h4>
+      <table>
+        <thead>
+          <tr><th>Aspect</th><th>Shallow (<code>ShallowEtagHeaderFilter</code>)</th><th>Deep (from <code>@Version</code>/<code>updated_at</code>)</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Computed from</td><td>MD5 of the rendered body</td><td>Domain version</td></tr>
+          <tr><td>Saves</td><td>Bandwidth only</td><td>Bandwidth and, with <code>checkNotModified</code> before loading, server work</td></tr>
+          <tr><td>Code changes</td><td>None</td><td>Controller sets the ETag</td></tr>
+          <tr><td>Usable for <code>If-Match</code></td><td>Awkward</td><td>Yes</td></tr>
+        </tbody>
+      </table>
+      <ul>
+        <li>Strong ETags (<code>"7"</code>) for byte-identical content and Range requests; weak (<code>W/"7"</code>) for semantic equivalence. <code>If-Match</code> requires strong comparison.</li>
+        <li>If a representation varies by <code>Accept</code> or language, the ETag must differ per variant, with <code>Vary</code> set.</li>
+        <li>Expose <code>ETag</code> via CORS <code>exposedHeaders</code> or browser JavaScript can't read it.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "One header, two jobs: If-None-Match makes reads cheaper, If-Match makes writes safe. I derive the ETag from the entity's @Version so it costs nothing, I require If-Match on updates with 428, and I keep JPA's version check as the guard against the race between my comparison and the commit."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-rmm-hateoas">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">What is the Richardson Maturity Model, and is HATEOAS worth it?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The Richardson Maturity Model (Leonard Richardson, popularized by Martin Fowler) grades how much of the web an API uses: level 0 tunnels everything through one endpoint, level 1 introduces resources, level 2 uses HTTP verbs and status codes properly, and level 3 adds hypermedia controls (HATEOAS) so responses tell clients which actions are available. HATEOAS is worth it for public, long-lived APIs with workflows and many independent clients; for internal APIs with one known front end it usually adds payload and complexity that nobody consumes, and a strong OpenAPI contract is the better investment.</p>
+      <h4>The levels on one example</h4>
+      <pre>L0: POST /api  {"method":"cancelOrder","orderId":42}  -&gt; 200 {"error":"not allowed"}
+L1: POST /orders/42  {"action":"cancel"}              -&gt; 200
+L2: POST /orders/42/cancel                            -&gt; 204, or 409 if already shipped
+L3: GET  /orders/42 -&gt; {"status":"PENDING",
+                        "_links":{"self":...,"cancel":{"href":"/orders/42/cancel"}}}
+    (no "cancel" link once shipped: the client doesn't re-implement the rule)</pre>
+      <h4>Arguments for HATEOAS</h4>
+      <ul>
+        <li>Clients don't hard-code URIs or state rules; the server can move resources and change workflows.</li>
+        <li>Discoverability for generic clients and API browsers (HAL Explorer).</li>
+        <li>Fielding's definition: without hypermedia, it is technically not REST.</li>
+      </ul>
+      <h4>Arguments against (in most projects)</h4>
+      <ul>
+        <li>Real clients are written against documentation and still hard-code flows; links go unused.</li>
+        <li>Larger payloads, more code (assemblers), and harder caching of link-dependent responses.</li>
+        <li>No universally adopted standard: HAL, Siren, JSON:API, HAL-FORMS compete.</li>
+      </ul>
+      <h4>Pragmatic middle ground</h4>
+      <ul>
+        <li>Level 2 everywhere, plus <code>Location</code> headers, <code>next</code> links in pagination, and links to status resources for async jobs. These are hypermedia where it clearly pays.</li>
+        <li>Full HATEOAS with Spring HATEOAS (<code>EntityModel</code>, <code>linkTo(methodOn(...))</code>, HAL) for public APIs with stateful workflows. See <a href="#hateoas">HATEOAS</a>.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Level 2 gives the operational benefits: cacheability, safe retries, meaningful errors. Level 3 gives evolvability, but only if clients actually follow links. So I use hypermedia where clients naturally need it, like pagination next links, Location headers and job status URLs, and go full HAL only when there are many third-party clients and real workflows to drive."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-long-running">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">How do you design an API for a report that takes 10 minutes to generate?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Use the asynchronous request-reply pattern. <code>POST /reports</code> validates, persists a job, enqueues the work and returns <strong>202 Accepted</strong> with <code>Location: /report-jobs/{id}</code> and <code>Retry-After</code>. The client polls the job resource (or registers a webhook); when done, the job points to the result (303 See Other or a link), which is often a pre-signed download URL. Make the POST idempotent so retries don't start duplicate jobs.</p>
+      <h4>Why not keep the request open</h4>
+      <ul>
+        <li>Load balancers and gateways time out (often 30 to 60 seconds); mobile connections drop.</li>
+        <li>It ties up threads and connections, and a deploy or crash loses the work.</li>
+      </ul>
+      <h4>Design</h4>
+      <pre>POST /api/v1/reports                         Idempotency-Key: ...
+-&gt; 202  Location: /api/v1/report-jobs/913   Retry-After: 10   {"status":"PENDING"}
+
+GET /api/v1/report-jobs/913  -&gt; 200 {"status":"RUNNING","progress":65}
+GET /api/v1/report-jobs/913  -&gt; 200 {"status":"DONE",
+                                     "_links":{"result":{"href":"/api/v1/reports/5521"}}}
+GET /api/v1/report-jobs/913  -&gt; 200 {"status":"FAILED",
+                                     "error":{"type":".../report-too-large", ...}}
+DELETE /api/v1/report-jobs/913 -&gt; 202 (cancellation requested)</pre>
+      <ul>
+        <li><strong>Job store:</strong> a database table (id, owner, status, progress, result location, error, timestamps); workers on a queue (Kafka, SQS, RabbitMQ) or a scheduler, not an in-memory <code>@Async</code> that disappears on restart.</li>
+        <li><strong>Webhooks:</strong> signed (HMAC), retried with backoff, with an event ID for deduplication; still keep the status resource for reconciliation.</li>
+        <li><strong>Results:</strong> stored in object storage with a TTL; return a short-lived pre-signed URL.</li>
+        <li><strong>Authorization:</strong> job and result resources check ownership like any other resource.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "HTTP requests should be short; long work becomes a resource. The job resource gives clients a durable handle they can poll, cancel and audit, the queue gives me retries and horizontal scaling, and idempotency on the POST means a nervous user clicking 'Generate' twice doesn't burn two hours of database time."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q9-bulk">
+    <summary><span class="qa-q-num">Q9</span><span class="qa-q-text">How do you design a bulk create endpoint when some items may fail?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">First decide the semantics with the consumers: <strong>atomic</strong> (all items in one transaction, either 201/200 for all or one 4xx with per-item errors) or <strong>partial success</strong> (each item processed independently, response lists the outcome per item). Bound the batch size, make it idempotent, and move large batches to an async job with 202.</p>
+      <pre>POST /api/v1/orders/bulk           Idempotency-Key: ...
+{ "items": [ {"clientRef":"a1", ...}, {"clientRef":"a2", ...} ] }     // max 500 items
+
+// partial success: 200 (or 207 Multi-Status) with per-item results
+{
+  "results": [
+    { "clientRef": "a1", "status": 201, "id": 9811, "location": "/api/v1/orders/9811" },
+    { "clientRef": "a2", "status": 422,
+      "problem": { "type": "https://api.acme.com/problems/insufficient-stock", "detail": "SKU A-1: 2 left" } }
+  ],
+  "summary": { "succeeded": 1, "failed": 1 }
+}</pre>
+      <ul>
+        <li>A client-supplied <code>clientRef</code> per item lets clients correlate results and retry only failed items; a unique constraint on it makes per-item retries idempotent.</li>
+        <li>With partial success, the overall status must not hide failures: clients must inspect per-item results (document it loudly). 207 is WebDAV-originated; 200 with a results array is equally common.</li>
+        <li>Process in chunks with JDBC batching (<code>hibernate.jdbc.batch_size</code>, sequence-based IDs) and validate everything up front where possible.</li>
+        <li>Limit the request size and item count; above the limit return 413 or switch to an upload + async job flow.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Bulk endpoints are where status codes stop being enough, so the contract has to define per-item outcomes. I make every item addressable with a client reference, keep the batch bounded, and choose atomic or partial semantics explicitly with the consumer instead of letting the implementation decide."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q10-filter-sort">
+    <summary><span class="qa-q-num">Q10</span><span class="qa-q-text">How do you expose flexible filtering and sorting without SQL injection or slow queries?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Bind filters to a typed, validated object, translate them into parameterized queries (Spring Data Specifications, Querydsl or jOOQ), and whitelist sortable and filterable fields to ones backed by indexes. Never concatenate request values into SQL or JPQL, never pass a raw <code>sort</code> field through to the database, and cap page sizes and date ranges.</p>
+      <h4>Typical problems</h4>
+      <ul>
+        <li><strong>Injection:</strong> <code>"ORDER BY " + sort</code> is injectable; even Spring Data's <code>Sort</code> with an unvalidated property can expose internal fields or unindexed columns.</li>
+        <li><strong>Slow queries:</strong> <code>LIKE '%term%'</code>, filters on unindexed columns, unbounded date ranges, or sorting by a non-indexed column on a large table.</li>
+        <li><strong>Information disclosure:</strong> filtering by sensitive internal fields (<code>?passwordResetToken=...</code>) through generic query languages.</li>
+      </ul>
+      <h4>Safe implementation</h4>
+      <pre>public record OrderFilter(@Size(max = 5) Set&lt;OrderStatus&gt; status,      // enum: only valid values bind
+                          LocalDate createdFrom, LocalDate createdTo,
+                          @Size(max = 50) String customerEmail) { }
+
+static Specification&lt;Order&gt; matches(OrderFilter f) {
+    return (root, query, cb) -&gt; {
+        List&lt;Predicate&gt; p = new ArrayList&lt;&gt;();
+        if (f.status() != null &amp;&amp; !f.status().isEmpty()) p.add(root.get("status").in(f.status()));
+        if (f.createdFrom() != null) p.add(cb.greaterThanOrEqualTo(root.get("createdAt"),
+                f.createdFrom().atStartOfDay(ZoneOffset.UTC).toInstant()));
+        if (f.createdTo() != null) p.add(cb.lessThan(root.get("createdAt"),
+                f.createdTo().plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant()));
+        if (f.customerEmail() != null) p.add(cb.equal(root.get("customerEmail"), f.customerEmail()));  // bound parameter
+        return cb.and(p.toArray(Predicate[]::new));
+    };
+}
+
+private static final Map&lt;String, String&gt; SORTABLE = Map.of("createdAt", "createdAt", "total", "totalAmount");</pre>
+      <ul>
+        <li>Validate ranges (for example <code>createdTo - createdFrom</code> at most 1 year) and require at least one selective filter on huge tables.</li>
+        <li>Full-text search belongs in a search engine (Elasticsearch/OpenSearch, PostgreSQL full-text indexes), not <code>LIKE '%x%'</code>.</li>
+        <li>Check the query plans for each supported filter/sort combination and add the needed composite indexes; unsupported combinations return 400.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Every filter and sort I expose is a promise that the query will be fast, so the whitelist is really an index list. Typed binding plus Specifications removes injection; the whitelist and limits keep the database healthy when someone scripts against the API."</div>
+    </div>
+  </details>
+</div>

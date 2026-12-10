@@ -1,249 +1,819 @@
 ---
-title: "Spring Bean Scopes – Singleton, Prototype, Request & Session"
-description: "Understand Spring Bean scopes: Singleton, Prototype, Request, Session, and Global Session. Learn lifecycle management and thread safety for each bean scope."
+title: "Spring Bean Scopes – Singleton, Prototype, Request, Session & Scoped Proxies"
+description: "Spring bean scopes interview guide: singleton, prototype, request, session, application and websocket scopes, custom scopes, thread safety, eager vs lazy init, injecting prototype and request beans into singletons with ObjectProvider, @Lookup and scoped proxies."
 heading: "Spring Bean Scope"
 nav: "Bean Scopes"
 redirectFrom:
   - /design/pages/spring_boot/bean_scope.html
 ---
-<h2>What is Bean Scope in Spring?</h2>
-            <p>In the Spring Framework, a bean scope defines the lifecycle of a bean (i.e., how many instances of a bean should be created and how Spring manages them). 
-                The scope dictates whether a new instance of a bean should be created with each request, or if the same instance should be shared across multiple requests.
-            </p>
-            
 
-            <h2>Types of Bean Scopes</h2>
-            <ul>
-                <li><strong>Singleton (Default):</strong> Only one instance of the bean is created and shared across the application context.</li>
-                <li><strong>Prototype:</strong> A new instance of the bean is created every time it is requested.</li>
-                <li><strong>Request (Web applications only):</strong> A new bean instance is created for each HTTP request.</li>
-                <li><strong>Session (Web applications only):</strong> A new bean instance is created for each HTTP session.</li>
-                <li><strong>Global Session (Portlet environments):</strong> A new bean instance is created for each global session.</li>
-            </ul>
-            
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Scope:</strong> decides how many instances of a bean exist and how long each lives.</li>
+    <li><strong>Singleton (default):</strong> one instance per bean definition per <code>ApplicationContext</code>, not per JVM or classloader.</li>
+    <li><strong>Prototype:</strong> a new instance on every <code>getBean</code> or injection; the container runs init callbacks but never destroy callbacks.</li>
+    <li><strong>Web scopes:</strong> <code>request</code> (per HTTP request), <code>session</code> (per HTTP session), <code>application</code> (per <code>ServletContext</code>), <code>websocket</code> (per WebSocket session, STOMP).</li>
+    <li><strong>Global session:</strong> Portlet-only scope, removed together with Portlet support in Spring 5. Do not list it as current.</li>
+    <li><strong>Thread safety:</strong> Spring does not make any bean thread-safe; singletons must be stateless or use thread-safe state.</li>
+    <li><strong>Eager vs lazy:</strong> singletons are created at startup by default; <code>@Lazy</code> or <code>spring.main.lazy-initialization=true</code> defers creation to first use.</li>
+    <li><strong>Scope mismatch:</strong> a prototype injected into a singleton is created only once, when the singleton is created.</li>
+    <li><strong>Fixes:</strong> <code>ObjectProvider&lt;T&gt;</code> (preferred), <code>jakarta.inject.Provider&lt;T&gt;</code>, <code>@Lookup</code> methods, or a scoped proxy.</li>
+    <li><strong>Scoped proxy:</strong> <code>proxyMode = ScopedProxyMode.TARGET_CLASS</code>; the singleton holds a proxy that finds the right target instance on every call.</li>
+    <li><strong>@RequestScope / @SessionScope / @ApplicationScope:</strong> already use a <code>TARGET_CLASS</code> proxy by default.</li>
+    <li><strong>"Scope 'request' is not active for the current thread":</strong> a request-scoped bean used outside a request-bound thread (startup, <code>@Async</code>, <code>@Scheduled</code>, Kafka listener).</li>
+    <li><strong>Session scope in a cluster:</strong> session beans are stored in the HTTP session, so they must be small and <code>Serializable</code> for Spring Session/Redis or session replication.</li>
+  </ul>
+</div>
 
-            <h2>1. Singleton Bean Scope</h2>
-            <p>The <strong>singleton scope</strong> is the default bean scope in Spring. It ensures that only one instance of the bean is created and is shared across all requests.</p>
-            <ul>
-                <li><strong>Instance sharing:</strong> All components that need the bean will receive the same instance.</li>
-                <li><strong>Thread safety:</strong> Singleton beans are not inherently thread-safe, meaning you have to handle concurrency issues like race conditions if the bean is accessed by multiple threads.</li>
-                <li><strong>Application-wide state:</strong> Singleton beans can hold state that is shared across the entire application.</li>
-            </ul>
-            <img src="/images/bean10.PNG" alt="Bean 10 diagram">
+<hr>
 
-            <hr>
-            <h2>Race Condition in Singleton Beans</h2>
-            <p>A <strong>race condition</strong> occurs when two or more threads access shared data and try to change it simultaneously. 
-                In the case of a singleton bean, multiple threads could access the same bean instance, leading to inconsistent data if not properly synchronized.</p>
-            <p>To prevent race conditions, you can use techniques such as:</p>
-            <ul>
-                <li>Using the <b><em>synchronized</em></b> keyword on critical sections.</li>
-                <li>Utilizing thread-safe classes (e.g., <b><em>ConcurrentHashMap</em></b>).</li>
-            </ul>
-            <hr>
-            <h2>Use Case of Singleton Scope</h2>
-            <p>Singleton beans are useful when you want to share data or configuration across multiple components in your application. 
-            </p><div class="example">
-                For example, a logging service can be implemented as a singleton bean, since it doesn't require multiple instances for different parts of the application.
-            </div>
-            <h2>Example Code: Singleton Bean in Spring</h2>
-            <pre>        import org.springframework.context.annotation.Scope;
-        import org.springframework.stereotype.Service;
-        
-        @Service
-        <b>@Scope("singleton")</b>  // By default, it's singleton, but we explicitly define it here
-        public class LoggingService {
-            public void log(String message) {
-                System.out.println("Logging message: " + message);
-            }
-        }
-            </pre>
-            
+<div id="what-is-scope">
+  <h2>What is bean scope in Spring?</h2>
+  <p>A <strong>bean scope</strong> defines the lifecycle and visibility of a bean: how many instances the container creates and how long Spring keeps and reuses each one. It decides whether every caller shares one instance, gets a new one, or gets one bound to the current HTTP request or session.</p>
+  <ul>
+    <li>The scope is an attribute of the <strong>BeanDefinition</strong>, set with <code>@Scope</code>, a shortcut annotation such as <code>@RequestScope</code>, or <code>scope="..."</code> in XML.</li>
+    <li>Internally, everything except singleton and prototype is implemented by a <code>org.springframework.beans.factory.config.Scope</code> object registered with the bean factory; that same interface lets you add custom scopes.</li>
+    <li>Scope also decides which lifecycle callbacks run: see the <a href="/spring-boot/spring-beans/">bean lifecycle</a>.</li>
+  </ul>
+  <pre>@Service                                                     // singleton by default
+public class PricingService { }
 
-            <h2>Eager vs Lazy Instantiation of Singleton Scope</h2>
-            <h2>Eager Instantiation (Default Behavior)</h2>
-            <ul>
-                <li><strong>Definition:</strong> In Spring, by default, singleton beans are eagerly instantiated, meaning they are created as soon as the application context is loaded, regardless of whether they are used or not.</li>
-                <li><strong>Benefit:</strong> Faster access to the bean when needed, as the instance is already created.</li>
-                <li><strong>Drawback:</strong> Unused beans still consume memory, which may impact the startup time of the application.</li>
-            </ul>
-        
-            <h3>Use Case of Eager Instantiation</h3>
-            <p>Eager instantiation is ideal for beans that are crucial to the application’s startup process, such as configuration services or connection pools, which need to be ready as soon as the application starts.</p>
-        
-            <h3>Example Code: Eager Instantiation</h3>
-            <pre>        import org.springframework.context.annotation.Scope;
-        import org.springframework.stereotype.Service;
-        
-        @Service
-        @Scope("singleton")  // Eager instantiation, created at application startup
-        public class ConfigurationService {
-            public ConfigurationService() {
-                System.out.println("ConfigurationService bean created at startup");
-            }
-        }
-            </pre>
-            <hr>
-            <h2>Lazy Instantiation</h2>
-            <ul>
-                <li><strong>Definition:</strong> In lazy instantiation, the bean is not created until it is actually requested by the application.</li>
-                <li><strong>Benefit:</strong> Saves resources and speeds up application startup by only instantiating the bean when needed.</li>
-                <li><strong>Drawback:</strong> The first request to the bean may experience a slight delay, as the instance is created at that point.</li>
-            </ul>
-        
-            <h3>Use Case of Lazy Instantiation</h3>
-            <p>Lazy instantiation is useful for beans that are not always needed during the lifecycle of the application, such as optional services or background tasks.</p>
-        
-            <h3>Example Code: Lazy Instantiation</h3>
-            <pre>        import org.springframework.context.annotation.Lazy;
-        import org.springframework.stereotype.Service;
-        
-        @Service
-        <b>@Lazy</b>  // Bean will be instantiated only when needed
-        public class ReportService {
-            public ReportService() {
-                System.out.println("ReportService bean created on-demand");
-            }
-        }
-            </pre>
-            <img src="/images/spring6.PNG" alt="Singleton Scope">
-            
+@Component
+@Scope(ConfigurableBeanFactory.SCOPE_PROTOTYPE)               // "prototype"
+public class InvoicePdfBuilder { }
 
-            <h2>2. Prototype</h2>
-                <img src="/images/bean11.PNG" alt="Singleton Scope">
-            
-            <h2>3. Request/Session/Application Scopes</h2>
-                <img src="/images/bean12.PNG" alt="Singleton Scope">
-            
-            
+@Component
+@RequestScope                                                // request scope + TARGET_CLASS proxy
+public class RequestContext { }
 
-            <h2>Interview Questions and Answers</h2>
-            <div class="interview-question">
-                <strong>What is the Singleton Scope in Spring, and how does it work?</strong>
-            </div>
-            <div class="interview-answer">
-                <p>
-                    </p><ul>
-                        <li>In Spring, the singleton scope is the default bean scope, meaning that the Spring IoC (Inversion of Control) container creates a single instance of the bean per Spring context. 
-                            This instance is shared across all other components that require this bean, providing the same object each time it’s requested.
-                        </li>
-                        <li>
-                            <b>Follow-up: How is this different from the Singleton Design Pattern?</b>
-                            <ul>
-                                <li>
-                                    While both create a single instance, in the Singleton Design Pattern, the control of the instance creation is within the class itself, while in Spring, the container (IoC) manages the bean lifecycle.
-                                </li>
-                            </ul>
-                        </li>
-                    </ul>
-                    
-            </div>
-            <div class="interview-question">
-                <strong>How does Spring ensure that the Singleton beans are thread-safe?</strong>
-            </div>
-            <div class="interview-answer">
-                <p>
-                    </p><ul>
-                        <li>
-                            Spring does not make Singleton beans thread-safe by default. 
-                            The developer needs to handle thread safety manually by using techniques such as synchronization, using immutable objects, or relying on thread-safe classes like <b>ConcurrentHashMap</b>.
-                        </li>
-                    </ul>
-                    
-            </div>
+@Configuration
+class ClientConfig {
+    @Bean
+    @Scope("prototype")
+    public ReportWriter reportWriter() { return new ReportWriter(); }
+}</pre>
+</div>
 
-            <div class="interview-question">
-                <strong>What happens if a Singleton bean holds state in a multi-threaded environment?</strong>
-            </div>
-            <div class="interview-answer">
-                <p>
-                    </p><ul>
-                        <li>
-                            Since a Singleton bean is shared across the entire application, if it holds mutable state, and multiple threads access it simultaneously, it could lead to race conditions or inconsistent data. 
-                            It is important to either avoid holding mutable state or implement synchronization mechanisms to prevent concurrency issues. 
-                        </li>
-                    </ul>
-                    
-            </div>
+<hr>
 
-            <div class="interview-question">
-                <strong>Can Singleton beans be garbage collected?</strong>
-            </div>
-            <div class="interview-answer">
-                <p>
-                    </p><ul>
-                        <li>
-                            Yes, Singleton beans can be garbage collected, but only when the Spring container itself is garbage collected or shut down. 
-                            Until then, the singleton bean will persist for the entire lifecycle of the application context.    
-                        </li>
-                    </ul>
-                    
-            </div>
+<div id="scope-types">
+  <h2>Types of bean scopes</h2>
+  <table>
+    <thead><tr><th>Scope</th><th>Instances</th><th>Available in</th><th>Destroy callbacks</th></tr></thead>
+    <tbody>
+      <tr><td><strong>singleton</strong> (default)</td><td>One per bean definition per container</td><td>Any context</td><td>Yes, on context close</td></tr>
+      <tr><td><strong>prototype</strong></td><td>New one on each <code>getBean</code> / injection</td><td>Any context</td><td>No (client must clean up)</td></tr>
+      <tr><td><strong>request</strong></td><td>One per HTTP request</td><td>Web-aware context</td><td>Yes, at request end</td></tr>
+      <tr><td><strong>session</strong></td><td>One per HTTP session</td><td>Web-aware context</td><td>Yes, when the session ends</td></tr>
+      <tr><td><strong>application</strong></td><td>One per <code>ServletContext</code></td><td>Web-aware context</td><td>Yes, when the servlet context shuts down</td></tr>
+      <tr><td><strong>websocket</strong></td><td>One per WebSocket session</td><td>STOMP over WebSocket (<code>@EnableWebSocketMessageBroker</code>)</td><td>Yes, when the WebSocket session ends</td></tr>
+      <tr><td>custom</td><td>Defined by your <code>Scope</code> implementation</td><td>After registration</td><td>Depends on the implementation</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Singleton (default):</strong> only one instance of the bean is created and shared across the application context.</li>
+    <li><strong>Prototype:</strong> a new instance of the bean is created every time it is requested.</li>
+    <li><strong>Request (web applications only):</strong> a new instance is created for each HTTP request.</li>
+    <li><strong>Session (web applications only):</strong> a new instance is created for each HTTP session.</li>
+    <li><strong>Application (web applications only):</strong> one instance per <code>ServletContext</code>, stored as a servlet-context attribute. Unlike a singleton, it is visible to every Spring context sharing that servlet context.</li>
+    <li><strong>WebSocket:</strong> one instance per STOMP WebSocket session.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> older material lists a <strong>Global Session</strong> scope. It only ever applied to Portlet applications (a session shared by all portlets of a portal) and was removed with Portlet support in Spring Framework 5. It does not exist in Spring 6 or Spring Boot 3.</div>
+  <div class="note-box"><b>Note:</b> request, session, application and websocket scopes only work in a web-aware <code>ApplicationContext</code>. Spring Boot's servlet stack registers them automatically; in a plain <code>AnnotationConfigApplicationContext</code> using them throws <code>IllegalStateException: No Scope registered for scope name 'request'</code>.</div>
+</div>
 
-            <div class="interview-question">
-                <strong>Scenario: You have a Singleton bean that handles configuration settings in your application. 
-                    However, some threads are seeing stale data after an update to the configuration. What could be the issue?</strong>
-            </div>
-            <div class="interview-answer">
-                <p>
-                    </p><ul>
-                        <li>
-                            This could be happening due to the absence of proper synchronization in a multi-threaded environment. Since the Singleton bean is shared across threads, updates to the configuration might not be visible to all threads due to caching or lack of synchronization. The solution could be:
-                            <br>Ensuring proper synchronization (e.g., using the volatile keyword or synchronized methods).
-                            <br>Using atomic variables or thread-safe collections for configuration management.    
-                        </li>
-                    </ul>
-                    
-            </div>
+<hr>
 
-            <div class="interview-question">
-                <strong>You have a Singleton service bean that requires a resource-heavy initialization process. The application has a slow startup due to this. 
-                    What approach would you take to solve this?</strong>
-            </div>
-            <div class="interview-answer">
-                <p>In this scenario, lazy initialization is a good solution. By annotating the Singleton bean with <b>@Lazy</b>, 
-                    I can delay its initialization until it is actually required by the application, reducing the initial startup time.</p>
-                <pre>                @Service
-                @Lazy
-                public class HeavyResourceService {
-                    public HeavyResourceService() {
-                        // Heavy initialization logic
-                    }
-                }
-                </pre>
-            
-            </div>
+<div id="singleton-scope">
+  <h2>Singleton scope</h2>
+  <p>The <strong>singleton scope</strong> is the default. The container creates one instance per bean definition, caches it in its singleton registry and returns that same instance for every injection and every <code>getBean</code> call.</p>
+  <ul>
+    <li><strong>Instance sharing:</strong> all components that need the bean receive the same instance.</li>
+    <li><strong>Per container, per definition:</strong> two application contexts (for example a parent and a child, or two test contexts) have two instances. Two <code>@Bean</code> methods returning the same class create two singletons. If you see a "singleton" constructed twice, see <a href="/spring-boot/spring-beans/#q9-two-singletons">the diagnosis table</a>.</li>
+    <li><strong>Thread safety:</strong> singleton beans are <strong>not</strong> inherently thread-safe. In a web application, hundreds of request threads call the same instance concurrently, so any mutable field is shared state.</li>
+    <li><strong>Application-wide state:</strong> singletons can hold state shared by the whole application (caches, counters, configuration), which is exactly why that state must be thread-safe.</li>
+    <li><strong>Full lifecycle:</strong> init and destroy callbacks both run.</li>
+  </ul>
+  <img src="/images/bean10.PNG" alt="Bean 10 diagram">
 
-            <div class="interview-question">
-                <strong>How would you manage Singleton beans in a microservices architecture where each microservice may require its own instance?</strong>
-            </div>
-            <div class="interview-answer">
-                <p>
-                    In a microservices architecture, each microservice typically has its own isolated application context, so each microservice will have its own Singleton bean instance, independent of other services. 
-                    If a microservice needs multiple instances of the same bean, 
-                    I would use prototype scope or a different context strategy, but typically the Singleton scope per microservice context works well.
-                    </p>
-            </div>
+  <h3>Race conditions in singleton beans</h3>
+  <p>A <strong>race condition</strong> occurs when two or more threads access shared data and at least one modifies it, so the result depends on timing. With a singleton bean, every request thread uses the same instance, which leads to lost updates or one user seeing another user's data.</p>
+  <pre>@Service
+public class CheckoutService {
+    private Order currentOrder;                 // WRONG: shared by all request threads
+    private int ordersToday;                    // WRONG: ordersToday++ is read-modify-write, not atomic
 
-            <div class="interview-question">
-                <strong>You have a Singleton bean in a high-traffic application, and it is becoming a performance bottleneck. How would you approach solving this?</strong>
-            </div>
-            <div class="interview-answer">
-                <p>In this scenario, the Singleton bean could be becoming a bottleneck due to resource contention. To resolve this, I would:</p>
-                <ul>
-                    <li>Check if the Singleton bean is stateless. If so, it should perform well in high-traffic environments.</li>
-                    <li>If the bean is stateful, I could refactor it to be stateless or switch it to prototype scope to avoid shared state issues.</li>
-                    <li>Use caching or asynchronous processing to reduce the load on the Singleton bean.</li>
-                </ul>
-            </div>
+    public Receipt checkout(Order order) {
+        this.currentOrder = order;              // thread B can overwrite this before thread A reads it
+        ordersToday++;
+        return charge(currentOrder);
+    }
+}
 
-            <div class="interview-question">
-                <strong>How does Spring handle Singleton beans in a distributed environment?</strong>
-            </div>
-            <div class="interview-answer">
-                <p>
-                    In a distributed environment (e.g., multiple instances of an application running on different nodes), each Spring container will maintain its own Singleton bean instance. 
-                    Therefore, Singleton beans are scoped to the application context, not the entire distributed system. 
-                    If you need a shared instance across nodes, you would need to implement a centralized cache or use a distributed service.
-                </p>
-            </div>
+@Service
+public class CheckoutService {
+    private final PaymentClient paymentClient;  // RIGHT: immutable dependency
+    private final LongAdder ordersToday = new LongAdder();   // RIGHT: thread-safe counter
+
+    public CheckoutService(PaymentClient paymentClient) { this.paymentClient = paymentClient; }
+
+    public Receipt checkout(Order order) {      // per-call state lives in parameters and locals
+        ordersToday.increment();
+        return paymentClient.charge(order);
+    }
+}</pre>
+  <p>To prevent race conditions, in order of preference:</p>
+  <ul>
+    <li><strong>Be stateless:</strong> keep per-call data in method parameters and local variables (each thread has its own stack).</li>
+    <li><strong>Immutable state:</strong> <code>final</code> fields holding immutable objects, set in the constructor.</li>
+    <li><strong>Thread-safe classes:</strong> <code>ConcurrentHashMap</code>, <code>AtomicLong</code>/<code>LongAdder</code>, <code>AtomicReference</code> for swapping immutable snapshots.</li>
+    <li><strong><code>synchronized</code> or locks</strong> on the smallest possible critical section, as a last resort, because they serialize threads. See <a href="/java/multithreading/">Multithreading</a>.</li>
+    <li>Move per-request or per-user state to request or session scope, or to the database/cache.</li>
+  </ul>
+
+  <h3>Use cases</h3>
+  <p>Singletons fit anything stateless or holding shared, thread-safe state: services, repositories, controllers, clients (<code>RestClient</code>, <code>JdbcTemplate</code>), and configuration holders. For example, a logging service can be a singleton because it does not need separate instances for different parts of the application.</p>
+  <pre>import org.springframework.context.annotation.Scope;
+import org.springframework.stereotype.Service;
+
+@Service
+@Scope("singleton")                             // default; written out here only for clarity
+public class LoggingService {
+    private static final Logger log = LoggerFactory.getLogger(LoggingService.class);
+
+    public void log(String message) {
+        log.info("Logging message: {}", message);
+    }
+}</pre>
+
+  <h3>Eager vs lazy instantiation</h3>
+  <p><strong>Eager instantiation (default):</strong> all non-lazy singletons are created during <code>refresh()</code>, at startup, whether or not they are used yet.</p>
+  <ul>
+    <li><strong>Benefit:</strong> configuration errors (missing beans, bad properties, unreachable dependencies at init) fail the deployment immediately, and the first request does not pay the creation cost.</li>
+    <li><strong>Drawback:</strong> longer startup and memory for beans that may never be used.</li>
+    <li><strong>Use case:</strong> beans critical to the application, such as configuration services, connection pools, and message listeners, which must be ready as soon as the application starts.</li>
+  </ul>
+  <pre>@Service
+public class ConfigurationService {             // eager: created at application startup
+    public ConfigurationService() {
+        System.out.println("ConfigurationService bean created at startup");
+    }
+}</pre>
+  <p><strong>Lazy instantiation:</strong> the bean is created when it is first requested, either by <code>getBean</code> or because a bean that is being created needs it.</p>
+  <ul>
+    <li><strong>Benefit:</strong> faster startup and lower initial memory.</li>
+    <li><strong>Drawback:</strong> the first call pays the creation cost, and configuration errors surface later, at runtime.</li>
+    <li><strong>Use case:</strong> optional or rarely used beans, such as report generators, admin tools, or heavy clients used by one endpoint.</li>
+  </ul>
+  <pre>import org.springframework.context.annotation.Lazy;
+import org.springframework.stereotype.Service;
+
+@Service
+@Lazy                                           // created on first use
+public class ReportService {
+    public ReportService() {
+        System.out.println("ReportService bean created on-demand");
+    }
+}</pre>
+  <img src="/images/spring6.PNG" alt="Singleton Scope">
+  <div class="warn-box"><b>Pitfall:</b> <code>@Lazy</code> on the class alone does nothing useful if an eager singleton injects it directly: the dependency is created at startup to satisfy that injection. Also put <code>@Lazy</code> on the injection point (Spring then injects a lazy-resolution proxy) or inject <code>ObjectProvider&lt;ReportService&gt;</code>.</div>
+
+  <h3>Global lazy initialization</h3>
+  <pre>spring.main.lazy-initialization=true          # every bean lazy unless marked @Lazy(false)</pre>
+  <ul>
+    <li><strong>Gains:</strong> much faster startup, useful in development, tests and some serverless setups.</li>
+    <li><strong>Costs:</strong> misconfigurations are found on first use, possibly in production instead of at deployment; the first requests are slow (bean creation plus JIT warm-up); memory grows after startup, so sizing based on startup memory is misleading.</li>
+    <li><strong>Readiness:</strong> a "ready" app may still fail on its first real call; health checks can pass while beans are broken.</li>
+    <li>Opt specific beans out with <code>@Lazy(false)</code>, for example scheduled jobs and listeners that must start without being injected anywhere.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "For production services I keep eager initialization because failing the deployment is cheaper than failing the first customer request. I use lazy init selectively for heavy, rarely used beans, or globally in tests and local development."</div>
+</div>
+
+<hr>
+
+<div id="prototype-scope">
+  <h2>Prototype scope</h2>
+  <p>A <strong>prototype</strong> bean gets a new instance every time it is requested: each <code>getBean</code> call and each injection point produces a fresh object.</p>
+  <img src="/images/bean11.PNG" alt="Singleton Scope">
+  <pre>@Component
+@Scope(ConfigurableBeanFactory.SCOPE_PROTOTYPE)
+public class CsvImportJob {                     // stateful: holds counters for one import run
+    private final List&lt;String&gt; errors = new ArrayList&lt;&gt;();
+    private int imported;
+
+    public ImportResult run(Path file) { /* parse rows, fill errors, count imported */ return null; }
+}
+
+CsvImportJob a = context.getBean(CsvImportJob.class);
+CsvImportJob b = context.getBean(CsvImportJob.class);
+System.out.println(a == b);                     // false</pre>
+  <ul>
+    <li><strong>Lifecycle:</strong> the container instantiates, injects, runs Aware callbacks, <code>@PostConstruct</code>, init-method and BPPs (so proxies work), then hands the object over and <strong>forgets it</strong>.</li>
+    <li><strong>No destruction:</strong> <code>@PreDestroy</code>, <code>DisposableBean.destroy</code> and destroy-methods are never called. A prototype holding a connection, file or thread must be closed by the caller.</li>
+    <li><strong>Garbage collection:</strong> the container keeps no reference, so the instance is collected as soon as your code drops it.</li>
+    <li><strong>Use cases:</strong> stateful, short-lived or non-thread-safe objects: per-job processors, builders, parsers, objects configured per use.</li>
+    <li><strong>Cost:</strong> creation runs the full bean machinery (reflection, BPP chain) each time. For hot paths, a plain <code>new</code> or a factory bean is cheaper.</li>
+    <li>Prototype beans cannot take part in a resolvable circular dependency.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> declaring a bean prototype does not make it fresh per call if it is injected into a singleton. It is created once per injection point, at the time the singleton is created. See <a href="#scope-mismatch">prototype inside a singleton</a>.</div>
+</div>
+
+<hr>
+
+<div id="web-scopes">
+  <h2>Request, session, application and websocket scopes</h2>
+  <img src="/images/bean12.PNG" alt="Singleton Scope">
+  <h3>Request scope</h3>
+  <p>One instance per HTTP request, stored in the request attributes and destroyed when the request completes. Good for per-request context: correlation id, the resolved tenant, a request-level cache.</p>
+  <pre>@Component
+@RequestScope                                   // = @Scope(value = "request", proxyMode = TARGET_CLASS)
+public class TenantContext {
+    private String tenantId;
+    public String getTenantId() { return tenantId; }
+    public void setTenantId(String tenantId) { this.tenantId = tenantId; }
+}
+
+@Component
+public class TenantFilter extends OncePerRequestFilter {   // singleton
+    private final TenantContext tenantContext;              // actually a proxy
+    public TenantFilter(TenantContext tenantContext) { this.tenantContext = tenantContext; }
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+            throws ServletException, IOException {
+        tenantContext.setTenantId(req.getHeader("X-Tenant-Id"));   // goes to this request's instance
+        chain.doFilter(req, res);
+    }
+}</pre>
+
+  <h3>Session scope</h3>
+  <p>One instance per HTTP session, stored as a session attribute (named <code>scopedTarget.&lt;beanName&gt;</code>) and destroyed when the session is invalidated or expires. Classic example: a shopping cart or a multi-step wizard.</p>
+  <pre>@Component
+@SessionScope
+public class ShoppingCart implements Serializable {   // Serializable: sessions may be persisted/replicated
+    private final Map&lt;String, Integer&gt; quantities = new ConcurrentHashMap&lt;&gt;();   // tabs = concurrent requests
+    public void add(String sku, int qty) { quantities.merge(sku, qty, Integer::sum); }
+}</pre>
+  <ul>
+    <li><strong>Memory:</strong> every active session holds its own instance until timeout. 100,000 sessions with a 50 KB cart is about 5 GB of heap. Keep session beans small: store ids, not entities or large lists.</li>
+    <li><strong>Clustered deployments:</strong> with Spring Session (Redis, JDBC) or container session replication, session attributes are serialized and shipped on save; the bean and everything it references must be <code>Serializable</code>, and size adds latency and network cost to requests.</li>
+    <li><strong>Without shared sessions:</strong> each node keeps its own sessions, so you need sticky sessions and you lose carts when a node dies.</li>
+    <li><strong>Concurrency:</strong> several tabs or parallel AJAX calls from one user hit the same instance concurrently; use thread-safe fields.</li>
+    <li>Stateless REST APIs (JWT) usually avoid session scope entirely; see <a href="/spring-boot/jwt-oauth2-oidc/">JWT, OAuth2 and OIDC</a>.</li>
+  </ul>
+
+  <h3>Application and websocket scopes</h3>
+  <ul>
+    <li><strong>application</strong> (<code>@ApplicationScope</code>): one instance per <code>ServletContext</code>. It behaves like a singleton in a typical Boot app (one context per servlet context); the difference only shows when several Spring contexts share one web application.</li>
+    <li><strong>websocket</strong>: one instance per WebSocket session for STOMP messaging; declare it with <code>@Scope(scopeName = "websocket", proxyMode = ScopedProxyMode.TARGET_CLASS)</code> and inject it into controllers or channel interceptors.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="custom-scopes">
+  <h2>Custom scopes</h2>
+  <p>A custom scope implements <code>org.springframework.beans.factory.config.Scope</code> (<code>get</code>, <code>remove</code>, <code>registerDestructionCallback</code>, <code>resolveContextualObject</code>, <code>getConversationId</code>) and is registered with the bean factory, typically through a <code>CustomScopeConfigurer</code> (a BeanFactoryPostProcessor, so declare it <code>static</code>).</p>
+  <pre>@Configuration
+class ScopeConfig {
+    @Bean
+    static CustomScopeConfigurer threadScopeConfigurer() {
+        CustomScopeConfigurer configurer = new CustomScopeConfigurer();
+        configurer.addScope("thread", new SimpleThreadScope());   // shipped with Spring, not registered by default
+        return configurer;
+    }
+}
+
+@Component
+@Scope(value = "thread", proxyMode = ScopedProxyMode.TARGET_CLASS)
+public class DateFormatterHolder {               // one per thread, like a ThreadLocal
+    private final SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd");
+}</pre>
+  <ul>
+    <li><code>SimpleThreadScope</code> does not run destruction callbacks, and with thread pools (Tomcat, executors) instances live as long as the pooled thread and leak between tasks.</li>
+    <li>Real-world custom scopes: Spring Batch <code>@StepScope</code> and <code>@JobScope</code> (one instance per step/job execution, allows late binding of job parameters).</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> Spring Cloud's <code>@RefreshScope</code> is a custom scope: beans are proxied and re-created on the next call after a refresh event (for example <code>POST /actuator/refresh</code>), so they pick up changed configuration without a restart.</div>
+</div>
+
+<hr>
+
+<div id="scope-mismatch">
+  <h2>Injecting a shorter-lived bean into a singleton</h2>
+  <p>This is <strong>the</strong> classic scope interview question. Dependencies are injected once, when the singleton is created. If the dependency is a prototype, the singleton keeps that one instance forever; if it is request-scoped, there is no request at startup at all.</p>
+  <pre>@Component
+@Scope("prototype")
+public class CsvImportJob { /* stateful */ }
+
+@Service
+public class ImportService {                    // singleton
+    private final CsvImportJob job;             // WRONG: created once, shared by every import
+
+    public ImportService(CsvImportJob job) { this.job = job; }
+
+    public ImportResult importFile(Path file) {
+        return job.run(file);                   // concurrent imports share errors and counters
+    }
+}</pre>
+
+  <h3>Fix 1: ObjectProvider&lt;T&gt; (preferred)</h3>
+  <pre>@Service
+public class ImportService {
+    private final ObjectProvider&lt;CsvImportJob&gt; jobs;
+
+    public ImportService(ObjectProvider&lt;CsvImportJob&gt; jobs) { this.jobs = jobs; }
+
+    public ImportResult importFile(Path file) {
+        CsvImportJob job = jobs.getObject();    // new prototype instance per call
+        return job.run(file);
+    }
+}</pre>
+  <p><code>getObject(args...)</code> passes constructor arguments to the prototype. The rest of the <code>ObjectProvider</code> API (optional and lazy lookup) is on <a href="/spring-boot/autowiring/#optional-dependencies">Autowiring: optional dependencies</a>.</p>
+
+  <h3>Fix 2: jakarta.inject.Provider&lt;T&gt;</h3>
+  <p>Same idea using the JSR-330 standard interface (needs <code>jakarta.inject-api</code>): call <code>provider.get()</code> per use. Choose it if you want no Spring type in the class.</p>
+
+  <h3>Fix 3: @Lookup method injection</h3>
+  <pre>@Service
+public abstract class ImportService {
+    public ImportResult importFile(Path file) {
+        return createJob().run(file);
+    }
+
+    @Lookup                                     // Spring overrides this with CGLIB: returns getBean(CsvImportJob.class)
+    protected abstract CsvImportJob createJob();
+}</pre>
+  <ul>
+    <li>The method may also be concrete (returning <code>null</code>); Spring overrides it either way.</li>
+    <li>Only works for component-scanned classes: <code>@Lookup</code> is ignored on beans returned from <code>@Bean</code> factory methods, because Spring does not create those instances itself. The class and method cannot be <code>final</code>.</li>
+  </ul>
+
+  <h3>Fix 4: ApplicationContext.getBean (anti-pattern)</h3>
+  <pre>public ImportResult importFile(Path file) {
+    return applicationContext.getBean(CsvImportJob.class).run(file);   // works, but service locator
+}</pre>
+  <p>It couples the service to the container and hides the dependency; tests need a context or a mocked <code>ApplicationContext</code>.</p>
+
+  <h3>Fix 5: scoped proxy</h3>
+  <pre>@Component
+@Scope(value = "prototype", proxyMode = ScopedProxyMode.TARGET_CLASS)
+public class CsvImportJob { /* ... */ }</pre>
+  <p>The singleton receives a CGLIB proxy, and the proxy fetches a target from the scope on <strong>every method call</strong>. For request and session scope that is exactly right. For prototype it is a trap: <code>job.addRow(...)</code> followed by <code>job.summary()</code> hits two different instances, so state between calls is lost.</p>
+
+  <table>
+    <thead><tr><th>Approach</th><th>New instance per</th><th>Spring coupling</th><th>Verdict</th></tr></thead>
+    <tbody>
+      <tr><td><code>ObjectProvider&lt;T&gt;</code></td><td><code>getObject()</code> call</td><td>Spring type</td><td>Default choice</td></tr>
+      <tr><td><code>Provider&lt;T&gt;</code></td><td><code>get()</code> call</td><td>JSR-330 only</td><td>Good when avoiding Spring types</td></tr>
+      <tr><td><code>@Lookup</code></td><td>lookup method call</td><td>Annotation, CGLIB subclass</td><td>Fine, not for <code>@Bean</code> beans</td></tr>
+      <tr><td><code>getBean</code></td><td>call</td><td>Container</td><td>Avoid</td></tr>
+      <tr><td>Scoped proxy</td><td>method call on the proxy</td><td>Transparent</td><td>Right for request/session, wrong for stateful prototypes</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="scoped-proxies">
+  <h2>Scoped proxies for request and session beans</h2>
+  <p>A singleton is created once at startup, when there is no HTTP request or session. To inject a request- or session-scoped bean into it, Spring injects a <strong>scoped proxy</strong> instead: a CGLIB subclass (<code>TARGET_CLASS</code>) or JDK proxy (<code>INTERFACES</code>) that, on every method call, looks up the target in the current request or session (through <code>RequestContextHolder</code>) and delegates to it.</p>
+  <pre>+------------------- singleton OrderController -------------------+
+|  tenantContext  ---&gt;  TenantContext$$SpringCGLIB proxy (shared) |
++--------------------------------|--------------------------------+
+                                 | every call: RequestContextHolder
+              +------------------+------------------+
+              v                                     v
+     request 1 attributes                  request 2 attributes
+     scopedTarget.tenantContext (A)        scopedTarget.tenantContext (B)</pre>
+  <ul>
+    <li><code>@RequestScope</code>, <code>@SessionScope</code> and <code>@ApplicationScope</code> default to <code>proxyMode = TARGET_CLASS</code>. A plain <code>@Scope("request")</code> defaults to <code>NO</code> proxy.</li>
+    <li>Without a proxy, a singleton injecting a request-scoped bean fails at startup, because the scope is not active on the main thread.</li>
+    <li>Alternatively inject <code>ObjectProvider&lt;TenantContext&gt;</code> and call <code>getObject()</code> inside the request.</li>
+  </ul>
+
+  <h3>"Scope 'request' is not active for the current thread"</h3>
+  <pre>Error creating bean with name 'scopedTarget.tenantContext':
+Scope 'request' is not active for the current thread; consider defining a scoped proxy for this
+bean if you intend to refer to it from a singleton; nested exception is
+java.lang.IllegalStateException: No thread-bound request found: Are you referring to request
+attributes outside of an actual web request, or processing a request outside of the originally
+receiving thread? ...</pre>
+  <ul>
+    <li><strong>At startup:</strong> a singleton injects a request-scoped bean without a proxy, or calls the proxy from <code>@PostConstruct</code>.</li>
+    <li><strong>In other threads:</strong> request attributes are bound to the request thread. Calls from <code>@Async</code> methods, <code>CompletableFuture.supplyAsync</code>, <code>@Scheduled</code> jobs, Kafka/RabbitMQ listeners or virtual threads you start yourself have no request.</li>
+    <li><strong>Fix:</strong> read the values you need on the request thread and pass them as method arguments (or in an event). Copying <code>RequestAttributes</code> to another thread with a <code>TaskDecorator</code> is possible but risky: the request may have completed and the container may recycle the request object.</li>
+  </ul>
+  <pre>// WRONG: the async thread has no request
+@Async
+public void auditAsync() { auditRepo.save(new Audit(tenantContext.getTenantId())); }
+
+// RIGHT: capture on the request thread, pass the value
+public void handle() { auditService.auditAsync(tenantContext.getTenantId()); }
+
+@Async
+public void auditAsync(String tenantId) { auditRepo.save(new Audit(tenantId)); }</pre>
+  <div class="tip-box"><b>Interview tip:</b> "A scoped proxy is a stand-in with no state of its own: every call is a lookup in the current request or session. That is why it needs an active request on the calling thread, and why I never hand request-scoped beans to async code."</div>
+</div>
+
+<hr>
+
+<div id="thread-safety">
+  <h2>Thread safety per scope</h2>
+  <table>
+    <thead><tr><th>Scope</th><th>Concurrent access?</th><th>Guidance</th></tr></thead>
+    <tbody>
+      <tr><td>singleton</td><td>Yes, all request threads</td><td>Stateless or thread-safe state only</td></tr>
+      <tr><td>prototype</td><td>Only if the caller shares the instance</td><td>Safe when obtained per use and kept local</td></tr>
+      <tr><td>request</td><td>Normally one thread per request</td><td>Safe unless you pass it to other threads</td></tr>
+      <tr><td>session</td><td>Yes, parallel requests from the same user</td><td>Use thread-safe fields; keep small</td></tr>
+      <tr><td>application</td><td>Yes, like a singleton</td><td>Same rules as singleton</td></tr>
+      <tr><td>websocket</td><td>Messages of one session may be handled on different threads</td><td>Treat as shared; keep thread-safe</td></tr>
+    </tbody>
+  </table>
+  <div class="note-box"><b>Note:</b> Spring guarantees safe publication of a fully initialized singleton (the registry is synchronized), so <code>final</code> fields set at construction are visible to every thread. It guarantees nothing about state you change later.</div>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet</h2>
+  <table>
+    <thead><tr><th>Need</th><th>Use</th></tr></thead>
+    <tbody>
+      <tr><td>Stateless service, repository, client</td><td>singleton (default)</td></tr>
+      <tr><td>Stateful helper, new each use</td><td>prototype + <code>ObjectProvider</code></td></tr>
+      <tr><td>Per-request context (tenant, correlation id)</td><td><code>@RequestScope</code> (or a filter + method parameters)</td></tr>
+      <tr><td>Per-user conversational state</td><td><code>@SessionScope</code>, small and <code>Serializable</code></td></tr>
+      <tr><td>One per thread</td><td><code>SimpleThreadScope</code> (beware pooled threads) or <code>ThreadLocal</code></td></tr>
+      <tr><td>Rebuild on config change</td><td><code>@RefreshScope</code> (Spring Cloud)</td></tr>
+      <tr><td>Faster startup for a heavy bean</td><td><code>@Lazy</code> on class and injection point</td></tr>
+      <tr><td>Shared state across instances/nodes</td><td>Not a scope: Redis, database, distributed lock</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#scope-types">Which bean scopes exist in Spring 6, and what happened to global session?</a></li>
+    <li><a href="#q1-default-scope-thread-safety">What is the default scope, and is a singleton bean thread-safe?</a></li>
+    <li><a href="#q2-singleton-vs-pattern">How does singleton scope differ from the Singleton design pattern?</a></li>
+    <li><a href="#singleton-scope">Is a singleton one per JVM?</a></li>
+    <li><a href="#singleton-scope">What are the trade-offs of eager vs lazy initialization and of <code>spring.main.lazy-initialization</code>?</a></li>
+    <li><a href="#prototype-scope">Does Spring call <code>@PreDestroy</code> on a prototype bean?</a></li>
+    <li><a href="#q3-prototype-into-singleton">How do you inject a prototype into a singleton and get a new instance each time?</a></li>
+    <li><a href="#q3-prototype-into-singleton">Reports under load contain mixed data from different users; the builder is a prototype injected into a singleton. Explain and fix.</a></li>
+    <li><a href="#q4-request-scope-proxy">Which scope gives a new instance per HTTP request, and what does it need when injected into a singleton?</a></li>
+    <li><a href="#scope-mismatch">When is <code>@Lookup</code> ignored?</a></li>
+    <li><a href="#q4-request-scope-proxy">Why does a request-scoped bean need a proxy?</a></li>
+    <li><a href="#scoped-proxies">What causes "Scope 'request' is not active for the current thread"?</a></li>
+    <li><a href="#web-scopes">What are the risks of session scope in a clustered deployment?</a></li>
+    <li><a href="#custom-scopes">How do you create and register a custom scope?</a></li>
+    <li><a href="#q5-singleton-mutable-state">What happens if a singleton holds mutable state?</a></li>
+    <li><a href="#q6-singleton-gc">Can singleton beans be garbage collected?</a></li>
+    <li><a href="#q7-stale-config">Why do some threads see stale configuration in a singleton?</a></li>
+    <li><a href="#q8-slow-startup">A singleton has heavy initialization and slows startup. What do you do?</a></li>
+    <li><a href="#q9-singleton-microservices">How do singletons work when each microservice needs its own instance?</a></li>
+    <li><a href="#q10-singleton-bottleneck">A singleton is a bottleneck under high traffic. How do you approach it?</a></li>
+    <li><a href="#q11-distributed-singleton">How do singletons behave across multiple instances or nodes?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="bean-scopes-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-default-scope-thread-safety">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">What is the default scope, and is a singleton bean thread-safe?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The default scope is <strong>singleton</strong>: one instance per bean definition per <code>ApplicationContext</code>, created at startup and shared by every caller. Spring does <strong>not</strong> make it thread-safe. In a web app all request threads call the same instance concurrently, so the bean is safe only if it is stateless, holds immutable state, or guards its mutable state with thread-safe constructs.</p>
+      <h4>How it works</h4>
+      <ul>
+        <li>The container caches the instance in its singleton registry and returns it for every injection and <code>getBean</code>.</li>
+        <li>Spring publishes the finished singleton safely, so <code>final</code> fields set in the constructor are visible to all threads. Later mutations have no such guarantee.</li>
+      </ul>
+      <h4>Making it safe</h4>
+      <pre>@Service
+public class ExchangeRateService {
+    private final RateClient client;                                  // immutable dependency: safe
+    private final Map&lt;String, BigDecimal&gt; cache = new ConcurrentHashMap&lt;&gt;();  // thread-safe state
+
+    public ExchangeRateService(RateClient client) { this.client = client; }
+
+    public BigDecimal rate(String currency) {                          // per-call data in parameters/locals
+        return cache.computeIfAbsent(currency, client::fetch);
+    }
+}</pre>
+      <ul>
+        <li>Prefer stateless design, then immutability, then concurrent classes (<code>ConcurrentHashMap</code>, atomics), then <code>synchronized</code>/locks on small critical sections.</li>
+        <li>Changing the scope is not a thread-safety fix for a service; it moves the problem and adds allocation.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Spring manages the number of instances, not concurrency. My services are stateless singletons with final dependencies; when I need state, I either use concurrent data structures or move it out of the bean into request scope, the database or a cache."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-singleton-vs-pattern">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">How is Spring's singleton scope different from the Singleton design pattern?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The GoF Singleton pattern makes the <strong>class itself</strong> guarantee one instance per classloader, with a private constructor and a static accessor. Spring's singleton scope is a <strong>container policy</strong>: one instance per bean definition per <code>ApplicationContext</code>, with an ordinary public class that the container creates and injects.</p>
+      <table>
+        <thead><tr><th></th><th>GoF Singleton</th><th>Spring singleton scope</th></tr></thead>
+        <tbody>
+          <tr><td>Who controls creation</td><td>The class (private constructor, <code>getInstance()</code>)</td><td>The IoC container</td></tr>
+          <tr><td>Uniqueness</td><td>Per classloader</td><td>Per bean definition per container</td></tr>
+          <tr><td>Multiple instances possible?</td><td>No (by design)</td><td>Yes: two definitions or two contexts</td></tr>
+          <tr><td>Dependencies</td><td>Looked up or hard-coded</td><td>Injected</td></tr>
+          <tr><td>Testability</td><td>Hard to mock or reset</td><td>Easy: just call the constructor</td></tr>
+          <tr><td>Lifecycle callbacks, proxies</td><td>No</td><td>Yes</td></tr>
+        </tbody>
+      </table>
+      <pre>// GoF: global state, hidden dependency
+public final class TaxRules {
+    private static final TaxRules INSTANCE = new TaxRules();
+    private TaxRules() { }
+    public static TaxRules getInstance() { return INSTANCE; }
+}
+
+// Spring: plain class, single instance by configuration, two variants possible
+@Configuration
+class TaxConfig {
+    @Bean TaxRules domesticTaxRules() { return new TaxRules("IN"); }
+    @Bean TaxRules exportTaxRules()   { return new TaxRules("EXPORT"); }   // second singleton of the same class
+}</pre>
+      <div class="ans-insight">Interview differentiator: "The GoF singleton is a property of the class; Spring's singleton is a property of the bean definition. That's why Spring singletons are testable and replaceable, and why 'singleton' in Spring doesn't mean one per JVM: a parent and child context, or two test contexts, each have their own."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-prototype-into-singleton">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">How do you inject a prototype bean into a singleton so you get a new instance each time?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Plain injection does not work: the prototype is created once, when the singleton is wired, and reused forever. Inject a <strong>factory for it</strong> instead and ask for an instance at the point of use: <code>ObjectProvider&lt;T&gt;.getObject()</code> (preferred), <code>jakarta.inject.Provider&lt;T&gt;.get()</code>, or an <code>@Lookup</code> method. <code>applicationContext.getBean</code> works but is a service-locator anti-pattern, and a scoped proxy gives a new instance per <em>method call</em>, which breaks stateful prototypes.</p>
+      <pre>@Service
+public class InvoiceService {
+    private final ObjectProvider&lt;InvoicePdfBuilder&gt; builders;
+
+    public InvoiceService(ObjectProvider&lt;InvoicePdfBuilder&gt; builders) { this.builders = builders; }
+
+    public byte[] render(Invoice invoice) {
+        InvoicePdfBuilder builder = builders.getObject();   // fresh, not shared between threads
+        return builder.header(invoice).lines(invoice.lines()).build();
+    }
+}
+
+// alternative: method injection
+@Service
+public abstract class InvoiceService2 {
+    public byte[] render(Invoice invoice) { return newBuilder().header(invoice).build(); }
+    @Lookup protected abstract InvoicePdfBuilder newBuilder();
+}</pre>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li><code>@Lookup</code> does not work on beans created by <code>@Bean</code> methods.</li>
+        <li><code>proxyMode = TARGET_CLASS</code> on a prototype creates a new target for every call: <code>builder.header(...)</code> and <code>builder.build()</code> would run on different objects.</li>
+        <li>The caller owns prototype cleanup; no <code>@PreDestroy</code> will run.</li>
+        <li>If the prototype is stateless, it should just be a singleton. If it needs no injected dependencies at all, plain <code>new ReportBuilder()</code> per call is simpler and cheaper than any container lookup.</li>
+      </ul>
+      <h4>Production symptom</h4>
+      <p>A stateful <code>@Scope("prototype") ReportBuilder</code> injected into a singleton <code>ReportService</code> works in tests and then, under concurrency, produces reports that mix data from different users. Every request is sharing the one instance created at startup, so it is a race condition, not a scope bug in Spring. The fix is the provider above, or redesigning the builder as a stateless component that takes the data as method arguments.</p>
+      <div class="ans-insight">Interview differentiator: "Scope is resolved at injection time, so a longer-lived bean must hold a provider, not the instance. ObjectProvider is my default because it's explicit, works with constructor injection and also handles optional beans."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-request-scope-proxy">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">Why does a request-scoped bean need a proxy when injected into a singleton?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The singleton is created once at startup, when no HTTP request exists, and it is then used by many concurrent requests. A direct reference would have to be a single instance, which is impossible at startup and wrong afterwards. A <strong>scoped proxy</strong> is injected instead: a stateless stand-in that, on every method call, looks up the instance bound to the current request and delegates to it.</p>
+      <pre>@Component
+@RequestScope                                       // proxyMode TARGET_CLASS by default
+public class CorrelationContext {
+    private String correlationId;
+    // getters/setters
+}
+
+@Service
+public class OrderService {                         // singleton
+    private final CorrelationContext correlation;   // CGLIB proxy, same object for all threads
+    public OrderService(CorrelationContext correlation) { this.correlation = correlation; }
+
+    public void place(Order o) {
+        log.info("placing order {} [{}]", o.id(), correlation.getCorrelationId());   // this request's value
+    }
+}</pre>
+      <ul>
+        <li><code>@Scope("request")</code> alone has no proxy: startup fails with "Scope 'request' is not active for the current thread; consider defining a scoped proxy...". Add <code>proxyMode = ScopedProxyMode.TARGET_CLASS</code> or use <code>@RequestScope</code>.</li>
+        <li>The proxy resolves via the request thread's <code>RequestContextHolder</code>, so calls from <code>@Async</code>, schedulers, message listeners or <code>@PostConstruct</code> fail with the same error. Pass values explicitly to other threads.</li>
+        <li><code>TARGET_CLASS</code> uses CGLIB (class must not be <code>final</code>); <code>INTERFACES</code> uses a JDK proxy and requires injecting by interface.</li>
+        <li><code>ObjectProvider&lt;CorrelationContext&gt;</code> is a proxy-free alternative.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The proxy turns a lifetime mismatch into a per-call lookup. The catch is that the lookup is thread-bound, so the error 'scope request is not active' almost always means request-scoped state leaked into startup code or another thread."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-singleton-mutable-state">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">What happens if a singleton bean holds mutable state in a multi-threaded environment?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Because one instance is shared by all threads, mutable fields become shared data: you get race conditions (lost updates on counters), visibility problems (threads see stale values) and, worst of all, data leaking between users when per-request data is stored in a field. Avoid mutable state, or make it thread-safe.</p>
+      <pre>@RestController
+public class ProfileController {
+    private User currentUser;                         // WRONG: user A may see user B's profile
+
+    @GetMapping("/me")
+    public ProfileDto me(@AuthenticationPrincipal User user) {
+        this.currentUser = user;
+        return profileService.load(currentUser.getId());   // currentUser may already be someone else
+    }
+}
+
+@GetMapping("/me")                                    // RIGHT: local variable, nothing shared
+public ProfileDto me(@AuthenticationPrincipal User user) {
+    return profileService.load(user.getId());
+}</pre>
+      <ul>
+        <li>Per-request data: parameters, locals, or request scope.</li>
+        <li>Shared counters/caches: <code>LongAdder</code>, <code>ConcurrentHashMap</code>, Caffeine.</li>
+        <li>Configuration that changes: an immutable snapshot behind a <code>volatile</code> field or <code>AtomicReference</code>.</li>
+        <li>These bugs do not show in unit tests and appear only under concurrent load; code review and load tests catch them.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The most dangerous version is not a wrong counter, it's a security incident: a field holding the current user in a controller. I flag any non-final field in a singleton during review."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-singleton-gc">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">Can singleton beans be garbage collected?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Not while their <code>ApplicationContext</code> is alive: the container keeps a strong reference in its singleton cache, so the bean lives as long as the context. When the context is closed, Spring runs destroy callbacks and clears that cache; the bean becomes eligible for GC once no other references remain (for example a static field, a thread or a <code>ThreadLocal</code> still holding it). Prototype beans are different: the container keeps no reference, so they are collectable as soon as your code drops them.</p>
+      <ul>
+        <li>In a normal Boot app the context lives until JVM shutdown, so effectively singletons are never collected.</li>
+        <li>Where it matters: tests creating many contexts (the test context cache keeps them alive), hot-redeploy in an app server, and child contexts created at runtime. Not closing them is a classic memory and thread leak.</li>
+        <li>Lazy singletons are only created on first use, but once created they also live until the context closes.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "A singleton's lifetime is the context's lifetime, not the JVM's. When I see metaspace or heap growing across redeploys, I look for something outside Spring, like a static reference, a JDBC driver or a non-daemon thread, that keeps a closed context reachable."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-stale-config">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">Scenario: a singleton holds configuration settings; after an update, some threads see stale data. What could be the issue?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">It is a <strong>visibility</strong> (and possibly atomicity) problem from the Java Memory Model: the updating thread writes plain fields, and without a happens-before relationship other threads may keep reading old values from their CPU caches or registers, or see a half-updated mix of fields. Fix it by publishing an <strong>immutable snapshot</strong> through a <code>volatile</code> field or <code>AtomicReference</code>, so readers see either the old or the new configuration in full.</p>
+      <pre>// WRONG: plain mutable fields updated one by one
+public class RateLimitConfig {
+    private int limit;
+    private Duration window;
+    public void update(int limit, Duration window) { this.limit = limit; this.window = window; }
+}
+
+// RIGHT: immutable snapshot, atomic swap, safe publication
+public record RateLimits(int limit, Duration window) { }
+
+@Component
+public class RateLimitConfig {
+    private final AtomicReference&lt;RateLimits&gt; current =
+            new AtomicReference&lt;&gt;(new RateLimits(100, Duration.ofSeconds(1)));
+
+    public RateLimits get() { return current.get(); }               // readers: one consistent object
+    public void update(RateLimits next) { current.set(next); }      // writer: one atomic swap
+}</pre>
+      <ul>
+        <li><code>volatile</code> alone fixes visibility of a single field but not consistency across several fields; hence the snapshot.</li>
+        <li><code>synchronized</code> getters and setters also work, at the cost of contention on every read.</li>
+        <li>Also check that callers do not copy the value into their own fields at startup (a <code>@Value</code> read once never changes).</li>
+        <li>Spring-native options: <code>@ConfigurationProperties</code> beans with Spring Cloud's rebind on refresh, or <code>@RefreshScope</code>. In a cluster, every node must receive the update (config server plus a bus, or a shared store).</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Stale reads across threads are almost never a caching bug in Spring; they're missing happens-before. I make configuration an immutable record and swap the reference atomically, which gives both visibility and consistency without locks on the read path."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-slow-startup">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">Scenario: a singleton service has a resource-heavy initialization and the application starts slowly. What would you do?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">First measure which bean is slow (Boot's <code>ApplicationStartup</code> / <code>/actuator/startup</code>, or timing logs). Then decide whether the work must block startup. If it is not needed immediately, make the bean <strong>lazy</strong> (<code>@Lazy</code> on the class and at the injection point, or <code>ObjectProvider</code>), or keep the bean eager but move the heavy work out of the constructor into an asynchronous warm-up after startup.</p>
+      <pre>@Service
+@Lazy                                               // created on first use
+public class HeavyResourceService {
+    public HeavyResourceService() {
+        // heavy initialization logic (load ML model, build large index)
+    }
+}
+
+@RestController
+class SearchController {
+    private final HeavyResourceService heavy;
+    SearchController(@Lazy HeavyResourceService heavy) { this.heavy = heavy; }   // otherwise created eagerly anyway
+}
+
+// alternative: eager bean, background warm-up, readiness reflects it
+@Component
+class IndexWarmer {
+    private final SearchIndex index;
+    IndexWarmer(SearchIndex index) { this.index = index; }
+
+    @Async
+    @EventListener(ApplicationReadyEvent.class)
+    void warm() { index.build(); }
+}</pre>
+      <ul>
+        <li>Lazy init trades startup time for a slow first request and late failure detection; for request paths, prefer background warm-up plus a readiness check so traffic arrives only when it is done.</li>
+        <li>Also check what the init does: remote calls without timeouts, large classpath scanning, or an <code>@PostConstruct</code> loading data that could be paged or cached.</li>
+        <li>Global <code>spring.main.lazy-initialization=true</code> speeds up every startup but hides configuration errors until runtime.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I don't just slap @Lazy on it: lazy init moves the cost to the first customer. I measure, then either lazily create a rarely used bean or warm a critical one in the background and gate readiness on it."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q9-singleton-microservices">
+    <summary><span class="qa-q-num">Q9</span><span class="qa-q-text">How are singleton beans managed in a microservices architecture where each service may need its own instance?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Nothing special is needed: each microservice runs its own JVM with its own <code>ApplicationContext</code>, so every service (and every replica of a service) already has its own singleton instances, completely independent of other services. If one service needs several differently configured instances of the same class, declare several bean definitions with qualifiers; use prototype only when each use needs a fresh, stateful object.</p>
+      <pre>@Configuration
+class HttpClientsConfig {
+    @Bean RestClient inventoryClient(RestClient.Builder b) { return b.baseUrl("http://inventory").build(); }
+    @Bean RestClient paymentClient(RestClient.Builder b)   { return b.baseUrl("http://payment").build(); }
+}
+
+@Service
+class OrderService {
+    OrderService(@Qualifier("inventoryClient") RestClient inventory,
+                 @Qualifier("paymentClient") RestClient payment) { ... }
+}</pre>
+      <ul>
+        <li>Since a singleton is per definition, two <code>@Bean</code> methods give two singletons of the same type.</li>
+        <li>Because each replica has its own singletons, in-memory state (caches, counters, rate limiters) is per replica; see the distributed question below.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Singleton scope is per context, and in microservices a context is per process, so isolation comes for free. The real design question is the opposite one: which state must be shared across replicas, and that belongs in Redis or the database, not in a bean."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q10-singleton-bottleneck">
+    <summary><span class="qa-q-num">Q10</span><span class="qa-q-text">Scenario: a singleton bean in a high-traffic application has become a performance bottleneck. How would you approach it?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A singleton is not slow because it is a singleton; a stateless bean scales with the number of threads. The bottleneck is almost always <strong>contention</strong> (a <code>synchronized</code> method or lock around shared state), <strong>blocking I/O</strong> in the call path, or an exhausted <strong>resource pool</strong>. Measure first, then remove the contention: make the bean stateless, narrow or replace locks with concurrent structures, cache, and move slow work off the request path.</p>
+      <h4>Diagnose</h4>
+      <ul>
+        <li>Thread dumps (<code>jstack</code>, <code>/actuator/threaddump</code>): many threads <code>BLOCKED</code> on the same monitor point to a lock.</li>
+        <li>JFR / async-profiler for lock contention and hot methods; Micrometer timers on the bean's methods.</li>
+        <li>Pool metrics: Hikari pending connections, HTTP client pool, executor queue size.</li>
+      </ul>
+      <h4>Fix</h4>
+      <pre>// WRONG: the whole method is serialized across all request threads
+public synchronized Quote quote(String sku) {
+    Price p = priceCache.get(sku);
+    if (p == null) { p = pricingClient.fetch(sku); priceCache.put(sku, p); }   // remote call under the lock
+    return new Quote(sku, p);
+}
+
+// RIGHT: no global lock, per-key atomic computation
+private final Map&lt;String, Price&gt; priceCache = new ConcurrentHashMap&lt;&gt;();
+
+public Quote quote(String sku) {
+    return new Quote(sku, priceCache.computeIfAbsent(sku, pricingClient::fetch));
+}</pre>
+      <ul>
+        <li>Remove shared mutable state, or use <code>ConcurrentHashMap</code>, <code>LongAdder</code>, immutable snapshots.</li>
+        <li>Never do I/O while holding a lock; shrink critical sections.</li>
+        <li>Add a proper cache (Caffeine, <a href="/spring-boot/caching/">Spring caching</a>, Redis) with expiry for expensive lookups.</li>
+        <li>Move non-critical work to <code>@Async</code> or a queue; tune pool sizes and timeouts; scale horizontally once the code is contention-free.</li>
+        <li>Switching to prototype scope is not the fix: it only helps if the state is genuinely per-use, and then the problem was a design bug, not performance. It adds allocation and does not remove contention on shared downstream resources.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I start with a thread dump, not with the scope annotation. Nine times out of ten there's a synchronized method doing a remote call, and replacing it with a concurrent cache gives an order-of-magnitude improvement while the bean stays a singleton."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q11-distributed-singleton">
+    <summary><span class="qa-q-num">Q11</span><span class="qa-q-text">How does Spring handle singleton beans in a distributed environment?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">It does not do anything distributed: each node runs its own container, and each container has its own singleton instance. A singleton is scoped to an <code>ApplicationContext</code>, not to the cluster. Anything that must be shared or coordinated across nodes needs external infrastructure: a distributed cache or database for state, distributed locks or leader election for "run once" work.</p>
+      <table>
+        <thead><tr><th>In-memory singleton feature</th><th>Problem with N nodes</th><th>Distributed alternative</th></tr></thead>
+        <tbody>
+          <tr><td>Local cache (<code>ConcurrentHashMap</code>, Caffeine)</td><td>Each node has different, possibly stale data</td><td>Redis cache, or short TTL plus invalidation events</td></tr>
+          <tr><td>Counter / rate limiter</td><td>Limit is effectively multiplied by N</td><td>Redis-based rate limiter, API gateway</td></tr>
+          <tr><td><code>synchronized</code> / <code>ReentrantLock</code></td><td>Only locks within one JVM</td><td>Database row lock, Redis lock (Redisson), optimistic locking</td></tr>
+          <tr><td><code>@Scheduled</code> job</td><td>Runs on every node</td><td>ShedLock, Quartz in clustered mode, leader election</td></tr>
+          <tr><td>Session-scoped state</td><td>Lost when the load balancer switches nodes</td><td>Spring Session (Redis/JDBC) or sticky sessions</td></tr>
+        </tbody>
+      </table>
+      <pre>@Scheduled(cron = "0 0 2 * * *")
+@SchedulerLock(name = "nightlySettlement", lockAtMostFor = "PT30M")   // ShedLock: runs on one node only
+public void settle() { ... }</pre>
+      <div class="ans-insight">Interview differentiator: "Scale-out turns every in-memory singleton feature into a per-node feature. Before adding replicas I audit singletons for local caches, locks, counters and scheduled jobs, and move each one to Redis, the database or a cluster-aware scheduler. See also <a href="/databases/redis/">Redis</a>."</div>
+    </div>
+  </details>
+</div>

@@ -1,0 +1,1135 @@
+---
+title: "Spring Boot Externalized Configuration & Profiles – Precedence, Binding, Secrets"
+description: "Spring Boot 3 configuration interview guide: Environment and PropertySources, the full property precedence order, config file locations and spring.config.import, relaxed binding, YAML pitfalls, profiles and profile groups, @Value vs @ConfigurationProperties with records and validation, type conversion and binding failures, Config Server, Vault, AWS Secrets Manager, Kubernetes secrets and runtime refresh."
+heading: "Externalized Configuration & Profiles"
+nav: "Configuration & Profiles"
+---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Environment:</strong> one abstraction over an ordered list of <code>PropertySource</code>s plus the active profiles; the first source that has a key wins.</li>
+    <li><strong>Precedence (highest first, short version):</strong> test properties, command-line arguments, <code>SPRING_APPLICATION_JSON</code>, Java system properties, OS environment variables, config files, <code>@PropertySource</code>, default properties.</li>
+    <li><strong>Config files:</strong> external beats packaged, and profile-specific beats generic at the same level; <code>.properties</code> beats <code>.yml</code> in the same location.</li>
+    <li><strong>Default locations:</strong> <code>classpath:/</code>, <code>classpath:/config/</code>, <code>./</code>, <code>./config/</code>, <code>./config/*/</code>; later ones override earlier ones.</li>
+    <li><strong><code>spring.config.import</code>:</strong> pulls in extra sources: files, <code>configtree:</code>, <code>configserver:</code>, <code>vault://</code>, <code>aws-secretsmanager:</code>; prefix with <code>optional:</code> if it may be absent.</li>
+    <li><strong>Relaxed binding:</strong> <code>server.port</code>, <code>SERVER_PORT</code> and <code>serverPort</code> all bind to the same property; kebab-case is the canonical form.</li>
+    <li><strong>Profiles:</strong> <code>spring.profiles.active</code>, <code>application-{profile}.yml</code>, <code>spring.config.activate.on-profile</code> in multi-document files, groups via <code>spring.profiles.group.*</code>.</li>
+    <li><strong><code>@Profile</code>:</strong> supports expressions such as <code>"!prod"</code>, <code>"prod &amp; eu"</code>, <code>"dev | test"</code>.</li>
+    <li><strong><code>@Value</code>:</strong> single values, SpEL, <code>${key:default}</code>; no validation, no metadata, limited relaxed binding.</li>
+    <li><strong><code>@ConfigurationProperties</code>:</strong> type-safe groups of properties, records with constructor binding, <code>@Validated</code> fail-fast, IDE metadata.</li>
+    <li><strong>Records (Boot 3):</strong> a single-constructor record needs no <code>@ConstructorBinding</code>; register it with <code>@EnableConfigurationProperties</code> or <code>@ConfigurationPropertiesScan</code>.</li>
+    <li><strong>Secrets:</strong> never in git; use Vault, AWS Secrets Manager or Kubernetes Secrets mounted as files with <code>configtree:</code>.</li>
+    <li><strong>YAML traps:</strong> unquoted <code>on</code>/<code>off</code>/<code>yes</code>/<code>no</code> become booleans and leading-zero numbers can become octal; lists from a higher-priority source <strong>replace</strong> the whole list, maps merge by key.</li>
+    <li><strong>Type conversion:</strong> <code>Duration</code> accepts <code>30s</code>, <code>5m</code>, <code>PT30S</code>, but a plain number means milliseconds unless <code>@DurationUnit</code> says otherwise; <code>DataSize</code> accepts <code>10MB</code>.</li>
+    <li><strong>Runtime refresh:</strong> plain Boot reads config once at startup; Spring Cloud <code>@RefreshScope</code> + <code>POST /actuator/refresh</code> (or Spring Cloud Bus for all instances); <code>@Value</code> in normal singletons is not updated.</li>
+    <li><strong><code>/actuator/env</code>:</strong> values are masked by default in Boot 3 (<code>management.endpoint.env.show-values=never</code>).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="environment">
+  <h2>Environment, PropertySources and placeholders</h2>
+  <p>The <strong><code>Environment</code></strong> is Spring's single view of configuration. It models two things: <strong>properties</strong>, held in an ordered <code>MutablePropertySources</code> list, and <strong>profiles</strong>. A <code>PropertySource</code> is a named key-value source: a properties file, the OS environment, system properties, command-line arguments, a JSON blob, a Vault path.</p>
+  <ul>
+    <li><strong>Lookup:</strong> <code>environment.getProperty("server.port")</code> asks each source in order and returns the <strong>first</strong> value found. "Higher precedence" simply means "earlier in the list".</li>
+    <li><strong>Boot adds sources early:</strong> during <code>SpringApplication.run()</code>, before the context exists, so properties can drive auto-configuration conditions (see <a href="/spring-boot/auto-configuration/">Auto-configuration internals</a>).</li>
+    <li><strong><code>configurationProperties</code> source:</strong> Boot attaches it at the top; it wraps every other source and adds relaxed-name lookup, which is how <code>SERVER_PORT</code> answers a request for <code>server.port</code>.</li>
+  </ul>
+  <pre>// Print the effective property sources in order (useful once when learning)
+@Bean
+ApplicationRunner dumpSources(ConfigurableEnvironment env) {
+    return args -&gt; env.getPropertySources()
+            .forEach(ps -&gt; System.out.println(ps.getName()));
+}
+// configurationProperties
+// commandLineArgs
+// servletConfigInitParams
+// servletContextInitParams
+// systemProperties
+// systemEnvironment
+// random
+// Config resource 'file [config/application.yml]' via location 'optional:file:./config/'
+// Config resource 'class path resource [application-prod.yml]' via location 'optional:classpath:/'
+// Config resource 'class path resource [application.yml]' via location 'optional:classpath:/'</pre>
+
+  <h3>Placeholder resolution: ${...}</h3>
+  <p><strong><code>PropertySourcesPlaceholderConfigurer</code></strong> is a <code>BeanFactoryPostProcessor</code> that replaces <code>${...}</code> placeholders in bean definitions and <code>@Value</code> annotations with values from the Environment. Boot registers it automatically (<code>PropertyPlaceholderAutoConfiguration</code>).</p>
+  <pre>@Service
+class PaymentService {
+    PaymentService(@Value("${payments.gateway.url}") String gatewayUrl,          // required: fails startup if missing
+                   @Value("${payments.gateway.timeout:5s}") Duration timeout,    // default after the colon
+                   @Value("${payments.retry.max-attempts:3}") int maxAttempts) { ... }
+}
+
+# Placeholders can reference other properties, also inside application.yml
+payments:
+  gateway:
+    host: pay.internal
+    url: https://${payments.gateway.host}/v2</pre>
+  <ul>
+    <li>A missing key without a default fails startup with <code>Could not resolve placeholder 'payments.gateway.url'</code>, which is usually what you want.</li>
+    <li>If you declare your own <code>PropertySourcesPlaceholderConfigurer</code> <code>@Bean</code>, make the method <code>static</code>: it is a <code>BeanFactoryPostProcessor</code> and must be created before regular beans.</li>
+  </ul>
+
+  <h3>@PropertySource</h3>
+  <pre>@Configuration
+@PropertySource("classpath:pricing-rules.properties")
+@PropertySource(value = "file:/etc/orders/overrides.properties", ignoreResourceNotFound = true)
+class PricingConfig { }</pre>
+  <ul>
+    <li><strong>Loads <code>.properties</code> (and XML properties) only:</strong> YAML needs a custom <code>PropertySourceFactory</code>. In Boot, prefer <code>spring.config.import=classpath:pricing-rules.yml</code>, which supports YAML natively.</li>
+    <li><strong>Added late:</strong> <code>@PropertySource</code> files are added while configuration classes are parsed, during refresh. They are too late for <code>logging.*</code> and <code>spring.main.*</code>, and too late for conditions evaluated earlier.</li>
+    <li><strong>Low precedence:</strong> below every config file, OS variable and system property.</li>
+  </ul>
+  <pre>// Custom factory if you really need @PropertySource with YAML
+class YamlPropertySourceFactory implements PropertySourceFactory {
+    @Override
+    public PropertySource&lt;?&gt; createPropertySource(String name, EncodedResource resource) throws IOException {
+        Resource yaml = resource.getResource();
+        return new YamlPropertySourceLoader().load(yaml.getFilename(), yaml).get(0);   // first YAML document
+    }
+}
+
+@PropertySource(value = "classpath:pricing-rules.yml", factory = YamlPropertySourceFactory.class)</pre>
+</div>
+
+<hr>
+
+<div id="precedence">
+  <h2>Externalized configuration precedence</h2>
+  <p>Spring Boot lets you package defaults inside the jar and override them per environment without rebuilding. The rule of thumb: <strong>the closer a source is to the moment of deployment, the higher it wins</strong>. A file baked in at build time is a default; the platform's environment variables override it; an explicit command-line argument overrides both.</p>
+  <h3>The official order, lowest to highest</h3>
+  <p>The Boot reference documentation lists sources so that each later item overrides earlier ones:</p>
+  <table>
+    <thead>
+      <tr><th>#</th><th>Source (lowest precedence first)</th><th>Example</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>1</td><td>Default properties (<code>SpringApplication.setDefaultProperties</code>)</td><td>Fallbacks set in <code>main()</code></td></tr>
+      <tr><td>2</td><td><code>@PropertySource</code> on <code>@Configuration</code> classes</td><td><code>classpath:pricing-rules.properties</code></td></tr>
+      <tr><td>3</td><td>Config data files (see the next table)</td><td><code>application.yml</code>, <code>application-prod.yml</code></td></tr>
+      <tr><td>4</td><td><code>RandomValuePropertySource</code> (only <code>random.*</code>)</td><td><code>${random.uuid}</code>, <code>${random.int(1000,9999)}</code></td></tr>
+      <tr><td>5</td><td>OS environment variables</td><td><code>SERVER_PORT=9090</code></td></tr>
+      <tr><td>6</td><td>Java system properties</td><td><code>-Dserver.port=9091</code></td></tr>
+      <tr><td>7</td><td>JNDI attributes from <code>java:comp/env</code></td><td>Traditional app servers</td></tr>
+      <tr><td>8</td><td><code>ServletContext</code> init parameters</td><td><code>web.xml</code> / WAR deployment</td></tr>
+      <tr><td>9</td><td><code>ServletConfig</code> init parameters</td><td>WAR deployment</td></tr>
+      <tr><td>10</td><td><code>SPRING_APPLICATION_JSON</code> (env var or system property)</td><td><code>{"server":{"port":9092}}</code></td></tr>
+      <tr><td>11</td><td>Command-line arguments</td><td><code>--server.port=7070</code></td></tr>
+      <tr><td>12</td><td><code>properties</code> attribute of <code>@SpringBootTest</code> and test slice annotations</td><td><code>@SpringBootTest(properties = "...")</code></td></tr>
+      <tr><td>13</td><td><code>@DynamicPropertySource</code> in tests</td><td>Testcontainers JDBC URL</td></tr>
+      <tr><td>14</td><td><code>@TestPropertySource</code></td><td>Test-specific overrides</td></tr>
+      <tr><td>15</td><td>Devtools global settings (<code>$HOME/.config/spring-boot</code>), when devtools is active</td><td>Per-developer local settings</td></tr>
+    </tbody>
+  </table>
+  <h3>Order of config data files</h3>
+  <table>
+    <thead>
+      <tr><th>#</th><th>Config file (lowest first)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>3a</td><td><code>application.properties/yml</code> packaged inside the jar</td></tr>
+      <tr><td>3b</td><td><code>application-{profile}.properties/yml</code> packaged inside the jar</td></tr>
+      <tr><td>3c</td><td><code>application.properties/yml</code> outside the jar (<code>./</code>, <code>./config/</code>)</td></tr>
+      <tr><td>3d</td><td><code>application-{profile}.properties/yml</code> outside the jar</td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Pitfall:</b> an external <code>config/application.yml</code> next to the jar beats the packaged <code>application-prod.yml</code>, even though "prod" sounds more specific. External location wins over profile-specificity.</div>
+
+  <h3 id="precedence-example">Worked example: server.port from four places</h3>
+  <pre># application.yml inside the jar
+server:
+  port: 8080
+
+# application-prod.yml inside the jar
+server:
+  port: 9000
+
+# Kubernetes / shell
+export SERVER_PORT=9090
+
+java -jar order-service.jar --spring.profiles.active=prod --server.port=7070</pre>
+  <table>
+    <thead>
+      <tr><th>What is set</th><th>Effective port</th><th>Why</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Only <code>application.yml</code></td><td>8080</td><td>Packaged default (3a)</td></tr>
+      <tr><td>+ <code>prod</code> active</td><td>9000</td><td>Profile-specific file (3b) beats the generic file (3a)</td></tr>
+      <tr><td>+ <code>SERVER_PORT=9090</code></td><td>9090</td><td>OS environment (5) beats every config file (3), profile-specific or not</td></tr>
+      <tr><td>+ <code>-Dserver.port=9091</code></td><td>9091</td><td>System properties (6) beat environment variables (5)</td></tr>
+      <tr><td>+ <code>--server.port=7070</code></td><td><strong>7070</strong></td><td>Command line (11) beats everything except tests and devtools</td></tr>
+    </tbody>
+  </table>
+  <p>To see where a value came from on a running app, call <code>/actuator/env/server.port</code>: it lists every source that defines the key, in precedence order, with origins such as <code>System Environment Property "SERVER_PORT"</code> or <code>class path resource [application.yml] - 2:9</code>. In Boot 3 the values themselves are masked unless <code>show-values</code> is configured.</p>
+  <ul>
+    <li><strong>Disable command-line properties:</strong> <code>app.setAddCommandLineProperties(false)</code> for apps where arguments must not change configuration.</li>
+    <li><strong><code>SPRING_APPLICATION_JSON</code></strong> is handy when a platform only lets you set one environment variable: <code>SPRING_APPLICATION_JSON='{"payments":{"gateway":{"timeout":"3s"}}}'</code>.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> the one-liner, highest first: "command line &gt; <code>SPRING_APPLICATION_JSON</code> &gt; system properties &gt; env vars &gt; external profile file &gt; external file &gt; packaged profile file &gt; packaged file &gt; <code>@PropertySource</code> &gt; defaults". Then add the principle (deployment-time beats build-time), the external-beats-profile-file surprise, and how you check the winning source (<code>/actuator/env</code>).</div>
+</div>
+
+<hr>
+
+<div id="config-locations">
+  <h2>Config file locations and spring.config.import</h2>
+  <h3>Default search locations</h3>
+  <p>Boot looks for <code>application.properties</code> and <code>application.yml</code> in these locations, each later one overriding the earlier ones:</p>
+  <ol>
+    <li><code>classpath:/</code></li>
+    <li><code>classpath:/config/</code></li>
+    <li><code>./</code> (the current working directory)</li>
+    <li><code>./config/</code></li>
+    <li><code>./config/*/</code> (immediate child directories, for example one per mounted ConfigMap)</li>
+  </ol>
+  <ul>
+    <li><strong><code>.properties</code> beats <code>.yml</code></strong> when both exist in the same location. Pick one format per project.</li>
+    <li><strong><code>spring.config.name</code></strong> changes the base name from <code>application</code>.</li>
+    <li><strong><code>spring.config.location</code></strong> <em>replaces</em> the default locations; <strong><code>spring.config.additional-location</code></strong> <em>adds</em> locations on top of them (with higher precedence). Directory values must end with <code>/</code>.</li>
+    <li>These three are read very early, so set them as environment variables, system properties or command-line arguments, not inside <code>application.yml</code>.</li>
+    <li><strong>Missing locations fail startup</strong> (since Boot 2.4) unless prefixed with <code>optional:</code>.</li>
+  </ul>
+  <pre>java -jar order-service.jar --spring.config.additional-location=optional:file:/etc/orders/
+java -jar order-service.jar --spring.config.location=classpath:/,file:/etc/orders/application-overrides.yml</pre>
+
+  <h3>spring.config.import</h3>
+  <p><code>spring.config.import</code> (Boot 2.4+) loads additional config data from inside a config file. Imported values <strong>override</strong> the file that imports them. Each prefix is handled by a <code>ConfigDataLocationResolver</code>, which is how Spring Cloud plugs in remote sources.</p>
+  <pre>spring:
+  application:
+    name: order-service
+  config:
+    import:
+      - optional:file:./local-overrides.yml                 # developer-only file, absent in prod
+      - classpath:pricing-rules.yml                          # YAML works, unlike @PropertySource
+      - optional:configtree:/etc/secrets/                    # Kubernetes Secret volume (one file per key)
+      - optional:configserver:http://config-server:8888      # Spring Cloud Config
+      # - vault://                                           # Spring Cloud Vault
+      # - aws-secretsmanager:/secrets/order-service          # Spring Cloud AWS</pre>
+  <ul>
+    <li><strong><code>optional:</code></strong> continues startup if the location is unavailable; without it, an unreachable Config Server fails startup, which is often the safer choice in production.</li>
+    <li><strong><code>configtree:</code></strong> turns a directory tree into properties: the file <code>/etc/secrets/db/password</code> becomes <code>db.password</code> with the file content as value.</li>
+    <li>Imports are processed in declaration order; a later import overrides an earlier one.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="relaxed-binding">
+  <h2>Relaxed binding</h2>
+  <p><strong>Relaxed binding</strong> means a property can be written in several naming styles and still bind to the same <code>@ConfigurationProperties</code> field. The <strong>canonical form</strong> is lowercase kebab-case with dots: <code>payments.gateway.connect-timeout</code>.</p>
+  <table>
+    <thead>
+      <tr><th>Form</th><th>Example</th><th>Where to use it</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Kebab case (canonical)</td><td><code>payments.gateway.connect-timeout</code></td><td><code>.properties</code>, <code>.yml</code>, <code>@ConfigurationProperties</code> prefix</td></tr>
+      <tr><td>Camel case</td><td><code>payments.gateway.connectTimeout</code></td><td>Works, not recommended</td></tr>
+      <tr><td>Underscore</td><td><code>payments.gateway.connect_timeout</code></td><td>Works, not recommended</td></tr>
+      <tr><td>Upper case, underscores</td><td><code>PAYMENTS_GATEWAY_CONNECTTIMEOUT</code></td><td>OS environment variables</td></tr>
+    </tbody>
+  </table>
+  <h3>Environment variable mapping rules</h3>
+  <ul>
+    <li>Replace dots with underscores, remove dashes, uppercase: <code>server.port</code> becomes <code>SERVER_PORT</code>; <code>spring.main.log-startup-info</code> becomes <code>SPRING_MAIN_LOGSTARTUPINFO</code>.</li>
+    <li>More examples: <code>spring.datasource.url</code> is <code>SPRING_DATASOURCE_URL</code>; <code>app.payment.retry-count</code> is <code>APP_PAYMENT_RETRYCOUNT</code>; <code>app.retry-policy.max-attempts</code> is <code>APP_RETRYPOLICY_MAXATTEMPTS</code>.</li>
+    <li><strong>List indexes</strong> are surrounded by underscores: <code>payments.providers[0].name</code> becomes <code>PAYMENTS_PROVIDERS_0_NAME</code>.</li>
+    <li>Simple lists can also be one comma-separated value: <code>APP_CORS_ALLOWED_ORIGINS=https://shop.example.com,https://admin.example.com</code>.</li>
+    <li>Map keys with special characters need brackets in files (<code>app.routes[/api/orders]=orders-service</code>); environment variables cannot express them, so use a file or <code>SPRING_APPLICATION_JSON</code>.</li>
+  </ul>
+  <h3>Rules and limits</h3>
+  <ul>
+    <li><strong>Prefixes must be canonical:</strong> <code>@ConfigurationProperties("payments.gateway")</code>, never <code>"paymentsGateway"</code> or <code>"payments_gateway"</code>.</li>
+    <li><strong><code>@Value</code> has only limited relaxed binding:</strong> use the kebab-case form in <code>@Value("${payments.gateway.connect-timeout}")</code>; then the properties-file forms and the env var form still resolve, but other forms are not guaranteed.</li>
+    <li><strong>Unknown keys are ignored by default</strong> (<code>ignoreUnknownFields = true</code>), so a typo binds nothing and raises no error. The configuration processor's IDE warnings and validation catch this.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="yaml-tips">
+  <h2>YAML tips and multi-document files</h2>
+  <p><code>application.yml</code> and <code>application.properties</code> do the same job; YAML is hierarchical and supports several documents in one file. If both exist in the same location, <code>.properties</code> wins, so pick one format per project.</p>
+  <pre>spring:
+  application:
+    name: order-service
+---
+spring:
+  config:
+    activate:
+      on-profile: prod                    # this document only applies when "prod" is active
+server:
+  port: 8443
+---
+spring:
+  config:
+    activate:
+      on-cloud-platform: kubernetes       # applies only when Kubernetes is detected
+management:
+  endpoint:
+    health:
+      probes:
+        enabled: true
+---
+orders:
+  db-url: jdbc:postgresql://${DB_HOST:localhost}:5432/orders   # placeholder with default
+  feature-flag: "on"                      # quoted: unquoted on becomes boolean true
+  warehouse-code: "0712"                  # quoted: unquoted 0712 is read as an octal number
+  country: "NO"                           # quoted: unquoted NO becomes boolean false</pre>
+  <ul>
+    <li><strong><code>---</code></strong> separates documents; later documents override earlier ones. <code>spring.config.activate.on-profile</code> replaced the old <code>spring.profiles</code> key in Boot 2.4 (more in <a href="#profiles">Profiles</a>).</li>
+    <li><strong>YAML 1.1 type guessing</strong> (Boot's YAML parser): <code>on</code>, <code>off</code>, <code>yes</code>, <code>no</code> are booleans and numbers with a leading zero may be octal. <strong>Quote every value that must stay a string</strong>: codes, ZIP codes, versions like <code>"1.10"</code>.</li>
+    <li><strong>Placeholders</strong> (<code>${DB_HOST:localhost}</code>) work inside YAML values and are resolved against the whole Environment.</li>
+    <li><strong>Lists replace, maps merge:</strong> see <a href="#type-conversion">type conversion gotchas</a>.</li>
+    <li><strong><code>@PropertySource</code> cannot load YAML</strong> without a custom factory; use <code>spring.config.import</code> (see <a href="#environment">@PropertySource</a>).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="profiles">
+  <h2>Profiles</h2>
+  <p>A <strong>profile</strong> is a named, logical group of configuration and beans that is active only in some environments: <code>dev</code>, <code>test</code>, <code>prod</code>, or capabilities like <code>kafka</code> or <code>eu</code>.</p>
+  <h3>Activating profiles</h3>
+  <pre># Any property source works; these are the common ones
+java -jar order-service.jar --spring.profiles.active=prod,eu
+java -Dspring.profiles.active=prod -jar order-service.jar
+export SPRING_PROFILES_ACTIVE=prod                       # typical on Kubernetes
+
+# application.yml
+spring:
+  profiles:
+    default: local                 # used only when NO profile is active (built-in default is "default")
+    include: observability         # always added on top of the active profiles</pre>
+  <ul>
+    <li><strong>Order matters:</strong> with <code>prod,eu</code>, values in <code>application-eu.yml</code> override <code>application-prod.yml</code>: the last profile wins.</li>
+    <li><strong><code>spring.profiles.active</code> and <code>include</code> cannot be set inside profile-specific files or documents</strong> (since Boot 2.4): Boot fails with an <code>InvalidConfigDataPropertyException</code>. Use groups instead.</li>
+    <li><strong>Programmatic:</strong> <code>app.setAdditionalProfiles("eu")</code> in <code>main()</code>; tests use <code>@ActiveProfiles("test")</code>.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall: "my application-prod.yml is ignored".</b> Read the startup log first: <code>The following 1 profile is active: "prod"</code> or <code>No active profile set, falling back to 1 default profile: "default"</code>. Then check the file name (<code>application-prod.yml</code>, not <code>application_prod.yml</code>), its location, and whether someone tried to set <code>spring.profiles.active</code> inside a profile-specific file, which Boot rejects.</div>
+
+  <h3>Profile-specific files and multi-document YAML</h3>
+  <pre>src/main/resources/
+  application.yml          # shared defaults
+  application-dev.yml      # loaded when "dev" is active, overrides application.yml
+  application-prod.yml</pre>
+  <pre># One file, several documents separated by ---
+spring:
+  application:
+    name: order-service
+orders:
+  max-items-per-order: 50
+---
+spring:
+  config:
+    activate:
+      on-profile: prod             # Boot 2.4+; replaces the deprecated "spring.profiles" key
+orders:
+  max-items-per-order: 20
+---
+spring:
+  config:
+    activate:
+      on-profile: "prod &amp; eu"      # profile expression
+      on-cloud-platform: kubernetes  # both conditions must match
+orders:
+  vat-included: true</pre>
+  <p>In <code>.properties</code> files, documents are separated by a line containing <code>#---</code>. Later documents override earlier ones.</p>
+
+  <h3 id="profile-groups">Profile groups</h3>
+  <p>A <strong>profile group</strong> (Boot 2.4+) gives one name to several fine-grained profiles, so you activate <code>prod</code> and get <code>proddb</code> and <code>prodmq</code> as well.</p>
+  <pre># application.yml (must be in a non-profile-specific document)
+spring:
+  profiles:
+    group:
+      prod: "proddb,prodmq,observability"
+      dev: "localdb,embeddedmq"
+
+# application-proddb.yml   -&gt; datasource for the managed database
+# application-prodmq.yml   -&gt; broker settings
+# SPRING_PROFILES_ACTIVE=prod activates prod, proddb, prodmq, observability</pre>
+
+  <h3>@Profile on beans</h3>
+  <pre>@Configuration(proxyBeanMethods = false)
+class PaymentGatewayConfig {
+
+    @Bean
+    @Profile("prod")
+    PaymentGateway stripeGateway(StripeProperties props) { return new StripeGateway(props); }
+
+    @Bean
+    @Profile("!prod")                                   // everything except prod: a fake gateway
+    PaymentGateway fakeGateway() { return new FakeGateway(); }
+
+    @Bean
+    @Profile("prod &amp; eu")                              // both active
+    VatCalculator euVatCalculator() { return new EuVatCalculator(); }
+
+    @Bean
+    @Profile("(dev | test) &amp; !ci")                      // mixing &amp; and | needs parentheses
+    DataSeeder dataSeeder() { return new DataSeeder(); }
+}</pre>
+  <ul>
+    <li><code>@Profile</code> is itself a condition (<code>@Conditional(ProfileCondition.class)</code>), evaluated when bean definitions are registered.</li>
+    <li>It works on <code>@Component</code> classes, <code>@Configuration</code> classes and <code>@Bean</code> methods.</li>
+    <li>Check profiles in code with <code>environment.acceptsProfiles(Profiles.of("prod"))</code>, but prefer injecting different beans over <code>if (prod)</code> branches.</li>
+  </ul>
+
+  <h3>Structuring dev, test and prod</h3>
+  <ul>
+    <li><strong><code>application.yml</code>:</strong> safe defaults that are identical everywhere (timeouts, feature defaults, Jackson settings).</li>
+    <li><strong>Profile files:</strong> only what truly differs by environment <em>type</em>, such as the local database for <code>dev</code>.</li>
+    <li><strong>Environment variables or a config service:</strong> anything that differs per deployment (URLs, credentials, sizes) and every secret.</li>
+    <li><strong>Same artifact everywhere:</strong> build once, promote the same image; the environment supplies configuration (twelve-factor).</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> common anti-patterns are a profile per developer (<code>application-john.yml</code>; use an ignored <code>optional:file:</code> import instead), business logic switched by profile (<code>if prod</code> branches; use feature flags or properties), dozens of combinatorial profiles nobody can reason about, and production credentials in <code>application-prod.yml</code> in git.</div>
+</div>
+
+<hr>
+
+<div id="value-vs-configprops">
+  <h2>@Value vs @ConfigurationProperties</h2>
+  <table>
+    <thead>
+      <tr><th>Feature</th><th><code>@Value</code></th><th><code>@ConfigurationProperties</code></th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Granularity</td><td>One value per annotation</td><td>A whole group under a prefix</td></tr>
+      <tr><td>Relaxed binding</td><td>Limited</td><td>Full</td></tr>
+      <tr><td>Type safety</td><td>Basic conversion</td><td>Nested objects, lists, maps, enums, <code>Duration</code>, <code>DataSize</code></td></tr>
+      <tr><td>Validation</td><td>No</td><td><code>@Validated</code> + Jakarta constraints, fail fast at startup</td></tr>
+      <tr><td>IDE metadata / auto-completion</td><td>No</td><td>Yes, with <code>spring-boot-configuration-processor</code></td></tr>
+      <tr><td>SpEL (<code>#{...}</code>)</td><td>Yes</td><td>No</td></tr>
+      <tr><td>Defaults</td><td><code>${key:default}</code></td><td>Field initializers or <code>@DefaultValue</code></td></tr>
+      <tr><td>Immutability</td><td>Constructor injection of single values</td><td>Records / constructor binding</td></tr>
+      <tr><td>Refresh (Spring Cloud)</td><td>Only in <code>@RefreshScope</code> beans</td><td>JavaBean-style beans are re-bound on refresh</td></tr>
+      <tr><td>Testability</td><td>Values scattered across classes</td><td>One object, easy to construct in unit tests</td></tr>
+    </tbody>
+  </table>
+  <pre>// @Value: fine for one or two values, or when you need SpEL
+@Component
+class InvoiceNumberGenerator {
+    InvoiceNumberGenerator(@Value("${invoices.prefix:INV}") String prefix,
+                           @Value("#{T(java.time.ZoneId).of('${invoices.zone:UTC}')}") ZoneId zone) { ... }
+}</pre>
+
+  <h3>@ConfigurationProperties with a record</h3>
+  <pre>payments:
+  gateway:
+    base-url: https://pay.example.com
+    connect-timeout: 2s
+    read-timeout: 5000              # plain number: milliseconds, unless @DurationUnit says otherwise
+    max-payload: 2MB
+    api-key: ${PAYMENT_API_KEY}     # comes from the environment, never from git
+  retry:
+    max-attempts: 3
+    backoff: 200ms
+  providers:
+    - name: stripe
+      currencies: [USD, EUR]
+    - name: razorpay
+      currencies: [INR]
+  fee-percent-by-country:
+    IN: 2.0
+    US: 2.9</pre>
+  <pre>@ConfigurationProperties("payments")
+@Validated
+public record PaymentProperties(
+        @Valid @NotNull Gateway gateway,
+        @Valid @DefaultValue Retry retry,                         // @DefaultValue: never null even if absent
+        @NotEmpty List&lt;@Valid Provider&gt; providers,
+        Map&lt;String, BigDecimal&gt; feePercentByCountry) {
+
+    public record Gateway(
+            @NotNull URI baseUrl,
+            @DefaultValue("2s") Duration connectTimeout,
+            @DefaultValue("5s") Duration readTimeout,
+            @DefaultValue("1MB") DataSize maxPayload,
+            @NotBlank String apiKey) { }
+
+    public record Retry(
+            @Min(1) @Max(10) @DefaultValue("3") int maxAttempts,
+            @DurationUnit(ChronoUnit.MILLIS) @DefaultValue("200") Duration backoff) { }
+
+    public record Provider(@NotBlank String name, @NotEmpty Set&lt;Currency&gt; currencies) { }
+}</pre>
+  <pre>@SpringBootApplication
+@ConfigurationPropertiesScan("com.shop.payments.config")   // or @EnableConfigurationProperties(PaymentProperties.class)
+public class PaymentServiceApplication { ... }
+
+@Service
+class PaymentClient {
+    private final PaymentProperties.Gateway gateway;
+    PaymentClient(PaymentProperties props) {                 // injected like any bean
+        this.gateway = props.gateway();
+    }
+}</pre>
+  <h3>Binding rules to know</h3>
+  <ul>
+    <li><strong>Constructor binding (Boot 3):</strong> a class or record with a single parameterized constructor is bound through that constructor automatically. <code>@ConstructorBinding</code> (now in <code>org.springframework.boot.context.properties.bind</code>) is only needed to pick one constructor when there are several.</li>
+    <li><strong>Registration:</strong> constructor-bound classes must be registered by <code>@EnableConfigurationProperties</code> or <code>@ConfigurationPropertiesScan</code>. Annotating them with <code>@Component</code> does not work, because Spring would try to autowire the constructor parameters as beans.</li>
+    <li><strong>JavaBean style:</strong> a mutable class with a no-arg constructor and <strong>setters</strong> is bound after construction. It can also be a <code>@Component</code>.</li>
+    <li><strong>Third-party classes:</strong> put <code>@ConfigurationProperties("prefix")</code> on a <code>@Bean</code> method to bind properties onto an object you do not own, such as a <code>HikariDataSource</code>.</li>
+    <li><strong>Conversion:</strong> <code>Duration</code> accepts <code>500ms</code>, <code>30s</code>, <code>5m</code>, <code>PT30S</code>; <code>DataSize</code> accepts <code>512KB</code>, <code>10MB</code>; <code>@DurationUnit</code> / <code>@DataSizeUnit</code> set the unit for plain numbers.</li>
+    <li><strong>Validation:</strong> <code>@Validated</code> plus Jakarta constraints (<code>jakarta.validation.constraints.*</code>) run at startup and fail the application with a clear message. Requires <code>spring-boot-starter-validation</code>. Use <code>@Valid</code> on nested objects to cascade.</li>
+    <li><strong>Metadata:</strong> <code>spring-boot-configuration-processor</code> (an optional annotation processor) generates <code>META-INF/spring-configuration-metadata.json</code>, giving IDE auto-completion, Javadoc descriptions and warnings for unknown keys. Add hints in <code>additional-spring-configuration-metadata.json</code>.</li>
+  </ul>
+  <pre>&lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-configuration-processor&lt;/artifactId&gt;
+    &lt;optional&gt;true&lt;/optional&gt;
+&lt;/dependency&gt;</pre>
+  <pre>***************************
+APPLICATION FAILED TO START
+***************************
+
+Description:
+
+Binding to target com.shop.payments.config.PaymentProperties failed:
+
+    Property: payments.retry.max-attempts
+    Value: "25"
+    Origin: class path resource [application.yml] - 12:19
+    Reason: must be less than or equal to 10</pre>
+  <div class="tip-box"><b>Interview tip:</b> "I use @ConfigurationProperties records for anything that is a group of settings: they are immutable, validated at startup, documented in the IDE and trivial to construct in unit tests. I keep @Value for one-off values or when I genuinely need SpEL."</div>
+</div>
+
+<hr>
+
+<div id="type-conversion">
+  <h2>Type conversion gotchas</h2>
+  <p>Property values are strings; Boot's <code>ApplicationConversionService</code> converts them to the target type during binding. Most surprises come from units, collections and special map keys.</p>
+  <table>
+    <thead>
+      <tr><th>Type</th><th>Accepted values</th><th>Gotcha</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>Duration</code></td><td><code>500ms</code>, <code>30s</code>, <code>5m</code>, <code>2h</code>, ISO-8601 <code>PT30S</code></td><td>A plain <code>30</code> means 30 <strong>milliseconds</strong> unless <code>@DurationUnit(ChronoUnit.SECONDS)</code></td></tr>
+      <tr><td><code>DataSize</code></td><td><code>512KB</code>, <code>10MB</code>, <code>1GB</code></td><td>A plain number means bytes unless <code>@DataSizeUnit</code></td></tr>
+      <tr><td><code>List</code> / <code>Set</code></td><td><code>a,b,c</code> or a YAML list</td><td>A higher-priority source <strong>replaces the whole list</strong>; elements are never merged across profiles</td></tr>
+      <tr><td><code>Map</code></td><td>Nested keys</td><td>Keys from several sources <strong>merge</strong>; keys with <code>/</code>, <code>*</code> or <code>.</code> need brackets: <code>"[/api/**]": orders</code></td></tr>
+      <tr><td><code>enum</code></td><td><code>express</code>, <code>EXPRESS</code>, <code>same-day</code> for <code>SAME_DAY</code></td><td>Relaxed matching in binding; an unknown value fails startup</td></tr>
+      <tr><td><code>@Value</code> + <code>List</code></td><td><code>orders.regions=eu,us</code></td><td>Works with a comma-separated value, but not with a YAML list (that is stored as <code>orders.regions[0]</code>, <code>[1]</code>, so <code>${orders.regions}</code> does not resolve)</td></tr>
+    </tbody>
+  </table>
+  <pre># application.yml
+shipping:
+  timeout: 30                  # 30 ms, almost certainly not what was meant
+  routes:
+    "[/api/orders/**]": orders-service   # brackets keep the slashes and dots in the key
+    /api/users/**: users-service          # WITHOUT brackets: special characters are stripped from the key
+
+# application-prod.yml
+shipping:
+  regions: [eu]                # replaces the whole list from application.yml, it does not append</pre>
+  <pre>@ConfigurationProperties("shipping")
+public record ShippingProperties(
+        @DurationUnit(ChronoUnit.SECONDS) @DefaultValue("30") Duration timeout,   // now 30 seconds
+        Map&lt;String, String&gt; routes,
+        List&lt;String&gt; regions) { }</pre>
+
+  <h3 id="binding-failures">What a binding failure looks like</h3>
+  <p>When a value cannot be converted or fails validation, Boot's failure analyzer stops startup and names the property, the value and where it came from. That is the point of typed configuration: <strong>fix the configuration, not the code</strong>.</p>
+  <pre>***************************
+APPLICATION FAILED TO START
+***************************
+
+Description:
+
+Failed to bind properties under 'shipping.timeout' to java.time.Duration:
+
+    Property: shipping.timeout
+    Value: "30 seconds"
+    Origin: class path resource [application.yml] - 2:12
+    Reason: failed to convert java.lang.String to java.time.Duration
+
+Action:
+
+Update your application's configuration</pre>
+  <ul>
+    <li><strong>Conversion failure:</strong> "Failed to bind properties under '...' to ...": wrong format or unit, unknown enum constant, text in a numeric field.</li>
+    <li><strong>Validation failure:</strong> "Binding to target ... failed" with <code>Reason: must not be blank</code> or similar, from <code>@Validated</code> constraints (example in <a href="#value-vs-configprops">@Value vs @ConfigurationProperties</a>).</li>
+    <li><strong>Fix path:</strong> the <code>Origin</code> line tells you which file and line, or which environment variable, supplied the bad value; correct it there.</li>
+    <li><strong>For your own starters:</strong> register a custom <code>FailureAnalyzer</code> in <code>META-INF/spring.factories</code> to turn domain-specific misconfiguration into the same readable report.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="secrets">
+  <h2>Secrets and configuration servers</h2>
+  <p><strong>Rule zero:</strong> secrets (passwords, API keys, private keys, tokens) never go into git, the jar or the image. Configuration is code; secrets are runtime data owned by the platform. Below are the four mainstream approaches.</p>
+  <ul>
+    <li><strong>Never</strong> commit secrets in <code>application.yml</code> (git history keeps them forever), bake them into Docker images (anyone who can pull the image can read them) or log them.</li>
+    <li><strong>Options, simplest first:</strong> environment variables injected by the platform (visible in process listings and <code>docker inspect</code>); Kubernetes Secrets mounted as files and read with <code>configtree:</code>; a managed secret store (AWS Secrets Manager / Parameter Store, HashiCorp Vault) loaded via <code>spring.config.import</code>; or an External Secrets Operator / Secrets Store CSI driver that syncs cloud secrets into Kubernetes.</li>
+    <li><strong>Rotation:</strong> the app must pick up new credentials: refresh scope, a short connection-pool <code>max-lifetime</code> with dynamic credentials, a driver-level plugin, or simply a rolling restart after rotation.</li>
+  </ul>
+
+  <h3>Spring Cloud Config Server</h3>
+  <p>A <strong>Config Server</strong> is a Spring Boot app (<code>@EnableConfigServer</code>) that serves configuration from a backend, usually a <strong>git repository</strong>, so changes are versioned, reviewed and auditable.</p>
+  <pre># Config Server
+spring:
+  cloud:
+    config:
+      server:
+        git:
+          uri: https://git.example.com/platform/config-repo
+          default-label: main
+encrypt:
+  key: ${CONFIG_ENCRYPT_KEY}             # symmetric key for {cipher} values (or a keystore for RSA)
+
+# config-repo/order-service-prod.yml
+payments:
+  gateway:
+    api-key: '{cipher}AQBx3kG...'        # quoted in YAML; decrypted by the server before serving</pre>
+  <ul>
+    <li><strong>Endpoints:</strong> <code>/{application}/{profile}[/{label}]</code> returns JSON property sources; <code>/{application}-{profile}.yml</code> returns a merged file. <code>application</code> = <code>spring.application.name</code>, <code>profile</code> = active profiles, <code>label</code> = git branch, tag or commit.</li>
+    <li><strong>File resolution in the repo:</strong> <code>application.yml</code> (shared by all services) &lt; <code>order-service.yml</code> &lt; <code>order-service-prod.yml</code>.</li>
+    <li><strong>Encryption:</strong> <code>POST /encrypt</code> produces cipher text to commit as <code>{cipher}...</code>. Protect these endpoints; the git repo then contains no plain-text secrets, but the encryption key becomes the secret to guard.</li>
+  </ul>
+  <pre># Client (spring-cloud-starter-config)
+spring:
+  application:
+    name: order-service
+  config:
+    import: "configserver:http://config-server:8888"   # no optional: fail fast if the server is down
+  cloud:
+    config:
+      label: main</pre>
+
+  <h3>HashiCorp Vault</h3>
+  <p><strong>Vault</strong> is a secrets manager with fine-grained policies, audit logs and <strong>dynamic secrets</strong>: instead of a shared static password, Vault creates a unique database user per application instance with a <strong>lease</strong> (time to live) and revokes it when the lease expires.</p>
+  <pre># spring-cloud-starter-vault-config
+spring:
+  application:
+    name: order-service
+  config:
+    import: vault://
+  cloud:
+    vault:
+      uri: https://vault.internal:8200
+      authentication: KUBERNETES           # pod's service account token, no static Vault token
+      kubernetes:
+        role: order-service
+      kv:
+        enabled: true                      # static secrets from secret/order-service
+      database:
+        enabled: true                      # dynamic DB credentials
+        role: order-service-rw
+        # populates spring.datasource.username / spring.datasource.password</pre>
+  <ul>
+    <li>Spring Cloud Vault renews leases in the background (<code>SecretLeaseContainer</code>). When a lease reaches its maximum TTL, the credentials expire: plan rotation (restart before max TTL, or react to lease events and rebuild the pool).</li>
+    <li>Prefer platform authentication methods (Kubernetes, AWS IAM) over long-lived Vault tokens.</li>
+  </ul>
+
+  <h3>AWS Secrets Manager and Parameter Store</h3>
+  <pre># io.awspring.cloud:spring-cloud-aws-starter-secrets-manager
+# io.awspring.cloud:spring-cloud-aws-starter-parameter-store
+spring:
+  config:
+    import:
+      - aws-secretsmanager:/secrets/order-service/db       # JSON keys become properties
+      - optional:aws-parameterstore:/config/order-service/ # every parameter under the path
+  datasource:
+    username: ${username}                                    # keys from the secret's JSON
+    password: ${password}</pre>
+  <ul>
+    <li>Credentials come from the default AWS credentials chain: on EKS, an IAM role for the service account; never access keys in config.</li>
+    <li>Secrets Manager supports automatic rotation for RDS; make sure the application tolerates it (connection pool <code>max-lifetime</code> shorter than the rotation overlap, retry on authentication failure).</li>
+    <li>AWS-specific details (IAM policies, caching, cost, the JDBC wrapper's Secrets Manager plugin) are on <a href="/spring-boot/aws-integration/#secrets">AWS integration: secrets</a>.</li>
+  </ul>
+
+  <h3>Kubernetes ConfigMaps and Secrets</h3>
+  <pre># Secret mounted as files: one file per key
+volumes:
+  - name: db-credentials
+    secret:
+      secretName: order-service-db
+containers:
+  - name: order-service
+    volumeMounts:
+      - name: db-credentials
+        mountPath: /etc/secrets/db               # files: /etc/secrets/db/username, .../password
+        readOnly: true
+    env:
+      - name: SPRING_PROFILES_ACTIVE
+        value: prod
+      - name: SPRING_CONFIG_IMPORT
+        value: "optional:configtree:/etc/secrets/"
+
+# application-prod.yml
+spring:
+  datasource:
+    username: ${db.username}
+    password: ${db.password}</pre>
+  <ul>
+    <li><strong>Files over environment variables</strong> for secrets: environment variables leak through <code>/proc</code>, crash reports, child processes and <code>kubectl describe</code>-style tooling. Kubernetes Secrets are only base64-encoded, so enable encryption at rest and RBAC, or sync from Vault/AWS with an external-secrets operator.</li>
+    <li><strong>ConfigMaps</strong> for non-secret config: mount as <code>application.yml</code> into <code>./config/</code> or expose as environment variables.</li>
+    <li><strong>Rotation:</strong> mounted files are updated by the kubelet, but Spring reads them once at startup. Restart (rolling) or use a refresh mechanism.</li>
+  </ul>
+
+  <h3>Masking in Actuator</h3>
+  <pre>management:
+  endpoint:
+    env:
+      show-values: when-authorized       # Boot 3 default is never: every value shows as ******
+      roles: OPS
+    configprops:
+      show-values: when-authorized</pre>
+  <div class="warn-box"><b>Pitfall:</b> setting <code>show-values: always</code> on an exposed <code>/actuator/env</code> hands every secret to anyone who can reach the port. Keep actuator on a separate management port, behind authentication.</div>
+</div>
+
+<hr>
+
+<div id="refresh">
+  <h2>Refreshing configuration at runtime</h2>
+  <ul>
+    <li><strong>Plain Spring Boot:</strong> configuration is read once at startup. A change needs a restart; there is no built-in reload.</li>
+    <li><strong>Spring Cloud Context:</strong> <code>@RefreshScope</code> beans are re-created after <code>POST /actuator/refresh</code>, and <code>@ConfigurationProperties</code> beans are re-bound.</li>
+    <li><strong>Kubernetes-native alternative:</strong> change the ConfigMap and do a rolling restart. Simpler, auditable and predictable; many teams prefer it.</li>
+  </ul>
+  <pre>@Service
+@RefreshScope                                  // proxy; the target is rebuilt after a refresh
+class DiscountService {
+    private final BigDecimal festiveDiscount;
+    DiscountService(@Value("${discounts.festive:0}") BigDecimal festiveDiscount) {
+        this.festiveDiscount = festiveDiscount;
+    }
+}
+
+# 1. change the value in git
+# 2. one instance:   curl -X POST http://order-service:8080/actuator/refresh
+#    all instances:  curl -X POST http://order-service:8080/actuator/busrefresh   (Spring Cloud Bus)</pre>
+  <ul>
+    <li><strong><code>/actuator/refresh</code></strong> (Spring Cloud Context) re-reads the Environment, publishes an <code>EnvironmentChangeEvent</code>, re-binds <code>@ConfigurationProperties</code> beans and clears the <code>@RefreshScope</code> cache. It returns the list of changed keys.</li>
+    <li><strong>Spring Cloud Bus</strong> broadcasts the refresh over Kafka or RabbitMQ so every instance refreshes; a git webhook can trigger it automatically.</li>
+  </ul>
+  <p>What changes and what does not, plus the caveats (proxy semantics, expensive beans, fleet consistency, auditability), are in <a href="#q5-refresh">the refresh question</a>.</p>
+</div>
+
+<hr>
+
+<div id="programmatic">
+  <h2>Accessing configuration programmatically</h2>
+  <pre>@Component
+class ReportScheduler {
+    private final Environment env;
+    ReportScheduler(Environment env) { this.env = env; }
+
+    void configure() {
+        String cron = env.getProperty("reports.cron", "0 0 2 * * *");               // with default
+        int batch = env.getProperty("reports.batch-size", Integer.class, 500);      // typed
+        String bucket = env.getRequiredProperty("reports.s3-bucket");               // throws if missing
+        boolean prod = env.acceptsProfiles(Profiles.of("prod"));
+    }
+}
+
+// Binder: @ConfigurationProperties-style binding without a bean, e.g. in an
+// EnvironmentPostProcessor or a Condition, where beans do not exist yet
+Binder binder = Binder.get(environment);
+PaymentProperties props = binder.bind("payments", PaymentProperties.class)
+        .orElseThrow(() -&gt; new IllegalStateException("payments.* not configured"));
+List&lt;String&gt; origins = binder.bind("app.cors.allowed-origins", Bindable.listOf(String.class))
+        .orElse(List.of());</pre>
+  <ul>
+    <li>Prefer injecting typed <code>@ConfigurationProperties</code> beans in business code; <code>Environment</code> lookups are stringly typed and invisible to IDE metadata.</li>
+    <li><code>Binder</code> gives you full relaxed binding and conversion, which <code>Environment.getProperty</code> does not.</li>
+    <li>To contribute properties before the context exists, implement an <code>EnvironmentPostProcessor</code> and register it in <code>META-INF/spring.factories</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet</h2>
+  <table>
+    <thead>
+      <tr><th>Need</th><th>Use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Override one value at deploy time</td><td>Environment variable (<code>SERVER_PORT</code>) or <code>--server.port</code></td></tr>
+      <tr><td>Find which source won</td><td><code>/actuator/env/{key}</code></td></tr>
+      <tr><td>Extra config file, YAML</td><td><code>spring.config.import=optional:file:...</code></td></tr>
+      <tr><td>Replace or add search locations</td><td><code>spring.config.location</code> / <code>additional-location</code></td></tr>
+      <tr><td>Environment-type differences</td><td><code>application-{profile}.yml</code>, profile groups</td></tr>
+      <tr><td>Bean only in some environments</td><td><code>@Profile("prod &amp; eu")</code> or <code>@ConditionalOnProperty</code></td></tr>
+      <tr><td>Group of typed settings</td><td><code>@ConfigurationProperties</code> record + <code>@Validated</code></td></tr>
+      <tr><td>One value or SpEL</td><td><code>@Value("${key:default}")</code></td></tr>
+      <tr><td>Secrets on Kubernetes</td><td>Secret volume + <code>configtree:</code>, or Vault / AWS import</td></tr>
+      <tr><td>Change config without restart</td><td><code>@RefreshScope</code> + <code>/actuator/refresh</code> or Bus</td></tr>
+      <tr><td>Properties in tests</td><td><code>@SpringBootTest(properties)</code>, <code>@TestPropertySource</code>, <code>@DynamicPropertySource</code></td></tr>
+      <tr><td>Bind before beans exist</td><td><code>Binder.get(environment)</code></td></tr>
+      <tr><td>Plain number as seconds, not ms</td><td><code>@DurationUnit(ChronoUnit.SECONDS)</code></td></tr>
+      <tr><td>String that looks like a boolean or number</td><td>Quote it in YAML: <code>"on"</code>, <code>"0712"</code></td></tr>
+      <tr><td>Map key with <code>/</code> or <code>*</code></td><td>Brackets: <code>"[/api/**]"</code></td></tr>
+      <tr><td>Fail fast on missing config</td><td>Validated record, or <code>${KEY}</code> without default</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#environment">What are the <code>Environment</code> and a <code>PropertySource</code>, and how is a property looked up?</a></li>
+    <li><a href="#environment">Who resolves <code>${...}</code> placeholders, and why can't <code>@PropertySource</code> load YAML?</a></li>
+    <li><a href="#q1-precedence">Env var vs <code>application.yml</code> vs command line: which wins and why?</a></li>
+    <li><a href="#precedence">Does an external <code>application.yml</code> beat a packaged <code>application-prod.yml</code>?</a></li>
+    <li><a href="#config-locations">What is the difference between <code>spring.config.location</code> and <code>spring.config.additional-location</code>?</a></li>
+    <li><a href="#config-locations">What can <code>spring.config.import</code> load, and what does <code>optional:</code> do?</a></li>
+    <li><a href="#precedence-example"><code>application.yml</code> 8080, <code>application-prod.yml</code> 9000, <code>SERVER_PORT=9500</code>, <code>--server.port=9999</code> with prod active: which port?</a></li>
+    <li><a href="#relaxed-binding">How does relaxed binding map <code>payments.providers[0].name</code> and <code>app.retry-policy.max-attempts</code> to environment variables?</a></li>
+    <li><a href="#yaml-tips"><code>application.properties</code> vs <code>application.yml</code>: which wins, and which YAML values must be quoted?</a></li>
+    <li><a href="#profiles">How do you activate profiles, and which profile wins when several are active?</a></li>
+    <li><a href="#q3-profile-groups">How do profile groups work, and how do you structure dev/test/prod configuration?</a></li>
+    <li><a href="#profiles">What is <code>spring.config.activate.on-profile</code>, and what did it replace?</a></li>
+    <li><a href="#profiles">Your <code>application-prod.yml</code> is ignored: what do you check?</a></li>
+    <li><a href="#q2-value-vs-configprops">When would you use <code>@Value</code> and when <code>@ConfigurationProperties</code>?</a></li>
+    <li><a href="#value-vs-configprops">How do records and constructor binding work in Boot 3?</a></li>
+    <li><a href="#value-vs-configprops">Bind <code>app.payment</code> (api-key, timeout, currencies) to an immutable type that fails startup if <code>api-key</code> is blank or <code>timeout</code> is missing.</a></li>
+    <li><a href="#type-conversion">What does <code>timeout: 30</code> bind to in a <code>Duration</code>? Do lists from two profiles merge?</a></li>
+    <li><a href="#binding-failures">Startup fails with "Failed to bind properties under ..." or "Binding to target ... failed": how do you read and fix it?</a></li>
+    <li><a href="#q6-null-properties">Your <code>@ConfigurationProperties</code> field is always null: what could be wrong?</a></li>
+    <li><a href="#q4-secrets">How do you manage secrets on Kubernetes and AWS? How should an app on EKS get its DB password?</a></li>
+    <li><a href="#config-locations">What does <code>optional:configtree:/etc/secrets/</code> do?</a></li>
+    <li><a href="#secrets">How does Spring Cloud Config Server resolve <code>/{application}/{profile}/{label}</code>?</a></li>
+    <li><a href="#q5-refresh">How do you refresh config at runtime without a restart, and what are the caveats?</a></li>
+    <li><a href="#q7-placeholder">Startup fails with "Could not resolve placeholder": how do you fix it?</a></li>
+    <li><a href="#q8-test-properties">How do you override properties in tests, including Testcontainers URLs?</a></li>
+    <li><a href="#programmatic">When would you use the <code>Binder</code> API instead of injection?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="externalized-configuration-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-precedence">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">Config precedence: env var vs application.yml vs command line. Which wins and why?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The <strong>command-line argument wins</strong>, then the <strong>environment variable</strong>, then <code>application.yml</code>. Spring Boot builds the <code>Environment</code> as an ordered list of property sources and returns the first match; command-line arguments are placed above system properties, which are above OS environment variables, which are above all config files. The design principle is that configuration decided closer to deployment overrides defaults packaged at build time, so one immutable artifact can run everywhere.</p>
+      <h4>Example</h4>
+      <pre># application.yml (in the jar)       server.port: 8080
+# Kubernetes env                      SERVER_PORT=9090
+java -jar app.jar --server.port=7070  # effective: 7070
+java -jar app.jar                     # effective: 9090 (env var beats the file)</pre>
+      <h4>The full picture, highest first</h4>
+      <p>Devtools global settings &gt; test properties &gt; command line &gt; <code>SPRING_APPLICATION_JSON</code> &gt; servlet/JNDI parameters &gt; system properties &gt; OS environment &gt; <code>random.*</code> &gt; config files (external profile &gt; external &gt; packaged profile &gt; packaged) &gt; <code>@PropertySource</code> &gt; default properties. The numbered table and a four-source worked example are in <a href="#precedence">Externalized configuration precedence</a>.</p>
+      <h4>Trick variant</h4>
+      <p><code>application.yml</code> says 8080, <code>application-prod.yml</code> says 9000, <code>SERVER_PORT=9500</code>, and the app starts with <code>--server.port=9999 --spring.profiles.active=prod</code>. Answer: <strong>9999</strong>. Without the argument: 9500, because the environment variable beats every file, profile-specific or not.</p>
+      <h4>Details that impress</h4>
+      <ul>
+        <li><strong>Why env vars still need relaxed binding:</strong> <code>SERVER_PORT</code> is a different string from <code>server.port</code>; Boot's <code>configurationProperties</code> source maps the names. <code>@Value</code> has weaker relaxed binding than <code>@ConfigurationProperties</code>, so use kebab-case keys in <code>@Value</code>.</li>
+        <li><strong>Profile files are still files:</strong> <code>application-prod.yml</code> beats <code>application.yml</code> but never beats an environment variable.</li>
+        <li><strong>Imports override their importer:</strong> values from <code>spring.config.import=configserver:</code> beat the local <code>application.yml</code> but not env vars or command-line args.</li>
+        <li><strong>Verify, don't guess:</strong> <code>/actuator/env/server.port</code> lists every source defining the key in order, with its origin (file and line, or env var name).</li>
+        <li><strong>Security angle:</strong> anyone who can set environment variables or arguments can override configuration; disable command-line properties with <code>setAddCommandLineProperties(false)</code> if that matters.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I explain the order as build-time defaults, then platform configuration, then explicit operator intent, with tests on top. The one surprise I always mention is that an external application.yml beats a packaged application-prod.yml; and when production behaves unexpectedly, I check /actuator/env for the key rather than reasoning from memory."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-value-vs-configprops">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">@Value vs @ConfigurationProperties: when would you use each?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">I use <code>@ConfigurationProperties</code> for any <strong>group of related settings</strong>: it binds a whole prefix into a typed (ideally immutable record) object with full relaxed binding, nested objects, lists, maps, <code>Duration</code>/<code>DataSize</code> conversion, startup validation and IDE metadata. I use <code>@Value</code> for a <strong>single, isolated value</strong> or when I need <strong>SpEL</strong>. In practice, when a class has more than two <code>@Value</code> annotations with the same prefix, it is time to introduce a properties record.</p>
+      <h4>Wrong vs right</h4>
+      <pre>// WRONG: scattered strings, no validation, typos found in production, hard to unit test
+@Service
+class ShippingService {
+    @Value("${shipping.carrier.url}") String url;
+    @Value("${shipping.carrier.timeout}") int timeoutMs;          // unit is implicit
+    @Value("${shipping.carrier.retries:3}") int retries;
+    @Value("${shipping.free-above:999}") BigDecimal freeAbove;
+}
+
+// RIGHT: one validated, immutable, documented object
+@ConfigurationProperties("shipping")
+@Validated
+record ShippingProperties(@Valid @NotNull Carrier carrier,
+                          @DefaultValue("999") BigDecimal freeAbove) {
+    record Carrier(@NotNull URI url,
+                   @DefaultValue("3s") Duration timeout,
+                   @Min(0) @DefaultValue("3") int retries) { }
+}
+
+@Service
+class ShippingService {
+    private final ShippingProperties props;
+    ShippingService(ShippingProperties props) { this.props = props; }
+}
+
+// Unit test: no Spring context needed
+var props = new ShippingProperties(
+        new ShippingProperties.Carrier(URI.create("http://fake"), Duration.ofSeconds(1), 0),
+        BigDecimal.TEN);</pre>
+      <h4>Where @Value is the better tool</h4>
+      <ul>
+        <li>SpEL: <code>@Value("#{${orders.max-items} * 2}")</code>, <code>@Value("#{systemProperties['user.region']}")</code>.</li>
+        <li>A single flag in a small class: <code>@Value("${features.new-checkout:false}") boolean newCheckout</code>.</li>
+        <li>Annotation attributes that accept placeholders anyway: <code>@Scheduled(cron = "${reports.cron}")</code>, <code>@KafkaListener(topics = "${orders.topic}")</code>.</li>
+      </ul>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li><code>@Value</code> on a <code>static</code> field is never injected.</li>
+        <li><code>@Value</code> without a default on an optional key fails startup; with a default, a typo in the key silently uses the default.</li>
+        <li><code>@ConfigurationProperties</code> records must be registered via <code>@EnableConfigurationProperties</code> or <code>@ConfigurationPropertiesScan</code>, not <code>@Component</code>.</li>
+        <li>Validation needs <code>spring-boot-starter-validation</code>; without a provider, <code>@Validated</code> does nothing.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I treat configuration as a typed API of the service. A properties record is that API: its Javadoc becomes IDE help through the configuration processor, its constraints fail the deployment instead of the first customer request, and it can be built in a plain unit test. @Value is my escape hatch for SpEL and one-off values."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-profile-groups">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">How do profile groups work, and how do you structure config for dev, test and prod?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A profile group, defined with <code>spring.profiles.group.&lt;name&gt;</code> in a non-profile-specific document, expands one profile into several: activating <code>prod</code> also activates <code>proddb</code> and <code>prodmq</code>. It replaces the old practice of setting <code>spring.profiles.include</code> inside profile files, which Boot 2.4+ rejects. For structure, I keep shared defaults in <code>application.yml</code>, environment-type differences in small profile files composed through groups, and per-deployment values and secrets in environment variables or a secret store, building one artifact for all environments.</p>
+      <h4>Example</h4>
+      <pre># application.yml
+spring:
+  profiles:
+    default: local
+    group:
+      local: "h2,mock-payments"
+      test:  "postgres,mock-payments"
+      prod:  "postgres,kafka,observability"
+orders:
+  max-items-per-order: 50          # same everywhere
+
+# application-postgres.yml
+spring:
+  datasource:
+    url: ${DB_URL}                 # value supplied by the environment
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+
+# application-mock-payments.yml
+payments:
+  gateway:
+    base-url: http://localhost:9999   # WireMock</pre>
+      <pre>// Beans follow the same capability profiles, not environment names
+@Bean @Profile("mock-payments") PaymentGateway fakeGateway() { ... }
+@Bean @Profile("!mock-payments") PaymentGateway stripeGateway(PaymentProperties p) { ... }</pre>
+      <h4>Rules I follow</h4>
+      <ul>
+        <li><strong>Profiles describe capabilities</strong> (<code>postgres</code>, <code>kafka</code>, <code>mock-payments</code>); groups map environments to capabilities. Adding a <code>staging</code> environment becomes one line.</li>
+        <li><strong>Never put secrets or per-deployment URLs in profile files</strong>; they come from the platform.</li>
+        <li><strong>Tests:</strong> <code>@ActiveProfiles("test")</code>, plus <code>@DynamicPropertySource</code> for Testcontainers values.</li>
+        <li><strong>Local overrides:</strong> <code>spring.config.import=optional:file:./config/local.yml</code>, git-ignored, instead of personal profiles.</li>
+        <li><strong>Prefer properties over profiles for behavior:</strong> <code>@ConditionalOnProperty("features.loyalty.enabled")</code> is clearer than <code>@Profile("prod")</code> for a feature switch.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I model profiles as capabilities and use groups to compose them per environment. That keeps the number of files small, avoids if-prod logic, and means prod and staging differ only in the values injected by the platform, not in code paths."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-secrets">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">How do you manage secrets in a Spring Boot app on Kubernetes or AWS?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Secrets live in a dedicated secret store, not in git or the image: HashiCorp Vault, AWS Secrets Manager / Parameter Store, or Kubernetes Secrets (ideally synced from one of those). The application authenticates with its platform identity (Kubernetes service account, IAM role for the service account) and loads secrets at startup through <code>spring.config.import</code> (<code>vault://</code>, <code>aws-secretsmanager:</code>) or from files mounted from a Secret via <code>configtree:</code>. I also plan for rotation, mask values in Actuator and keep secrets out of logs.</p>
+      <h4>Options compared</h4>
+      <table>
+        <thead>
+          <tr><th>Option</th><th>Strength</th><th>Watch out for</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>K8s Secret as files + <code>configtree:</code></td><td>Simple, no extra library</td><td>Base64 only: encryption at rest, RBAC; read once at startup</td></tr>
+          <tr><td>K8s Secret as env vars</td><td>Simplest</td><td>Leaks via process info and dumps; no rotation without restart</td></tr>
+          <tr><td>Vault (<code>vault://</code>)</td><td>Dynamic DB credentials, leases, audit</td><td>Lease max TTL and pool rotation; Vault availability</td></tr>
+          <tr><td>AWS Secrets Manager</td><td>Managed, RDS rotation, IAM</td><td>Cost per call, region config, rotation handling</td></tr>
+          <tr><td>External Secrets Operator / Secrets Store CSI driver</td><td>Cloud store stays the source of truth; apps just read files</td><td>One more operator to run; sync interval</td></tr>
+          <tr><td>Config Server <code>{cipher}</code></td><td>Encrypted values in git</td><td>The encryption key becomes the secret</td></tr>
+        </tbody>
+      </table>
+      <h4>Kubernetes with files</h4>
+      <pre>env:
+  - name: SPRING_CONFIG_IMPORT
+    value: "optional:configtree:/etc/secrets/"
+volumeMounts:
+  - name: db-credentials                 # Secret "order-service-db" with keys username, password
+    mountPath: /etc/secrets/db
+    readOnly: true
+
+# application.yml
+spring:
+  datasource:
+    username: ${db.username}
+    password: ${db.password}</pre>
+      <h4>AWS</h4>
+      <pre>spring:
+  config:
+    import: aws-secretsmanager:/secrets/order-service/db     # JSON {"username": "...", "password": "..."}
+  datasource:
+    username: ${username}
+    password: ${password}
+    hikari:
+      max-lifetime: 15m                                       # connections recycle and pick up rotated creds</pre>
+      <h4>Hygiene checklist</h4>
+      <ul>
+        <li>Secret scanning in CI (and pre-commit hooks) to stop leaks before they reach git history.</li>
+        <li><code>/actuator/env</code> and <code>/actuator/configprops</code> values masked (Boot 3 default <code>never</code>); actuator on a separate port with auth.</li>
+        <li>Never log configuration objects that contain secrets; override <code>toString()</code> on properties records with secret fields.</li>
+        <li>Least privilege: each service can read only its own path.</li>
+        <li>Rotation tested: what happens to open connections when the password changes?</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The question I ask is not where to store the secret but how the app proves its identity to get it, and what happens on rotation. Platform identity removes the 'secret zero' problem, and short connection max-lifetime plus dynamic credentials turn rotation into a non-event."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-refresh">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">How do you refresh config at runtime without a restart, and what are the caveats?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">With Spring Cloud, a <code>POST /actuator/refresh</code> re-reads the property sources (for example from Config Server), publishes an <code>EnvironmentChangeEvent</code>, re-binds <code>@ConfigurationProperties</code> beans and destroys the cached instances of <code>@RefreshScope</code> beans so they are recreated with new values on next use. Spring Cloud Bus broadcasts the refresh to all instances (<code>/actuator/busrefresh</code>). The caveats: only those beans see changes, infrastructure such as pools and ports does not change, and instances can briefly disagree.</p>
+      <h4>What does and does not change</h4>
+      <table>
+        <thead>
+          <tr><th>Usage</th><th>After refresh</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>@Value</code> in a plain singleton</td><td>Unchanged (injected once)</td></tr>
+          <tr><td><code>@Value</code> in a <code>@RefreshScope</code> bean</td><td>New value on next method call</td></tr>
+          <tr><td>JavaBean-style <code>@ConfigurationProperties</code></td><td>Re-bound</td></tr>
+          <tr><td>Values copied into fields of other beans at startup</td><td>Unchanged</td></tr>
+          <tr><td><code>server.port</code>, thread pools, DataSource pool size</td><td>Unchanged; needs restart</td></tr>
+          <tr><td><code>environment.getProperty(...)</code> called at use time</td><td>New value</td></tr>
+        </tbody>
+      </table>
+      <h4>Caveats</h4>
+      <ul>
+        <li><strong>Refresh scope is a proxy:</strong> the bean is rebuilt lazily; in-flight calls finish on the old instance, and any state in the bean is lost. Final classes or methods cannot be proxied.</li>
+        <li><strong>Expensive beans</strong> (DataSource, HTTP clients) in refresh scope get torn down and rebuilt, causing connection churn and latency spikes.</li>
+        <li><strong>Consistency:</strong> Bus delivery is asynchronous; for a short time, instances run with different values. Avoid refreshing values that must change atomically across the fleet.</li>
+        <li><strong>Security and auditability:</strong> the refresh endpoint must be protected; a changed git file is reviewed, but a manual refresh at 3 a.m. is a production change with no deployment record.</li>
+        <li><strong>Testing:</strong> a config change that never went through CI can break the app at runtime; validation (<code>@Validated</code>) still applies on re-bind, but misbehavior may only surface under traffic.</li>
+      </ul>
+      <h4>Alternatives</h4>
+      <ul>
+        <li><strong>Rolling restart</strong> with immutable config: on Kubernetes, a ConfigMap change plus a rollout is simple and auditable; often the best default.</li>
+        <li><strong>Feature-flag services</strong> (OpenFeature, LaunchDarkly, Unleash) for business toggles that change often and need targeting.</li>
+        <li><strong>Spring Cloud Kubernetes</strong> can watch ConfigMaps and Secrets and trigger a refresh or restart.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Runtime refresh is a sharp tool. I use it for a small set of tunables like rate limits and feature thresholds, in @ConfigurationProperties or @RefreshScope beans, and I keep connection-level and structural config immutable, changed only by a rolling restart. Anything that toggles business behavior per customer belongs in a feature-flag system, not in refreshed properties."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-null-properties">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">Your @ConfigurationProperties field is always null or the default. What could be wrong?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Either the value never reaches the Environment, or binding cannot write it into the object. The usual causes are: the class is not registered as a configuration properties bean (or is created with <code>new</code>); a JavaBean-style class has no setters; the prefix or key does not match (typo, wrong nesting, camelCase prefix); the property sits in a profile file whose profile is not active; you read the field in the constructor before binding; or you read fields directly on a proxy. Unknown keys are silently ignored, so a typo produces no error.</p>
+      <h4>Diagnosis by symptom</h4>
+      <table>
+        <thead>
+          <tr><th>Cause</th><th>How to spot it</th><th>Fix</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Not registered; object created with <code>new</code></td><td>Missing from <code>/actuator/configprops</code></td><td><code>@EnableConfigurationProperties</code> / <code>@ConfigurationPropertiesScan</code>; inject it</td></tr>
+          <tr><td>No setters on a JavaBean-style class (Lombok <code>@Getter</code> only)</td><td>Bean listed but fields null</td><td>Add setters, or use a record</td></tr>
+          <tr><td>Key mismatch: <code>payment.</code> vs <code>payments.</code>, YAML indentation</td><td><code>/actuator/env</code> shows the key under a different name</td><td>Fix the key; use the configuration processor for IDE warnings</td></tr>
+          <tr><td>Prefix not kebab-case (<code>"paymentGateway"</code>)</td><td>Startup error or no binding</td><td><code>"payment-gateway"</code></td></tr>
+          <tr><td>Profile file not active / file not loaded</td><td>Key absent in <code>/actuator/env</code></td><td>Activate the profile; check file name and location</td></tr>
+          <tr><td>Wrong env var name (<code>PAYMENTS_GATEWAY_API-KEY</code>)</td><td>Env var present, key absent</td><td><code>PAYMENTS_GATEWAY_APIKEY</code></td></tr>
+          <tr><td>Reading a field in the constructor of a JavaBean-style class</td><td>Null only during construction</td><td>Use constructor binding, or <code>@PostConstruct</code></td></tr>
+          <tr><td><code>static</code> fields</td><td>Always null</td><td>Binding ignores statics; make them instance fields</td></tr>
+          <tr><td>Accessing fields directly on a CGLIB proxy (e.g. <code>@RefreshScope</code>)</td><td>Fields null, getters fine</td><td>Always use accessors</td></tr>
+          <tr><td>Nested object null (no keys under it)</td><td>Nested field null, NPE later</td><td><code>@DefaultValue</code> on the nested record component, or initialize the field</td></tr>
+          <tr><td>Record annotated with <code>@Component</code></td><td>Startup fails: constructor parameters treated as beans</td><td>Register via scan or <code>@EnableConfigurationProperties</code></td></tr>
+        </tbody>
+      </table>
+      <pre>// WRONG: Lombok @Getter only, nothing can be bound; and a camelCase prefix
+@Getter
+@Component
+@ConfigurationProperties("paymentGateway")
+class GatewayProps {
+    private String apiKey;
+    private Duration timeout;
+}
+
+// RIGHT
+@ConfigurationProperties("payment-gateway")
+@Validated
+record GatewayProps(@NotBlank String apiKey, @DefaultValue("5s") Duration timeout) { }</pre>
+      <h4>Make it impossible next time</h4>
+      <ul>
+        <li>Records plus <code>@NotNull</code>/<code>@NotBlank</code> and <code>@Validated</code>: a missing value fails startup instead of producing a null.</li>
+        <li><code>spring-boot-configuration-processor</code>: unknown keys are highlighted in the IDE.</li>
+        <li><code>@ConfigurationProperties(ignoreUnknownFields = false)</code> for strict prefixes owned entirely by the class.</li>
+        <li>A binding test with <code>ApplicationContextRunner().withPropertyValues(...)</code>.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I split the problem in two: is the value in the Environment (check /actuator/env) and is the bean bound (check /actuator/configprops)? That instantly tells me whether it is a config-source problem or a binding problem. And I prevent the whole class of bugs with validated records, so a missing value is a failed deployment, not a NullPointerException in production."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-placeholder">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">Startup fails with "Could not resolve placeholder" in production but works locally. How do you approach it?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <pre>Error creating bean with name 'paymentService' ...
+  ... Could not resolve placeholder 'payments.gateway.url' in value "${payments.gateway.url}"</pre>
+      <p class="ans-direct">The key is defined somewhere locally (an IDE run configuration, a <code>dev</code> profile file, a git-ignored local file, a shell variable) but not in production. I find where it comes from locally, decide whether it is mandatory, and then either supply it in production through the proper channel (environment variable, ConfigMap, secret store) or give it a safe default.</p>
+      <h4>Checklist</h4>
+      <ol>
+        <li><strong>Which profiles are active</strong> in production? The startup log prints "The following profiles are active". A value only in <code>application-dev.yml</code> does not exist in <code>prod</code>.</li>
+        <li><strong>Environment variable name</strong> correct? <code>PAYMENTS_GATEWAY_URL</code> for <code>payments.gateway.url</code>; dashes are removed, not converted.</li>
+        <li><strong>Import failed silently?</strong> An <code>optional:</code> Config Server or <code>configtree:</code> import that was unreachable or empty loads nothing.</li>
+        <li><strong>Placeholder chains:</strong> <code>url: https://${host}/api</code> fails if <code>host</code> is missing even when <code>url</code> is set elsewhere at lower precedence.</li>
+        <li><strong>Defaults vs fail-fast:</strong> for genuinely required values (credentials, URLs), keep no default and fail fast. A default like <code>${payments.gateway.url:http://localhost}</code> would start fine and then fail on every request.</li>
+      </ol>
+      <pre># Make requirements explicit and validated instead of scattered placeholders
+@ConfigurationProperties("payments.gateway")
+@Validated
+record GatewayProperties(@NotNull URI url, @NotBlank String apiKey) { }
+// failure message names the property, the reason and the expected type</pre>
+      <div class="ans-insight">Interview differentiator: "Works-on-my-machine config bugs come from undeclared inputs. I make every required input explicit in a validated properties record, document it in the configuration metadata, and run the container in CI with the production profile and only the documented environment variables, so a missing key fails the pipeline, not the release."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-test-properties">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">How do you override properties in tests, including dynamic values like Testcontainers URLs?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Use <code>@SpringBootTest(properties = ...)</code> or <code>@TestPropertySource</code> for static values, <code>@ActiveProfiles</code> to switch profile files, and <code>@DynamicPropertySource</code> for values only known at runtime, such as a Testcontainers JDBC URL. Test property sources sit at the top of the precedence order, so they beat every file, environment variable and command-line argument. For database and broker containers, Boot 3.1+ also offers <code>@ServiceConnection</code>, which wires the connection details without any properties.</p>
+      <pre>@SpringBootTest(properties = {
+        "payments.gateway.base-url=http://localhost:${wiremock.server.port}",
+        "features.loyalty.enabled=true" })
+@ActiveProfiles("test")
+@Testcontainers
+class CheckoutIntegrationTest {
+
+    @Container
+    static PostgreSQLContainer&lt;?&gt; postgres = new PostgreSQLContainer&lt;&gt;("postgres:16-alpine");
+
+    @DynamicPropertySource
+    static void datasource(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", postgres::getJdbcUrl);     // supplier: resolved lazily
+        registry.add("spring.datasource.username", postgres::getUsername);
+        registry.add("spring.datasource.password", postgres::getPassword);
+    }
+}
+
+// Boot 3.1+: no properties at all
+@Container
+@ServiceConnection
+static PostgreSQLContainer&lt;?&gt; postgres = new PostgreSQLContainer&lt;&gt;("postgres:16-alpine");</pre>
+      <ul>
+        <li>Each distinct set of test properties creates a <strong>new cached application context</strong>; many variations slow the suite. Standardize on a few base test classes.</li>
+        <li>For pure binding tests, skip the full context: <code>new ApplicationContextRunner().withPropertyValues(...)</code>.</li>
+        <li>See <a href="/spring-boot/testing/">Testing</a> for test slices and context caching.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I keep test configuration declarative and minimal: a test profile for shared values, @ServiceConnection or @DynamicPropertySource for containers, and as few per-test property variations as possible, because every variation costs a new Spring context in the test run."</div>
+    </div>
+  </details>
+</div>

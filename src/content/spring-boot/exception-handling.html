@@ -1,29 +1,105 @@
 ---
-title: "Spring Boot Exception Handling – @ControllerAdvice & @ExceptionHandler"
-description: "Master exception handling in Spring Boot with @ExceptionHandler, @ControllerAdvice, ResponseStatusException, and custom error responses with practical examples."
+title: "Spring Boot Exception Handling – @ControllerAdvice, ProblemDetail & RFC 9457"
+description: "Spring Boot exception handling interview guide: BasicErrorController and /error, @ExceptionHandler, @RestControllerAdvice scoping and ordering, ResponseStatusException, HandlerExceptionResolver chain, ProblemDetail (RFC 9457), a production-grade GlobalExceptionHandler, validation errors, filters, Spring Security and @Async exceptions."
 heading: "Spring Boot Exception Handling"
 nav: "Exception Handling"
 redirectFrom:
   - /design/pages/spring_boot/exception_handling.html
 ---
-<h2>1. Introduction to Exception Handling in Spring Boot</h2>
-    <p>Spring Boot provides robust exception handling mechanisms. These mechanisms ensure that the application gracefully handles exceptions and returns meaningful error messages to the client. Below are the main ways to handle exceptions in Spring Boot:</p>
-    <ul>
-        <li>Using @ExceptionHandler</li>
-        <li>Using @ControllerAdvice</li>
-        <li>Using ResponseStatusException</li>
-        <li>Custom error responses</li>
-    </ul>
 
-    
-    <h2>2. @ExceptionHandler Annotation</h2>
-    <p>The <b>@ExceptionHandler</b> annotation is used within controller classes to handle specific exceptions that occur during the execution of a request.</p>
-    <p><strong>Example:</strong> Handling a specific exception like <b>NullPointerException</b>.</p>
-    <pre>import org.springframework.web.bind.annotation.ExceptionHandler;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.RestController;
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Default handling:</strong> an unhandled exception is forwarded to <code>/error</code>, where Boot's <code>BasicErrorController</code> returns JSON built by <code>DefaultErrorAttributes</code> (or the Whitelabel page for browsers).</li>
+    <li><strong><code>server.error.include-stacktrace</code> / <code>include-message</code>:</strong> both default to <code>never</code>; keep stack traces out of responses in every environment.</li>
+    <li><strong><code>@ExceptionHandler</code>:</strong> a method that handles exceptions; in a controller it is local to that controller and is checked <strong>before</strong> any advice.</li>
+    <li><strong><code>@RestControllerAdvice</code>:</strong> <code>@ControllerAdvice</code> + <code>@ResponseBody</code>; global handlers, scoped by <code>basePackages</code>, <code>assignableTypes</code> or <code>annotations</code>, ordered with <code>@Order</code>.</li>
+    <li><strong>Matching:</strong> within one class the closest exception type in the hierarchy wins; across advices the first advice (by order) with any match wins.</li>
+    <li><strong>Resolver chain:</strong> <code>ExceptionHandlerExceptionResolver</code>, then <code>ResponseStatusExceptionResolver</code>, then <code>DefaultHandlerExceptionResolver</code>.</li>
+    <li><strong><code>@ResponseStatus</code> on an exception:</strong> fixed status, body produced by <code>/error</code>; fine for simple cases.</li>
+    <li><strong><code>ResponseStatusException</code> / <code>ErrorResponseException</code>:</strong> throw a status (and a <code>ProblemDetail</code>) without a custom exception class.</li>
+    <li><strong><code>ProblemDetail</code>:</strong> RFC 9457 (obsoletes RFC 7807) error body with <code>type</code>, <code>title</code>, <code>status</code>, <code>detail</code>, <code>instance</code> and custom properties, served as <code>application/problem+json</code>.</li>
+    <li><strong><code>ResponseEntityExceptionHandler</code>:</strong> base class that turns all Spring MVC exceptions into <code>ProblemDetail</code>; extend it and override hooks like <code>handleMethodArgumentNotValid</code>.</li>
+    <li><strong>Validation:</strong> <code>MethodArgumentNotValidException</code> (body), <code>HandlerMethodValidationException</code> (6.1+, parameters), <code>ConstraintViolationException</code> (AOP method validation, 500 if unhandled).</li>
+    <li><strong>Not reached by advice:</strong> exceptions in servlet filters, Spring Security filters, <code>@Async</code> void methods and <code>@Scheduled</code> tasks.</li>
+    <li><strong>Data access:</strong> Spring translates SQL/JPA exceptions into the unchecked <code>DataAccessException</code> hierarchy; map <code>DataIntegrityViolationException</code> and <code>OptimisticLockingFailureException</code> to 409.</li>
+    <li><strong>Fallback:</strong> <code>Exception</code> maps to 500 with a generic message and a <code>traceId</code>; the details go to the log only.</li>
+  </ul>
+</div>
 
-@RestController
+<hr>
+
+<div id="introduction">
+  <h2>Introduction: where an exception goes</h2>
+  <p>Spring Boot provides layered exception handling mechanisms so the application returns meaningful, consistent error messages instead of stack traces. The main tools are:</p>
+  <ul>
+    <li>Boot's default <code>/error</code> handling (<code>BasicErrorController</code>)</li>
+    <li><code>@ExceptionHandler</code> (local to a controller)</li>
+    <li><code>@ControllerAdvice</code> / <code>@RestControllerAdvice</code> (global)</li>
+    <li><code>@ResponseStatus</code>, <code>ResponseStatusException</code> and <code>ErrorResponseException</code></li>
+    <li>Custom error responses, preferably the standard <code>ProblemDetail</code></li>
+  </ul>
+  <pre>Filter chain (incl. Spring Security)   exceptions here never reach @ControllerAdvice
+        |
+DispatcherServlet
+        |-- handler (controller) throws
+        |-- HandlerExceptionResolver chain
+        |     1. ExceptionHandlerExceptionResolver   @ExceptionHandler: controller, then advices
+        |     2. ResponseStatusExceptionResolver     @ResponseStatus, ResponseStatusException
+        |     3. DefaultHandlerExceptionResolver     Spring MVC exceptions -&gt; 400/405/415...
+        |
+        +-- not resolved: exception propagates to the servlet container
+                |
+         container ERROR dispatch to /error -&gt; BasicErrorController -&gt; JSON or Whitelabel HTML</pre>
+</div>
+
+<hr>
+
+<div id="default-error-handling">
+  <h2>Default error handling in Spring Boot</h2>
+  <ul>
+    <li><code>ErrorMvcAutoConfiguration</code> registers an error page for the servlet container that forwards to <code>server.error.path</code> (<code>/error</code>).</li>
+    <li><strong><code>BasicErrorController</code></strong> handles <code>/error</code>: browsers (<code>Accept: text/html</code>) get the Whitelabel page, other clients get JSON.</li>
+    <li><strong><code>DefaultErrorAttributes</code></strong> builds the map: <code>timestamp</code>, <code>status</code>, <code>error</code>, <code>path</code>, and optionally <code>message</code>, <code>errors</code>, <code>exception</code>, <code>trace</code>.</li>
+    <li>Replace or customize it by declaring your own <code>ErrorAttributes</code> bean (e.g. extend <code>DefaultErrorAttributes</code>) or your own <code>ErrorController</code>.</li>
+  </ul>
+  <pre>// GET /api/orders/999 throws an unhandled RuntimeException
+{
+  "timestamp": "2026-12-10T08:43:12.512+00:00",
+  "status": 500,
+  "error": "Internal Server Error",
+  "path": "/api/orders/999"
+}</pre>
+  <h3>Properties</h3>
+  <table>
+    <thead>
+      <tr><th>Property</th><th>Default</th><th>Recommendation</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>server.error.include-message</code></td><td><code>never</code></td><td>Keep <code>never</code>; expose messages from your own handlers deliberately</td></tr>
+      <tr><td><code>server.error.include-binding-errors</code></td><td><code>never</code></td><td>Prefer a custom validation response</td></tr>
+      <tr><td><code>server.error.include-stacktrace</code></td><td><code>never</code></td><td><code>never</code>, in every environment</td></tr>
+      <tr><td><code>server.error.include-exception</code></td><td><code>false</code></td><td><code>false</code> (leaks class names)</td></tr>
+      <tr><td><code>server.error.whitelabel.enabled</code></td><td><code>true</code></td><td>Disable for pure APIs</td></tr>
+      <tr><td><code>spring.mvc.problemdetails.enabled</code></td><td><code>false</code></td><td><code>true</code>, or extend <code>ResponseEntityExceptionHandler</code></td></tr>
+    </tbody>
+  </table>
+  <p>The <code>include-*</code> properties accept <code>always</code>, <code>never</code> or <code>on-param</code> (include only when the request has <code>?trace=true</code>, <code>?message=true</code>...).</p>
+  <div class="warn-box"><b>Pitfall:</b> never expose stack traces or raw exception messages to clients. They reveal framework and library versions, package structure, SQL, table and constraint names, and internal hosts, which is exactly what an attacker needs. <code>on-param</code> for <code>trace</code> is equally dangerous because anyone can add the parameter. Correlate through a <code>traceId</code> and read the details in the logs.</div>
+</div>
+
+<hr>
+
+<div id="exception-handler">
+  <h2>@ExceptionHandler: local handling in a controller</h2>
+  <ul>
+    <li>The <code>@ExceptionHandler</code> annotation marks a method that handles specific exceptions thrown by handler methods of the <strong>same controller</strong> (and its subclasses).</li>
+    <li>Local handlers are consulted <strong>before</strong> any <code>@ControllerAdvice</code>, so they override global handling for that controller.</li>
+    <li>Flexible signature: the exception, <code>HttpServletRequest</code>, <code>WebRequest</code>, <code>Locale</code>, <code>HandlerMethod</code> as parameters; <code>ResponseEntity</code>, <code>ProblemDetail</code>, <code>ErrorResponse</code>, a body object or a view name as return types.</li>
+    <li>Combine with <code>@ResponseStatus</code> on the handler method to set the status when you return a plain body.</li>
+  </ul>
+  <p><strong>Example:</strong> handling a specific exception like <code>NullPointerException</code> (for illustration only).</p>
+  <pre>@RestController
 public class ExceptionController {
 
     @GetMapping("/test")
@@ -31,360 +107,1069 @@ public class ExceptionController {
         throw new NullPointerException("Test Null Pointer Exception");
     }
 
-    <b>@ExceptionHandler(NullPointerException.class)</b>
+    @ExceptionHandler(NullPointerException.class)
     public String handleNullPointerException(NullPointerException ex) {
-        return "Caught Null Pointer Exception: " + ex.getMessage();
+        return "Caught Null Pointer Exception: " + ex.getMessage();   // demo only: 200 OK + internal message
     }
-}
-    </pre>
+}</pre>
+  <p>The demo has two production problems: it returns <strong>200 OK</strong> for a failure, and it echoes an internal message. A <code>NullPointerException</code> is a bug and belongs in the 500 fallback, not in a dedicated handler. A realistic local handler:</p>
+  <pre>@RestController
+@RequestMapping("/api/reports")
+public class ReportController {
 
-    
-    <h2>3. Global Exception Handling using @ControllerAdvice</h2>
-    <p>The <strong>@ControllerAdvice</strong> annotation is used to define a global exception handler that applies to all controllers. This is a centralized way to manage exceptions.</p>
-    <p><strong>Example:</strong> Creating a global exception handler for all exceptions.</p>
-    <pre>import org.springframework.web.bind.annotation.ControllerAdvice;
-import org.springframework.web.bind.annotation.ExceptionHandler;
-import org.springframework.web.bind.annotation.ResponseBody;
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
+    @GetMapping("/{id}")
+    public ReportResponse get(@PathVariable long id) { return reportService.render(id); }
 
-@ControllerAdvice
+    @ExceptionHandler(ReportNotReadyException.class)          // only for this controller
+    public ResponseEntity&lt;ProblemDetail&gt; notReady(ReportNotReadyException ex) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.ACCEPTED, "Report is still being generated");
+        return ResponseEntity.accepted().header(HttpHeaders.RETRY_AFTER, "30").body(pd);
+    }
+}</pre>
+</div>
+
+<hr>
+
+<div id="controller-advice">
+  <h2>Global handling with @ControllerAdvice and @RestControllerAdvice</h2>
+  <ul>
+    <li><strong><code>@ControllerAdvice</code></strong> is a <code>@Component</code> whose <code>@ExceptionHandler</code>, <code>@InitBinder</code> and <code>@ModelAttribute</code> methods apply to many controllers. It is the centralized way to manage exceptions.</li>
+    <li><strong><code>@RestControllerAdvice</code></strong> = <code>@ControllerAdvice</code> + <code>@ResponseBody</code>, so handler return values are serialized to JSON.</li>
+    <li>Internally, <code>ExceptionHandlerExceptionResolver</code> collects all advice beans at startup (<code>ControllerAdviceBean</code>) and caches which method handles which exception type.</li>
+  </ul>
+  <p><strong>Example:</strong> the minimal global handler (the generics were fixed; return a structured body in real code, see <a href="#global-handler">production-grade handler</a>).</p>
+  <pre>@ControllerAdvice
 public class GlobalExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     @ResponseBody
-    public ResponseEntity<string> handleAllExceptions(Exception ex) {
-        return new ResponseEntity&lt;&gt;("Global Exception Handler: " + ex.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+    public ResponseEntity&lt;String&gt; handleAllExceptions(Exception ex) {
+        return new ResponseEntity&lt;&gt;("Global Exception Handler: " + ex.getMessage(),   // leaks ex.getMessage()
+                HttpStatus.INTERNAL_SERVER_ERROR);
     }
+}</pre>
+  <h3>Scoping an advice</h3>
+  <p>By default an advice applies to <strong>every</strong> controller. Selectors narrow it; when several are given they are OR-ed.</p>
+  <pre>@RestControllerAdvice(basePackages = "com.shop.api.public")      // controllers in a package (and sub-packages)
+class PublicApiExceptionHandler { ... }
+
+@RestControllerAdvice(assignableTypes = {AdminController.class, AuditController.class})
+class AdminExceptionHandler { ... }
+
+@RestControllerAdvice(annotations = RestController.class)       // only @RestController, not Thymeleaf controllers
+class RestExceptionHandler { ... }</pre>
+  <h3>Ordering multiple advices</h3>
+  <ul>
+    <li>Use <code>@Order</code> or implement <code>Ordered</code>. Lower value = higher priority. Unordered advices come last; the relative order of advices with the same order is undefined.</li>
+    <li>Spring walks the advices in order and uses the <strong>first advice that has any matching handler</strong>, even if a later advice has a more specific one. So a catch-all <code>Exception</code> handler in a high-priority advice hides everything after it.</li>
+    <li>Within one advice (or controller), the handler whose declared type is <strong>closest</strong> to the thrown exception in the class hierarchy wins (<code>ExceptionDepthComparator</code>).</li>
+  </ul>
+  <pre>@Order(Ordered.HIGHEST_PRECEDENCE)
+@RestControllerAdvice(basePackages = "com.shop.payments")
+class PaymentExceptionHandler {
+    @ExceptionHandler(PaymentDeclinedException.class)
+    ProblemDetail declined(PaymentDeclinedException ex) { ... }   // checked first for payment controllers
 }
-    </string></pre>
 
-    
-    <h2>4. Custom Exception Handling with @ResponseStatus</h2>
-    <p>The <strong>@ResponseStatus</strong> annotation allows you to map exceptions to specific HTTP status codes. This provides more control over the response status returned when an exception occurs.</p>
-    <p><strong>Example:</strong> Custom exception with specific HTTP status.</p>
-    <pre>import org.springframework.http.HttpStatus;
-import org.springframework.web.bind.annotation.ResponseStatus;
+@Order(Ordered.LOWEST_PRECEDENCE)
+@RestControllerAdvice
+class GlobalExceptionHandler { ... }                               // everything else, incl. the 500 fallback</pre>
+  <div class="tip-box"><b>Interview tip:</b> "Most specific wins" is only true inside one class. Across advices, order wins. Keep one global advice with the catch-all at the lowest precedence, and put narrower advices above it.</div>
+</div>
 
-@ResponseStatus(HttpStatus.NOT_FOUND)
+<hr>
+
+<div id="response-status">
+  <h2>@ResponseStatus on exception classes</h2>
+  <p>The <code>@ResponseStatus</code> annotation maps an exception class to a fixed HTTP status. <code>ResponseStatusExceptionResolver</code> sees it (also on a cause) and calls <code>response.sendError(status, reason)</code>, so the body is then produced by <code>/error</code>.</p>
+  <pre>@ResponseStatus(HttpStatus.NOT_FOUND)
 public class ResourceNotFoundException extends RuntimeException {
     public ResourceNotFoundException(String message) {
         super(message);
     }
 }
-    </pre>
-    <p><strong>Controller using the custom exception:</strong></p>
-    <pre>import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 public class MyController {
 
     @GetMapping("/resource")
     public String getResource() {
-        throw new ResourceNotFoundException("Resource not found");
+        throw new ResourceNotFoundException("Resource not found");   // 404
     }
-}
-    </pre>
+}</pre>
+  <ul>
+    <li><strong>Pros:</strong> zero handler code; the domain exception declares its own status.</li>
+    <li><strong>Cons:</strong> couples the domain layer to HTTP; the body is the generic <code>/error</code> JSON, and the message is <strong>not</strong> included unless <code>server.error.include-message=always</code>.</li>
+    <li>An <code>@ExceptionHandler</code> for the same exception takes precedence, because <code>ExceptionHandlerExceptionResolver</code> runs first.</li>
+  </ul>
+</div>
 
-    
-    <h2>5. Exception Handling with ResponseStatusException</h2>
-    <p>The <strong>ResponseStatusException</strong> class can be used to throw exceptions with a specific HTTP status and message directly from the controller.</p>
-    <p><strong>Example:</strong> Throwing an exception using <b>ResponseStatusException</b>.</p>
-    <pre>import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.server.ResponseStatusException;
-import org.springframework.http.HttpStatus;
+<hr>
 
-@RestController
+<div id="response-status-exception">
+  <h2>ResponseStatusException and ErrorResponseException</h2>
+  <p><code>ResponseStatusException</code> lets you throw an exception with a specific HTTP status and reason directly from a controller, without creating an exception class. Since Spring 6 it extends <code>ErrorResponseException</code> and implements <code>ErrorResponse</code>, so it carries a <code>ProblemDetail</code>.</p>
+  <pre>@RestController
 public class MyController {
 
-    @GetMapping("/error")
-    public String error() {
-        throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid Request");
+    @GetMapping("/orders/{id}/invoice")
+    public InvoiceResponse invoice(@PathVariable long id) {
+        Order order = orderService.get(id);
+        if (!order.isPaid()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Invoice is available after payment");
+        }
+        return invoiceService.render(order);
     }
-}
-    </pre>
-
-    
-    <h2>6. Custom Error Response Structure</h2>
-    <p>We can create a custom error response structure by defining a custom error class and using it in exception handlers.</p>
-    <p><strong>Step 1:</strong> Define a custom error response class.</p>
-    <pre>public class CustomErrorResponse {
-    private String errorMessage;
-    private String errorCode;
-    private String timestamp;
-
-    public CustomErrorResponse(String errorMessage, String errorCode, String timestamp) {
-        this.errorMessage = errorMessage;
-        this.errorCode = errorCode;
-        this.timestamp = LocalDateTime.now();;
+}</pre>
+  <p><code>ErrorResponseException</code> is the base class for exceptions that carry a full <code>ProblemDetail</code>, including custom properties:</p>
+  <pre>public class InsufficientStockException extends ErrorResponseException {
+    public InsufficientStockException(String sku, int requested, int available) {
+        super(HttpStatus.UNPROCESSABLE_ENTITY, problem(sku, requested, available), null);
     }
 
-    // Getters and setters
-}
-    </pre>
+    private static ProblemDetail problem(String sku, int requested, int available) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.UNPROCESSABLE_ENTITY,
+                "Only " + available + " units of " + sku + " are available");
+        pd.setType(URI.create("https://api.example.com/problems/insufficient-stock"));
+        pd.setProperty("sku", sku);
+        pd.setProperty("requested", requested);
+        pd.setProperty("available", available);
+        return pd;
+    }
+}</pre>
+  <ul>
+    <li>With <code>ResponseEntityExceptionHandler</code> (or <code>spring.mvc.problemdetails.enabled=true</code>) these exceptions are rendered with their <code>ProblemDetail</code> body. Without it, only the status is used and <code>/error</code> builds the body.</li>
+    <li>Good for quick, one-off cases in controllers. For domain errors used across services, prefer domain exceptions mapped in one advice, so the service layer stays free of HTTP types.</li>
+  </ul>
+</div>
 
-    <p><strong>Step 2:</strong> Use the custom error response in the global exception handler.</p>
-    <pre>import org.springframework.web.bind.annotation.ControllerAdvice;
-import org.springframework.web.bind.annotation.ExceptionHandler;
-import org.springframework.http.ResponseEntity;
-import java.time.LocalDateTime;
+<hr>
 
-@ControllerAdvice
+<div id="resolver-chain">
+  <h2>The HandlerExceptionResolver chain</h2>
+  <p>A <code>HandlerExceptionResolver</code> turns an exception thrown during handler execution into a response. <code>DispatcherServlet</code> asks each resolver in order; the first one that returns a non-null <code>ModelAndView</code> wins.</p>
+  <table>
+    <thead>
+      <tr><th>Order</th><th>Resolver</th><th>Handles</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>1</td><td><code>ExceptionHandlerExceptionResolver</code></td><td><code>@ExceptionHandler</code> methods: local controller first, then advices</td></tr>
+      <tr><td>2</td><td><code>ResponseStatusExceptionResolver</code></td><td><code>@ResponseStatus</code> exceptions and <code>ResponseStatusException</code>: calls <code>sendError</code></td></tr>
+      <tr><td>3</td><td><code>DefaultHandlerExceptionResolver</code></td><td>Standard Spring MVC exceptions: 400, 404, 405, 406, 415, 500...; calls <code>sendError</code></td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>Spring Boot also registers <code>DefaultErrorAttributes</code> as a resolver at the highest precedence. It only stores the exception as a request attribute for <code>/error</code> and returns <code>null</code>.</li>
+    <li>If no resolver handles it, the exception propagates to the container, which dispatches to <code>/error</code>.</li>
+    <li>If an <code>@ExceptionHandler</code> method itself throws, the resolver logs it and falls back to default processing of the <strong>original</strong> exception.</li>
+    <li>Exceptions thrown after the response is committed (e.g. midway through streaming) cannot be turned into an error body.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> a custom <code>HandlerExceptionResolver</code> bean is rarely needed today; <code>@ControllerAdvice</code> covers almost every case. The resolver bean named <code>handlerExceptionResolver</code> is still useful to delegate from filters (see <a href="#filters-security-async">filters and security</a>).</div>
+</div>
+
+<hr>
+
+<div id="problem-detail">
+  <h2>ProblemDetail (RFC 9457)</h2>
+  <p><strong>RFC 9457</strong> "Problem Details for HTTP APIs" (2023, obsoletes RFC 7807) defines a standard JSON error body with media type <code>application/problem+json</code>. Spring Framework 6 models it as <code>ProblemDetail</code>.</p>
+  <table>
+    <thead>
+      <tr><th>Field</th><th>Meaning</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>type</code></td><td>URI identifying the problem type (documentation link); defaults to <code>about:blank</code></td></tr>
+      <tr><td><code>title</code></td><td>Short, human-readable summary of the type; defaults to the status reason phrase</td></tr>
+      <tr><td><code>status</code></td><td>HTTP status code</td></tr>
+      <tr><td><code>detail</code></td><td>Explanation specific to this occurrence</td></tr>
+      <tr><td><code>instance</code></td><td>URI of this occurrence; Spring sets the request path if you leave it empty</td></tr>
+      <tr><td>extension members</td><td>Anything else via <code>setProperty(name, value)</code>, serialized at the top level</td></tr>
+    </tbody>
+  </table>
+  <pre>HTTP/1.1 422 Unprocessable Content
+Content-Type: application/problem+json
+
+{
+  "type": "https://api.example.com/problems/insufficient-stock",
+  "title": "Insufficient stock",
+  "status": 422,
+  "detail": "Only 2 units of SKU A-1 are available",
+  "instance": "/api/v1/orders",
+  "sku": "A-1",
+  "requested": 5,
+  "available": 2,
+  "traceId": "4bf92f3577b34da6a3ce929d0e0e4736"
+}</pre>
+  <p>This is the body of the <code>InsufficientStockException</code> from <a href="#response-status-exception">ErrorResponseException</a>; extension members such as <code>sku</code> are serialized at the top level. The validation error format is shown in <a href="#validation-errors">validation exceptions</a>.</p>
+  <h3>Three ways to get ProblemDetail responses</h3>
+  <ol>
+    <li><strong><code>spring.mvc.problemdetails.enabled=true</code>:</strong> Boot registers a <code>@ControllerAdvice</code> extending <code>ResponseEntityExceptionHandler</code> (only if you do not have one), so all Spring MVC exceptions return <code>ProblemDetail</code>.</li>
+    <li><strong>Extend <code>ResponseEntityExceptionHandler</code></strong> in your own <code>@RestControllerAdvice</code>: same coverage plus you can override hooks such as <code>handleMethodArgumentNotValid</code>, <code>handleHandlerMethodValidationException</code>, <code>handleHttpMessageNotReadable</code>, <code>handleTypeMismatch</code>.</li>
+    <li><strong>Return <code>ProblemDetail</code></strong> (or <code>ErrorResponse</code>, or <code>ResponseEntity&lt;ProblemDetail&gt;</code>) from your own <code>@ExceptionHandler</code> methods for domain exceptions.</li>
+  </ol>
+  <pre>@ExceptionHandler(OrderNotFoundException.class)
+ProblemDetail handleNotFound(OrderNotFoundException ex) {
+    ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, ex.getMessage());
+    pd.setType(URI.create("https://api.example.com/problems/order-not-found"));
+    pd.setTitle("Order not found");
+    pd.setProperty("orderId", ex.getOrderId());       // extension member
+    return pd;                                        // Content-Type: application/problem+json
+}</pre>
+  <h3>The ErrorResponse interface</h3>
+  <ul>
+    <li><code>ErrorResponse</code> is the contract for "an exception that knows its HTTP response": <code>getStatusCode()</code>, <code>getHeaders()</code>, <code>getBody()</code> (a <code>ProblemDetail</code>).</li>
+    <li>All Spring MVC exceptions implement it (<code>MethodArgumentNotValidException</code>, <code>HttpRequestMethodNotSupportedException</code>, <code>NoResourceFoundException</code>...), as do <code>ErrorResponseException</code> and <code>ResponseStatusException</code>.</li>
+    <li>It also exposes <code>MessageSource</code> codes so built-in titles and details can be localized (see <a href="#error-codes-i18n">error codes and i18n</a>).</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> exceptions handled by <code>ResponseEntityExceptionHandler</code> include, among others, 405 <code>HttpRequestMethodNotSupportedException</code> (with an <code>Allow</code> header), 415 <code>HttpMediaTypeNotSupportedException</code>, 406, missing parameters, type mismatch, unreadable body, validation, <code>NoResourceFoundException</code> (404 for unknown URLs since 6.1) and <code>ErrorResponseException</code>.</div>
+</div>
+
+<hr>
+
+<div id="custom-error-response">
+  <h2>Custom error response structure</h2>
+  <p>Before <code>ProblemDetail</code>, teams defined their own error class. It still works, but a standard format means clients, gateways and tools understand your errors without custom parsing. If you keep a custom class, apply the same rules: stable code, safe message, timestamp, trace id.</p>
+  <p><strong>Step 1:</strong> define a custom error response (a record fixes the original version's constructor bug of ignoring the timestamp parameter).</p>
+  <pre>public record CustomErrorResponse(String errorMessage, String errorCode, Instant timestamp) {
+    public static CustomErrorResponse of(String message, String code) {
+        return new CustomErrorResponse(message, code, Instant.now());
+    }
+}</pre>
+  <p><strong>Step 2:</strong> use it in the global exception handler.</p>
+  <pre>@RestControllerAdvice
 public class CustomGlobalExceptionHandler {
 
-    @ExceptionHandler(Exception.class)
-    public ResponseEntity<customerrorresponse> handleGlobalException(Exception ex) {
-        CustomErrorResponse errorResponse = new CustomErrorResponse(ex.getMessage(), "ERROR-001");
-        return new ResponseEntity&lt;&gt;(errorResponse, HttpStatus.INTERNAL_SERVER_ERROR);
-    }
-
     @ExceptionHandler(ProductAlreadyExistsException.class)
-    public ResponseEntity<customerrorresponse> handleProductAlreadyExistsException(ProductAlreadyExistsException ex) {
-        CustomErrorResponse errorResponse = new CustomErrorResponse(ex.getMessage(), "PRODUCT_EXISTS");
-        return new ResponseEntity&lt;&gt;(errorResponse, HttpStatus.CONFLICT);
+    public ResponseEntity&lt;CustomErrorResponse&gt; handleProductAlreadyExists(ProductAlreadyExistsException ex) {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(CustomErrorResponse.of(ex.getMessage(), "PRODUCT_EXISTS"));
     }
-}
-    </customerrorresponse></customerrorresponse></pre>
 
-    
-    <h2>7. Handling Validation Exceptions</h2>
-    <p>Spring Boot automatically handles validation using annotations like <b>@Valid</b> and <b>@Validated</b>, but custom validation exceptions can also be handled.</p>
-    <p><strong>Example:</strong> Handling validation exceptions using @ControllerAdvice.</p>
-    <pre>    <b>// DTO Class with Validation</b>
-    public class ProductRequest {
-        @NotNull(message = "Name is required")
-        private String name;
-        @Min(value = 1, message = "Price must be greater than zero")
-        private double price;
-        // Getters and Setters
+    @ExceptionHandler(Exception.class)
+    public ResponseEntity&lt;CustomErrorResponse&gt; handleGlobalException(Exception ex) {
+        log.error("Unexpected error", ex);                                    // details stay in the log
+        return ResponseEntity.internalServerError()
+                .body(CustomErrorResponse.of("Unexpected error", "ERROR-001")); // generic message to the client
     }
-    <hr>
-    // Controller
-    @RestController
-    public class ProductController {
-    
-        @PostMapping("/product")
-        public ResponseEntity<product> createProduct(@Valid @RequestBody ProductRequest productRequest) {
-            // Process the product request
-            return new ResponseEntity&lt;&gt;(new Product(1, productRequest.getName()), HttpStatus.CREATED);
-        }
-    }
-    <hr>
-    <b>// Global Exception Handler</b>
-    @ControllerAdvice
-    public class GlobalExceptionHandler {
-    
-        @ExceptionHandler(MethodArgumentNotValidException.class)
-        public ResponseEntity<map<string, string="">&gt; handleValidationExceptions(MethodArgumentNotValidException ex) {
-            Map<string, string=""> errors = new HashMap&lt;&gt;();
-            ex.getBindingResult().getAllErrors().forEach((error) -&gt; {
-                String fieldName = ((FieldError) error).getField();
-                String errorMessage = error.getDefaultMessage();
-                errors.put(fieldName, errorMessage);
-            });
-            return new ResponseEntity&lt;&gt;(errors, HttpStatus.BAD_REQUEST);
-        }
-    }
-    </string,></map<string,></product></pre>
-    <ul>
-        <li>The <b>@Valid</b> annotation in ProductController triggers validation for the incoming request.</li>
-        <li>In case of validation failure, <b>MethodArgumentNotValidException</b> is thrown and handled by the <b>GlobalExceptionHandler</b>.</li>
-        <li>The handler extracts validation messages and returns them in a structured format (e.g., a map of field names and errors).</li>
-    </ul>
-    
-    <h2>8. Sample JSON Error Response</h2>
-    <p>Below is an example of how a typical custom error response might look when handling an exception:</p>
-    <pre>{
+}</pre>
+  <p><strong>Sample JSON error response:</strong></p>
+  <pre>{
     "errorMessage": "Resource not found",
     "errorCode": "ERROR-404",
-    "timestamp": "2024-09-30T15:23:01"
+    "timestamp": "2024-09-30T15:23:01Z"
+}</pre>
+</div>
+
+<hr>
+
+<div id="global-handler">
+  <h2>A production-grade GlobalExceptionHandler</h2>
+  <h3>Domain exception hierarchy</h3>
+  <p>Services throw domain exceptions that say <em>what</em> went wrong, not which HTTP status to use. One advice maps the categories to statuses.</p>
+  <pre>public abstract class DomainException extends RuntimeException {
+    private final String errorCode;                      // stable, documented, machine-readable
+    protected DomainException(String errorCode, String message) {
+        super(message);
+        this.errorCode = errorCode;
+    }
+    public String getErrorCode() { return errorCode; }
 }
-    </pre>
 
-    
-    <h2>9. Summary</h2>
-    <ul>
-        <li><strong>@ExceptionHandler</strong> is used for local exception handling in a controller.</li>
-        <li><strong>@ControllerAdvice</strong> is used for global exception handling across all controllers.</li>
-        <li><strong>@ResponseStatus</strong> maps an exception to a specific HTTP status code.</li>
-        <li><strong>ResponseStatusException</strong> is used to throw exceptions directly from the controller with an HTTP status.</li>
-        <li>Custom error responses can be structured using a custom error class.</li>
-    </ul>
-
-    <h2>Interview Questions and Answers</h2>
-        <div class="interview-question">
-            <strong>Q1: You have a Spring Boot application where you are handling exceptions globally using @ControllerAdvice. 
-                However, in one specific controller method, you want to handle exceptions differently and avoid global handling. 
-                How would you achieve this?</strong>
-        </div>
-        <div class="interview-answer">
-            <p>You can exclude specific methods from being handled by <b>@ControllerAdvice</b> by using <b>@ExceptionHandler</b> directly within the controller method itself. 
-                This allows for a more fine-grained exception handling strategy.
-                </p><pre>
-    <b>// Global exception handler using @ControllerAdvice</b>
-    @ControllerAdvice
-    public class GlobalExceptionHandler {
-
-        @ExceptionHandler(ResourceNotFoundException.class)
-        public ResponseEntity<string> handleResourceNotFound(ResourceNotFoundException ex) {
-            return new ResponseEntity&lt;&gt;("Global Handler: " + ex.getMessage(), HttpStatus.NOT_FOUND);
-        }
-    }
-
-    <b>// Controller with method-specific exception handling</b>
-    @RestController
-    @RequestMapping("/api")
-    public class MyController {
-
-        <b>// This method will use the global exception handler</b>
-        @GetMapping("/resource/{id}")
-        public ResponseEntity<string> getResource(@PathVariable("id") String id) {
-            if ("invalid".equals(id)) {
-                throw new ResourceNotFoundException("Resource not found!");
-            }
-            return new ResponseEntity&lt;&gt;("Resource found: " + id, HttpStatus.OK);
-        }
-
-        <b>// Custom exception handling specific to this method</b>
-        @GetMapping("/special/{id}")
-        public ResponseEntity<string> getSpecialResource(@PathVariable("id") String id) {
-            if ("invalid".equals(id)) {
-                throw new SpecialResourceNotFoundException("Special resource not found!");
-            }
-            return new ResponseEntity&lt;&gt;("Special resource found: " + id, HttpStatus.OK);
-        }
-
-        <b>// Method-specific exception handler</b>
-        @ExceptionHandler(SpecialResourceNotFoundException.class)
-        public ResponseEntity<string> handleSpecialResourceNotFound(SpecialResourceNotFoundException ex) {
-            return new ResponseEntity&lt;&gt;("Special Handler: " + ex.getMessage(), HttpStatus.NOT_FOUND);
-        }
-    }
-
-    </string></string></string></string></pre>
-            
-            <ul>
-                <li>The first endpoint <b>/resource/{id}</b> will use the global exception handler.</li>
-                <li>The second endpoint <b>/special/{id}</b> will handle exceptions using the method-specific @ExceptionHandler.</li>
-            </ul>
-        </div>
-
-        <div class="interview-question">
-            <b>2. Your application interacts with multiple microservices, and you want to customize the exception handling for HttpClientErrorException 
-                and HttpServerErrorException (from RestTemplate) differently. How would you achieve this in Spring Boot?</b>
-        </div>
-        <div class="interview-answer">
-            <p>
-                You can create custom exception handling for specific exceptions related to HTTP client and server errors by using <b>@ControllerAdvice</b> with multiple <b>@ExceptionHandler</b> methods.
-</p><pre>    <b>// Exception handler for RestTemplate HTTP exceptions</b>
-    @ControllerAdvice
-    public class RestTemplateExceptionHandler {
-    
-        @ExceptionHandler(HttpClientErrorException.class)
-        public ResponseEntity<string> handleClientError(HttpClientErrorException ex) {
-            return new ResponseEntity&lt;&gt;("Client error: " + ex.getStatusCode() + " - " + ex.getResponseBodyAsString(), HttpStatus.BAD_REQUEST);
-        }
-    
-        @ExceptionHandler(HttpServerErrorException.class)
-        public ResponseEntity<string> handleServerError(HttpServerErrorException ex) {
-            return new ResponseEntity&lt;&gt;("Server error: " + ex.getStatusCode() + " - " + ex.getResponseBodyAsString(), HttpStatus.INTERNAL_SERVER_ERROR);
-        }
-    }
-    
-    <b>// Service that uses RestTemplate to make HTTP calls</b>
-    @Service
-    public class ExternalService {
-    
-        @Autowired
-        private RestTemplate restTemplate;
-    
-        public String callExternalService(String url) {
-            try {
-                return restTemplate.getForObject(url, String.class);
-            } catch (HttpClientErrorException | HttpServerErrorException ex) {
-                throw ex; // Propagate exception for custom handling
-            }
-        }
-    }
-    
-    <b>// Controller using the external service</b>
-    @RestController
-    @RequestMapping("/external")
-    public class ExternalServiceController {
-    
-        @Autowired
-        private ExternalService externalService;
-    
-        @GetMapping("/data")
-        public ResponseEntity<string> getExternalData() {
-            String url = "https://some-external-api.com/resource";
-            return new ResponseEntity&lt;&gt;(externalService.callExternalService(url), HttpStatus.OK);
-        }
-    }
-    
-</string></string></string></pre>
-            
-        </div>
-
-        
-            <div class="interview-question">
-                <strong>Q3: You have multiple layers in your Spring Boot application (controller, service, repository), 
-                    and exceptions thrown in the repository layer should be converted into custom service-layer exceptions. 
-                    How would you propagate exceptions from one layer to another while maintaining clean separation of concerns?</strong>
-            </div>
-            <div class="interview-answer">
-                <p>You should catch low-level exceptions (e.g., DataAccessException from Spring Data) in the service layer and 
-                    rethrow them as service-specific exceptions. This allows you to hide implementation details from the higher layers.
-                </p>
-<pre><b>// Custom service-layer exception</b>
-public class ServiceException extends RuntimeException {
-    public ServiceException(String message, Throwable cause) {
-        super(message, cause);
+public class NotFoundException extends DomainException {             // -&gt; 404
+    public NotFoundException(String resource, Object id) {
+        super(resource.toUpperCase() + "_NOT_FOUND", resource + " " + id + " was not found");
     }
 }
 
-<b>// Service layer that catches repository exceptions</b>
-@Service
-public class MyService {
+public class ConflictException extends DomainException {             // -&gt; 409: state conflict
+    public ConflictException(String code, String message) { super(code, message); }
+}
 
-    @Autowired
-    private MyRepository myRepository;
+public class BusinessRuleException extends DomainException {         // -&gt; 422: valid input, rule violated
+    public BusinessRuleException(String code, String message) { super(code, message); }
+}
 
-    public MyEntity getEntityById(Long id) {
+// usage in a service
+throw new BusinessRuleException("ORDER_ALREADY_SHIPPED", "Order 42 has shipped and cannot be cancelled");</pre>
+  <h3>The handler</h3>
+  <pre>@RestControllerAdvice
+public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+    private static final String TYPE_BASE = "https://api.example.com/problems/";
+
+    public record FieldViolation(String field, String message) { }
+
+    // ---- domain exceptions ------------------------------------------------------------
+    @ExceptionHandler(NotFoundException.class)
+    ProblemDetail handleNotFound(NotFoundException ex) {
+        return problem(HttpStatus.NOT_FOUND, ex.getErrorCode(), ex.getMessage());
+    }
+
+    @ExceptionHandler(ConflictException.class)
+    ProblemDetail handleConflict(ConflictException ex) {
+        return problem(HttpStatus.CONFLICT, ex.getErrorCode(), ex.getMessage());
+    }
+
+    @ExceptionHandler(BusinessRuleException.class)
+    ProblemDetail handleBusinessRule(BusinessRuleException ex) {
+        return problem(HttpStatus.UNPROCESSABLE_ENTITY, ex.getErrorCode(), ex.getMessage());
+    }
+
+    // ---- validation -------------------------------------------------------------------
+    @Override   // @Valid @RequestBody / @ModelAttribute
+    protected ResponseEntity&lt;Object&gt; handleMethodArgumentNotValid(MethodArgumentNotValidException ex,
+            HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        List&lt;FieldViolation&gt; errors = new ArrayList&lt;&gt;();
+        ex.getBindingResult().getFieldErrors()
+          .forEach(fe -&gt; errors.add(new FieldViolation(fe.getField(), fe.getDefaultMessage())));
+        ex.getBindingResult().getGlobalErrors()                    // class-level (cross-field) constraints
+          .forEach(ge -&gt; errors.add(new FieldViolation(ge.getObjectName(), ge.getDefaultMessage())));
+        return ResponseEntity.badRequest().body(validationProblem(errors));
+    }
+
+    @Override   // Spring 6.1+: constraints directly on @PathVariable / @RequestParam / ...
+    protected ResponseEntity&lt;Object&gt; handleHandlerMethodValidationException(HandlerMethodValidationException ex,
+            HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        List&lt;FieldViolation&gt; errors = ex.getAllValidationResults().stream()
+            .flatMap(result -&gt; result.getResolvableErrors().stream()
+                .map(err -&gt; new FieldViolation(result.getMethodParameter().getParameterName(),
+                                               err.getDefaultMessage())))
+            .toList();
+        return ResponseEntity.badRequest().body(validationProblem(errors));
+    }
+
+    @ExceptionHandler(ConstraintViolationException.class)        // AOP method validation (@Validated beans)
+    ProblemDetail handleConstraintViolation(ConstraintViolationException ex) {
+        List&lt;FieldViolation&gt; errors = ex.getConstraintViolations().stream()
+            .map(v -&gt; new FieldViolation(v.getPropertyPath().toString(), v.getMessage()))   // e.g. "getOrder.id"
+            .toList();
+        return validationProblem(errors);
+    }
+
+    // ---- malformed input --------------------------------------------------------------
+    @Override   // broken JSON, wrong JSON types, unknown enum value, missing body
+    protected ResponseEntity&lt;Object&gt; handleHttpMessageNotReadable(HttpMessageNotReadableException ex,
+            HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        // do not echo ex.getMessage(): it contains Jackson internals and class names
+        return ResponseEntity.badRequest()
+                .body(problem(HttpStatus.BAD_REQUEST, "MALFORMED_REQUEST", "Request body is missing or malformed"));
+    }
+
+    @Override   // MethodArgumentTypeMismatchException: /orders/abc, ?status=FOO
+    protected ResponseEntity&lt;Object&gt; handleTypeMismatch(TypeMismatchException ex,
+            HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        String name = (ex instanceof MethodArgumentTypeMismatchException m) ? m.getName() : ex.getPropertyName();
+        ProblemDetail pd = problem(HttpStatus.BAD_REQUEST, "INVALID_PARAMETER",
+                "Parameter '" + name + "' has an invalid value");
+        return ResponseEntity.badRequest().body(pd);
+    }
+    // Missing parameters (400), 405 (with Allow header), 406, 415 and unknown URLs (404):
+    // the base class already returns correct ProblemDetail responses, no override needed.
+
+    // ---- persistence ------------------------------------------------------------------
+    @ExceptionHandler(DataIntegrityViolationException.class)     // unique / FK constraint
+    ProblemDetail handleDataIntegrity(DataIntegrityViolationException ex) {
+        log.warn("Data integrity violation: {}", ex.getMostSpecificCause().getMessage());
+        return problem(HttpStatus.CONFLICT, "DATA_CONFLICT",
+                "The request conflicts with existing data");    // never expose constraint names or SQL
+    }
+
+    @ExceptionHandler(OptimisticLockingFailureException.class)   // @Version mismatch
+    ProblemDetail handleOptimisticLock(OptimisticLockingFailureException ex) {
+        return problem(HttpStatus.CONFLICT, "CONCURRENT_MODIFICATION",
+                "The resource was modified by someone else. Reload and retry.");
+    }
+
+    // ---- security ---------------------------------------------------------------------
+    @ExceptionHandler(AccessDeniedException.class)               // from @PreAuthorize inside the controller call
+    void rethrowAccessDenied(AccessDeniedException ex) {
+        throw ex;   // let Spring Security's ExceptionTranslationFilter produce 401/403, not our 500 fallback
+    }
+
+    // ---- fallback ---------------------------------------------------------------------
+    @ExceptionHandler(Exception.class)
+    ProblemDetail handleUnexpected(Exception ex, HttpServletRequest request) {
+        String traceId = MDC.get("traceId");                     // set by Micrometer Tracing
+        log.error("Unhandled exception for {} {} traceId={}", request.getMethod(), request.getRequestURI(),
+                traceId, ex);
+        return problem(HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR",
+                "An unexpected error occurred. Quote the traceId when contacting support.");
+    }
+
+    // ---- helpers ----------------------------------------------------------------------
+    private ProblemDetail validationProblem(List&lt;FieldViolation&gt; errors) {
+        ProblemDetail pd = problem(HttpStatus.BAD_REQUEST, "VALIDATION_FAILED", "Request validation failed");
+        pd.setProperty("errors", errors);
+        return pd;
+    }
+
+    private ProblemDetail problem(HttpStatus status, String code, String detail) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(status, detail);
+        pd.setType(URI.create(TYPE_BASE + code.toLowerCase().replace('_', '-')));
+        pd.setProperty("code", code);
+        pd.setProperty("traceId", MDC.get("traceId"));
+        pd.setProperty("timestamp", Instant.now());
+        return pd;
+    }
+}</pre>
+  <h3>Mapping summary</h3>
+  <table>
+    <thead>
+      <tr><th>Exception</th><th>Status</th><th>Handled by</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>NotFoundException</code></td><td>404</td><td>Own handler</td></tr>
+      <tr><td><code>ConflictException</code>, <code>DataIntegrityViolationException</code>, <code>OptimisticLockingFailureException</code></td><td>409</td><td>Own handler</td></tr>
+      <tr><td><code>BusinessRuleException</code></td><td>422</td><td>Own handler</td></tr>
+      <tr><td><code>MethodArgumentNotValidException</code>, <code>HandlerMethodValidationException</code>, <code>ConstraintViolationException</code></td><td>400</td><td>Overrides / own handler</td></tr>
+      <tr><td><code>HttpMessageNotReadableException</code>, <code>MethodArgumentTypeMismatchException</code>, <code>MissingServletRequestParameterException</code></td><td>400</td><td>Base class (overridden for messages)</td></tr>
+      <tr><td><code>HttpRequestMethodNotSupportedException</code></td><td>405</td><td>Base class</td></tr>
+      <tr><td><code>HttpMediaTypeNotSupportedException</code></td><td>415</td><td>Base class</td></tr>
+      <tr><td><code>NoResourceFoundException</code></td><td>404</td><td>Base class</td></tr>
+      <tr><td><code>AccessDeniedException</code></td><td>401/403</td><td>Rethrown to Spring Security</td></tr>
+      <tr><td>Anything else</td><td>500</td><td>Fallback, generic message, logged with traceId</td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Pitfall:</b> a catch-all <code>@ExceptionHandler(Exception.class)</code> in an advice that does <strong>not</strong> extend <code>ResponseEntityExceptionHandler</code> also catches Spring MVC exceptions. Unknown URLs (<code>NoResourceFoundException</code>), 405s and malformed JSON then all become 500s. Extending the base class keeps the specific handlers in the same class, so they win.</div>
+  <div class="note-box"><b>Note:</b> with JPA, a unique-constraint violation often surfaces only at flush/commit, after the service method body has returned. If the service must react to it (e.g. translate to <code>EmailAlreadyRegisteredException</code>), call <code>saveAndFlush</code> inside the transaction. See <a href="/spring-boot/transactions/">transactions</a>.</div>
+</div>
+
+<hr>
+
+<div id="validation-errors">
+  <h2>Handling validation exceptions</h2>
+  <p>Validation can surface as three exception types: <code>MethodArgumentNotValidException</code>, <code>HandlerMethodValidationException</code> (Spring 6.1+) and <code>ConstraintViolationException</code>. Which one you get depends on what was validated and how; that is explained on <a href="/spring-boot/input-validation/#cheat-sheet">input validation: what triggers validation and what it throws</a>. The job of the error handler is to turn all three into <strong>one 400 response format</strong>. <code>ConstraintViolationException</code> is the one that becomes a 500 if you forget it.</p>
+  <h3>The response format</h3>
+  <pre>HTTP/1.1 400 Bad Request
+Content-Type: application/problem+json
+
+{
+  "type": "https://api.example.com/problems/validation-failed",
+  "title": "Bad Request",
+  "status": 400,
+  "detail": "Request validation failed",
+  "instance": "/api/v1/orders",
+  "code": "VALIDATION_FAILED",
+  "errors": [
+    { "field": "lines[0].quantity", "message": "must be greater than 0" },
+    { "field": "customerId", "message": "must not be null" }
+  ],
+  "traceId": "6f1c2a9d3b7e4f10"
+}</pre>
+  <ul>
+    <li><code>errors</code> is a list of <code>{field, message}</code> objects, not a map: one field can fail several constraints, and a map keeps only one message per field.</li>
+    <li>Field paths reflect nesting (<code>lines[0].quantity</code>). Class-level (cross-field) errors have no field; report them under the object name or a field chosen by the validator.</li>
+    <li>Optionally add the constraint code per violation (<code>FieldError.getCode()</code>, e.g. <code>NotBlank</code>) so clients do not parse messages. Do not echo rejected values of sensitive fields.</li>
+  </ul>
+  <h3>Handler code for the three exceptions</h3>
+  <p>The production version (<code>handleMethodArgumentNotValid</code> and <code>handleHandlerMethodValidationException</code> overrides plus an <code>@ExceptionHandler(ConstraintViolationException.class)</code>, all building the format above) is part of the <a href="#global-handler">production-grade handler</a>. Without <code>ResponseEntityExceptionHandler</code>, the minimal version is plain <code>@ExceptionHandler</code> methods:</p>
+  <pre>@RestControllerAdvice
+public class ValidationExceptionHandler {
+
+    public record FieldViolation(String field, String message) { }
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)     // @Valid @RequestBody / @ModelAttribute
+    public ResponseEntity&lt;ProblemDetail&gt; handleBody(MethodArgumentNotValidException ex) {
+        List&lt;FieldViolation&gt; errors = ex.getBindingResult().getAllErrors().stream()
+                .map(error -&gt; new FieldViolation(
+                        error instanceof FieldError fe ? fe.getField() : error.getObjectName(),  // no blind cast
+                        error.getDefaultMessage()))
+                .toList();
+        return ResponseEntity.badRequest().body(validationProblem(errors));
+    }
+
+    @ExceptionHandler(HandlerMethodValidationException.class)   // 6.1+: @PathVariable @Min(1) etc.
+    public ResponseEntity&lt;ProblemDetail&gt; handleParameters(HandlerMethodValidationException ex) {
+        List&lt;FieldViolation&gt; errors = ex.getAllValidationResults().stream()
+                .flatMap(r -&gt; r.getResolvableErrors().stream()
+                        .map(e -&gt; new FieldViolation(r.getMethodParameter().getParameterName(),
+                                                     e.getDefaultMessage())))
+                .toList();
+        return ResponseEntity.badRequest().body(validationProblem(errors));
+    }
+
+    @ExceptionHandler(ConstraintViolationException.class)       // AOP method validation: 500 if unhandled
+    public ResponseEntity&lt;ProblemDetail&gt; handleMethodValidation(ConstraintViolationException ex) {
+        List&lt;FieldViolation&gt; errors = ex.getConstraintViolations().stream()
+                .map(v -&gt; new FieldViolation(lastNode(v.getPropertyPath()), v.getMessage()))
+                .toList();
+        return ResponseEntity.badRequest().body(validationProblem(errors));
+    }
+
+    private static String lastNode(Path path) {                 // "getOrder.id" -&gt; "id"
+        String name = null;
+        for (Path.Node node : path) name = node.getName();
+        return name;
+    }
+
+    private static ProblemDetail validationProblem(List&lt;FieldViolation&gt; errors) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, "Request validation failed");
+        pd.setType(URI.create("https://api.example.com/problems/validation-failed"));
+        pd.setProperty("code", "VALIDATION_FAILED");
+        pd.setProperty("errors", errors);
+        return pd;
+    }
+}</pre>
+  <ul>
+    <li>Casting every error to <code>FieldError</code> (as older examples do) throws <code>ClassCastException</code> as soon as a class-level constraint fails, because that produces an <code>ObjectError</code>.</li>
+    <li>Do not mix both styles: if the advice extends <code>ResponseEntityExceptionHandler</code>, an <code>@ExceptionHandler(MethodArgumentNotValidException.class)</code> in it is ambiguous with the base class handler and fails at startup. Override the hook instead.</li>
+    <li>If a controller method has both a <code>@Valid @RequestBody</code> and constraints on other parameters, body errors arrive inside the <code>HandlerMethodValidationException</code>. Its <code>visitResults(...)</code> callback API lets you handle each parameter source (body, request param, path variable) separately.</li>
+    <li>A <code>ConstraintViolationException</code> thrown by Hibernate on flush, or wrapped in <code>TransactionSystemException</code> at commit, is a server-side bug (the API let bad data through), not a client 400. Validate at the boundary.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="filters-security-async">
+  <h2>What @ControllerAdvice does not catch: filters, Spring Security, @Async</h2>
+  <h3>Servlet filters</h3>
+  <ul>
+    <li>Filters run <strong>before</strong> <code>DispatcherServlet</code>. An exception thrown in a filter never reaches the <code>HandlerExceptionResolver</code> chain; it goes to the container and then to <code>/error</code> (<code>BasicErrorController</code>), so you get Boot's default body, not your <code>ProblemDetail</code>.</li>
+    <li>Options: write the error response in the filter, customize <code>ErrorAttributes</code>/the error controller, or delegate to the MVC resolver chain:</li>
+  </ul>
+  <pre>@Component
+public class TenantFilter extends OncePerRequestFilter {
+
+    private final HandlerExceptionResolver resolver;
+
+    public TenantFilter(@Qualifier("handlerExceptionResolver") HandlerExceptionResolver resolver) {
+        this.resolver = resolver;
+    }
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
+                                    FilterChain chain) throws ServletException, IOException {
+        Tenant tenant;
         try {
-            return myRepository.findById(id).orElseThrow(() -&gt; new ResourceNotFoundException("Entity not found"));
-        } catch (DataAccessException ex) {
-            // Wrap the low-level exception into a service-level exception
-            throw new ServiceException("Failed to retrieve entity from database", ex);
+            tenant = tenantResolver.resolve(request);          // may throw UnknownTenantException
+        } catch (UnknownTenantException ex) {
+            resolver.resolveException(request, response, null, ex);   // reuses @RestControllerAdvice
+            return;
         }
+        TenantContext.set(tenant);
+        try {
+            chain.doFilter(request, response);                  // do not wrap the whole chain in the catch
+        } finally {
+            TenantContext.clear();
+        }
+    }
+}</pre>
+  <p>With <code>handler = null</code>, only advices without selectors (<code>basePackages</code>, <code>assignableTypes</code>, <code>annotations</code>) apply.</p>
+  <h3>Spring Security</h3>
+  <ul>
+    <li>Authentication and URL authorization happen in the security filter chain. <code>ExceptionTranslationFilter</code> turns <code>AuthenticationException</code> into 401 (<code>AuthenticationEntryPoint</code>) and <code>AccessDeniedException</code> into 403 (<code>AccessDeniedHandler</code>). Customize those two beans to return <code>ProblemDetail</code> JSON.</li>
+    <li><strong>Method security</strong> (<code>@PreAuthorize</code> on a controller or service) throws <code>AccessDeniedException</code> during handler execution, so it <strong>does</strong> reach <code>@ControllerAdvice</code>. A catch-all <code>Exception</code> handler then turns a 403 into a 500. Add a specific handler that rethrows it (as above) or returns 403 yourself.</li>
+    <li>Spring Security 6 authorizes every dispatcher type, including the <code>ERROR</code> dispatch to <code>/error</code>. If <code>/error</code> is not permitted, an anonymous client sees 401 instead of the real error. Add <code>.requestMatchers("/error").permitAll()</code>.</li>
+  </ul>
+  <h3>@Async and scheduled tasks</h3>
+  <ul>
+    <li>An exception in an <code>@Async</code> method runs on another thread, after the controller has returned. For <code>void</code> methods it goes to the <code>AsyncUncaughtExceptionHandler</code> (default: log it); configure one through <code>AsyncConfigurer</code>. For <code>CompletableFuture</code> methods it is stored in the future.</li>
+    <li><code>@Scheduled</code> task exceptions go to the scheduler's <code>ErrorHandler</code>; by default a repeating task logs the error and keeps running.</li>
+    <li>MVC async return types (<code>CompletableFuture</code>, <code>DeferredResult</code> returned from a controller) are different: the failure is re-dispatched through MVC and <strong>does</strong> reach <code>@ControllerAdvice</code>.</li>
+  </ul>
+  <p>See <a href="/spring-boot/async-scheduling-events/">async, scheduling and events</a> and <a href="/spring-boot/spring-security/">Spring Security</a>.</p>
+</div>
+
+<hr>
+
+<div id="checked-vs-unchecked">
+  <h2>Checked vs unchecked exceptions in Spring</h2>
+  <ul>
+    <li>Spring prefers <strong>unchecked</strong> exceptions: most failures (database down, constraint violated) cannot be fixed by the immediate caller, and checked exceptions would leak low-level types (<code>SQLException</code>) through every layer signature.</li>
+    <li><strong>Transactions:</strong> <code>@Transactional</code> rolls back by default only on <code>RuntimeException</code> and <code>Error</code>. A checked exception <strong>commits</strong> unless you declare <code>rollbackFor</code>. See <a href="/spring-boot/transactions/">transactions</a>.</li>
+    <li>Use checked exceptions only for genuinely recoverable conditions the caller is expected to handle; domain errors are normally unchecked.</li>
+  </ul>
+  <h3>DataAccessException hierarchy and translation</h3>
+  <p>Spring translates technology-specific exceptions (JDBC <code>SQLException</code>, JPA/Hibernate exceptions) into one unchecked, technology-neutral hierarchy, based on vendor error codes and SQL states (<code>SQLExceptionTranslator</code>).</p>
+  <pre>RuntimeException
+ +-- DataAccessException (abstract)
+      +-- NonTransientDataAccessException        retrying the same call fails again
+      |    +-- DataIntegrityViolationException    unique, FK, NOT NULL violated
+      |    |    +-- DuplicateKeyException
+      |    +-- DataRetrievalFailureException
+      |    |    +-- IncorrectResultSizeDataAccessException
+      |    |         +-- EmptyResultDataAccessException
+      |    +-- InvalidDataAccessApiUsageException
+      +-- TransientDataAccessException           a retry may succeed
+      |    +-- ConcurrencyFailureException
+      |    |    +-- OptimisticLockingFailureException
+      |    |    +-- PessimisticLockingFailureException
+      |    |         +-- CannotAcquireLockException
+      |    +-- QueryTimeoutException
+      +-- RecoverableDataAccessException</pre>
+  <ul>
+    <li><code>JdbcTemplate</code> translates automatically. For JPA, <code>PersistenceExceptionTranslationPostProcessor</code> (auto-configured by Boot) adds translation to <code>@Repository</code> beans; Spring Data repositories get it too.</li>
+    <li>The split between transient and non-transient tells you what is safe to <strong>retry</strong> (e.g. with Spring Retry or Resilience4j).</li>
+    <li>Translate further into domain exceptions only where the meaning changes, e.g. <code>DuplicateKeyException</code> on <code>users.email</code> becomes <code>EmailAlreadyRegisteredException</code> (see <a href="#q3-layer-translation">Q3</a>).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="error-codes-i18n">
+  <h2>Error codes for clients and i18n of messages</h2>
+  <ul>
+    <li>Clients should branch on a stable <strong>error code</strong> (<code>ORDER_ALREADY_SHIPPED</code>) or the <code>type</code> URI, never on the message text, which can change or be translated.</li>
+    <li>Document every code (e.g. the <code>type</code> URI points to a page). Changing a code is a breaking API change.</li>
+    <li>Resolve the human-readable message through <code>MessageSource</code> with the request locale. Boot auto-configures <code>MessageSource</code> from <code>messages*.properties</code> (<code>spring.messages.basename</code>) and resolves the locale from <code>Accept-Language</code>.</li>
+  </ul>
+  <pre># messages.properties
+error.ORDER_ALREADY_SHIPPED=Order {0} has already shipped and cannot be cancelled.
+# messages_de.properties
+error.ORDER_ALREADY_SHIPPED=Bestellung {0} wurde bereits versandt und kann nicht storniert werden.</pre>
+  <pre>public class BusinessRuleException extends DomainException {      // variant that carries message arguments
+    private final Object[] args;
+    public BusinessRuleException(String code, Object... args) {
+        super(code, code);
+        this.args = args;
+    }
+    public Object[] getArgs() { return args; }
+}
+
+@ExceptionHandler(BusinessRuleException.class)
+ProblemDetail handleBusinessRule(BusinessRuleException ex, Locale locale) {     // Locale resolved by Spring
+    String detail = messageSource.getMessage("error." + ex.getErrorCode(), ex.getArgs(),
+            "Business rule violated", locale);                                  // default if key missing
+    ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.UNPROCESSABLE_ENTITY, detail);
+    pd.setProperty("code", ex.getErrorCode());
+    return pd;
+}</pre>
+  <p>For the built-in Spring MVC exceptions, <code>ResponseEntityExceptionHandler</code> looks up <code>problemDetail.title.&lt;exception class name&gt;</code> and <code>problemDetail.&lt;exception class name&gt;</code> in the <code>MessageSource</code>, so their titles and details can be localized without code:</p>
+  <pre>problemDetail.title.org.springframework.web.HttpRequestMethodNotSupportedException=Method not allowed</pre>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet: choosing a mechanism</h2>
+  <table>
+    <thead>
+      <tr><th>Mechanism</th><th>Scope</th><th>Body control</th><th>Use for</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>/error</code> + <code>BasicErrorController</code></td><td>Everything unhandled, incl. filters</td><td>Via <code>ErrorAttributes</code></td><td>Safety net</td></tr>
+      <tr><td><code>@ExceptionHandler</code> in a controller</td><td>One controller</td><td>Full</td><td>Controller-specific overrides</td></tr>
+      <tr><td><code>@RestControllerAdvice</code></td><td>All or selected controllers</td><td>Full</td><td>The standard: one global handler</td></tr>
+      <tr><td><code>@ResponseStatus</code> on exception</td><td>Wherever thrown</td><td>None (status only)</td><td>Simple apps</td></tr>
+      <tr><td><code>ResponseStatusException</code></td><td>Wherever thrown</td><td>Status + detail</td><td>One-off cases in controllers</td></tr>
+      <tr><td><code>ErrorResponseException</code></td><td>Wherever thrown</td><td>Full <code>ProblemDetail</code></td><td>Exceptions that carry their own problem</td></tr>
+      <tr><td><code>ResponseEntityExceptionHandler</code></td><td>Spring MVC exceptions</td><td>Overridable hooks</td><td>Base class for the global advice</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#default-error-handling">What does Spring Boot do with an unhandled exception by default?</a></li>
+    <li><a href="#default-error-handling">Why should stack traces never be included in error responses?</a></li>
+    <li><a href="#q1-local-vs-global">A local <code>@ExceptionHandler</code> and an advice both handle the same exception: which wins?</a></li>
+    <li><a href="#controller-advice">What is the difference between <code>@ControllerAdvice</code> and <code>@RestControllerAdvice</code>?</a></li>
+    <li><a href="#controller-advice">How do you scope an advice to some controllers, and order several advices?</a></li>
+    <li><a href="#q6-handler-selection">How does Spring pick which <code>@ExceptionHandler</code> handles an exception when several match?</a></li>
+    <li><a href="#resolver-chain">What is the <code>HandlerExceptionResolver</code> chain, and in what order does it run?</a></li>
+    <li><a href="#response-status">What are the trade-offs of <code>@ResponseStatus</code> on an exception class?</a></li>
+    <li><a href="#response-status-exception">When would you use <code>ResponseStatusException</code> or <code>ErrorResponseException</code>?</a></li>
+    <li><a href="#q4-problem-detail">How do you return RFC 9457 <code>ProblemDetail</code> responses in Spring Boot 3?</a></li>
+    <li><a href="#problem-detail">What are the standard <code>ProblemDetail</code> fields, and how do you add custom ones?</a></li>
+    <li><a href="#global-handler">How would you design a domain exception hierarchy and map it to status codes?</a></li>
+    <li><a href="#problem-detail">Write an advice so <code>OrderNotFoundException</code> returns a 404 <code>application/problem+json</code> body including <code>orderId</code>.</a></li>
+    <li><a href="#validation-errors">How do you turn the three validation exceptions into one 400 response format, and which one becomes a 500 if you forget it?</a></li>
+    <li><a href="#global-handler">How do you handle malformed JSON and type mismatches?</a></li>
+    <li><a href="#global-handler">What status do you return for a unique-constraint or optimistic-locking failure?</a></li>
+    <li><a href="#q5-filters-security">Why doesn't my <code>@ControllerAdvice</code> catch an exception thrown in a filter or by Spring Security?</a></li>
+    <li><a href="#filters-security-async">What happens to exceptions in <code>@Async</code> and <code>@Scheduled</code> methods?</a></li>
+    <li><a href="#checked-vs-unchecked">Why does Spring use unchecked exceptions, and what is <code>DataAccessException</code>?</a></li>
+    <li><a href="#q2-downstream-errors">How do you handle errors from downstream services?</a></li>
+    <li><a href="#q3-layer-translation">How do you translate exceptions between layers?</a></li>
+    <li><a href="#error-codes-i18n">How do you give clients stable error codes and localized messages?</a></li>
+    <li><a href="#q7-production-response">What should a production error response contain and not contain?</a></li>
+    <li><a href="#q8-500-instead-of-400">Validation and 404 errors show up as 500 in production. What do you check?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="exception-handling-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-local-vs-global">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">You handle exceptions globally with @ControllerAdvice, but one controller needs different handling. How do you achieve this?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Declare an <code>@ExceptionHandler</code> method inside that controller. <code>ExceptionHandlerExceptionResolver</code> always looks at the throwing controller's own handlers <strong>before</strong> any <code>@ControllerAdvice</code>, so the local handler takes precedence for exceptions thrown by that controller, while every other controller keeps using the global advice. Alternatively, scope a dedicated advice to the controller with <code>assignableTypes</code> and give it a higher <code>@Order</code>.</p>
+      <pre>// Global exception handler
+@RestControllerAdvice
+public class GlobalExceptionHandler {
+
+    @ExceptionHandler(ResourceNotFoundException.class)
+    public ProblemDetail handleResourceNotFound(ResourceNotFoundException ex) {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, ex.getMessage());
     }
 }
 
-<b>// Repository layer (Spring Data JPA)</b>
-@Repository
-public interface MyRepository extends JpaRepository<myentity, long=""> {}
-
-<b>// Controller layer that calls the service</b>
+// Controller with its own handling
 @RestController
-@RequestMapping("/entity")
+@RequestMapping("/api")
 public class MyController {
 
-    @Autowired
-    private MyService myService;
-
-    @GetMapping("/{id}")
-    public ResponseEntity<myentity> getEntity(@PathVariable Long id) {
-        return new ResponseEntity&lt;&gt;(myService.getEntityById(id), HttpStatus.OK);
+    @GetMapping("/resource/{id}")
+    public ResourceResponse getResource(@PathVariable String id) {
+        return service.find(id);           // ResourceNotFoundException -&gt; LOCAL handler below
     }
 
-    <b>// Custom exception handler for service exceptions</b>
-    @ExceptionHandler(ServiceException.class)
-    public ResponseEntity<string> handleServiceException(ServiceException ex) {
-        return new ResponseEntity&lt;&gt;("Service error: " + ex.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+    @GetMapping("/special/{id}")
+    public ResourceResponse getSpecialResource(@PathVariable String id) {
+        return service.findSpecial(id);    // SpecialResourceNotFoundException -&gt; LOCAL handler below
+    }
+
+    @ExceptionHandler(SpecialResourceNotFoundException.class)
+    public ResponseEntity&lt;ProblemDetail&gt; handleSpecialResourceNotFound(SpecialResourceNotFoundException ex) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, "Special resource not found");
+        pd.setProperty("hint", "Special resources are archived after 90 days");
+        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(pd);
+    }
+}</pre>
+      <h4>Correcting a common misconception</h4>
+      <ul>
+        <li>The local handler applies to the <strong>whole controller</strong>, not to one method. If <code>/resource/{id}</code> also threw <code>SpecialResourceNotFoundException</code>, it would be handled locally too. And if the local handler declared <code>ResourceNotFoundException</code>, it would replace the global handler for every method of this controller.</li>
+        <li>Precedence is per class lookup: local first, even if the advice has a more specific type. Spring also checks the exception's cause chain locally before moving to advices.</li>
+        <li>For truly per-method behavior, catch the exception in that method or throw a dedicated exception type from it.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Local @ExceptionHandler methods are consulted before any advice, so they are the override mechanism. But I use them sparingly: most of the time a scoped, ordered advice keeps the error contract in one place, and local handlers are reserved for behavior that is genuinely unique to one controller, like a 202 with Retry-After."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-downstream-errors">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">Your service calls other microservices. How do you handle their 4xx/5xx errors (HttpClientErrorException, HttpServerErrorException)?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Handle them at the client boundary and translate them into your own exceptions; do not let downstream errors leak to your clients. With <code>RestClient</code> (Boot 3.2+) register status handlers with <code>defaultStatusHandler</code> on the builder or <code>onStatus</code> per call. Map downstream 5xx to <strong>502 Bad Gateway</strong>, timeouts to <strong>504</strong>, an open circuit breaker to <strong>503</strong> with <code>Retry-After</code>, and treat most downstream 4xx as your own bug (500/502), except the ones with business meaning, such as a 404 for a referenced item.</p>
+      <h4>Why not forward the downstream status?</h4>
+      <ul>
+        <li>A downstream 401/403 means <em>our</em> service credentials are wrong; forwarding it makes the client think <em>its</em> token is bad.</li>
+        <li>A downstream 400 usually means we built a bad request: that is our 500, not the client's 400.</li>
+        <li>Downstream bodies can contain internal hostnames, stack traces or other customers' data.</li>
+      </ul>
+      <pre>@Configuration
+class InventoryClientConfig {
+
+    @Bean
+    RestClient inventoryClient(RestClient.Builder builder) {        // Boot-configured builder: observability, converters
+        return builder
+                .baseUrl("https://inventory.internal")
+                .defaultStatusHandler(HttpStatusCode::is5xxServerError, (request, response) -&gt; {
+                    throw new DownstreamUnavailableException("inventory", response.getStatusCode());
+                })
+                .build();
     }
 }
 
-</string></myentity></myentity,></pre>
-            </div>
+@Component
+class InventoryGateway {
+
+    private final RestClient inventoryClient;
+
+    InventoryGateway(RestClient inventoryClient) { this.inventoryClient = inventoryClient; }
+
+    StockResponse stockFor(String sku) {
+        try {
+            return inventoryClient.get().uri("/stock/{sku}", sku)
+                    .retrieve()
+                    .onStatus(status -&gt; status.value() == 404, (request, response) -&gt; {
+                        throw new NotFoundException("Product", sku);             // business meaning: our 404
+                    })
+                    .onStatus(HttpStatusCode::is4xxClientError, (request, response) -&gt; {
+                        throw new DownstreamContractException("inventory", response.getStatusCode()); // our bug
+                    })
+                    .body(StockResponse.class);
+        } catch (ResourceAccessException ex) {                                  // I/O error or timeout
+            throw new DownstreamTimeoutException("inventory", ex);
+        }
+    }
+}
+
+// in the global advice
+@ExceptionHandler(DownstreamUnavailableException.class)
+ResponseEntity&lt;ProblemDetail&gt; downstream5xx(DownstreamUnavailableException ex) {
+    log.warn("Downstream {} failed with {}", ex.getService(), ex.getStatus());
+    return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+            .body(ProblemDetail.forStatusAndDetail(HttpStatus.BAD_GATEWAY, "A dependent service failed"));
+}
+
+@ExceptionHandler(DownstreamTimeoutException.class)
+ProblemDetail downstreamTimeout(DownstreamTimeoutException ex) {
+    return ProblemDetail.forStatusAndDetail(HttpStatus.GATEWAY_TIMEOUT, "A dependent service timed out");
+}</pre>
+      <h4>Legacy RestTemplate code</h4>
+      <p><code>RestTemplate</code> and, by default, <code>RestClient</code> throw <code>HttpClientErrorException</code> (4xx) and <code>HttpServerErrorException</code> (5xx), both subclasses of <code>RestClientResponseException</code>. If you catch them in an advice, still map them to 502/500 with a generic message. Do <strong>not</strong> copy <code>ex.getResponseBodyAsString()</code> into your response, and do not map a downstream 4xx to 400 for your client.</p>
+      <pre>@ExceptionHandler(HttpServerErrorException.class)
+ProblemDetail handleServerError(HttpServerErrorException ex) {
+    log.warn("Downstream error {} body={}", ex.getStatusCode(), ex.getResponseBodyAsString());  // log, don't leak
+    return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_GATEWAY, "A dependent service failed");
+}</pre>
+      <h4>Resilience around it</h4>
+      <ul>
+        <li>Always set connect and read timeouts on the client's request factory; the defaults can wait far too long.</li>
+        <li>Retry only idempotent calls and only transient failures (5xx, timeouts), with backoff; add a circuit breaker (Resilience4j) and a fallback where it makes sense.</li>
+        <li>Propagate the trace context so one <code>traceId</code> links the logs of both services (automatic with Boot's builder and Micrometer Tracing).</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "A downstream error is a fact about our dependency, not about the client's request. So I translate at the gateway class into our own exceptions, return 502, 503 or 504 with a generic message, and log the downstream status and body with the traceId. Forwarding a downstream 401 or 400 is one of the most confusing bugs a client can get."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-layer-translation">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">How do you propagate and translate exceptions between controller, service and repository layers while keeping separation of concerns?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Each layer speaks its own vocabulary. Spring already translates JDBC/JPA exceptions into the unchecked <code>DataAccessException</code> hierarchy at the repository boundary. The service translates only those it can give a <strong>domain meaning</strong> (a duplicate key on email becomes <code>EmailAlreadyRegisteredException</code>), keeping the original as the <strong>cause</strong>, and lets the rest propagate. The web layer maps domain exceptions to HTTP in one <code>@RestControllerAdvice</code>, so controllers contain no try/catch.</p>
+      <pre>// Domain exception: no HTTP types in the service layer
+public class EmailAlreadyRegisteredException extends ConflictException {
+    public EmailAlreadyRegisteredException(String email, Throwable cause) {
+        super("EMAIL_ALREADY_REGISTERED", "Email is already registered");
+        initCause(cause);                                  // keep the root cause for the logs
+    }
+}
+
+// Repository layer (Spring Data JPA): exceptions already translated to DataAccessException
+public interface UserRepository extends JpaRepository&lt;User, Long&gt; { }
+
+// Service layer: translate only what has domain meaning
+@Service
+public class UserService {
+
+    private final UserRepository userRepository;
+
+    public UserService(UserRepository userRepository) { this.userRepository = userRepository; }
+
+    public User getById(Long id) {
+        return userRepository.findById(id)
+                .orElseThrow(() -&gt; new NotFoundException("User", id));      // absence is a domain fact
+    }
+
+    @Transactional
+    public User register(RegisterUserRequest request) {
+        try {
+            return userRepository.saveAndFlush(User.from(request));         // flush: violation surfaces here
+        } catch (DataIntegrityViolationException ex) {
+            throw new EmailAlreadyRegisteredException(request.email(), ex);
+        }
+        // anything else (connection lost, timeout) propagates unchanged -&gt; 500/503 in the advice
+    }
+}
+
+// Controller layer: no try/catch, no exception handling
+@RestController
+@RequestMapping("/users")
+public class UserController {
+
+    private final UserService userService;
+
+    public UserController(UserService userService) { this.userService = userService; }
+
+    @GetMapping("/{id}")
+    public UserResponse get(@PathVariable Long id) {
+        return UserResponse.from(userService.getById(id));
+    }
+}</pre>
+      <h4>What to avoid (and what was wrong in the classic answer)</h4>
+      <ul>
+        <li><strong>Wrapping every <code>DataAccessException</code> into a generic <code>ServiceException</code></strong> adds no information and hides the useful transient/non-transient distinction. Translate only when the meaning changes.</li>
+        <li><strong>Handling exceptions in each controller</strong> with a local <code>@ExceptionHandler(ServiceException.class)</code> duplicates logic; centralize it in the advice.</li>
+        <li><strong>Log and rethrow</strong> at every layer produces the same stack trace three times. Log once, at the boundary that handles it.</li>
+        <li><strong>Losing the cause</strong> (<code>new XException(msg)</code> without <code>ex</code>) makes production debugging impossible.</li>
+        <li><strong>Checked domain exceptions</strong> do not roll back <code>@Transactional</code> by default.</li>
+        <li><strong>Returning entities</strong> from the controller: return DTOs (see <a href="/spring-boot/controller-annotations/">controller annotations</a>).</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I translate exceptions only at boundaries where the meaning changes: SQL to DataAccessException is Spring's job, DataAccessException to a domain conflict is the service's job, and domain to HTTP is the advice's job. Every translation keeps the cause, and only the outermost handler logs."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-problem-detail">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">How do you return RFC 7807/9457 ProblemDetail responses in Spring Boot 3?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Spring Framework 6 has a <code>ProblemDetail</code> class and an <code>ErrorResponse</code> interface implemented by all Spring MVC exceptions. Turn it on for framework exceptions with <code>spring.mvc.problemdetails.enabled=true</code>, or better, write a <code>@RestControllerAdvice</code> that extends <code>ResponseEntityExceptionHandler</code> and override its hooks. For your own exceptions, return <code>ProblemDetail</code> from <code>@ExceptionHandler</code> methods or throw <code>ErrorResponseException</code> subclasses. Spring serializes it as <code>application/problem+json</code>.</p>
+      <h4>Step by step</h4>
+      <ol>
+        <li>Pick one approach for framework exceptions: the property (quick) or extending <code>ResponseEntityExceptionHandler</code> (customizable). Boot only registers its own handler if you have none.</li>
+        <li>Define your <code>type</code> URIs and an error <code>code</code> property; keep <code>title</code> constant per type and put the occurrence-specific text in <code>detail</code>.</li>
+        <li>Override <code>handleMethodArgumentNotValid</code> (and <code>handleHandlerMethodValidationException</code>) to add an <code>errors</code> list.</li>
+        <li>Add domain handlers and a 500 fallback that adds a <code>traceId</code>.</li>
+        <li>Make filter and security errors (<code>AuthenticationEntryPoint</code>, <code>AccessDeniedHandler</code>, <code>/error</code>) use the same format.</li>
+      </ol>
+      <p>The field table and the three switches are in <a href="#problem-detail">ProblemDetail</a>; the complete advice is the <a href="#global-handler">production-grade handler</a>.</p>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Enabling the property <strong>and</strong> having your own <code>ResponseEntityExceptionHandler</code> subclass: Boot backs off, so only yours applies; this is fine but surprises people.</li>
+        <li>Two advices both extending <code>ResponseEntityExceptionHandler</code> cause ambiguity; keep exactly one.</li>
+        <li>Inside an override, start from <code>ex.getBody()</code> (Spring's default <code>ProblemDetail</code> for that exception, already localized via <code>MessageSource</code>) and return through <code>handleExceptionInternal(ex, body, headers, status, request)</code> so headers such as <code>Allow</code> are kept.</li>
+        <li>RFC 9457 obsoletes RFC 7807 with the same core fields; the main additions are clarifications and a registry of common problem types.</li>
+        <li>Clients: a calling service can read the error body as a <code>ProblemDetail</code> with <code>RestClientResponseException.getResponseBodyAs(ProblemDetail.class)</code>.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I extend ResponseEntityExceptionHandler rather than just flipping the property, because then every Spring MVC exception, every domain exception and the 500 fallback share one ProblemDetail shape with my type URIs, error codes and traceId. Then I make sure security and filter errors use the same shape, which most teams forget."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-filters-security">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">Why doesn't my @ControllerAdvice catch an exception thrown in a filter or by Spring Security?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>@ControllerAdvice</code> is applied by <code>ExceptionHandlerExceptionResolver</code>, which <code>DispatcherServlet</code> invokes only for exceptions raised while dispatching to a handler. Servlet filters, including the whole Spring Security filter chain, run <strong>before</strong> <code>DispatcherServlet</code>, so their exceptions go to the servlet container and then to <code>/error</code>. Spring Security handles its own exceptions in <code>ExceptionTranslationFilter</code> with an <code>AuthenticationEntryPoint</code> (401) and <code>AccessDeniedHandler</code> (403).</p>
+      <pre>request -&gt; [SecurityFilterChain] -&gt; [your filters] -&gt; DispatcherServlet -&gt; controller
+               |                      |                    ^
+               |                      |                    +-- @ControllerAdvice works only here
+               |                      +-- exception -&gt; container -&gt; /error (BasicErrorController)
+               +-- AuthenticationException / AccessDeniedException
+                   -&gt; ExceptionTranslationFilter -&gt; EntryPoint (401) / AccessDeniedHandler (403)</pre>
+      <h4>Fixes</h4>
+      <ul>
+        <li><strong>Security errors:</strong> configure an <code>AuthenticationEntryPoint</code> and <code>AccessDeniedHandler</code> that write <code>ProblemDetail</code> JSON.</li>
+        <li><strong>Own filters:</strong> inject <code>@Qualifier("handlerExceptionResolver") HandlerExceptionResolver</code> and call <code>resolveException(request, response, null, ex)</code> so your advice formats the error, or customize <code>ErrorAttributes</code> so <code>/error</code> returns the same shape.</li>
+        <li><strong>Method security is different:</strong> <code>@PreAuthorize</code> failures happen inside the handler call and do reach the advice. Do not let a catch-all turn them into 500: rethrow <code>AccessDeniedException</code> or map it to 403 explicitly.</li>
+        <li><strong>401 instead of the real error:</strong> permit <code>/error</code> in the security config; Spring Security 6 also secures the error dispatch.</li>
+      </ul>
+      <pre>@Bean
+SecurityFilterChain api(HttpSecurity http, ObjectMapper mapper) throws Exception {
+    return http
+        .authorizeHttpRequests(auth -&gt; auth
+            .requestMatchers("/error").permitAll()
+            .anyRequest().authenticated())
+        .oauth2ResourceServer(rs -&gt; rs.jwt(Customizer.withDefaults()))
+        .exceptionHandling(ex -&gt; ex
+            .authenticationEntryPoint((req, res, e) -&gt;
+                writeProblem(mapper, res, HttpStatus.UNAUTHORIZED, "Authentication required"))
+            .accessDeniedHandler((req, res, e) -&gt;
+                writeProblem(mapper, res, HttpStatus.FORBIDDEN, "Access denied")))
+        .build();
+}
+
+static void writeProblem(ObjectMapper mapper, HttpServletResponse res, HttpStatus status, String detail)
+        throws IOException {
+    res.setStatus(status.value());
+    res.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);
+    mapper.writeValue(res.getOutputStream(), ProblemDetail.forStatusAndDetail(status, detail));
+}</pre>
+      <p>Note that a resource server configured with <code>oauth2ResourceServer</code> installs its own entry point (with a <code>WWW-Authenticate</code> header); override it there if needed. See <a href="/spring-boot/spring-security/">Spring Security</a>.</p>
+      <div class="ans-insight">Interview differentiator: "@ControllerAdvice lives inside DispatcherServlet; filters live outside it. So for filters I either delegate to the handlerExceptionResolver bean or make /error produce the same ProblemDetail, and for Spring Security I customize the entry point and access denied handler. The one exception is method security, which does reach the advice, so a catch-all must not swallow AccessDeniedException."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-handler-selection">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">How does Spring pick which @ExceptionHandler handles an exception when several match?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Spring searches in a fixed order of <strong>classes</strong>: first the controller that threw (including its superclasses), then each applicable <code>@ControllerAdvice</code> in <code>@Order</code> sequence. The first class that has any matching method wins. Inside that class, the method whose declared exception type is <strong>closest</strong> to the thrown type in the inheritance hierarchy wins; if nothing matches the exception itself, Spring tries its cause chain.</p>
+      <h4>The algorithm</h4>
+      <ol>
+        <li>Local: <code>@ExceptionHandler</code> methods of the handler's controller class. Match the thrown exception, then its causes.</li>
+        <li>Advices, ordered by <code>@Order</code>/<code>Ordered</code> (lower first), skipping those whose selectors do not cover the controller. In each: match the exception, then its causes.</li>
+        <li>In one class, ties are broken by <code>ExceptionDepthComparator</code>: fewest inheritance steps from the thrown type.</li>
+        <li>Two methods in one class declared for the same exception type fail at startup: "Ambiguous @ExceptionHandler method mapped for ...".</li>
+        <li>No match: <code>ResponseStatusExceptionResolver</code>, then <code>DefaultHandlerExceptionResolver</code>, then <code>/error</code>.</li>
+      </ol>
+      <pre>class OrderException extends RuntimeException { }
+class OrderNotFoundException extends OrderException { }
+
+@Order(1) @RestControllerAdvice
+class AdviceA {
+    @ExceptionHandler(RuntimeException.class) ProblemDetail runtime(RuntimeException e) { ... }
+}
+
+@Order(2) @RestControllerAdvice
+class AdviceB {
+    @ExceptionHandler(OrderNotFoundException.class) ProblemDetail notFound(OrderNotFoundException e) { ... }
+}
+
+// throw new OrderNotFoundException()
+// -&gt; AdviceA.runtime wins: AdviceA comes first and has *a* match.
+//    "Most specific" is only evaluated inside one class. Fix: swap the orders or merge the classes.
+
+@RestControllerAdvice
+class Merged {
+    @ExceptionHandler(RuntimeException.class) ProblemDetail runtime(RuntimeException e) { ... }
+    @ExceptionHandler(OrderException.class)   ProblemDetail order(OrderException e) { ... }
+}
+// throw new OrderNotFoundException() -&gt; Merged.order (depth 1 beats depth 2)</pre>
+      <h4>Other details</h4>
+      <ul>
+        <li>Declaring the exception as a method parameter narrows matching to that type; <code>@ExceptionHandler({A.class, B.class})</code> with a common supertype parameter handles several.</li>
+        <li>Cause matching means a wrapped exception (e.g. a domain exception wrapped by a framework exception) can still be handled by its own handler.</li>
+        <li>Spring 6.2 adds <code>produces</code> to <code>@ExceptionHandler</code>, so you can choose different handlers for JSON and HTML clients of the same exception.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The search is class by class: controller first, then advices by order. The first class with any match wins, and only inside that class does 'closest type' apply. That is why I keep the catch-all in the lowest-precedence advice, and I write a test that throws each exception type and asserts the status."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-production-response">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">What should a production error response contain and not contain?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">It should contain the correct HTTP status, a stable machine-readable error code or <code>type</code>, a safe human-readable message, field-level details for validation errors, a correlation <code>traceId</code>, and a consistent format (ideally <code>ProblemDetail</code> as <code>application/problem+json</code>). It must not contain stack traces, exception class names, SQL or constraint names, internal hostnames, raw downstream responses, secrets or personal data, or messages that let an attacker enumerate accounts.</p>
+      <table>
+        <thead>
+          <tr><th>Include</th><th>Exclude</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Correct status (400/404/409/422/500...)</td><td>Stack traces, <code>exception</code> attribute</td></tr>
+          <tr><td>Error <code>code</code> / <code>type</code> URI, documented</td><td>Raw <code>ex.getMessage()</code> of unexpected exceptions</td></tr>
+          <tr><td><code>title</code> + safe <code>detail</code>, localized if needed</td><td>SQL, table, column, constraint names</td></tr>
+          <tr><td><code>errors[]</code> with field + message for validation</td><td>Rejected values of sensitive fields (passwords, card numbers)</td></tr>
+          <tr><td><code>traceId</code>, <code>timestamp</code>, <code>instance</code></td><td>Internal hosts, ports, file paths, library versions</td></tr>
+          <tr><td><code>Retry-After</code> for 429/503</td><td>Downstream response bodies</td></tr>
+          <tr><td>Same shape for every error, incl. 401/403/404</td><td>"User not found" vs "Wrong password" (account enumeration)</td></tr>
+        </tbody>
+      </table>
+      <h4>Server side</h4>
+      <ul>
+        <li>Log the full exception with the <code>traceId</code> once, at the handling boundary.</li>
+        <li>Log 4xx at <code>WARN</code>/<code>INFO</code> (client problems) and 5xx at <code>ERROR</code>; alert on the 5xx rate, not on single client errors.</li>
+        <li>Do not echo user input into messages without encoding: error pages are an XSS and log-injection vector.</li>
+        <li>Add tests that assert no stack trace, class name or SQL fragment appears in error bodies.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "An error response is part of the API contract and part of the attack surface. Clients get a stable code, a safe message and a traceId; operators get the full story in the logs under that same traceId. I verify the 'never' list with tests, because one generic catch-all that returns ex.getMessage() undoes all of it."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-500-instead-of-400">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">In production, validation failures and unknown URLs return 500 instead of 400/404. What do you check?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Usually a catch-all <code>@ExceptionHandler(Exception.class)</code> is swallowing Spring MVC exceptions that would otherwise map to 4xx, or a validation exception type is not handled at all. Check which exception is actually thrown (logs, <code>traceId</code>), which advice handled it, and whether the advice extends <code>ResponseEntityExceptionHandler</code>.</p>
+      <h4>Checklist</h4>
+      <ul>
+        <li><strong>Catch-all in an advice that does not extend <code>ResponseEntityExceptionHandler</code>:</strong> <code>NoResourceFoundException</code> (unknown URL), <code>HttpRequestMethodNotSupportedException</code>, <code>HttpMessageNotReadableException</code> all fall into it. Extend the base class or add explicit handlers.</li>
+        <li><strong>Catch-all in a higher-priority advice:</strong> it wins over a specific handler in a later advice (order beats specificity).</li>
+        <li><strong><code>ConstraintViolationException</code> unhandled:</strong> a controller with class-level <code>@Validated</code> uses AOP method validation, which throws this instead of <code>HandlerMethodValidationException</code>; nothing maps it to 400 by default. Remove <code>@Validated</code> from the controller (Spring 6.1+ validates parameters natively, see <a href="/spring-boot/input-validation/#method-validation">input validation</a>) or handle it.</li>
+        <li><strong>Validation from the service or from JPA:</strong> a <code>ConstraintViolationException</code> raised by Hibernate on flush, or wrapped in <code>TransactionSystemException</code> at commit, reaches the advice as a different type. Validate at the controller boundary.</li>
+        <li><strong>Exception thrown in a filter:</strong> bypasses the advice entirely (Q5).</li>
+        <li><strong>Error while writing the error:</strong> a handler returning JSON for a request with <code>Accept: text/csv</code> fails with <code>HttpMediaTypeNotAcceptableException</code>.</li>
+      </ul>
+      <pre>@WebMvcTest(OrderController.class)
+class ErrorContractTest {
+    @Autowired MockMvc mvc;
+    @MockitoBean OrderService orderService;                       // Boot 3.4+: replaces @MockBean
+
+    @Test
+    void unknownUrlIs404() throws Exception {
+        mvc.perform(get("/api/does-not-exist")).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void malformedJsonIs400ProblemDetail() throws Exception {
+        mvc.perform(post("/api/orders").contentType(MediaType.APPLICATION_JSON).content("{bad"))
+           .andExpect(status().isBadRequest())
+           .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON))
+           .andExpect(jsonPath("$.code").value("MALFORMED_REQUEST"));
+    }
+}</pre>
+      <p>See <a href="/spring-boot/testing/">testing</a> for more on <code>@WebMvcTest</code>.</p>
+      <div class="ans-insight">Interview differentiator: "When 4xx errors turn into 500s, the culprit is almost always a catch-all that shadows the framework's own mappings, or a ConstraintViolationException from AOP method validation that nobody handles. I fix it structurally by extending ResponseEntityExceptionHandler, and I lock it in with a small error-contract test suite."</div>
+    </div>
+  </details>
+</div>

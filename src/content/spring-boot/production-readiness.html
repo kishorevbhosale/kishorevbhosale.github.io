@@ -1,0 +1,942 @@
+---
+title: "Spring Boot Production Readiness – JVM in Containers, Shutdown, Startup & Tuning"
+description: "Spring Boot production readiness for interviews: checklist talk track, JVM sizing in containers and exit code 137, layered Docker images, buildpacks and Jib, graceful shutdown on Kubernetes, startup time (lazy init, AOT, CDS, native image), Tomcat/Hikari throughput tuning with Little's law, memory leaks, resilience basics and deployment strategies."
+heading: "Performance & Production Readiness"
+nav: "Production Readiness"
+---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Checklist:</strong> config and secrets, probes, graceful shutdown, timeouts and resilience, sized pools, observability, security, safe migrations, load/chaos tests, runbooks.</li>
+    <li><strong>Container heap default:</strong> the JVM takes 25% of the container memory limit as max heap (<code>MaxRAMPercentage=25</code>); set about 75% for a dedicated container.</li>
+    <li><strong>RSS is not heap:</strong> heap + metaspace + thread stacks + code cache + direct buffers + GC structures; leave 25-30% headroom.</li>
+    <li><strong>Exit code 137:</strong> SIGKILL (128 + 9), usually the kernel OOM killer because RSS exceeded the limit; no Java <code>OutOfMemoryError</code> is logged.</li>
+    <li><strong>CPU limit:</strong> drives <code>availableProcessors()</code>, which sizes GC threads, <code>ForkJoinPool</code> and many default pools; under 2 CPUs the JVM picks Serial GC.</li>
+    <li><strong>Layered images:</strong> <code>java -Djarmode=tools -jar app.jar extract --layers</code> (Boot 3.3+) splits dependencies from your code so a commit pushes about a megabyte.</li>
+    <li><strong>Graceful shutdown:</strong> default since Boot 3.4; drains in-flight requests for up to <code>spring.lifecycle.timeout-per-shutdown-phase</code> (30s).</li>
+    <li><strong>preStop sleep:</strong> covers the Kubernetes race where endpoint removal and SIGTERM happen in parallel; <code>terminationGracePeriodSeconds</code> must exceed sleep + drain.</li>
+    <li><strong>Startup time:</strong> measure with <code>/actuator/startup</code>, then remove work; CDS (Boot 3.3+) and native image are the big levers; lazy init trades startup for runtime surprises.</li>
+    <li><strong>Native image:</strong> tens of milliseconds startup and low RSS, but long builds, closed world, frozen conditions and usually lower peak throughput than the JIT.</li>
+    <li><strong>Throughput:</strong> follow the request path (Tomcat 200 threads, client pools, Hikari 10 connections, DB) and fix the narrowest limit first.</li>
+    <li><strong>Little's law:</strong> concurrency = throughput x latency; 400 req/s at 150 ms needs about 60 busy threads.</li>
+    <li><strong>Memory leaks:</strong> unbounded maps/caches, ThreadLocals on pooled threads, huge result sets, long persistence contexts, high-cardinality metric tags.</li>
+    <li><strong>Resilience:</strong> timeouts on every call, bulkheads, retries with backoff and jitter only for idempotent operations, circuit breakers, load shedding.</li>
+    <li><strong>Deployments:</strong> rolling, blue/green and canary all require backward-compatible (expand/contract) database migrations.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="checklist">
+  <h2>Production readiness checklist (interview talk track)</h2>
+  <p>"Is this service production-ready?" is a senior-round favourite because the answer reveals whether you have run software, not just written it. Recite the list in this order, and for each item say <strong>how you would verify it</strong>.</p>
+  <table>
+    <thead>
+      <tr><th>#</th><th>Area</th><th>What "done" looks like</th><th>How to verify</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>1</td><td>Configuration</td><td>Externalized; secrets from Secrets Manager/Vault; <code>@Validated</code> <code>@ConfigurationProperties</code> fail fast</td><td>Start with a missing property: the app refuses to start</td></tr>
+      <tr><td>2</td><td>Health probes</td><td>Liveness, readiness and startup probes wired to the orchestrator; no external dependency in liveness</td><td>Kill the DB: pods go unready, not restarted</td></tr>
+      <tr><td>3</td><td>Graceful shutdown</td><td>Drain longer than the load balancer deregistration; preStop sleep; grace period large enough</td><td>Rolling restart under load: zero 5xx</td></tr>
+      <tr><td>4</td><td>Timeouts and resilience</td><td>Timeout on every outbound call (HTTP, DB, Redis, Kafka); retries with backoff only for idempotent ops; circuit breakers</td><td>Inject a slow dependency: latency stays bounded</td></tr>
+      <tr><td>5</td><td>Resources</td><td>Container limits set; JVM sized from the limit; at least 2 vCPU</td><td>RSS stays well below the limit at peak</td></tr>
+      <tr><td>6</td><td>Pools</td><td>Tomcat, Hikari, HTTP client and executor pools sized together and exported as metrics</td><td>Dashboards show active/pending per pool</td></tr>
+      <tr><td>7</td><td>Observability</td><td>RED metrics, traces, JSON logs with trace IDs, dashboards and alerts on SLOs</td><td>A failed request can be traced end to end from one log line</td></tr>
+      <tr><td>8</td><td>Security</td><td>Actuator locked down, dependency scanning, non-root container, TLS at the edge</td><td>Image scan clean; <code>/actuator/env</code> not public</td></tr>
+      <tr><td>9</td><td>Data</td><td>Flyway migrations backward compatible (expand/contract); backups tested; OSIV off</td><td>Old and new versions run against the migrated schema</td></tr>
+      <tr><td>10</td><td>Resilience tested</td><td>Load test, chaos (kill pods, slow DB), failover rehearsed</td><td>Results recorded with capacity numbers</td></tr>
+      <tr><td>11</td><td>Operations</td><td>Runbooks and on-call dashboards; alerts link to runbooks</td><td>A new on-call engineer can mitigate the top 3 incidents</td></tr>
+    </tbody>
+  </table>
+  <p>Probes, metrics, tracing and logging are covered in depth in <a href="/spring-boot/actuator-observability/#health-probes">Actuator &amp; observability</a>; secrets in <a href="/spring-boot/externalized-configuration/#secrets">externalized configuration</a>; Actuator hardening in <a href="/spring-boot/spring-security/#headers-actuator">Spring Security</a>.</p>
+  <div class="tip-box"><b>Interview tip:</b> group the list into three sentences: "it fails safely (timeouts, breakers, graceful shutdown), it is observable (metrics, traces, logs, alerts), and it is operable (probes, runbooks, safe deploys and migrations)". Then expand whichever part the interviewer picks.</div>
+</div>
+
+<hr>
+
+<div id="jvm-containers">
+  <h2>JVM in containers</h2>
+  <p>Since Java 10 (backported to 8u191) the JVM is <strong>container-aware</strong>: it reads the cgroup memory and CPU limits instead of the host's. The defaults, however, are tuned for a shared machine, not a container dedicated to one process.</p>
+
+  <h3>Heap sizing</h3>
+  <ul>
+    <li>Default max heap = <strong>25% of the container memory limit</strong> (<code>-XX:MaxRAMPercentage=25</code>). In a 2 GB container that is about 512 MB, leaving 1.5 GB unused.</li>
+    <li>Use <strong>percentages, not <code>-Xmx</code></strong>, so the heap follows the limit when the platform team changes it.</li>
+    <li>Typical setting: <code>MaxRAMPercentage=75</code> for 1-4 GB containers; lower it (60-70) for apps with many threads, Netty direct buffers or large metaspace.</li>
+  </ul>
+  <pre>JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75 \
+  -XX:+ExitOnOutOfMemoryError \
+  -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/tmp \
+  -Xlog:gc*:file=/tmp/gc.log:time,uptime:filecount=5,filesize=10m"</pre>
+  <ul>
+    <li><strong><code>ExitOnOutOfMemoryError</code>:</strong> after an OOM, the JVM is in an unknown state (a thread died mid-operation). Exiting lets the orchestrator restart a clean instance instead of limping.</li>
+    <li><strong><code>HeapDumpOnOutOfMemoryError</code>:</strong> the dump is written before exit; mount a volume (or copy it out) or it disappears with the container.</li>
+    <li><code>JAVA_TOOL_OPTIONS</code> is read by the JVM itself, so it works regardless of how the entrypoint is written.</li>
+  </ul>
+
+  <h3>Memory is not heap</h3>
+  <p>The container limit applies to the process's <strong>resident set size (RSS)</strong>, which includes much more than the heap:</p>
+  <table>
+    <thead>
+      <tr><th>Area</th><th>Typical size</th><th>Grows with</th><th>Cap</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Heap</td><td>The bulk</td><td>Live objects, allocation rate</td><td><code>MaxRAMPercentage</code> / <code>-Xmx</code></td></tr>
+      <tr><td>Metaspace</td><td>80-250 MB for a Boot app</td><td>Loaded classes, proxies, generated classes</td><td><code>-XX:MaxMetaspaceSize</code> (unlimited by default)</td></tr>
+      <tr><td>Thread stacks</td><td>Up to 1 MB per platform thread (reserved; committed as used)</td><td>Thread count (Tomcat 200 + pools)</td><td><code>-Xss</code>, fewer threads</td></tr>
+      <tr><td>Code cache</td><td>50-240 MB</td><td>JIT-compiled code</td><td><code>-XX:ReservedCodeCacheSize</code></td></tr>
+      <tr><td>Direct buffers</td><td>Varies (Netty, NIO)</td><td>I/O buffers</td><td><code>-XX:MaxDirectMemorySize</code> (defaults to max heap)</td></tr>
+      <tr><td>GC structures, symbols, malloc</td><td>Tens of MB</td><td>Heap size, GC choice</td><td>-</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>Measure the real breakdown with <strong>Native Memory Tracking</strong>: start with <code>-XX:NativeMemoryTracking=summary</code>, then <code>jcmd &lt;pid&gt; VM.native_memory summary</code>.</li>
+    <li>If RSS exceeds the limit, the kernel's OOM killer sends <strong>SIGKILL</strong>: the container exits with <strong>137</strong> and <code>kubectl describe pod</code> shows <code>Reason: OOMKilled</code>. The JVM never gets to log anything.</li>
+    <li>Exit 137 without <code>OOMKilled</code> usually means the pod was SIGKILLed after <code>terminationGracePeriodSeconds</code> expired during shutdown. Exit 143 (128 + 15) is a normal SIGTERM exit.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> "pod OOMKilled, so increase the heap" makes it worse. The heap is not what overflowed; the sum of heap plus native memory did. Lower <code>MaxRAMPercentage</code> or raise the limit, then use NMT to find which native area grew.</div>
+
+  <h3>GC choice</h3>
+  <table>
+    <thead>
+      <tr><th>Collector</th><th>Best for</th><th>Notes</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>G1</td><td>Most services (default)</td><td>Balanced throughput and pause goals (<code>MaxGCPauseMillis</code>, 200 ms target)</td></tr>
+      <tr><td>ZGC</td><td>Low latency, large heaps</td><td>Sub-millisecond pauses; generational since 21, the only mode since 24; costs some throughput and CPU</td></tr>
+      <tr><td>Parallel</td><td>Batch jobs</td><td>Maximum throughput, longer pauses</td></tr>
+      <tr><td>Serial</td><td>Tiny containers</td><td>Chosen automatically when the JVM sees fewer than 2 CPUs or less than about 1.8 GB</td></tr>
+    </tbody>
+  </table>
+  <p>GC internals, tuning flags and GC log reading live on <a href="/java/memory-management/#gc-algorithms">Java memory management</a>; container awareness details in <a href="/java/memory-management/#container-awareness">container awareness</a>.</p>
+
+  <h3>CPU limits and <code>availableProcessors()</code></h3>
+  <ul>
+    <li>The JVM derives <code>Runtime.availableProcessors()</code> from the <strong>CPU limit</strong> (cgroup quota). Since JDK 19 (also backported to 17u and 11u) CPU <em>requests</em> (shares) are ignored; with no limit, the JVM sees every core of the node.</li>
+    <li>That number sizes GC threads, the common <code>ForkJoinPool</code> (parallel streams, <code>CompletableFuture</code> defaults), the virtual-thread scheduler and many library pools.</li>
+    <li><strong>1 CPU limit</strong> = Serial GC, single-threaded JIT compilation competing with startup, and slow startup (often 2-3x). Prefer 2 vCPU or more, or override with <code>-XX:ActiveProcessorCount=2</code>.</li>
+    <li>CPU limits are enforced by CFS quota: a burst (startup, GC) that uses the quota early in a 100 ms period gets <strong>throttled</strong> for the rest of it, which shows up as latency spikes with low average CPU. Watch the container's throttling metric.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "Default heap in a 2 GB container?" Answer: about 512 MB, because the default is 25%. Then say what you would set and why you would leave headroom.</div>
+</div>
+
+<hr>
+
+<div id="docker-images">
+  <h2>Docker images for Spring Boot</h2>
+  <p>Three supported ways to containerize; all of them rely on the <strong>layered jar</strong> that <code>spring-boot-maven-plugin</code> produces by default (since Boot 2.4). The fat jar layout itself (<code>BOOT-INF</code>, <code>JarLauncher</code>) is explained on <a href="/spring-boot/auto-configuration/">auto-configuration</a>.</p>
+
+  <h3>Why layers</h3>
+  <p>An image is a stack of layers, and a layer is rebuilt and re-pushed when its content changes. Copying a 70 MB fat jar as one layer re-uploads everything for a one-line change. The jar's <code>BOOT-INF/layers.idx</code> groups content by change frequency:</p>
+  <table>
+    <thead>
+      <tr><th>Layer (bottom to top)</th><th>Contents</th><th>Changes</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>dependencies</code></td><td>Release dependency jars (~80 MB)</td><td>On dependency bumps</td></tr>
+      <tr><td><code>spring-boot-loader</code></td><td>Launcher classes</td><td>On Boot upgrades</td></tr>
+      <tr><td><code>snapshot-dependencies</code></td><td><code>-SNAPSHOT</code> jars</td><td>Often</td></tr>
+      <tr><td><code>application</code></td><td>Your classes and resources (~1 MB)</td><td>Every commit</td></tr>
+    </tbody>
+  </table>
+  <pre>java -Djarmode=tools -jar app.jar list-layers                          # Boot 3.3+
+java -Djarmode=tools -jar app.jar extract --layers --destination extracted
+# Boot 2.x to 3.2: java -Djarmode=layertools -jar app.jar extract</pre>
+  <p>Custom layers (for example a <code>company-dependencies</code> layer for internal libraries) are configured with a layers XML file in the Maven plugin or the Gradle DSL.</p>
+
+  <h3>Option 1: layered multi-stage Dockerfile</h3>
+  <pre>FROM eclipse-temurin:21-jdk AS build
+WORKDIR /src
+COPY .mvn .mvn
+COPY mvnw pom.xml ./
+RUN ./mvnw -q dependency:go-offline              # cached until pom.xml changes
+COPY src src
+RUN ./mvnw -q package -DskipTests \
+ &amp;&amp; cp target/*.jar application.jar \
+ &amp;&amp; java -Djarmode=tools -jar application.jar extract --layers --destination extracted
+
+FROM eclipse-temurin:21-jre
+RUN useradd --system --uid 1001 app
+USER 1001                                         # never run as root
+WORKDIR /app
+COPY --from=build /src/extracted/dependencies/ ./
+COPY --from=build /src/extracted/spring-boot-loader/ ./
+COPY --from=build /src/extracted/snapshot-dependencies/ ./
+COPY --from=build /src/extracted/application/ ./  # the only layer that changes per commit
+ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
+EXPOSE 8080
+ENTRYPOINT ["java", "-jar", "application.jar"]    # exec form: java is PID 1 and gets SIGTERM</pre>
+  <ul>
+    <li><code>extract</code> (without <code>--launcher</code>) writes an <code>application.jar</code> plus a <code>lib/</code> directory, so <code>java -jar application.jar</code> runs from an exploded layout. That layout starts slightly faster than nested jars and is what <a href="#startup-time">CDS</a> needs.</li>
+    <li>Alternative: <code>extract --layers --launcher</code> keeps the loader classes and you start with <code>ENTRYPOINT ["java", "org.springframework.boot.loader.launch.JarLauncher"]</code>.</li>
+    <li><strong>Exec-form <code>ENTRYPOINT</code>:</strong> a shell-form entrypoint makes <code>sh</code> PID 1, which may not forward SIGTERM; the JVM is then SIGKILLed at the end of the grace period and <a href="#graceful-shutdown">graceful shutdown</a> never runs.</li>
+  </ul>
+
+  <h3>Option 2: Cloud Native Buildpacks (no Dockerfile)</h3>
+  <pre>./mvnw spring-boot:build-image -Dspring-boot.build-image.imageName=order-service:1.0
+./gradlew bootBuildImage --imageName=order-service:1.0</pre>
+  <ul>
+    <li>Paketo buildpacks produce an OCI image with a JRE, the layers applied automatically, a non-root user, an SBOM and a <strong>memory calculator</strong> that sets <code>-Xmx</code>, metaspace and thread stack flags from the container limit.</li>
+    <li>Configure through environment variables in the plugin, for example <code>BP_JVM_VERSION=21</code>.</li>
+    <li>Trade-off: less control over the base image and slower first build; no Dockerfile to maintain or patch.</li>
+  </ul>
+
+  <h3>Option 3: Jib</h3>
+  <ul>
+    <li>Google's Maven/Gradle plugin (<code>jib-maven-plugin</code>) builds and pushes layered images <strong>without a Docker daemon</strong> and without a Dockerfile, which makes it popular in CI runners where Docker-in-Docker is unavailable.</li>
+    <li>It layers dependencies, resources and classes itself and produces reproducible images.</li>
+  </ul>
+
+  <h3>Image best practices</h3>
+  <ul>
+    <li>JRE, not JDK, in the runtime stage; minimal or distroless base; pin versions (or digests) instead of <code>latest</code>.</li>
+    <li>Non-root user; read-only root filesystem where possible (write to a mounted <code>/tmp</code>).</li>
+    <li>Scan images (Trivy or the registry's scanner) in CI and fail on critical CVEs; keep an SBOM.</li>
+    <li>One process per container; log to stdout in JSON; no secrets baked into layers or <code>ENV</code>.</li>
+    <li>Distroless images have no shell: debug with <code>kubectl debug</code> ephemeral containers, and use a native preStop <code>sleep</code> action (see below) instead of <code>sh -c "sleep 10"</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="graceful-shutdown">
+  <h2>Graceful shutdown</h2>
+  <p>During a rolling deploy, a pod receives SIGTERM while requests are in flight and while load balancers still route new ones to it. Without coordination, clients see <strong>502/503 errors and connection resets on every deploy</strong>. Fixing it needs both the application and the platform.</p>
+
+  <h3>Application side</h3>
+  <p><strong>Graceful shutdown</strong> means: stop accepting new requests, let in-flight requests finish within a timeout, then close the context. It is the <strong>default since Spring Boot 3.4</strong> for all embedded servers; before 3.4 the default was <code>immediate</code> and you had to opt in.</p>
+  <pre>server:
+  shutdown: graceful                     # default since 3.4; "immediate" to opt out
+spring:
+  lifecycle:
+    timeout-per-shutdown-phase: 30s      # default 30s, applied to each SmartLifecycle phase</pre>
+
+  <h3>What happens on SIGTERM</h3>
+  <ol>
+    <li>The JVM shutdown hook registered by <code>SpringApplication</code> calls <code>context.close()</code>.</li>
+    <li><code>ContextClosedEvent</code> is published and readiness becomes <code>REFUSING_TRAFFIC</code>, so <code>/actuator/health/readiness</code> reports <code>OUT_OF_SERVICE</code>.</li>
+    <li><strong><code>SmartLifecycle</code> beans stop in phase order, highest phase first.</strong> The web server's graceful-shutdown phase stops accepting new requests and waits for active ones, up to the timeout. Message listener containers and schedulers are lifecycle beans too and stop in their own phases.</li>
+    <li>The web server itself stops.</li>
+    <li>Singletons are destroyed: <code>@PreDestroy</code>, <code>DisposableBean</code>, executors shut down, connection pools closed.</li>
+    <li>The process exits (code 143 when terminated by SIGTERM).</li>
+  </ol>
+
+  <h3>The Kubernetes race and the preStop fix</h3>
+  <p>When a pod is deleted, two things start <strong>in parallel</strong>: the kubelet begins termination (preStop hook, then SIGTERM), and the control plane removes the pod from Service endpoints. Endpoint removal is eventually consistent: kube-proxy rules on every node, ingress controllers and cloud load balancers take a few seconds to catch up. If the app stops accepting connections immediately on SIGTERM, those stale routes hit a closed port.</p>
+  <pre>Pod deleted (Terminating)
+  |-- kubelet: run preStop (sleep 10s) --------+   in parallel: endpoint removal
+  |   app still serving normally               |   propagates to kube-proxy, ingress,
+  |                                            |   ALB target deregistration
+  |-- kubelet: SIGTERM to PID 1 (java)
+  |-- Spring: readiness OUT_OF_SERVICE, stop accepting, drain in-flight (&lt;= 30s)
+  |-- Spring: lower phases stop, beans destroyed, exit 143
+  '-- still running at terminationGracePeriodSeconds? SIGKILL (exit 137)</pre>
+  <pre>spec:
+  terminationGracePeriodSeconds: 45        # &gt; preStop (10) + drain (30) + margin
+  containers:
+    - name: order-service
+      lifecycle:
+        preStop:
+          exec:
+            command: ["sh", "-c", "sleep 10"]
+          # Kubernetes 1.30+ alternative without a shell (distroless):
+          # sleep:
+          #   seconds: 10
+      readinessProbe:
+        httpGet: { path: /actuator/health/readiness, port: 8080 }
+        periodSeconds: 5
+      livenessProbe:
+        httpGet: { path: /actuator/health/liveness, port: 8080 }
+        periodSeconds: 10</pre>
+  <ul>
+    <li><strong>The grace period clock includes the preStop hook.</strong> The default <code>terminationGracePeriodSeconds</code> is 30, which is too short for a 10s sleep plus a 30s drain.</li>
+    <li><strong>Readiness alone is not the fix.</strong> A terminating pod is taken out of endpoints regardless of its probe; readiness flipping to <code>OUT_OF_SERVICE</code> matters for other routers that poll health, but the window the preStop covers is propagation delay.</li>
+    <li>Probe configuration and health groups are owned by <a href="/spring-boot/actuator-observability/#health-probes">Actuator health probes</a>; Boot enables the liveness/readiness groups automatically on Kubernetes.</li>
+  </ul>
+
+  <h3>Load balancer deregistration</h3>
+  <ul>
+    <li><strong>AWS ALB:</strong> the target group's <strong>deregistration delay</strong> (default 300s) is how long the ALB lets in-flight requests finish on a deregistering target. Align it with the pod's drain window (for example 30s); a 300s delay against a pod that exits after 40s only means long requests get cut.</li>
+    <li><strong>Pod readiness gates</strong> (AWS Load Balancer Controller): a new pod is Ready only once its ALB target is healthy, so a rolling update does not kill old pods before new ones actually receive traffic.</li>
+    <li><strong>Keep-alive mismatch:</strong> if Tomcat closes an idle connection the ALB still considers open (ALB idle timeout 60s by default), the next request on it gets a 502. Set <code>server.tomcat.keep-alive-timeout</code> longer than the LB idle timeout, for example 65-75s.</li>
+    <li><strong>ECS:</strong> set <code>stopTimeout</code> on the container definition (default 30s) above the drain time, plus the target group deregistration delay.</li>
+  </ul>
+
+  <h3>Background work</h3>
+  <ul>
+    <li><strong>Kafka listeners:</strong> the listener container stops as a <code>SmartLifecycle</code> bean; it finishes the records being processed and commits offsets according to the ack mode, waiting up to its <code>shutdownTimeout</code>. Anything cut off is redelivered, so consumers must be idempotent (see <a href="/spring-boot/spring-cloud-microservices/#messaging">messaging</a>).</li>
+    <li><strong><code>@Async</code> executors:</strong> set <code>spring.task.execution.shutdown.await-termination=true</code> and <code>await-termination-period</code> if queued tasks must finish; otherwise they are dropped.</li>
+    <li><strong><code>@Scheduled</code>:</strong> the scheduler stops accepting new runs; long jobs should be resumable.</li>
+    <li><strong>Long requests</strong> (exports, streaming) longer than the timeout: move them to async jobs, or they will be cut.</li>
+  </ul>
+
+  <h3>Time budget</h3>
+  <table>
+    <thead>
+      <tr><th>Setting</th><th>Example</th><th>Rule</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>preStop sleep</td><td>10s</td><td>Longer than endpoint/LB propagation (5-15s)</td></tr>
+      <tr><td><code>timeout-per-shutdown-phase</code></td><td>30s</td><td>Longer than your slowest normal request (p99.9)</td></tr>
+      <tr><td><code>terminationGracePeriodSeconds</code></td><td>45-60s</td><td>Greater than preStop + drain + margin</td></tr>
+      <tr><td>ALB deregistration delay</td><td>30s</td><td>About the drain window</td></tr>
+      <tr><td>Tomcat keep-alive timeout</td><td>65-75s</td><td>Greater than the LB idle timeout</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview tip:</b> "Spring's graceful shutdown solves the in-flight half of the problem; the new-request half is a Kubernetes race between endpoint removal and SIGTERM, which the preStop sleep covers. I verify it with a load test during a rolling restart and expect zero 5xx and zero connection resets."</div>
+</div>
+
+<hr>
+
+<div id="startup-time">
+  <h2>Startup time</h2>
+  <p>Startup time matters for <strong>autoscaling reaction</strong> (a new pod is useless until Ready), deploy duration, crash-loop recovery, scale-to-zero and AWS Lambda cold starts. A typical mid-size Boot service starts in 5-15 seconds on 2 vCPU; 60 seconds or more means something specific is slow.</p>
+
+  <h3>Measure first</h3>
+  <pre>public static void main(String[] args) {
+    var app = new SpringApplication(OrderServiceApplication.class);
+    app.setApplicationStartup(new BufferingApplicationStartup(2048));   // records startup steps
+    app.run(args);
+}</pre>
+  <ul>
+    <li><strong><code>/actuator/startup</code></strong> (expose it explicitly) returns the recorded steps with durations: bean instantiation per bean, context refresh phases, auto-configuration processing. Sort by duration to find the slow beans.</li>
+    <li><code>FlightRecorderApplicationStartup</code> records the same steps as JFR events instead.</li>
+    <li>The log line <code>Started OrderServiceApplication in 8.4 seconds (process running for 9.1)</code> and timestamps between log lines show big gaps; a thread dump taken during startup shows what the main thread is waiting on.</li>
+  </ul>
+
+  <h3>Usual causes of slow startup</h3>
+  <ul>
+    <li><strong>Network calls during bean initialization:</strong> fetching JWKS keys, config server, service discovery registration, AWS SDK credential/region lookups that time out and retry when no role is attached, DNS timeouts.</li>
+    <li><strong>Database work:</strong> Hibernate validating a big schema, Flyway running or validating hundreds of migrations, cache warm-up queries in <code>@PostConstruct</code>.</li>
+    <li><strong>Classpath size:</strong> unused starters triggering auto-configuration, component scanning of huge packages.</li>
+    <li><strong>CPU starvation:</strong> a 1-CPU limit (Serial GC, JIT competing with startup) or CPU throttling.</li>
+  </ul>
+
+  <h3>Techniques compared</h3>
+  <table>
+    <thead>
+      <tr><th>Technique</th><th>Typical gain</th><th>Trade-off</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Remove unused starters and slow init work</td><td>Moderate</td><td>None; always do this first</td></tr>
+      <tr><td><code>spring.main.lazy-initialization=true</code></td><td>Moderate</td><td>Errors move to runtime, slow first requests</td></tr>
+      <tr><td>2 vCPU instead of 1</td><td>Often large</td><td>Cost</td></tr>
+      <tr><td>CDS archive (Boot 3.3+ support)</td><td>Roughly 30-50% faster</td><td>Training run at build time; same JDK and classpath at runtime</td></tr>
+      <tr><td>AOT processing on the JVM</td><td>Small to moderate</td><td>Bean structure frozen at build time</td></tr>
+      <tr><td>JDK AOT cache (JDK 24+, Project Leyden)</td><td>More than CDS</td><td>Newer, JDK-specific workflow</td></tr>
+      <tr><td>CRaC checkpoint/restore</td><td>Milliseconds</td><td>Linux only, CRaC-enabled JDK, open resources must be handled</td></tr>
+      <tr><td>GraalVM native image</td><td>Tens of ms startup, low RSS</td><td>Long builds, closed world, lower peak throughput without PGO</td></tr>
+      <tr><td>AWS Lambda SnapStart</td><td>Fast Java cold starts</td><td>Restore hooks for uniqueness and connections</td></tr>
+    </tbody>
+  </table>
+  <p><code>spring.jmx.enabled</code> is already <code>false</code> by default since Boot 2.2, so disabling JMX is not a lever any more.</p>
+
+  <h3>Lazy initialization</h3>
+  <ul>
+    <li><code>spring.main.lazy-initialization=true</code> creates beans on first use instead of at refresh.</li>
+    <li><strong>Costs:</strong> misconfiguration (a missing property, a bad URL) surfaces on the first request instead of failing the deploy; the first requests are slow, which hurts with readiness probes and autoscaling; memory needs are discovered late.</li>
+    <li>Fine for local development and tests; risky in production. Exclude beans that must be eager with a <code>LazyInitializationExcludeFilter</code> bean, or use <code>@Lazy(false)</code>.</li>
+    <li><code>@Lazy</code> on a single bean or injection point is the targeted version (it injects a proxy that resolves on first call).</li>
+    <li>Other small wins: <code>@Configuration(proxyBeanMethods = false)</code> avoids CGLIB subclasses for configuration classes (see <a href="/spring-boot/spring-beans/#configuration-proxying">full vs lite configuration</a>), narrower component scanning.</li>
+  </ul>
+
+  <h3>AOT processing (Boot 3+)</h3>
+  <ul>
+    <li>At build time, Spring AOT runs the <strong>context setup</strong> (not the beans themselves) and generates Java source for bean definitions plus GraalVM hints for reflection, proxies and resources.</li>
+    <li>Required for native images; optional on the JVM: run the <code>process-aot</code> goal and start with <code>-Dspring.aot.enabled=true</code>.</li>
+    <li>Trade-off: the classpath and conditions are evaluated at build time. <code>@Profile</code> and <code>@ConditionalOnProperty</code> decisions are frozen; properties can still change values, but not which beans exist.</li>
+  </ul>
+
+  <h3>CDS and the JDK AOT cache</h3>
+  <p><strong>Class Data Sharing</strong> stores parsed and verified class metadata in an archive that the JVM maps at startup instead of loading classes from jars. Boot 3.3 added the hooks to create it with a training run that exits right after the context refreshes:</p>
+  <pre>java -Djarmode=tools -jar app.jar extract --destination application
+cd application
+java -XX:ArchiveClassesAtExit=app.jsa -Dspring.context.exit=onRefresh -jar app.jar   # training run
+java -XX:SharedArchiveFile=app.jsa -jar app.jar                                     # fast start</pre>
+  <ul>
+    <li>The archive is only used with the <strong>same JDK build and the same classpath</strong>, so create it in the Dockerfile's runtime stage (from the extracted layout) or let buildpacks do it (<code>BP_JVM_CDS_ENABLED=true</code>).</li>
+    <li>On <strong>JDK 24+</strong>, the Leyden <strong>AOT cache</strong> goes further (also caches loaded and linked classes): record with <code>-XX:AOTMode=record -XX:AOTConfiguration=app.aotconf</code>, create with <code>-XX:AOTMode=create -XX:AOTConfiguration=app.aotconf -XX:AOTCache=app.aot</code>, run with <code>-XX:AOTCache=app.aot</code>.</li>
+    <li><strong>CRaC</strong> (Boot 3.2+) checkpoints a warmed-up JVM and restores it in milliseconds; <code>-Dspring.context.checkpoint=onRefresh</code> takes the checkpoint at startup. Open sockets and files must be closed and reopened around the checkpoint.</li>
+  </ul>
+
+  <h3>GraalVM native image</h3>
+  <pre>./mvnw -Pnative native:compile           # needs GraalVM; produces a native executable
+./mvnw -Pnative spring-boot:build-image  # native image in a container, no local GraalVM</pre>
+  <ul>
+    <li><strong>Closed world:</strong> everything reachable is compiled ahead of time; reflection, dynamic proxies and resources must be known at build time. Spring AOT generates most hints; add your own with <code>RuntimeHintsRegistrar</code> + <code>@ImportRuntimeHints</code>, or <code>@RegisterReflectionForBinding</code> for types serialized by Jackson.</li>
+    <li>Profiles and conditions are frozen at build time (AOT); some libraries are unsupported or need extra hints; build takes minutes and lots of memory.</li>
+    <li><strong>Wins:</strong> startup in tens of milliseconds, low RSS, no warm-up. Great for scale-to-zero, CLIs, Lambdas and many small replicas.</li>
+    <li><strong>Loses:</strong> peak throughput is usually lower than a warmed-up JIT unless you use profile-guided optimization; debugging and profiling tools are weaker; test the native binary in CI, not only the JVM build.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> picking native image "because it's faster" for a long-running, high-throughput service. Startup is faster; steady-state throughput usually is not. Choose it when startup or memory dominate the cost.</div>
+</div>
+
+<hr>
+
+<div id="throughput-tuning">
+  <h2>Throughput tuning map</h2>
+  <p>A request passes through a series of bounded resources. Throughput is set by the <strong>narrowest</strong> one, and raising any other limit just moves the queue. Follow the path and check each limit with metrics before changing anything:</p>
+  <pre>ALB / gateway        (idle timeout, connection limits)
+  -&gt; Tomcat          threads.max 200, max-connections 8192, accept-count 100
+    -&gt; your code     CPU, allocations, locks, logging
+      -&gt; HTTP client pool   max connections per route (Apache HC5: 5 per route, 25 total)
+      -&gt; Hikari pool        maximum-pool-size 10, connection-timeout 30s
+        -&gt; database         CPU, locks, indexes, max_connections</pre>
+
+  <h3>Embedded Tomcat limits</h3>
+  <p>Tomcat's NIO connector uses a few acceptor/poller threads to watch sockets and a <strong>worker pool</strong> to run requests. The internals of how the embedded server starts are on <a href="/spring-boot/auto-configuration/#embedded-tomcat">auto-configuration</a>; these are the tuning knobs:</p>
+  <table>
+    <thead>
+      <tr><th>Property</th><th>Default</th><th>Meaning</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>server.tomcat.threads.max</code></td><td>200</td><td>Max worker threads = max requests processed concurrently</td></tr>
+      <tr><td><code>server.tomcat.threads.min-spare</code></td><td>10</td><td>Worker threads kept alive when idle</td></tr>
+      <tr><td><code>server.tomcat.max-connections</code></td><td>8192</td><td>Connections accepted and held open (including idle keep-alive)</td></tr>
+      <tr><td><code>server.tomcat.accept-count</code></td><td>100</td><td>OS backlog once <code>max-connections</code> is reached; beyond it, connections are refused</td></tr>
+      <tr><td><code>server.tomcat.connection-timeout</code></td><td>Connector default</td><td>Wait for the request line after a connection opens</td></tr>
+      <tr><td><code>server.tomcat.keep-alive-timeout</code></td><td>= connection timeout</td><td>Idle time before a keep-alive connection is closed</td></tr>
+      <tr><td><code>server.tomcat.max-keep-alive-requests</code></td><td>100</td><td>Requests per connection before it is closed</td></tr>
+      <tr><td><code>server.compression.enabled</code></td><td>false</td><td>Gzip responses above <code>min-response-size</code> (2KB) for listed MIME types</td></tr>
+      <tr><td><code>server.http2.enabled</code></td><td>false</td><td>HTTP/2 (browsers need TLS)</td></tr>
+      <tr><td><code>server.max-http-request-header-size</code></td><td>8KB</td><td>Large JWT cookies may need more</td></tr>
+    </tbody>
+  </table>
+  <pre>server:
+  tomcat:
+    threads:
+      max: 100              # sized from measurements, not guessed
+      min-spare: 20
+    accept-count: 200
+    max-connections: 10000
+    connection-timeout: 5s
+    keep-alive-timeout: 65s # longer than the LB idle timeout (60s) to avoid 502s
+  compression:
+    enabled: true
+    mime-types: application/json,text/plain
+    min-response-size: 2KB</pre>
+  <p>For settings without a property, use a customizer:</p>
+  <pre>@Component
+class TomcatTuning implements WebServerFactoryCustomizer&lt;TomcatServletWebServerFactory&gt; {
+    @Override
+    public void customize(TomcatServletWebServerFactory factory) {
+        factory.addConnectorCustomizers(connector -&gt; {
+            if (connector.getProtocolHandler() instanceof AbstractHttp11Protocol&lt;?&gt; http) {
+                http.setMaxKeepAliveRequests(1000);
+            }
+        });
+    }
+}</pre>
+
+  <h3>Little's law</h3>
+  <p><strong>L = &lambda; x W</strong>: the average number of requests in the system equals arrival rate times time in the system. It turns throughput targets into pool sizes:</p>
+  <ul>
+    <li>400 req/s at 150 ms average = <strong>60</strong> requests in flight, so about 60 busy Tomcat threads. With latency spikes to 500 ms, 200 are needed, which is why the default 200 is rarely the limit.</li>
+    <li>If each request holds a DB connection for 20 ms: 400 x 0.02 = <strong>8</strong> connections busy on average, so a pool of 10 is close to saturation; any slow query or a remote call inside a transaction exhausts it.</li>
+    <li>Work backwards too: a pool of 10 connections held 50 ms each caps the service at 10 / 0.05 = 200 req/s, whatever Tomcat is set to.</li>
+  </ul>
+
+  <h3>How the pools interact</h3>
+  <ul>
+    <li><strong>Tomcat threads busy at max and <code>hikaricp_connections_pending</code> &gt; 0:</strong> the DB path is the bottleneck. Raising Tomcat threads makes it worse: more threads queue for the same connections, more context switching, longer tail latency.</li>
+    <li><strong>Hikari:</strong> default 10 connections and a 30s <code>connection-timeout</code>. Lower the timeout (2-3s) to fail fast; size the pool from DB capacity divided by replica count. Sizing formula and leak detection are on <a href="/spring-boot/spring-data-jpa/#connection-pool">Spring Data JPA connection pool</a>.</li>
+    <li><strong>Outbound HTTP clients:</strong> Apache HttpClient 5's pooling manager defaults to 5 connections per route and 25 in total, so calls to one downstream queue on the client pool while Tomcat threads wait. Size pools explicitly and set connect, read and connection-acquire timeouts; see <a href="/spring-boot/spring-cloud-microservices/#http-clients">HTTP clients</a>.</li>
+    <li><strong>Async executors:</strong> Boot's default <code>ThreadPoolTaskExecutor</code> has an unbounded queue, so extra threads are never created and work piles up in memory; configure core, max and queue capacity (see <a href="/spring-boot/async-scheduling-events/#async-executor">async executor</a>).</li>
+    <li><strong>CPU-bound work</strong> gains nothing past roughly the core count; more threads only add context switching.</li>
+    <li><strong>Prefer fail-fast over queuing:</strong> under overload, bounded pools with timeouts and <a href="#resilience-basics">load shedding</a> protect latency better than thousands of queued requests.</li>
+  </ul>
+
+  <h3>Virtual threads</h3>
+  <p>With <code>spring.threads.virtual.enabled=true</code> (Boot 3.2+ on Java 21), Tomcat runs each request on a virtual thread and <code>threads.max</code> no longer limits concurrency. The bottleneck moves straight to the connection pools and downstreams, so protect them with pool sizes, bulkheads or semaphores. Pinning, when to choose virtual threads vs WebFlux and the pitfalls are on <a href="/spring-boot/reactive-and-virtual-threads/#virtual-threads">virtual threads</a>.</p>
+
+  <h3>The tuning loop</h3>
+  <ol>
+    <li><strong>Find the bottleneck first</strong> with metrics (pool active/pending, p99 by endpoint, trace spans) and profiling; never guess.</li>
+    <li>Profile CPU and allocations: async-profiler flame graphs or JFR (<code>jcmd &lt;pid&gt; JFR.start duration=60s filename=rec.jfr</code>).</li>
+    <li>Reduce work: avoid loading big entity graphs, use projections and streaming, fix N+1, reduce logging in hot paths.</li>
+    <li>Cache hot reads (<a href="/spring-boot/caching/">caching</a>).</li>
+    <li>Move slow work out of the request: queue + worker, return <code>202 Accepted</code>.</li>
+    <li>Scale horizontally (HPA on CPU or on request rate/queue depth), only if the downstream (usually the DB) can absorb it.</li>
+  </ol>
+  <div class="warn-box"><b>Pitfall:</b> "We increased Tomcat threads and latency got worse." The bottleneck was the database or the Hikari pool: more threads means more contention and longer queues there. Fix the downstream or shorten connection hold time.</div>
+</div>
+
+<hr>
+
+<div id="memory-leaks">
+  <h2>Memory leaks: usual suspects in Spring apps</h2>
+  <p>A Java memory leak is an object that is still <strong>reachable</strong> but no longer needed, so the GC cannot reclaim it. The signature is <strong>heap used after GC trending up</strong> over hours, more frequent GCs, rising latency, and finally an OOM or an OOMKill.</p>
+  <table>
+    <thead>
+      <tr><th>Suspect</th><th>How it leaks</th><th>Fix</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Unbounded caches and static maps</td><td><code>static Map</code> or <code>ConcurrentHashMap</code> used as a cache, keyed by user/request data, never evicted</td><td>Caffeine with <code>maximumSize</code> + <code>expireAfterWrite</code>, or Redis with TTL</td></tr>
+      <tr><td>ThreadLocals on pooled threads</td><td>Tomcat and executor threads live forever; a value set and not removed stays (and leaks to the next request)</td><td><code>try/finally</code> with <code>remove()</code>; <code>MDC.clear()</code> in filters</td></tr>
+      <tr><td>Huge result sets</td><td><code>findAll()</code> on a growing table</td><td>Pagination, keyset queries, streaming, projections</td></tr>
+      <tr><td>Long persistence contexts</td><td>A batch job in one transaction keeps every loaded entity managed</td><td>Chunks with <code>flush()</code> + <code>clear()</code>, <code>StatelessSession</code>, Spring Batch</td></tr>
+      <tr><td>High-cardinality metric tags</td><td>A tag per user ID, order ID or raw URL creates a new meter per value, kept forever</td><td>Bounded tags; <code>MeterFilter.maximumAllowableTags</code></td></tr>
+      <tr><td>HTTP sessions</td><td>A stateless API accidentally creates sessions (form login, <code>request.getSession()</code>), held 30 min each</td><td><code>SessionCreationPolicy.STATELESS</code>; shorter timeout; external session store</td></tr>
+      <tr><td>Listeners and callbacks</td><td>Registered on a long-lived object and never removed</td><td>Deregister on close, weak references</td></tr>
+      <tr><td>Metaspace / classloaders</td><td>Redeploys in a shared server, DevTools restarts, runaway generated classes or proxies</td><td>Rare in containers; cap <code>MaxMetaspaceSize</code> to fail visibly</td></tr>
+      <tr><td>Direct buffers and native memory</td><td>Netty buffers not released, many threads, malloc fragmentation</td><td>NMT; <code>MaxDirectMemorySize</code>; fewer threads</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Wrong vs right: ThreadLocal on a pooled thread</h3>
+  <pre>// Wrong: the value stays on the Tomcat worker after the request
+public void doFilter(ServletRequest req, ServletResponse res, FilterChain chain)
+        throws IOException, ServletException {
+    TenantContext.set(resolveTenant(req));
+    chain.doFilter(req, res);
+}
+
+// Right: always clean up, even when the request fails
+public void doFilter(ServletRequest req, ServletResponse res, FilterChain chain)
+        throws IOException, ServletException {
+    TenantContext.set(resolveTenant(req));
+    try {
+        chain.doFilter(req, res);
+    } finally {
+        TenantContext.clear();    // also prevents tenant data leaking to the next request
+    }
+}</pre>
+
+  <h3>Wrong vs right: hand-rolled cache</h3>
+  <pre>// Wrong: grows with every (sku, currency, customer) combination, never evicts
+private final Map&lt;PriceKey, Price&gt; cache = new ConcurrentHashMap&lt;&gt;();
+
+// Right: bounded and expiring
+private final Cache&lt;PriceKey, Price&gt; cache = Caffeine.newBuilder()
+        .maximumSize(100_000)
+        .expireAfterWrite(Duration.ofMinutes(10))
+        .recordStats()            // export hit ratio and evictions as metrics
+        .build();</pre>
+
+  <h3>Diagnosis workflow</h3>
+  <ol>
+    <li><strong>Confirm it is a leak:</strong> plot heap used <em>after GC</em> (<code>jvm.memory.used{area="heap"}</code> at GC troughs, or the old generation). A sawtooth with a rising floor is a leak; a flat floor with high peaks is just allocation.</li>
+    <li><strong>Heap or not?</strong> If RSS grows but the heap floor is flat, it is native memory: use NMT (<code>jcmd &lt;pid&gt; VM.native_memory baseline</code>, later <code>summary.diff</code>).</li>
+    <li><strong>Quick look:</strong> <code>jcmd &lt;pid&gt; GC.class_histogram</code> twice, an hour apart; the classes whose instance counts grow are the leak.</li>
+    <li><strong>Heap dump:</strong> <code>jcmd &lt;pid&gt; GC.heap_dump /tmp/h.hprof</code> (pauses the JVM; take it from an instance removed from the load balancer) or rely on <code>HeapDumpOnOutOfMemoryError</code>.</li>
+    <li><strong>Analyze in Eclipse MAT:</strong> "Leak Suspects" report, dominator tree (who retains the most), then "path to GC roots" to see which field keeps it alive.</li>
+    <li>Fix, then add an alert on the heap-after-GC trend and a test or metric for the cache size.</li>
+  </ol>
+  <p>Heap dump analysis, OOM kinds and MAT usage in depth: <a href="/java/memory-management/#heap-dump-mat">heap dumps and MAT</a>. The incident playbook is on <a href="/spring-boot/debugging-troubleshooting/#performance-jvm">debugging: performance and JVM issues</a>.</p>
+</div>
+
+<hr>
+
+<div id="resilience-basics">
+  <h2>Resilience basics for a single service</h2>
+  <p>Most outages of a healthy service are caused by a <strong>slow</strong> dependency rather than a dead one: threads block waiting, pools exhaust, and the failure cascades upstream. These are the defences every service needs, before any microservice framework.</p>
+
+  <h3>Timeouts everywhere</h3>
+  <table>
+    <thead>
+      <tr><th>Client</th><th>Settings</th><th>Default danger</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>HTTP (RestClient, WebClient)</td><td>Connect timeout, read/response timeout, pool acquire timeout</td><td>Some clients wait indefinitely by default</td></tr>
+      <tr><td>JDBC / Hikari</td><td><code>spring.datasource.hikari.connection-timeout</code>, statement/query timeout (<code>jakarta.persistence.query.timeout</code>, DB-side <code>statement_timeout</code>)</td><td>30s wait for a connection; queries without a limit</td></tr>
+      <tr><td>Redis</td><td><code>spring.data.redis.timeout</code>, <code>connect-timeout</code></td><td>Long waits on a failing node</td></tr>
+      <tr><td>Kafka producer</td><td><code>delivery.timeout.ms</code>, <code>max.block.ms</code></td><td><code>send()</code> blocks up to 60s when metadata is unavailable</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>Set timeouts from the dependency's p99 plus margin, and make the total budget fit inside your own SLO (a 2s endpoint cannot call three services with 5s timeouts each).</li>
+    <li>Propagate deadlines: do not retry once the caller has already given up.</li>
+  </ul>
+
+  <h3>The other defences</h3>
+  <ul>
+    <li><strong>Bulkheads:</strong> separate pools (threads, connections, semaphores) per downstream, so one slow dependency cannot consume every Tomcat thread.</li>
+    <li><strong>Retries with exponential backoff and jitter:</strong> only for idempotent operations and transient errors (timeouts, 503, connection reset), never for 4xx; limit attempts; jitter prevents synchronized retry storms. Retries multiply load on an already struggling dependency, so combine them with a circuit breaker.</li>
+    <li><strong>Circuit breakers:</strong> stop calling a failing dependency and fail fast, probing periodically to recover. Configuration and decorator order (retry inside or outside the breaker) are on <a href="/spring-boot/spring-cloud-microservices/#resilience4j">Resilience4j</a>; Spring Retry's <code>@Retryable</code> on <a href="/spring-boot/async-scheduling-events/#retry">retry</a>.</li>
+    <li><strong>Load shedding:</strong> when saturated, reject quickly (429/503 with <code>Retry-After</code>) rather than queueing forever; bounded queues (<code>accept-count</code>, executor queue capacity), rate limiters and concurrency limits.</li>
+    <li><strong>Idempotency:</strong> a retried write must not create a duplicate: idempotency keys stored with a unique constraint, natural keys, upserts (see <a href="/spring-boot/rest-api-design/">REST API design</a> for idempotency keys).</li>
+    <li><strong>Fallbacks:</strong> degrade gracefully (cached data, default recommendations, "price unavailable") where the business accepts it; never fake a payment success.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> when asked "what happens if the payment service gets slow?", walk through the failure: no timeout, threads block, Tomcat pool exhausts, health checks fail, the whole service is down. Then apply the defences in order: timeout, bulkhead, circuit breaker, fallback.</div>
+</div>
+
+<hr>
+
+<div id="deployment-strategies">
+  <h2>Deployment strategies</h2>
+  <table>
+    <thead>
+      <tr><th>Strategy</th><th>How</th><th>Spring Boot considerations</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Rolling</td><td>Replace pods gradually (<code>maxSurge</code>, <code>maxUnavailable</code>)</td><td>Readiness probes, graceful shutdown; schema must support old and new code at once</td></tr>
+      <tr><td>Blue/green</td><td>Two full environments, switch traffic at once</td><td>Instant rollback; the shared DB must stay backward compatible; double capacity during the switch</td></tr>
+      <tr><td>Canary</td><td>Send a small % of traffic to the new version, widen gradually</td><td>Metrics tagged by version (<code>management.metrics.tags.version</code>); automated rollback on error rate or latency</td></tr>
+      <tr><td>Feature flags</td><td>Deploy code dark, release by flag</td><td>OpenFeature, Unleash, LaunchDarkly or AWS AppConfig; decouples deploy from release; remove stale flags</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Expand/contract database migrations</h3>
+  <p>In every strategy above, old and new versions run against the <strong>same database</strong> at the same time. A migration that renames or drops a column breaks the old pods mid-rollout. Split breaking changes into backward-compatible steps across releases:</p>
+  <pre>Rename orders.status -&gt; orders.state
+
+Release 1 (expand):   V7__add_state.sql      add nullable column "state"
+                      code writes both columns, reads "status"
+Backfill:             copy status -&gt; state in batches
+Release 2:            code reads "state", still writes both
+Release 3 (contract): code stops using "status"
+Release 4:            V9__drop_status.sql    drop column "status"</pre>
+  <ul>
+    <li>Never edit an applied migration (Flyway checksum failure); add a new version. Flyway setup is on <a href="/spring-boot/spring-data-jpa/#schema-migrations">schema migrations</a>.</li>
+    <li>Large table changes need online techniques (concurrent index creation, batched backfills) so the migration does not lock the table during startup.</li>
+    <li>Consider running migrations as a separate job before the rollout rather than on every pod's startup.</li>
+  </ul>
+  <p>Platform-level details (Kubernetes rollouts, autoscaling) are on <a href="/microservices/deployment-and-scalability/">deployment and scalability</a>.</p>
+</div>
+
+<hr>
+
+<div id="traps">
+  <h2>Interview traps</h2>
+  <ul>
+    <li><strong>"Container killed with exit code 137, no OOM in the logs."</strong> Kernel OOMKill: RSS exceeded the limit because the heap is too large for the limit or native memory grew (threads, direct buffers, metaspace). See <a href="#jvm-containers">JVM in containers</a>.</li>
+    <li><strong>"Why did increasing Tomcat threads make latency worse?"</strong> The bottleneck is the DB or the pool; more threads mean more contention and queueing. See <a href="#throughput-tuning">throughput tuning</a>.</li>
+    <li><strong>"Users see 502s during every deployment."</strong> No graceful shutdown or preStop, readiness not wired, deregistration delay or keep-alive mismatch. See <a href="#q2-502-on-deploy">the 502 question</a>.</li>
+    <li><strong>"Native image or JVM for a high-throughput service?"</strong> JVM (JIT peak performance, mature tooling) unless startup or memory dominate.</li>
+    <li><strong>"Default heap in a 2 GB container?"</strong> About 512 MB (25%).</li>
+    <li><strong>"Graceful shutdown is enabled, so deploys are safe."</strong> Not on Kubernetes without a preStop delay and a long enough grace period.</li>
+    <li><strong>"Lazy initialization in production for faster startup."</strong> Configuration errors then appear on the first user request instead of failing the deploy.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet</h2>
+  <table>
+    <thead>
+      <tr><th>Setting</th><th>Value / default</th><th>Why</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>-XX:MaxRAMPercentage</code></td><td>Default 25; set ~75</td><td>Heap from the container limit</td></tr>
+      <tr><td><code>-XX:+ExitOnOutOfMemoryError</code></td><td>Off by default</td><td>Restart instead of limping</td></tr>
+      <tr><td><code>-XX:ActiveProcessorCount</code></td><td>From CPU limit</td><td>Override a 1-CPU view</td></tr>
+      <tr><td><code>server.shutdown</code></td><td><code>graceful</code> since 3.4</td><td>Drain in-flight requests</td></tr>
+      <tr><td><code>spring.lifecycle.timeout-per-shutdown-phase</code></td><td>30s</td><td>Max drain per phase</td></tr>
+      <tr><td><code>terminationGracePeriodSeconds</code></td><td>30 (K8s)</td><td>Must exceed preStop + drain</td></tr>
+      <tr><td><code>server.tomcat.threads.max</code></td><td>200</td><td>Concurrent requests (platform threads)</td></tr>
+      <tr><td><code>server.tomcat.keep-alive-timeout</code></td><td>= connection timeout</td><td>Set above LB idle timeout</td></tr>
+      <tr><td><code>spring.datasource.hikari.maximum-pool-size</code></td><td>10</td><td>Usually the real limit</td></tr>
+      <tr><td><code>spring.datasource.hikari.connection-timeout</code></td><td>30s</td><td>Lower to 2-3s to fail fast</td></tr>
+      <tr><td><code>spring.main.lazy-initialization</code></td><td>false</td><td>Dev/test startup only</td></tr>
+      <tr><td><code>spring.threads.virtual.enabled</code></td><td>false</td><td>Virtual thread per request (Java 21)</td></tr>
+      <tr><td><code>java -Djarmode=tools -jar app.jar extract --layers</code></td><td>Boot 3.3+</td><td>Layered image / CDS layout</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#q7-checklist">Recite at least 8 items of the production readiness checklist.</a></li>
+    <li><a href="#jvm-containers">What is the default max heap in a container, and why set <code>MaxRAMPercentage</code>?</a></li>
+    <li><a href="#jvm-containers">Why is RSS larger than the heap, and why leave headroom?</a></li>
+    <li><a href="#jvm-containers">What does exit code 137 mean, and how is it different from <code>OutOfMemoryError</code>?</a></li>
+    <li><a href="#jvm-containers">How do CPU limits affect the JVM?</a></li>
+    <li><a href="#docker-images">Why use layered jars, and what are the layers?</a></li>
+    <li><a href="#docker-images">Dockerfile vs buildpacks vs Jib: when would you use each?</a></li>
+    <li><a href="#docker-images">Why must the entrypoint use exec form?</a></li>
+    <li><a href="#graceful-shutdown">What happens inside Spring Boot on SIGTERM?</a></li>
+    <li><a href="#graceful-shutdown">Explain the Kubernetes SIGTERM/endpoint race and the preStop fix.</a></li>
+    <li><a href="#q2-502-on-deploy">Users see 502s on every deploy behind an ALB. Find all causes.</a></li>
+    <li><a href="#startup-time">How do you measure what makes startup slow?</a></li>
+    <li><a href="#startup-time">What are the trade-offs of lazy initialization?</a></li>
+    <li><a href="#startup-time">Compare CDS, CRaC and native image.</a></li>
+    <li><a href="#startup-time">What does Spring AOT freeze at build time?</a></li>
+    <li><a href="#throughput-tuning">Walk the throughput tuning map for "p99 latency doubled under load".</a></li>
+    <li><a href="#q8-littles-law">Use Little's law to size Tomcat threads and the Hikari pool.</a></li>
+    <li><a href="#throughput-tuning">How do virtual threads change the tuning map?</a></li>
+    <li><a href="#memory-leaks">Name five memory leak sources in a Spring app.</a></li>
+    <li><a href="#memory-leaks">How do you tell a heap leak from native memory growth?</a></li>
+    <li><a href="#resilience-basics">What happens to your service when a dependency gets slow, and how do you defend it?</a></li>
+    <li><a href="#resilience-basics">When are retries dangerous?</a></li>
+    <li><a href="#deployment-strategies">Rolling vs blue/green vs canary: what do they require from the database?</a></li>
+    <li><a href="#deployment-strategies">How do you rename a column without downtime?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="production-readiness-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-graceful-shutdown-k8s">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">How do you achieve zero-downtime graceful shutdown on Kubernetes?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The platform and the application have to cooperate. Kubernetes removes the pod from Service endpoints <strong>at the same time</strong> as it starts termination, and that removal takes seconds to propagate. So I add a <code>preStop</code> sleep to keep serving while routing catches up; then Spring's graceful shutdown (default since Boot 3.4) stops accepting new requests and drains in-flight ones within <code>spring.lifecycle.timeout-per-shutdown-phase</code>; readiness turns <code>OUT_OF_SERVICE</code>; and <code>terminationGracePeriodSeconds</code> is longer than the sleep plus the drain so the pod is not SIGKILLed mid-request.</p>
+      <h4>Application side</h4>
+      <pre>server:
+  shutdown: graceful                       # default in 3.4+, required explicitly before
+  tomcat:
+    keep-alive-timeout: 65s                # above the LB idle timeout
+spring:
+  lifecycle:
+    timeout-per-shutdown-phase: 25s
+  task:
+    execution:
+      shutdown:
+        await-termination: true            # let queued @Async work finish
+        await-termination-period: 20s</pre>
+      <h4>Platform side</h4>
+      <pre>spec:
+  terminationGracePeriodSeconds: 45        # 10 (preStop) + 25 (drain) + 10 margin
+  containers:
+    - name: payment-service
+      lifecycle:
+        preStop:
+          exec:
+            command: ["sh", "-c", "sleep 10"]
+      readinessProbe:
+        httpGet: { path: /actuator/health/readiness, port: 8080 }
+      livenessProbe:
+        httpGet: { path: /actuator/health/liveness, port: 8080 }</pre>
+      <h4>Timeline</h4>
+      <ol>
+        <li>Pod marked Terminating; endpoint removal starts propagating; kubelet runs <code>preStop</code> (sleep 10s). The app still serves normally.</li>
+        <li>SIGTERM reaches the JVM (exec-form entrypoint); the shutdown hook closes the context; readiness becomes <code>REFUSING_TRAFFIC</code>.</li>
+        <li>The graceful-shutdown <code>SmartLifecycle</code> phase stops accepting and waits for active requests (up to 25s).</li>
+        <li>Other lifecycle beans stop (listener containers commit and leave the group, schedulers stop), beans are destroyed, pools closed.</li>
+        <li>Process exits with 143, well inside the 45s budget.</li>
+      </ol>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Shell-form <code>ENTRYPOINT</code>: SIGTERM goes to <code>sh</code>, not Java; the pod is SIGKILLed (137) after the grace period.</li>
+        <li>Grace period shorter than preStop + timeout: requests cut mid-flight.</li>
+        <li>Long requests (exports, streaming) longer than the timeout: move them to async jobs.</li>
+        <li>Message consumers: HTTP draining does not cover in-progress Kafka/SQS handling; rely on the container stop and idempotent consumers.</li>
+        <li>Clients with pooled keep-alive connections must retry idempotent requests on connection reset; a <code>PodDisruptionBudget</code> and <code>maxUnavailable</code> limit how many pods drain at once.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Spring's graceful shutdown solves the in-flight half; the new-request half is a race between endpoint removal and SIGTERM, and the preStop sleep exists for that race. I prove it with a load test during a rolling restart and expect zero 5xx and zero connection resets."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-502-on-deploy">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">Users see 502s for 20-40 seconds on every rolling deploy (EKS behind an ALB). Diagnose and fix.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">502 from an ALB means the target closed or refused the connection, so I look at every point where an old pod stops accepting before the ALB stops sending, and every point where a new pod receives traffic too early. There are usually several causes at once: no preStop delay, no graceful drain (pre-3.4 default), a grace period that SIGKILLs mid-drain, misaligned deregistration delay, new pods marked Ready before the ALB target is healthy, and a keep-alive timeout shorter than the ALB idle timeout.</p>
+      <h4>Causes and fixes</h4>
+      <table>
+        <thead>
+          <tr><th>Cause</th><th>Evidence</th><th>Fix</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>SIGTERM vs deregistration race</td><td>502s right when old pods start terminating</td><td><code>preStop</code> sleep 10-15s</td></tr>
+          <tr><td>No graceful shutdown</td><td>In-flight requests cut; Boot &lt; 3.4 or <code>server.shutdown=immediate</code></td><td><code>server.shutdown=graceful</code>, timeout 30s</td></tr>
+          <tr><td>Grace period too short (default 30s)</td><td>Pods exit 137, not 143</td><td><code>terminationGracePeriodSeconds</code> &gt; preStop + drain, e.g. 60</td></tr>
+          <tr><td>Signal not delivered</td><td>Shell-form entrypoint; no shutdown log lines</td><td>Exec-form <code>ENTRYPOINT</code></td></tr>
+          <tr><td>Deregistration delay misaligned</td><td>Default 300s vs pod exit after 40s</td><td>Set about 30s, matching the drain</td></tr>
+          <tr><td>New pods get traffic before they are warm</td><td>502/504 on new pods during startup</td><td>Readiness on <code>/actuator/health/readiness</code>; LB controller <strong>pod readiness gates</strong>; startup probe</td></tr>
+          <tr><td>Keep-alive mismatch</td><td>Sporadic 502s even without deploys</td><td><code>server.tomcat.keep-alive-timeout=75s</code> &gt; ALB idle 60s</td></tr>
+        </tbody>
+      </table>
+      <h4>How I would confirm</h4>
+      <ul>
+        <li>ALB access logs: <code>elb_status_code=502</code> with <code>target_status_code=-</code> means the target never answered (closed connection); correlate timestamps with pod termination events.</li>
+        <li><code>kubectl get events</code> and pod exit codes (143 good, 137 bad).</li>
+        <li>Reproduce: rolling restart under a constant k6 load, count non-2xx, apply fixes one at a time.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I treat it as two windows: old pods must keep accepting until every router has forgotten them, and new pods must not be routed until they are really ready. Each item on my list closes one of those windows, and the rolling restart under load is the regression test."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-jvm-container-sizing">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">How do you size the JVM in a container?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">I size the container from measured RSS at peak, then derive the heap as a percentage of the limit: <code>MaxRAMPercentage</code> around 75, leaving 25-30% for metaspace, thread stacks, code cache, direct buffers and GC structures. I give the container at least 2 vCPU so the JVM uses G1 (or ZGC for low latency) and starts quickly, add <code>ExitOnOutOfMemoryError</code> plus a heap dump on OOM, and verify with Native Memory Tracking that the non-heap part fits.</p>
+      <h4>Worked example</h4>
+      <pre>Container limit:           2 GiB
+Default heap (25%):        512 MiB    &lt;- wastes 1.5 GiB
+MaxRAMPercentage=75:       1.5 GiB heap
+Non-heap estimate:
+  metaspace                ~150 MiB
+  code cache               ~60 MiB
+  200 Tomcat + 50 pool threads x ~0.5 MiB committed stack ~125 MiB
+  GC, symbols, malloc      ~100 MiB
+  direct buffers           ~50 MiB
+Total                      ~2.0 GiB   &lt;- too tight: lower to 65-70% or raise the limit</pre>
+      <h4>Checklist</h4>
+      <ul>
+        <li>Percentages, not <code>-Xmx</code>, so the heap follows limit changes.</li>
+        <li>Requests equal to limits for memory (no overcommit surprises); CPU limit at least 2, or <code>-XX:ActiveProcessorCount</code>.</li>
+        <li>GC logs on; alert on heap after GC and on container memory working set near the limit.</li>
+        <li>Thread-heavy or Netty apps need more non-heap; buildpacks' memory calculator does this arithmetic for you.</li>
+      </ul>
+      <div class="warn-box"><b>Pitfall:</b> raising the heap after an OOMKill. If the kernel killed the pod, total RSS overflowed, and a bigger heap leaves even less room for native memory.</div>
+      <div class="ans-insight">Interview differentiator: "The container limit is for the whole process, not the heap. I budget heap and native memory separately, measure native memory with NMT once, and keep 25-30% headroom so a traffic spike becomes a GC, not a SIGKILL."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-reduce-startup">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">Startup takes 60 seconds. How do you reduce startup time?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">First I measure: <code>BufferingApplicationStartup</code> plus <code>/actuator/startup</code> shows which beans and phases take the time, and a thread dump during startup shows what the main thread is waiting on. Sixty seconds almost always means a specific culprit (a network call during init, schema validation, Flyway, a 1-CPU limit) rather than "Spring is slow". After removing that, the structural levers are CDS, AOT and, if startup really dominates, native image or CRaC; lazy init is a last resort with clear downsides.</p>
+      <h4>Order of attack</h4>
+      <ol>
+        <li><strong>Find the slow steps</strong> with <code>/actuator/startup</code> sorted by duration.</li>
+        <li><strong>Remove blocking I/O from initialization:</strong> JWKS fetch, discovery, AWS credential lookups with retries (attach the role or set the region), cache warm-up in <code>@PostConstruct</code> (move it to <code>ApplicationReadyEvent</code> or a background task, keeping readiness down until done if required).</li>
+        <li><strong>Database:</strong> <code>ddl-auto=validate</code> on a huge schema, hundreds of Flyway migrations (baseline them), slow DNS for the DB host.</li>
+        <li><strong>Resources:</strong> 2 vCPU instead of 1; check CPU throttling during startup.</li>
+        <li><strong>Trim the classpath:</strong> remove unused starters; narrow <code>@ComponentScan</code>.</li>
+        <li><strong>CDS</strong> (Boot 3.3+): training run with <code>-Dspring.context.exit=onRefresh</code>, typically 30-50% faster; on JDK 24+, the AOT cache.</li>
+        <li><strong>Native image or CRaC</strong> when you need sub-second startup (scale-to-zero, Lambda).</li>
+      </ol>
+      <h4>Why not just lazy init?</h4>
+      <ul>
+        <li>Failures move from deploy time to the first user request; readiness can pass while half the context is unbuilt.</li>
+        <li>First requests are slow, which hurts exactly when autoscaling adds pods under load.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Startup time is a profiling problem first. I look at the startup step timeline, kill the one blocking call that usually explains most of it, and only then use CDS or native image. I also keep the probes honest: a fast-starting pod that is not really ready is worse than a slow one."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-native-image">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">GraalVM native image: when is it worth it?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Native image is worth it when <strong>startup time or memory footprint dominate the cost</strong>: scale-to-zero, AWS Lambda, CLIs, bursty autoscaling, or many small replicas where RSS drives the bill. For a long-running, high-throughput service I usually stay on the JVM: a warmed-up JIT typically beats native peak throughput (unless you use PGO), the build is simpler and faster, and profiling and debugging tools are better.</p>
+      <h4>Comparison</h4>
+      <table>
+        <thead>
+          <tr><th>Aspect</th><th>JVM (JIT)</th><th>Native image</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Startup</td><td>Seconds</td><td>Tens of milliseconds</td></tr>
+          <tr><td>Memory</td><td>Higher RSS</td><td>Much lower RSS</td></tr>
+          <tr><td>Peak throughput</td><td>Best after warm-up</td><td>Usually lower without PGO</td></tr>
+          <tr><td>Build</td><td>Seconds to a minute</td><td>Minutes, GBs of build memory</td></tr>
+          <tr><td>Dynamic features</td><td>Everything works</td><td>Reflection/proxies/resources need hints; conditions frozen at build time</td></tr>
+          <tr><td>Tooling</td><td>JFR, async-profiler, agents</td><td>More limited</td></tr>
+        </tbody>
+      </table>
+      <h4>What it takes</h4>
+      <ul>
+        <li>Spring AOT generates bean definitions and most hints; add <code>RuntimeHintsRegistrar</code> or <code>@RegisterReflectionForBinding</code> for your own reflective code.</li>
+        <li>Profiles and <code>@ConditionalOnProperty</code> choices are fixed at build time; build one image per bean structure.</li>
+        <li>Run the test suite against the native binary in CI (<code>nativeTest</code>), since reflection gaps only show up at runtime.</li>
+        <li>Middle grounds: CDS or the JDK AOT cache (keep the JVM, gain much of the startup), CRaC, Lambda SnapStart.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I pick native for its startup and memory profile, not for speed. If the service runs for days at high throughput, the JIT usually wins and CDS gives me most of the startup gain at no compatibility cost."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-memory-leak-hours">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">Heap after GC grows about 50 MB/hour and pods are OOMKilled every two days. How do you find the leak?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">I confirm it is a heap leak (the heap-after-GC floor rises; RSS growth alone would point to native memory), compare class histograms over time to see what grows, then take a heap dump from an instance out of rotation and analyze it in Eclipse MAT: dominator tree and path to GC roots show which object retains the memory and which field keeps it alive. In Spring apps the answer is usually an unbounded map or cache, a ThreadLocal on pooled threads, a huge persistence context in a batch job, or high-cardinality metrics.</p>
+      <h4>Steps</h4>
+      <pre>jcmd &lt;pid&gt; GC.class_histogram | head -30      # now, and again in an hour: what grows?
+jcmd &lt;pid&gt; GC.heap_dump /tmp/orders.hprof     # pauses the JVM; take it off the LB first
+kubectl cp orders-7f9c:/tmp/orders.hprof .    # then open in Eclipse MAT
+# MAT: Leak Suspects report -&gt; Dominator tree -&gt; Path to GC roots (exclude weak refs)</pre>
+      <h4>Typical findings (both seen in one real dump)</h4>
+      <ul>
+        <li><strong>A <code>ConcurrentHashMap</code> in <code>PricingService</code> with 3M entries:</strong> a hand-rolled cache keyed by (sku, currency, customer) that never evicts. Fix: Caffeine with <code>maximumSize</code> and <code>expireAfterWrite</code> through Spring Cache, or Redis with TTL.</li>
+        <li><strong><code>StatefulPersistenceContext</code> holding 400k entities on a scheduler thread:</strong> a batch job iterating in one long transaction keeps every loaded entity managed. Fix: process in chunks (keyset pagination), <code>flush()</code> and <code>clear()</code> every N, read-only projections, <code>StatelessSession</code> or Spring Batch chunking.</li>
+      </ul>
+      <h4>If the heap is flat but RSS grows</h4>
+      <ul>
+        <li>NMT baseline and diff: thread count growing (an executor creating threads), direct buffers (Netty buffers not released), metaspace (generated classes), malloc fragmentation.</li>
+        <li>Also check file descriptors (<code>lsof -p &lt;pid&gt; | wc -l</code>) and connection counts.</li>
+      </ul>
+      <h4>Prevention</h4>
+      <ul>
+        <li><code>-XX:+HeapDumpOnOutOfMemoryError</code> with a persistent volume, an alert on heap-after-GC trend, cache size metrics, bounded tags.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I never guess at leaks. Histogram diff tells me what grows, the dominator tree tells me who holds it, and the GC-root path tells me which line of code to change. Then I add the alert that would have caught it two days earlier."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-checklist">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">How do you make a Spring Boot service production-ready? Give me your checklist.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">I use one checklist in three groups. It <strong>fails safely</strong>: timeouts on every outbound call, retries only for idempotent operations, circuit breakers, graceful shutdown with preStop. It is <strong>observable</strong>: RED metrics, traces, JSON logs with trace IDs, SLO alerts. It is <strong>operable</strong>: externalized validated config with secrets from a vault, health probes, sized pools and JVM, a locked-down Actuator and non-root image, backward-compatible migrations, load and chaos tests, and runbooks.</p>
+      <h4>Talk track with one verification each</h4>
+      <ol>
+        <li>Config externalized, <code>@Validated</code>, secrets from a secret store: a missing property fails startup.</li>
+        <li>Probes: liveness without external deps, readiness with them: a DB outage takes pods out of rotation, not restarts.</li>
+        <li>Graceful shutdown + preStop + grace period: rolling restart under load shows zero 5xx.</li>
+        <li>Timeouts, retries with backoff, circuit breakers: chaos test with a slow dependency keeps latency bounded.</li>
+        <li>JVM sized from the container limit, 2+ vCPU: RSS headroom at peak.</li>
+        <li>Pools sized together and exported as metrics.</li>
+        <li>Observability: one trace ID finds logs, spans and metrics for a failed request; alerts on SLO burn rate.</li>
+        <li>Security: Actuator restricted, dependencies and image scanned, TLS, least-privilege IAM.</li>
+        <li>Data: expand/contract migrations, backups restored in a drill, OSIV off.</li>
+        <li>Load test with capacity numbers; failover rehearsed.</li>
+        <li>Runbooks linked from alerts; on-call dashboard.</li>
+      </ol>
+      <div class="ans-insight">Interview differentiator: "For each item I can tell you how I would prove it works, because a checklist item without a test is just a hope. The ones I see missing most often in real teams are outbound timeouts, the preStop delay and backward-compatible migrations."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-littles-law">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">Use Little's law to size the threads and connection pool for a service.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Little's law says in-flight work equals arrival rate times time in the system (L = &lambda; x W). For each pool, I multiply the peak rate by how long a request <strong>holds</strong> that resource: Tomcat threads for the whole request, DB connections only for the time inside the transaction, client connections for the downstream call. That gives average concurrency; I add headroom for latency spikes and check that the downstream can actually serve that concurrency.</p>
+      <h4>Example: order-service at 600 req/s peak per pod</h4>
+      <table>
+        <thead>
+          <tr><th>Resource</th><th>Hold time</th><th>L = &lambda; x W</th><th>Setting</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Tomcat threads</td><td>120 ms avg, 400 ms p99</td><td>72 avg, ~240 at p99</td><td>200 default is fine; concurrency is limited elsewhere</td></tr>
+          <tr><td>Hikari connections</td><td>15 ms per request</td><td>9</td><td>Pool of 10 is saturated: raise to ~15-20 if the DB allows, or shorten transactions</td></tr>
+          <tr><td>Inventory client pool</td><td>40 ms</td><td>24</td><td>Apache HC5 default of 5 per route would queue: set ~30</td></tr>
+        </tbody>
+      </table>
+      <h4>Then check the other direction</h4>
+      <ul>
+        <li>Total DB connections = pool size x replicas x services; must fit the database's <code>max_connections</code> (or put a proxy such as PgBouncer or RDS Proxy in front).</li>
+        <li>Capacity ceiling of a pool = pool size / hold time: 10 connections / 0.015s = ~666 req/s; a slow query raising hold time to 100 ms drops it to 100 req/s, and then Tomcat threads pile up behind Hikari.</li>
+        <li>With virtual threads, the Tomcat row disappears and the Hikari row becomes the only limit, so the pool size is now the concurrency control.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I size each pool from how long a request holds that particular resource, not from the request latency. That is why moving a remote call out of a transaction can fix pool exhaustion without touching the pool size: the hold time drops by an order of magnitude."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q9-more-threads-worse">
+    <summary><span class="qa-q-num">Q9</span><span class="qa-q-text">p99 latency doubled under load. The team raised Tomcat threads to 800 and it got worse. Why, and what would you do?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Tomcat threads were not the bottleneck; something downstream was (typically the Hikari pool or the database). Adding threads only adds waiters: more threads queue for the same 10 connections, the database gets more concurrent queries and more lock contention, memory and context switching rise, and tail latency grows. I would walk the request path with metrics, find the saturated resource, and fix that, usually by reducing how long each request holds it.</p>
+      <h4>Walking the map</h4>
+      <ol>
+        <li><strong>Tomcat:</strong> <code>tomcat.threads.busy</code> at max? Then threads are waiting on something.</li>
+        <li><strong>Hikari:</strong> <code>hikaricp.connections.pending</code> &gt; 0 and acquire time high: pool or DB bound.</li>
+        <li><strong>Downstream HTTP:</strong> client pool pending, span durations in traces.</li>
+        <li><strong>Database:</strong> CPU, slow query log, locks, <code>pg_stat_activity</code> showing <code>idle in transaction</code>.</li>
+        <li><strong>JVM:</strong> GC pause time, CPU throttling, allocation rate.</li>
+        <li><strong>Thread dumps:</strong> three dumps 5-10s apart; the frame most threads share is the bottleneck.</li>
+      </ol>
+      <h4>Typical fixes</h4>
+      <ul>
+        <li>Move remote calls out of <code>@Transactional</code>; fix the slow query or index; OSIV off.</li>
+        <li>Fail fast: Hikari <code>connection-timeout</code> of 2-3s, downstream timeouts, load shedding.</li>
+        <li>Revert the thread count; cap concurrency to what the DB can serve.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "A thread pool is a queue in front of the real bottleneck. Making the queue longer never makes the bottleneck faster; it only makes everyone wait longer and fail later."</div>
+    </div>
+  </details>
+</div>

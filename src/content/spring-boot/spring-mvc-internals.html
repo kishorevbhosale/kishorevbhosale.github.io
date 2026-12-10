@@ -1,0 +1,1406 @@
+---
+title: "Spring MVC Internals – DispatcherServlet, Filters, Interceptors & CORS"
+description: "Spring MVC internals interview guide: DispatcherServlet request flow, HandlerMapping, HandlerAdapter, argument resolvers, HttpMessageConverters and Jackson, content negotiation (406/415), filters vs interceptors vs AOP, CORS with Spring Security, forwarded headers behind a load balancer, request logging, file upload, streaming downloads, SSE, async requests and debugging 404s."
+heading: "Spring MVC Internals: DispatcherServlet, Filters & Interceptors"
+nav: "Spring MVC Internals"
+---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Front controller:</strong> one servlet, the <code>DispatcherServlet</code>, receives every request and delegates to pluggable strategy beans.</li>
+    <li><strong>Registration in Boot:</strong> <code>DispatcherServletAutoConfiguration</code> registers the <code>DispatcherServlet</code> mapped to <code>/</code> in the embedded Tomcat.</li>
+    <li><strong>HandlerMapping:</strong> finds the handler for a request; <code>RequestMappingHandlerMapping</code> matches <code>@RequestMapping</code> methods by path, method, consumes, produces, headers and params, and returns a <code>HandlerExecutionChain</code> (handler plus interceptors).</li>
+    <li><strong>HandlerAdapter:</strong> invokes the handler; <code>RequestMappingHandlerAdapter</code> resolves arguments, calls the method and handles the return value.</li>
+    <li><strong>Argument resolvers:</strong> <code>HandlerMethodArgumentResolver</code> beans turn the request into method parameters (<code>@PathVariable</code>, <code>@RequestBody</code>, <code>Pageable</code>, custom ones).</li>
+    <li><strong>HttpMessageConverter:</strong> converts the body to and from Java objects; Jackson's <code>MappingJackson2HttpMessageConverter</code> handles JSON.</li>
+    <li><strong>406 vs 415:</strong> 406 Not Acceptable means the server cannot produce what <code>Accept</code> asks for; 415 Unsupported Media Type means it cannot read the request's <code>Content-Type</code>.</li>
+    <li><strong>HandlerExceptionResolver:</strong> turns exceptions thrown inside the <code>DispatcherServlet</code> into responses; <code>@ExceptionHandler</code> and <code>@ControllerAdvice</code> are served by <code>ExceptionHandlerExceptionResolver</code>.</li>
+    <li><strong>Filter:</strong> a servlet-container component that wraps the whole servlet; it sees the raw request and response, runs for every URL, and is where Spring Security lives.</li>
+    <li><strong>HandlerInterceptor:</strong> a Spring MVC hook around the handler (<code>preHandle</code>, <code>postHandle</code>, <code>afterCompletion</code>); it knows which controller method was chosen.</li>
+    <li><strong>postHandle and <code>@ResponseBody</code>:</strong> the body is already written and the response may be committed, so <code>postHandle</code> cannot change it; use <code>ResponseBodyAdvice</code>.</li>
+    <li><strong>Jackson in Boot:</strong> one <code>ObjectMapper</code> customized via <code>spring.jackson.*</code>; unknown properties ignored, dates as ISO-8601; use <code>Instant</code> and <code>BigDecimal</code>; Boot 4 moves to Jackson 3.</li>
+    <li><strong>CORS:</strong> enforced by the browser; with Spring Security you must enable <code>http.cors(...)</code> or the preflight <code>OPTIONS</code> is rejected before it reaches MVC.</li>
+    <li><strong>Behind a proxy:</strong> <code>server.forward-headers-strategy=native|framework</code> makes redirects and <code>Location</code> use the client-facing <code>https</code> host.</li>
+    <li><strong>Body logging:</strong> wrap with <code>ContentCachingRequestWrapper</code>/<code>ContentCachingResponseWrapper</code> and always call <code>copyBodyToResponse()</code>; mask secrets, cap sizes.</li>
+    <li><strong>Large downloads:</strong> return a <code>Resource</code> or <code>StreamingResponseBody</code>, never a <code>byte[]</code>; <code>Resource</code> bodies get HTTP Range (206) support for free.</li>
+    <li><strong>Async requests:</strong> <code>Callable</code>, <code>DeferredResult</code>, <code>CompletableFuture</code> and <code>SseEmitter</code> release the Tomcat thread while waiting; virtual threads are the simpler alternative for blocking code.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="front-controller">
+  <h2>Front controller and DispatcherServlet in Spring Boot</h2>
+  <p>The <strong>front controller pattern</strong> puts one entry point in front of all requests. It handles cross-cutting work (locale, multipart parsing, exception translation, view rendering) once and delegates the request-specific part to handlers. In Spring MVC, that entry point is the <code>DispatcherServlet</code>, a normal <code>jakarta.servlet.http.HttpServlet</code> (see <a href="/spring-boot/servlets/">Servlet fundamentals</a>).</p>
+  <p>The <code>DispatcherServlet</code> contains almost no logic itself. On startup it looks up <strong>strategy beans</strong> in the application context: <code>HandlerMapping</code>, <code>HandlerAdapter</code>, <code>HandlerExceptionResolver</code>, <code>ViewResolver</code>, <code>LocaleResolver</code> and <code>MultipartResolver</code>. That is why almost every MVC behavior can be customized by adding a bean or implementing <code>WebMvcConfigurer</code>.</p>
+
+  <h3>How Spring Boot registers it</h3>
+  <ul>
+    <li><code>DispatcherServletAutoConfiguration</code> creates a <code>DispatcherServlet</code> bean named <code>dispatcherServlet</code> and a <code>DispatcherServletRegistrationBean</code> that registers it with the embedded servlet container.</li>
+    <li>It is mapped to <code>/</code> (the default servlet mapping), configurable with <code>spring.mvc.servlet.path</code>. <code>/</code> means "everything not matched by a more specific servlet", which includes static resources.</li>
+    <li>It is initialized lazily on the first request by default; <code>spring.mvc.servlet.load-on-startup=1</code> initializes it at startup to avoid a slow first request.</li>
+    <li><code>WebMvcAutoConfiguration</code> registers the MVC infrastructure (handler mappings, adapters, message converters, static resource handling, the welcome page) unless you declare <code>@EnableWebMvc</code>, which switches Boot's MVC auto-configuration off.</li>
+  </ul>
+  <pre>// No web.xml, no @WebServlet: this is all a Boot app needs
+@SpringBootApplication
+public class ShopApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(ShopApplication.class, args);   // starts Tomcat, registers DispatcherServlet at "/"
+    }
+}
+
+# application.yml
+spring:
+  mvc:
+    servlet:
+      path: /            # default; "/api" would prefix every controller mapping
+      load-on-startup: 1 # initialize DispatcherServlet eagerly</pre>
+
+  <h3>WebApplicationContext</h3>
+  <ul>
+    <li>A <code>WebApplicationContext</code> is an <code>ApplicationContext</code> that knows its <code>ServletContext</code>, and supports web scopes (<code>request</code>, <code>session</code>, <code>application</code>).</li>
+    <li>Classic Spring MVC (with <code>web.xml</code>) had <strong>two contexts</strong>: a root context (services, repositories) loaded by <code>ContextLoaderListener</code> and a child servlet context (controllers) per <code>DispatcherServlet</code>.</li>
+    <li>Spring Boot uses <strong>one context</strong> (<code>AnnotationConfigServletWebServerApplicationContext</code>) that is itself the <code>WebApplicationContext</code>. It starts the embedded web server during refresh, and the <code>DispatcherServlet</code> uses that same context.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> the <code>@EnableWebMvc</code> pitfall: adding it to a Boot app silently disables Boot's MVC auto-configuration, including <code>spring.mvc.*</code> properties, static resource defaults and the Boot-customized Jackson converter. To customize MVC in Boot, implement <code>WebMvcConfigurer</code> without <code>@EnableWebMvc</code>.</div>
+</div>
+
+<hr>
+
+<div id="request-flow">
+  <h2>Request lifecycle: from socket to response</h2>
+  <p>This is the most-asked Spring MVC internals question. The full path for <code>POST /api/orders</code> handled by a <code>@RestController</code>:</p>
+  <pre>Client
+  |  TCP + HTTP bytes
+  v
+Tomcat NIO connector: Acceptor -&gt; Poller -&gt; worker thread (server.tomcat.threads.max=200)
+  |  Http11Processor parses request -&gt; CoyoteAdapter -&gt; Engine/Host/Context valves
+  v
+Filter chain (ApplicationFilterChain), ordered:
+  CharacterEncodingFilter, ServerHttpObservationFilter (tracing), ...
+  DelegatingFilterProxy("springSecurityFilterChain") -&gt; FilterChainProxy
+       -&gt; SecurityFilterChain: CorsFilter, CsrfFilter, BearerTokenAuthenticationFilter,
+          ExceptionTranslationFilter, AuthorizationFilter ...
+  your filters (CorrelationIdFilter, logging filter)
+  v
+DispatcherServlet.service() -&gt; processRequest() -&gt; doService() -&gt; doDispatch()
+  |
+  |-- 1. checkMultipart (wraps request if multipart/form-data)
+  |-- 2. getHandler(): HandlerMappings in order
+  |        RequestMappingHandlerMapping matches path, method, consumes,
+  |        produces, headers, params
+  |        -&gt; HandlerExecutionChain(handler = HandlerMethod, interceptors)
+  |-- 3. getHandlerAdapter(): RequestMappingHandlerAdapter supports HandlerMethod
+  |-- 4. applyPreHandle(): interceptor.preHandle() in order (false = stop here)
+  |-- 5. ha.handle():
+  |        HandlerMethodArgumentResolvers: @PathVariable, @RequestParam, @RequestHeader,
+  |          @RequestBody (HttpMessageConverter + @Valid), Pageable, Principal, custom
+  |        -&gt; controller method (through an AOP proxy if any aspect applies)
+  |        HandlerMethodReturnValueHandlers:
+  |          @ResponseBody / ResponseEntity -&gt; RequestResponseBodyMethodProcessor /
+  |          HttpEntityMethodProcessor -&gt; content negotiation -&gt; HttpMessageConverter
+  |          writes JSON to the response  (body written here, response may be committed)
+  |          view name (@Controller) -&gt; ModelAndView
+  |-- 6. applyPostHandle(): interceptor.postHandle() in reverse order
+  |-- 7. processDispatchResult():
+  |        exception? -&gt; HandlerExceptionResolvers:
+  |            ExceptionHandlerExceptionResolver (@ExceptionHandler, advice)
+  |            ResponseStatusExceptionResolver   (@ResponseStatus)
+  |            DefaultHandlerExceptionResolver   (standard MVC exceptions)
+  |        ModelAndView? -&gt; ViewResolver -&gt; View.render() (Thymeleaf, JSP)
+  |-- 8. triggerAfterCompletion(): interceptor.afterCompletion() in reverse, always runs
+  v
+Filters unwind (code after chain.doFilter() runs), Security clears SecurityContext
+  v
+Tomcat flushes the response, worker thread returns to the pool
+  (unresolved exception -&gt; container -&gt; ERROR dispatch to /error -&gt; BasicErrorController)</pre>
+
+  <h3>Step by step</h3>
+  <ol>
+    <li><strong>Connector:</strong> Tomcat's NIO connector accepts the socket, a poller detects readable data, and a <strong>worker thread</strong> from Tomcat's pool parses the HTTP request into <code>HttpServletRequest</code>/<code>HttpServletResponse</code>. That one thread carries the request through everything below (unless async processing is used).</li>
+    <li><strong>Filters:</strong> the container calls the filter chain mapped to the URL. Spring Security is registered as a single filter, <code>DelegatingFilterProxy</code> (bean name <code>springSecurityFilterChain</code>), which delegates to <code>FilterChainProxy</code>, which picks the first matching <code>SecurityFilterChain</code> and runs its internal filters. Authentication failures are answered here (401/403) and never reach a controller.</li>
+    <li><strong>DispatcherServlet:</strong> <code>FrameworkServlet.processRequest()</code> binds the <code>LocaleContext</code> and <code>RequestAttributes</code> to the thread (that is how <code>RequestContextHolder</code> works), and <code>doDispatch()</code> runs the steps below.</li>
+    <li><strong>Handler lookup:</strong> each <code>HandlerMapping</code> is asked in order. <code>RequestMappingHandlerMapping</code> selects the <strong>most specific</strong> <code>@RequestMapping</code> match. If no handler matches at all, the static resource handler gets the request; if no file exists, Spring 6.1+ throws <code>NoResourceFoundException</code> (404). If the path matches but the method does not, it is 405; a <code>consumes</code> mismatch gives 415; a <code>produces</code> mismatch gives 406. Debugging a 404 for a controller that "exists" is covered in <a href="#q11-404-debugging">Q11</a>.</li>
+    <li><strong>Interceptors:</strong> <code>preHandle</code> runs for each interceptor in the chain. Returning <code>false</code> stops processing; the interceptor must then write the response itself.</li>
+    <li><strong>Argument resolution:</strong> <code>RequestMappingHandlerAdapter</code> asks each <code>HandlerMethodArgumentResolver</code> to resolve each parameter. For <code>@RequestBody</code>, a message converter reads the body based on <code>Content-Type</code>, and <code>@Valid</code> triggers Bean Validation (a failure throws <code>MethodArgumentNotValidException</code>, which becomes 400). This happens <strong>before</strong> the controller and any AOP advice on it run.</li>
+    <li><strong>Invocation and return value:</strong> the method runs. A return value handler processes the result. For <code>@ResponseBody</code>/<code>ResponseEntity</code>, it negotiates the media type and the message converter <strong>writes the body to the response stream immediately</strong>.</li>
+    <li><strong>postHandle:</strong> runs after a successful handler invocation, in reverse order. For REST responses, the body is already written.</li>
+    <li><strong>Exceptions:</strong> any exception from steps 4 to 7 (including interceptor <code>preHandle</code>) is caught by <code>doDispatch</code> and passed to the <code>HandlerExceptionResolver</code> chain. The first resolver that returns a result wins.</li>
+    <li><strong>afterCompletion:</strong> runs for every interceptor whose <code>preHandle</code> returned <code>true</code>, in reverse order, even if an exception occurred. It is the place for cleanup (<code>ThreadLocal</code>s, timers).</li>
+    <li><strong>Unwind:</strong> control returns through the filters in reverse order, then Tomcat completes the response.</li>
+  </ol>
+
+  <h3>Simplified <code>doDispatch</code></h3>
+  <pre>// Condensed from DispatcherServlet.doDispatch (Spring Framework 6.2)
+protected void doDispatch(HttpServletRequest request, HttpServletResponse response) throws Exception {
+    HandlerExecutionChain mappedHandler = null;
+    ModelAndView mv = null;
+    Exception dispatchException = null;
+    try {
+        request = checkMultipart(request);
+        mappedHandler = getHandler(request);                    // HandlerMapping
+        if (mappedHandler == null) { noHandlerFound(request, response); return; }
+        HandlerAdapter ha = getHandlerAdapter(mappedHandler.getHandler());
+
+        if (!mappedHandler.applyPreHandle(request, response)) return;   // interceptor said stop
+
+        mv = ha.handle(request, response, mappedHandler.getHandler());  // args, invoke, return value
+        if (asyncManager.isConcurrentHandlingStarted()) return;         // Callable/DeferredResult
+
+        applyDefaultViewName(request, mv);
+        mappedHandler.applyPostHandle(request, response, mv);
+    } catch (Exception ex) {
+        dispatchException = ex;
+    }
+    // exception -&gt; HandlerExceptionResolvers; ModelAndView -&gt; render view; then afterCompletion
+    processDispatchResult(request, response, mappedHandler, mv, dispatchException);
+}</pre>
+  <div class="tip-box"><b>Interview tip:</b> name the three "where are exceptions handled" zones: in a <strong>filter</strong> (Spring Security's <code>ExceptionTranslationFilter</code>, or the container's <code>/error</code> page), inside the <strong>DispatcherServlet</strong> (<code>HandlerExceptionResolver</code>, which is where <code>@ControllerAdvice</code> works), and the <strong>container fallback</strong> (<code>BasicErrorController</code>). Most candidates only know the middle one.</div>
+</div>
+
+<hr>
+
+<div id="components">
+  <h2>Key components and what each does</h2>
+  <table>
+    <thead>
+      <tr><th>Component</th><th>Default implementation in Boot</th><th>Responsibility</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>DispatcherServlet</code></td><td>Registered by <code>DispatcherServletAutoConfiguration</code></td><td>Front controller; orchestrates the strategies below</td></tr>
+      <tr><td><code>HandlerMapping</code></td><td><code>RequestMappingHandlerMapping</code>, <code>RouterFunctionMapping</code>, <code>SimpleUrlHandlerMapping</code> (static resources)</td><td>Request to <code>HandlerExecutionChain</code> (handler plus interceptors)</td></tr>
+      <tr><td><code>HandlerAdapter</code></td><td><code>RequestMappingHandlerAdapter</code></td><td>Invokes the handler, whatever its type</td></tr>
+      <tr><td><code>HandlerMethodArgumentResolver</code></td><td>About 30 built-in (path variables, params, body, headers, <code>Pageable</code> via Spring Data)</td><td>Builds method arguments from the request</td></tr>
+      <tr><td><code>HandlerMethodReturnValueHandler</code></td><td><code>RequestResponseBodyMethodProcessor</code>, <code>HttpEntityMethodProcessor</code>, <code>ViewNameMethodReturnValueHandler</code></td><td>Turns the return value into a response or a view</td></tr>
+      <tr><td><code>HttpMessageConverter</code></td><td><code>MappingJackson2HttpMessageConverter</code>, <code>StringHttpMessageConverter</code>, <code>ResourceHttpMessageConverter</code>, <code>ByteArrayHttpMessageConverter</code></td><td>Body bytes to and from Java objects</td></tr>
+      <tr><td><code>ContentNegotiationManager</code></td><td>Header-based strategy (<code>Accept</code>)</td><td>Determines the media types the client accepts</td></tr>
+      <tr><td><code>HandlerInterceptor</code></td><td>Registered via <code>WebMvcConfigurer.addInterceptors</code></td><td>Pre/post processing around the handler</td></tr>
+      <tr><td><code>HandlerExceptionResolver</code></td><td><code>ExceptionHandlerExceptionResolver</code>, <code>ResponseStatusExceptionResolver</code>, <code>DefaultHandlerExceptionResolver</code></td><td>Exception to response</td></tr>
+      <tr><td><code>ViewResolver</code></td><td><code>ThymeleafViewResolver</code> (if on classpath), <code>ContentNegotiatingViewResolver</code></td><td>View name to <code>View</code> for <code>@Controller</code> pages</td></tr>
+      <tr><td><code>MultipartResolver</code></td><td><code>StandardServletMultipartResolver</code></td><td>Parses <code>multipart/form-data</code> into <code>MultipartFile</code></td></tr>
+      <tr><td><code>ResponseBodyAdvice</code> / <code>RequestBodyAdvice</code></td><td>Your <code>@ControllerAdvice</code> beans</td><td>Hook just before writing / after reading a body</td></tr>
+    </tbody>
+  </table>
+  <div class="note-box"><b>Note:</b> <code>@Controller</code> and <code>@RestController</code> differ only in which <code>HandlerMethodReturnValueHandler</code> processes the return value: a view name goes to a <code>ViewResolver</code>, while <code>@ResponseBody</code> (implied by <code>@RestController</code>) sends it through content negotiation to an <code>HttpMessageConverter</code>. The full comparison, with <code>ResponseEntity</code> and mixed controllers, is in <a href="/spring-boot/controller-annotations/#controller-vs-restcontroller">@Controller vs @RestController</a>.</div>
+</div>
+
+<hr>
+
+<div id="message-converters">
+  <h2>HttpMessageConverters and Jackson customization</h2>
+  <p>An <code>HttpMessageConverter&lt;T&gt;</code> reads a request body into a Java object (<code>canRead</code>/<code>read</code>) and writes a Java object into a response body (<code>canWrite</code>/<code>write</code>) for specific media types. Spring Boot's <code>HttpMessageConvertersAutoConfiguration</code> registers the defaults plus any <code>HttpMessageConverter</code> beans you declare.</p>
+  <table>
+    <thead>
+      <tr><th>Converter</th><th>Media types</th><th>Java types</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>ByteArrayHttpMessageConverter</code></td><td>all</td><td><code>byte[]</code></td></tr>
+      <tr><td><code>StringHttpMessageConverter</code></td><td><code>text/plain</code>, all</td><td><code>String</code></td></tr>
+      <tr><td><code>ResourceHttpMessageConverter</code></td><td>all</td><td><code>Resource</code> (files, streams; supports ranges)</td></tr>
+      <tr><td><code>MappingJackson2HttpMessageConverter</code></td><td><code>application/json</code>, <code>application/*+json</code></td><td>Any object Jackson can handle</td></tr>
+      <tr><td><code>MappingJackson2XmlHttpMessageConverter</code></td><td><code>application/xml</code></td><td>Only if <code>jackson-dataformat-xml</code> is on the classpath</td></tr>
+      <tr><td><code>FormHttpMessageConverter</code></td><td><code>application/x-www-form-urlencoded</code>, multipart</td><td><code>MultiValueMap</code></td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Pitfall:</b> a <code>String</code> return value is handled by <code>StringHttpMessageConverter</code>, not Jackson, so returning <code>"Hello"</code> produces <code>text/plain</code> <code>Hello</code>, not the JSON string <code>"Hello"</code>. Adding <code>jackson-dataformat-xml</code> as a transitive dependency can silently make browsers receive XML, because browsers send <code>Accept: text/html,application/xml,...</code>.</div>
+
+  <h3>Customizing Jackson the Boot way</h3>
+  <p>Boot builds one <code>ObjectMapper</code> through <code>Jackson2ObjectMapperBuilder</code> and uses it in the MVC converter. Customize that builder instead of creating your own <code>ObjectMapper</code> bean (which replaces Boot's and loses its defaults and registered modules).</p>
+  <pre># application.yml: Boot already disables WRITE_DATES_AS_TIMESTAMPS and FAIL_ON_UNKNOWN_PROPERTIES
+spring:
+  jackson:
+    default-property-inclusion: non_null       # omit null fields
+    serialization:
+      indent-output: false
+    deserialization:
+      fail-on-null-for-primitives: true
+    time-zone: UTC</pre>
+  <pre>@Configuration
+class JacksonConfig {
+
+    @Bean
+    Jackson2ObjectMapperBuilderCustomizer jacksonCustomizer() {
+        return builder -&gt; builder
+                .featuresToEnable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .serializerByType(Money.class, new MoneySerializer());  // your JsonSerializer: "12.50 INR"
+    }
+}</pre>
+  <ul>
+    <li>Any <code>com.fasterxml.jackson.databind.Module</code> bean is registered automatically (for example <code>JavaTimeModule</code> is already included).</li>
+    <li><code>FAIL_ON_UNKNOWN_PROPERTIES</code> is <strong>off</strong> in Boot (plain Jackson defaults it to on). That makes APIs tolerant of new client fields, which matters for API evolution.</li>
+    <li><code>WRITE_DATES_AS_TIMESTAMPS</code> is <strong>off</strong> in Boot, so <code>Instant</code> and <code>OffsetDateTime</code> are written as ISO-8601 strings (<code>"2026-01-15T10:30:00Z"</code>), not epoch numbers.</li>
+    <li>Inject Boot's <code>ObjectMapper</code> wherever you serialize JSON yourself (Kafka payloads, audit logs), so every JSON in the app follows the same rules.</li>
+  </ul>
+
+  <h3>Types and annotations that shape the JSON</h3>
+  <ul>
+    <li><strong>Timestamps:</strong> use <code>Instant</code> or <code>OffsetDateTime</code> (an absolute point in time). <code>LocalDateTime</code> has no zone, so clients in another time zone misread it.</li>
+    <li><strong>Money:</strong> use <code>BigDecimal</code>, never <code>double</code> (<code>0.1 + 0.2</code> is not <code>0.3</code> in binary floating point). Consider serializing amounts as strings for JavaScript clients, whose numbers are doubles.</li>
+    <li><strong><code>@JsonProperty</code></strong> renames a property; <strong><code>@JsonIgnore</code></strong> drops it; <strong><code>@JsonFormat</code></strong> sets a pattern or shape for one field; <strong><code>@JsonInclude</code></strong> controls null/empty omission per class.</li>
+    <li><strong><code>@JsonView</code></strong> serializes different subsets of one class per endpoint (Spring MVC honors <code>@JsonView</code> on the handler method). Separate DTO records are usually clearer.</li>
+  </ul>
+  <pre>public record PaymentResponse(
+        @JsonProperty("payment_id") String id,                   // wire name differs from Java name
+        @JsonFormat(shape = JsonFormat.Shape.STRING) BigDecimal amount,   // "12.50": safe for JS clients
+        String currency,
+        Instant capturedAt,                                       // ISO-8601 UTC, Boot default
+        @JsonInclude(JsonInclude.Include.NON_NULL) String failureReason) { }</pre>
+  <div class="warn-box"><b>Pitfall:</b> serializing JPA entities is the most common cause of <code>HttpMessageNotWritableException</code> (lazy collections, Hibernate proxies, infinite recursion on bidirectional relations). The exact errors and the DTO fix are in <a href="/spring-boot/controller-annotations/#dtos">DTOs: return records, never JPA entities</a>.</div>
+  <div class="note-box"><b>Note:</b> Spring Boot 4 / Spring Framework 7 move to <strong>Jackson 3</strong>: packages change to <code>tools.jackson.*</code>, <code>JsonMapper</code> is the main entry point, and <code>JacksonException</code> becomes unchecked. Most annotations stay in <code>com.fasterxml.jackson.annotation</code>, and Jackson 2 support remains in deprecated form for migration. On Boot 3.x, everything on this page uses Jackson 2 (<code>com.fasterxml.jackson</code>).</div>
+</div>
+
+<hr>
+
+<div id="content-negotiation">
+  <h2>Content negotiation: Accept, produces, consumes, 406 and 415</h2>
+  <p><strong>Content negotiation</strong> decides the response media type. On the way in, the request's <code>Content-Type</code> selects the converter that reads the body. On the way out, the client's <code>Accept</code> header, the mapping's <code>produces</code> and the available converters decide the response format.</p>
+  <h3>How the response converter is chosen</h3>
+  <ol>
+    <li><strong>Acceptable types:</strong> the <code>ContentNegotiationManager</code> reads <code>Accept</code> (missing means <code>*/*</code>).</li>
+    <li><strong>Producible types:</strong> the <code>produces</code> condition of the matched mapping, or else every media type that some converter can write for the return type.</li>
+    <li><strong>Intersect</strong> the two lists, sort by specificity and quality (<code>q=</code>), and pick the first concrete type.</li>
+    <li>Walk the converters in order; the first whose <code>canWrite(type, mediaType)</code> is true writes the body (after any <code>ResponseBodyAdvice</code>).</li>
+    <li>No compatible type: <code>HttpMediaTypeNotAcceptableException</code> (406).</li>
+  </ol>
+  <pre>@PostMapping(path = "/api/orders",
+             consumes = MediaType.APPLICATION_JSON_VALUE,       // Content-Type must match, else 415
+             produces = MediaType.APPLICATION_JSON_VALUE)       // Accept must allow it, else 406
+ResponseEntity&lt;OrderResponse&gt; create(@Valid @RequestBody CreateOrderRequest req) { ... }
+
+# Request with Content-Type: text/plain          -&gt; 415 Unsupported Media Type
+# Request with Accept: application/xml            -&gt; 406 Not Acceptable (no XML producible)
+# Request with no Accept header                   -&gt; 201, application/json</pre>
+  <table>
+    <thead>
+      <tr><th>Status</th><th>Meaning</th><th>Typical cause</th><th>Spring exception</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>406 Not Acceptable</strong></td><td>Cannot produce any type the client accepts</td><td><code>Accept: application/xml</code> without an XML converter; <code>produces</code> mismatch</td><td><code>HttpMediaTypeNotAcceptableException</code></td></tr>
+      <tr><td><strong>415 Unsupported Media Type</strong></td><td>Cannot read the request body's type</td><td>Wrong or missing <code>Content-Type</code>; <code>consumes</code> mismatch; form post to a <code>@RequestBody</code> JSON endpoint</td><td><code>HttpMediaTypeNotSupportedException</code></td></tr>
+      <tr><td>400 Bad Request</td><td>Type is supported but the body is invalid</td><td>Malformed JSON, wrong field type</td><td><code>HttpMessageNotReadableException</code></td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="debug-415-406">Troubleshooting 415 and 406</h3>
+  <p>Both are resolved by <code>DefaultHandlerExceptionResolver</code>, which logs a WARN line with the real reason while the client only sees the status:</p>
+  <pre>WARN  .w.s.m.s.DefaultHandlerExceptionResolver : Resolved
+  [org.springframework.web.HttpMediaTypeNotSupportedException:
+   Content-Type 'application/x-www-form-urlencoded;charset=UTF-8' is not supported]
+
+WARN  .w.s.m.s.DefaultHandlerExceptionResolver : Resolved
+  [org.springframework.web.HttpMediaTypeNotAcceptableException: No acceptable representation]</pre>
+  <p><strong>415 checklist (reading side):</strong></p>
+  <ul>
+    <li>Is <code>Content-Type: application/json</code> sent at all? <code>curl -d '...'</code> defaults to <code>application/x-www-form-urlencoded</code>, which is exactly the log line above.</li>
+    <li>Does <code>consumes</code> on the method or class exclude the type (for example <code>application/merge-patch+json</code> on a PATCH)?</li>
+    <li>Is a form being posted to a <code>@RequestBody</code> parameter (use <code>@ModelAttribute</code>), or JSON to a form endpoint?</li>
+    <li>Is Jackson missing (an app built without <code>spring-boot-starter-web</code>/<code>spring-boot-starter-json</code>), or did a <code>WebMvcConfigurer.configureMessageConverters</code> override <strong>replace</strong> the default converters? Use <code>extendMessageConverters</code> to add or reorder instead.</li>
+  </ul>
+  <p><strong>406 checklist (writing side):</strong></p>
+  <ul>
+    <li>Does <code>Accept</code> ask for a type no converter produces (<code>application/xml</code> without <code>jackson-dataformat-xml</code>)?</li>
+    <li>Does <code>produces</code> exclude it? Error responses go through the same negotiation, so a <code>ProblemDetail</code> handler for an endpoint that only produces <code>text/csv</code> can itself end in 406.</li>
+    <li>A return type Jackson cannot serialize (no getters, no public fields) is a different failure: a 500 with <code>HttpMessageNotWritableException: Could not write JSON: No serializer found for class ... and no properties discovered to create BeanSerializer</code>. Return a record.</li>
+  </ul>
+  <pre># Reproduce with explicit headers; -i shows status and Content-Type
+curl -i -X POST http://localhost:8080/api/orders \
+  -H 'Content-Type: application/json' -H 'Accept: application/json' \
+  -d '{"customerId":7,"lines":[{"sku":"TEA-01","qty":2}]}'
+
+# Shows the matched handler, the negotiated media type and the converter per request
+logging.level.org.springframework.web=DEBUG</pre>
+
+  <h3>Configuring negotiation and why path extensions are off</h3>
+  <ul>
+    <li>Header-based negotiation (<code>Accept</code>) is the default and the right choice for APIs.</li>
+    <li><strong>Path extension</strong> negotiation (<code>/orders/1.json</code>) and suffix pattern matching are deprecated since Spring 5.3 and off by default. They were ambiguous with dots in path variables (emails, versions) and enabled Reflected File Download attacks.</li>
+    <li><strong>Query parameter</strong> negotiation (<code>?format=json</code>) is off by default; enable it only for clients that cannot set headers.</li>
+  </ul>
+  <pre>// Explicit configuration via WebMvcConfigurer
+@Configuration
+class NegotiationConfig implements WebMvcConfigurer {
+    @Override
+    public void configureContentNegotiation(ContentNegotiationConfigurer configurer) {
+        configurer.defaultContentType(MediaType.APPLICATION_JSON)   // when Accept is missing or */*
+                  .favorParameter(false);
+    }
+}
+
+# Boot property equivalent for query-parameter negotiation
+spring.mvc.contentnegotiation.favor-parameter=true
+spring.mvc.contentnegotiation.parameter-name=format</pre>
+</div>
+
+<hr>
+
+<div id="argument-resolvers">
+  <h2>Custom HandlerMethodArgumentResolver (@CurrentUser)</h2>
+  <p>A <code>HandlerMethodArgumentResolver</code> lets a controller declare what it needs (<code>@CurrentUser UserContext user</code>) instead of digging into the request, the security context or headers. This keeps controllers small and testable.</p>
+  <pre>@Target(ElementType.PARAMETER)
+@Retention(RetentionPolicy.RUNTIME)
+public @interface CurrentUser { }
+
+public record UserContext(String userId, String tenantId, List&lt;String&gt; roles) { }
+
+@Component
+public class CurrentUserArgumentResolver implements HandlerMethodArgumentResolver {
+
+    @Override
+    public boolean supportsParameter(MethodParameter parameter) {        // result is cached per parameter
+        return parameter.hasParameterAnnotation(CurrentUser.class)
+                &amp;&amp; parameter.getParameterType().equals(UserContext.class);
+    }
+
+    @Override
+    public Object resolveArgument(MethodParameter parameter, ModelAndViewContainer mavContainer,
+                                  NativeWebRequest webRequest, WebDataBinderFactory binderFactory) {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !(auth.getPrincipal() instanceof Jwt jwt)) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "No authenticated user");
+        }
+        List&lt;String&gt; roles = Optional.ofNullable(jwt.getClaimAsStringList("roles")).orElse(List.of());
+        return new UserContext(jwt.getSubject(), jwt.getClaimAsString("tenant_id"), roles);
+    }
+}
+
+@Configuration
+class WebConfig implements WebMvcConfigurer {
+    private final CurrentUserArgumentResolver currentUserResolver;
+    WebConfig(CurrentUserArgumentResolver currentUserResolver) { this.currentUserResolver = currentUserResolver; }
+
+    @Override
+    public void addArgumentResolvers(List&lt;HandlerMethodArgumentResolver&gt; resolvers) {
+        resolvers.add(currentUserResolver);      // custom resolvers run after the built-in ones
+    }
+}
+
+@GetMapping("/api/orders/mine")
+List&lt;OrderSummary&gt; myOrders(@CurrentUser UserContext user) {
+    return orders.findByCustomer(user.tenantId(), user.userId());
+}</pre>
+  <ul>
+    <li>Custom resolvers are consulted <strong>after</strong> the built-in ones, so you cannot override how, say, <code>@RequestBody</code> or <code>Principal</code> is resolved this way. Use your own annotation.</li>
+    <li>Spring Security already ships <code>@AuthenticationPrincipal</code> (resolves the principal, with SpEL support); a custom resolver is worth it when you want a domain type like <code>UserContext</code>.</li>
+    <li>Related hooks: <code>Converter</code>/<code>Formatter</code> (via <code>addFormatters</code>) for converting a single <code>String</code> parameter into a type, and <code>HandlerMethodReturnValueHandler</code> for custom return types.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="filters-interceptors-aop">
+  <h2>Filters vs HandlerInterceptors vs AOP</h2>
+  <p>All three implement cross-cutting behavior, but at different layers. Choosing correctly depends on what you need to see (raw bytes, the chosen controller, or method arguments) and which requests must be covered.</p>
+
+  <h3>Comparison</h3>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>Filter</th><th>HandlerInterceptor</th><th>AOP aspect</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Layer</td><td>Servlet container (Jakarta Servlet API)</td><td>Spring MVC, inside the <code>DispatcherServlet</code></td><td>Any Spring bean (proxy)</td></tr>
+      <tr><td>Runs for</td><td>Every request matching its URL pattern, including static resources and <code>/error</code> (depending on dispatcher types)</td><td>Only requests mapped to a handler, filtered by path patterns</td><td>Only calls to matching bean methods, from anywhere (web, Kafka, scheduler)</td></tr>
+      <tr><td>Has access to</td><td>Raw <code>HttpServletRequest</code>/<code>Response</code>; can wrap them</td><td>Request, response, and the <code>HandlerMethod</code> (class, method, annotations)</td><td>Method, its <strong>resolved arguments</strong> and return value</td></tr>
+      <tr><td>Can replace request/response</td><td>Yes (wrappers for body caching, header changes)</td><td>No</td><td>No (but can change arguments and return values)</td></tr>
+      <tr><td>Can modify body</td><td>Yes, with wrappers</td><td>No (<code>postHandle</code> is too late for <code>@ResponseBody</code>)</td><td>Can change the returned object before serialization</td></tr>
+      <tr><td>Can stop the request</td><td>Yes, by not calling <code>chain.doFilter</code></td><td>Yes, <code>preHandle</code> returns <code>false</code> or throws</td><td>Yes, <code>@Around</code> does not call <code>proceed()</code>, or throws</td></tr>
+      <tr><td>Exceptions handled by <code>@ControllerAdvice</code></td><td>No</td><td>Yes</td><td>Yes, when applied to controllers or code they call</td></tr>
+      <tr><td>Ordering</td><td><code>@Order</code> on the bean or <code>FilterRegistrationBean.setOrder</code></td><td>Registration order or <code>InterceptorRegistration.order()</code></td><td><code>@Order</code> on the <code>@Aspect</code> class</td></tr>
+      <tr><td>Typical use</td><td>Security (Spring Security is a filter), CORS, correlation IDs, body logging, compression, rate limiting</td><td>Per-handler authorization checks, tenant resolution, timing per endpoint, locale</td><td>Transactions, caching, retries, auditing and metrics on service methods</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Nesting order</h3>
+  <pre>Filter A (before chain.doFilter)
+  Filter B (Spring Security)
+    DispatcherServlet
+      Interceptor 1 preHandle
+        Interceptor 2 preHandle
+          [argument resolution, @Valid]
+          AOP @Around (before)            on the controller proxy
+            Controller method
+              AOP @Around (before)        on the service proxy (@Transactional, @Cacheable ...)
+                Service method
+              AOP (after / commit)
+          AOP @Around (after)
+          [return value written by HttpMessageConverter]
+        Interceptor 2 postHandle
+      Interceptor 1 postHandle
+        Interceptor 2 afterCompletion
+      Interceptor 1 afterCompletion
+  Filter B (after chain.doFilter)
+Filter A (after chain.doFilter)</pre>
+  <ul>
+    <li>Interceptors run <code>preHandle</code> in registration order and <code>postHandle</code>/<code>afterCompletion</code> in <strong>reverse</strong> order, like nested try/finally blocks.</li>
+    <li>Argument resolution and <code>@Valid</code> happen before AOP on the controller runs, so an aspect on controllers never sees requests that failed validation.</li>
+  </ul>
+
+  <h3>OncePerRequestFilter: correlation ID in MDC</h3>
+  <p><code>OncePerRequestFilter</code> guarantees one execution per request even when the request is forwarded or dispatched again (by default it skips ASYNC and ERROR re-dispatches). The correlation ID goes into the SLF4J <strong>MDC</strong> (Mapped Diagnostic Context), so every log line on that thread carries it.</p>
+  <pre>@Component
+@Order(Ordered.HIGHEST_PRECEDENCE + 10)   // before Spring Security (-100): auth failures get the id too
+public class CorrelationIdFilter extends OncePerRequestFilter {
+
+    static final String HEADER = "X-Correlation-Id";
+    private static final Pattern SAFE = Pattern.compile("[A-Za-z0-9-]{1,64}");
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
+                                    FilterChain chain) throws ServletException, IOException {
+        String incoming = request.getHeader(HEADER);
+        String id = (incoming != null &amp;&amp; SAFE.matcher(incoming).matches())   // never log raw user input
+                ? incoming : UUID.randomUUID().toString();
+        MDC.put("correlationId", id);
+        response.setHeader(HEADER, id);
+        try {
+            chain.doFilter(request, response);
+        } finally {
+            MDC.remove("correlationId");      // pooled threads: leaking MDC mixes up requests
+        }
+    }
+}
+
+# logback pattern / application.yml
+logging.pattern.level: "%5p [%X{correlationId}]"</pre>
+
+  <h3>HandlerInterceptor: tenant check and timing</h3>
+  <pre>@Component
+public class TenantInterceptor implements HandlerInterceptor {
+
+    private static final String START = TenantInterceptor.class.getName() + ".start";
+    private static final Logger log = LoggerFactory.getLogger(TenantInterceptor.class);
+    private final TenantService tenants;
+
+    public TenantInterceptor(TenantService tenants) { this.tenants = tenants; }
+
+    @Override
+    public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
+        if (!(handler instanceof HandlerMethod)) return true;          // static resources etc.
+        String tenantId = request.getHeader("X-Tenant-Id");
+        if (tenantId == null || !tenants.isActive(tenantId)) {
+            // thrown inside DispatcherServlet: @ControllerAdvice renders a ProblemDetail
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Unknown or inactive tenant");
+        }
+        TenantContext.set(tenantId);
+        request.setAttribute(START, System.nanoTime());
+        return true;
+    }
+
+    @Override
+    public void afterCompletion(HttpServletRequest request, HttpServletResponse response,
+                                Object handler, Exception ex) {
+        TenantContext.clear();                                         // always runs if preHandle returned true
+        if (request.getAttribute(START) instanceof Long start &amp;&amp; handler instanceof HandlerMethod hm) {
+            long ms = (System.nanoTime() - start) / 1_000_000;
+            log.info("{}#{} status={} took={}ms", hm.getBeanType().getSimpleName(),
+                     hm.getMethod().getName(), response.getStatus(), ms);
+        }
+    }
+}</pre>
+  <ul>
+    <li><code>handler instanceof HandlerMethod</code> gives access to annotations, e.g. <code>hm.hasMethodAnnotation(AdminOnly.class)</code>; a filter cannot do that.</li>
+    <li>Store per-request state in request attributes, not fields: interceptors are singletons shared by all threads.</li>
+  </ul>
+
+  <h3>Registering interceptors and filters</h3>
+  <pre>@Configuration
+class WebMvcConfig implements WebMvcConfigurer {
+    private final TenantInterceptor tenantInterceptor;
+    WebMvcConfig(TenantInterceptor tenantInterceptor) { this.tenantInterceptor = tenantInterceptor; }
+
+    @Override
+    public void addInterceptors(InterceptorRegistry registry) {
+        registry.addInterceptor(tenantInterceptor)
+                .addPathPatterns("/api/**")                       // Spring path patterns: ** allowed
+                .excludePathPatterns("/api/public/**", "/api/health")
+                .order(1);
+    }
+}
+
+@Configuration
+class FilterConfig {
+    @Bean
+    FilterRegistrationBean&lt;AuditFilter&gt; auditFilter(AuditService audit) {
+        FilterRegistrationBean&lt;AuditFilter&gt; reg = new FilterRegistrationBean&lt;&gt;(new AuditFilter(audit));
+        reg.addUrlPatterns("/api/*");                            // Servlet URL patterns: "/api/*", not "/api/**"
+        reg.setOrder(Ordered.HIGHEST_PRECEDENCE + 20);
+        reg.setName("auditFilter");
+        return reg;
+    }
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> any <code>Filter</code> bean (a <code>@Component</code> or <code>@Bean</code>) is <strong>auto-registered by Boot for all URLs</strong> (<code>/*</code>). If you also register it with a <code>FilterRegistrationBean</code> that wraps a <em>new</em> instance (<code>new AuditFilter()</code>) while the class is a <code>@Component</code>, it runs twice. Either remove <code>@Component</code> and use only the registration bean, or wrap the injected bean. The same trap hits custom Spring Security filters: a filter bean added with <code>http.addFilterBefore(...)</code> is also auto-registered in the servlet chain, so it runs twice; disable the servlet registration with a <code>FilterRegistrationBean</code> that calls <code>setEnabled(false)</code>.</div>
+</div>
+
+<hr>
+
+<div id="cors">
+  <h2>CORS with Spring MVC and Spring Security</h2>
+  <p><strong>CORS</strong> (Cross-Origin Resource Sharing) is a <strong>browser</strong> security mechanism. The same-origin policy stops JavaScript on <code>https://app.acme.com</code> from reading responses from <code>https://api.acme.com</code> unless the API opts in with <code>Access-Control-*</code> headers. curl and Postman ignore CORS completely: it protects users' browsers, not your server.</p>
+  <h3>How it works</h3>
+  <ul>
+    <li><strong>Simple requests</strong> (GET/HEAD/POST with only simple headers and form or text content types) are sent directly; the browser checks <code>Access-Control-Allow-Origin</code> on the response.</li>
+    <li><strong>Preflight:</strong> anything else (PUT, PATCH, DELETE, <code>Content-Type: application/json</code>, an <code>Authorization</code> header, custom headers) first triggers an <code>OPTIONS</code> request with <code>Origin</code>, <code>Access-Control-Request-Method</code> and <code>Access-Control-Request-Headers</code>. Preflights carry <strong>no credentials</strong>.</li>
+    <li>The server answers with <code>Access-Control-Allow-Origin</code>, <code>-Allow-Methods</code>, <code>-Allow-Headers</code>, <code>-Allow-Credentials</code>, <code>-Max-Age</code> (preflight cache). <code>Access-Control-Expose-Headers</code> lists response headers that JavaScript may read (<code>Location</code>, <code>ETag</code> are hidden otherwise).</li>
+  </ul>
+  <pre>Browser (https://app.acme.com)                 API (https://api.acme.com)
+  | OPTIONS /api/orders                          |
+  | Origin: https://app.acme.com                 |
+  | Access-Control-Request-Method: POST          |
+  | Access-Control-Request-Headers: authorization, content-type
+  |---------------------------------------------&gt;|
+  |&lt;---------------------------------------------| 200
+  |   Access-Control-Allow-Origin: https://app.acme.com
+  |   Access-Control-Allow-Methods: GET,POST,PATCH
+  |   Access-Control-Allow-Headers: authorization, content-type
+  |   Access-Control-Max-Age: 3600
+  | POST /api/orders  (with Authorization)       |
+  |---------------------------------------------&gt;| 201 + Access-Control-Allow-Origin</pre>
+
+  <h3>Spring MVC configuration</h3>
+  <pre>// Per controller or method
+@CrossOrigin(origins = "https://app.acme.com", maxAge = 3600)
+@RestController
+class CatalogController { ... }
+
+// Global
+@Configuration
+class CorsConfig implements WebMvcConfigurer {
+    @Override
+    public void addCorsMappings(CorsRegistry registry) {
+        registry.addMapping("/api/**")
+                .allowedOriginPatterns("https://*.acme.com")
+                .allowedMethods("GET", "POST", "PUT", "PATCH", "DELETE")
+                .allowedHeaders("Authorization", "Content-Type", "Idempotency-Key", "If-Match")
+                .exposedHeaders("Location", "ETag", "X-Correlation-Id")
+                .allowCredentials(true)
+                .maxAge(3600);
+    }
+}</pre>
+
+  <h3>With Spring Security</h3>
+  <p>Spring Security's filters run <strong>before</strong> the <code>DispatcherServlet</code>. A preflight has no <code>Authorization</code> header, so without CORS support in the security chain it is rejected with 401/403 and the MVC CORS config is never reached. Enable <code>http.cors(...)</code>: Security's <code>CorsFilter</code> then answers preflights first, using a <code>CorsConfigurationSource</code> bean, or the Spring MVC CORS configuration if no such bean exists.</p>
+  <pre>@Configuration
+@EnableWebSecurity
+class SecurityConfig {
+
+    @Bean
+    SecurityFilterChain api(HttpSecurity http) throws Exception {
+        http.cors(Customizer.withDefaults())                  // uses the CorsConfigurationSource bean below
+            .csrf(csrf -&gt; csrf.disable())                     // stateless bearer-token API, no cookies
+            .authorizeHttpRequests(auth -&gt; auth.anyRequest().authenticated())
+            .oauth2ResourceServer(rs -&gt; rs.jwt(Customizer.withDefaults()));
+        return http.build();
+    }
+
+    @Bean
+    CorsConfigurationSource corsConfigurationSource() {
+        CorsConfiguration cfg = new CorsConfiguration();
+        cfg.setAllowedOriginPatterns(List.of("https://*.acme.com"));
+        cfg.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
+        cfg.setAllowedHeaders(List.of("Authorization", "Content-Type", "Idempotency-Key", "If-Match"));
+        cfg.setExposedHeaders(List.of("Location", "ETag"));
+        cfg.setAllowCredentials(true);
+        cfg.setMaxAge(Duration.ofHours(1));
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        source.registerCorsConfiguration("/api/**", cfg);
+        return source;
+    }
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> <code>allowCredentials(true)</code> together with <code>allowedOrigins("*")</code> is illegal by the CORS spec, and Spring throws <code>IllegalArgumentException</code> when the configuration is used. Use explicit origins or <code>allowedOriginPatterns("https://*.acme.com")</code>, which echoes back the concrete matching origin. Never reflect any <code>Origin</code> blindly with credentials: that lets any site read your users' data.</div>
+</div>
+
+<hr>
+
+<div id="forwarded-headers">
+  <h2>Behind a load balancer: forwarded headers</h2>
+  <p>In production, TLS usually ends at a load balancer (AWS ALB, nginx, an ingress controller, an API gateway). The app receives plain <code>http</code> from an internal address, so anything Spring builds from the request uses the wrong scheme, host or port.</p>
+  <h3>Symptoms</h3>
+  <ul>
+    <li>Redirects go to <code>http://</code> (or to the pod's internal host) instead of <code>https://api.acme.com</code>; browsers then warn or loop between http and https.</li>
+    <li><code>Location</code> headers built with <code>ServletUriComponentsBuilder</code> point at <code>http://10.0.3.17:8080/...</code>.</li>
+    <li>OAuth2 login fails with a <code>redirect_uri</code> mismatch, because the computed callback URL is <code>http://...</code>.</li>
+    <li>Swagger UI's "Try it out" calls an <code>http</code> server URL and the browser blocks it as mixed content.</li>
+    <li><code>request.getRemoteAddr()</code> returns the load balancer's IP, breaking rate limiting and audit logs.</li>
+  </ul>
+  <h3>Cause and fix</h3>
+  <p>The proxy passes the original values in <code>X-Forwarded-Proto</code>, <code>X-Forwarded-Host</code>, <code>X-Forwarded-Port</code>, <code>X-Forwarded-For</code> (or the standard RFC 7239 <code>Forwarded</code> header), but Spring Boot ignores them by default. Tell Boot to apply them:</p>
+  <pre># application.yml
+server:
+  forward-headers-strategy: native     # Tomcat's RemoteIpValve applies X-Forwarded-* (For, Proto, ...)
+# or
+server:
+  forward-headers-strategy: framework  # Spring's ForwardedHeaderFilter, also handles Forwarded and X-Forwarded-Prefix</pre>
+  <table>
+    <thead>
+      <tr><th>Strategy</th><th>Implemented by</th><th>Use when</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>none</code> (default)</td><td>-</td><td>No proxy, or the proxy rewrites URLs itself</td></tr>
+      <tr><td><code>native</code></td><td>The server (Tomcat <code>RemoteIpValve</code>, Jetty, Undertow)</td><td>Typical ALB/nginx setup with <code>X-Forwarded-For</code>/<code>-Proto</code></td></tr>
+      <tr><td><code>framework</code></td><td><code>ForwardedHeaderFilter</code>, registered by Boot as a high-precedence filter</td><td>RFC 7239 <code>Forwarded</code>, a path prefix added by a gateway (<code>X-Forwarded-Prefix</code>), or a server without native support</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>Once applied, <code>request.getScheme()</code>, <code>getServerName()</code>, <code>isSecure()</code> and <code>getRemoteAddr()</code> return the client-facing values, so redirects, <code>Location</code> headers, Spring Security's https checks and OAuth2 redirect URIs are correct.</li>
+    <li>The filter or valve must run before anything that builds URLs, especially Spring Security. Boot takes care of this when you use the property instead of registering the filter yourself.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> forwarded headers are client-controllable. If the app is reachable without going through the proxy, an attacker can send <code>X-Forwarded-For: 1.2.3.4</code> or <code>X-Forwarded-Host: evil.com</code> and poison logs, IP allow-lists or password-reset links. Tomcat's valve only trusts proxies matching <code>server.tomcat.remoteip.internal-proxies</code> (private address ranges by default); <code>ForwardedHeaderFilter</code> trusts every request, so use it only when the proxy overwrites these headers and the app is not directly reachable.</div>
+</div>
+
+<hr>
+
+<div id="request-logging">
+  <h2>Request and response logging</h2>
+  <p>The servlet request body is an <code>InputStream</code> that can be read <strong>once</strong>. If a filter reads it, the controller gets an empty body. Logging bodies therefore needs caching wrappers, and logging them safely needs masking and size limits.</p>
+  <h3>Option 1: CommonsRequestLoggingFilter (quick, request only)</h3>
+  <pre>@Bean
+CommonsRequestLoggingFilter requestLoggingFilter() {
+    CommonsRequestLoggingFilter f = new CommonsRequestLoggingFilter();
+    f.setIncludeQueryString(true);
+    f.setIncludePayload(true);
+    f.setMaxPayloadLength(2_000);          // truncate large bodies
+    f.setIncludeHeaders(false);            // headers contain Authorization and cookies
+    return f;
+}
+
+# it logs at DEBUG
+logging.level.org.springframework.web.filter.CommonsRequestLoggingFilter=DEBUG</pre>
+  <p>It logs a "before" line and an "after" line; the payload appears only in the "after" line, because it is cached as the controller reads it. It cannot log responses or mask fields.</p>
+
+  <h3>Option 2: custom filter with caching wrappers</h3>
+  <pre>@Component
+@Order(Ordered.HIGHEST_PRECEDENCE + 20)          // after CorrelationIdFilter, so log lines carry the id
+public class BodyLoggingFilter extends OncePerRequestFilter {
+
+    private static final int MAX_BODY = 8_192;
+    private static final Logger log = LoggerFactory.getLogger(BodyLoggingFilter.class);
+    private final PiiMasker masker;
+
+    public BodyLoggingFilter(PiiMasker masker) { this.masker = masker; }
+
+    @Override
+    protected boolean shouldNotFilter(HttpServletRequest request) {
+        String uri = request.getRequestURI();
+        return !uri.startsWith("/api/")                  // only API calls
+                || uri.startsWith("/api/files")          // downloads: response wrapper buffers everything
+                || uri.endsWith("/events")               // SSE streams never end
+                || (request.getContentType() != null
+                    &amp;&amp; request.getContentType().startsWith("multipart/"));
+    }
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
+                                    FilterChain chain) throws ServletException, IOException {
+        var req = new ContentCachingRequestWrapper(request, MAX_BODY);   // caches up to MAX_BODY as it is read
+        var res = new ContentCachingResponseWrapper(response);          // buffers the whole response body
+        long start = System.nanoTime();
+        try {
+            chain.doFilter(req, res);
+        } finally {
+            if (log.isDebugEnabled()) {
+                log.debug("{} {} -&gt; {} in {}ms req={} res={}",
+                        req.getMethod(), req.getRequestURI(), res.getStatus(),
+                        (System.nanoTime() - start) / 1_000_000,
+                        masker.mask(truncate(req.getContentAsByteArray())),
+                        masker.mask(truncate(res.getContentAsByteArray())));
+            }
+            res.copyBodyToResponse();      // without this the client receives an EMPTY body
+        }
+    }
+
+    private static String truncate(byte[] body) {
+        int len = Math.min(body.length, MAX_BODY);
+        return new String(body, 0, len, StandardCharsets.UTF_8) + (body.length &gt; MAX_BODY ? "...[truncated]" : "");
+    }
+}</pre>
+  <ul>
+    <li><code>ContentCachingRequestWrapper</code> does not pre-read the body: content is only available <strong>after</strong> the controller consumed it. Log after <code>chain.doFilter</code>.</li>
+    <li><code>ContentCachingResponseWrapper</code> holds the entire response in memory until <code>copyBodyToResponse()</code>. Exclude downloads and streaming endpoints, or you buffer gigabytes.</li>
+    <li><strong>Masking:</strong> never log <code>Authorization</code>, <code>Cookie</code>, passwords, tokens, card numbers, national IDs. Mask by parsing JSON with Jackson and replacing values of a denylist of field names; regex on raw text is a fallback.</li>
+    <li><strong>Volume:</strong> log bodies at DEBUG or for sampled requests only; body logging at INFO in production is a cost, performance and compliance problem (GDPR, PCI DSS).</li>
+    <li><strong>Off-the-shelf:</strong> Zalando's <strong>Logbook</strong> library does request/response logging with filtering, obfuscation and body limits, and integrates with Spring Boot.</li>
+  </ul>
+
+  <h3>Correlation IDs and tracing</h3>
+  <ul>
+    <li>With Micrometer Tracing (<code>micrometer-tracing-bridge-otel</code> or <code>-brave</code>) and Actuator, Boot creates a span per request (via <code>ServerHttpObservationFilter</code>), propagates W3C <code>traceparent</code> headers to <code>RestClient</code>/<code>WebClient</code> calls, and puts <code>traceId</code>/<code>spanId</code> into the MDC.</li>
+    <li>Since Boot 3.2, the default log pattern includes the trace and span IDs when tracing is present (<code>logging.pattern.correlation</code> customizes it). A hand-written correlation filter is then only needed for a business-facing ID.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="file-upload-streaming">
+  <h2>File upload, streaming downloads, SSE and async requests</h2>
+
+  <h3>Multipart uploads</h3>
+  <pre>@PostMapping(path = "/api/documents", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+ResponseEntity&lt;DocumentResponse&gt; upload(@RequestPart("file") MultipartFile file,
+                                        @RequestPart("meta") @Valid DocumentMeta meta) throws IOException {
+    if (!Set.of("application/pdf", "image/png").contains(file.getContentType())) {
+        throw new ResponseStatusException(HttpStatus.UNSUPPORTED_MEDIA_TYPE);   // also sniff magic bytes
+    }
+    try (InputStream in = file.getInputStream()) {       // stream to storage, never file.getBytes() for big files
+        DocumentResponse saved = documents.store(meta, file.getOriginalFilename(), in);
+        return ResponseEntity.created(URI.create("/api/documents/" + saved.id())).body(saved);
+    }
+}
+
+# application.yml
+spring:
+  servlet:
+    multipart:
+      max-file-size: 20MB          # default 1MB per file
+      max-request-size: 25MB       # default 10MB per request
+      file-size-threshold: 1MB     # larger parts go to a temp file, not the heap</pre>
+  <pre>@RestControllerAdvice
+class UploadErrors {
+    @ExceptionHandler(MaxUploadSizeExceededException.class)
+    ProblemDetail tooLarge(MaxUploadSizeExceededException ex) {
+        return ProblemDetail.forStatusAndDetail(HttpStatusCode.valueOf(413), "File exceeds 20MB");
+    }
+}</pre>
+  <ul>
+    <li>Never trust <code>getOriginalFilename()</code> (path traversal) or the client-supplied content type; generate your own storage key.</li>
+    <li>When the upload is much larger than the limit, Tomcat may stop reading and reset the connection (<code>server.tomcat.max-swallow-size</code>, default 2MB), so the client sees a connection error instead of your 413. Enforce limits at the gateway as well.</li>
+    <li>Two <code>@ExceptionHandler</code> methods for the same exception in one advice fail at startup as ambiguous; if your advice extends <code>ResponseEntityExceptionHandler</code>, check whether it already handles the exception and override that method instead.</li>
+  </ul>
+  <h3>Very large uploads (a 2 GB file): do not proxy them through the app</h3>
+  <ul>
+    <li>Pushing gigabytes through Tomcat ties up a request thread and a connection for minutes, needs huge multipart limits and temp disk, and fails on any network drop.</li>
+    <li>Better design: the client asks the API for an upload slot; the app checks authorization, creates a metadata record and returns an S3 <strong>pre-signed PUT URL</strong> (or starts an S3 multipart upload and pre-signs each part, which makes the upload resumable).</li>
+    <li>The client uploads directly to object storage; an S3 event (or a "complete" call) triggers processing and marks the record as available.</li>
+    <li>The app only handles small JSON requests, and storage handles bandwidth. AWS specifics are on <a href="/spring-boot/aws-integration/#s3">AWS integration</a>.</li>
+  </ul>
+
+  <h3>Large downloads without loading them in memory</h3>
+  <pre>// File on disk: Resource. Spring streams it in chunks and supports Range requests (206) automatically
+@GetMapping("/api/files/{name}")
+ResponseEntity&lt;Resource&gt; download(@PathVariable String name) throws IOException {
+    Path file = storageRoot.resolve(name).normalize();
+    if (!file.startsWith(storageRoot) || !Files.isReadable(file)) {      // block ../../etc/passwd
+        throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+    }
+    return ResponseEntity.ok()
+            .contentType(MediaType.APPLICATION_OCTET_STREAM)
+            .contentLength(Files.size(file))
+            .header(HttpHeaders.CONTENT_DISPOSITION,
+                    ContentDisposition.attachment().filename(file.getFileName().toString()).build().toString())
+            .body(new FileSystemResource(file));
+}
+
+// Generated content (CSV export from the DB): StreamingResponseBody, written on an MVC async thread
+@GetMapping("/api/orders/export")
+ResponseEntity&lt;StreamingResponseBody&gt; export() {
+    StreamingResponseBody body = out -&gt; exportService.writeCsv(out);   // fetch rows in batches, write, flush
+    return ResponseEntity.ok()
+            .contentType(MediaType.parseMediaType("text/csv"))
+            .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"orders.csv\"")
+            .body(body);
+}</pre>
+  <ul>
+    <li><strong>Wrong:</strong> <code>byte[] data = Files.readAllBytes(file)</code> or a <code>ByteArrayOutputStream</code>. A 2 GB file needs 2 GB of heap per concurrent download.</li>
+    <li><code>InputStreamResource</code> streams any <code>InputStream</code> (for example from S3), but it can be read only once and has no known length; prefer <code>FileSystemResource</code>/<code>PathResource</code> when ranges matter.</li>
+    <li><strong>Range requests:</strong> with a <code>Resource</code> body and a <code>Range: bytes=0-1048575</code> header, Spring converts it into <code>ResourceRegion</code>s and answers <code>206 Partial Content</code>, which enables resumable downloads and video seeking. You can also return <code>ResponseEntity&lt;ResourceRegion&gt;</code> yourself.</li>
+    <li>Anything that buffers the body defeats streaming: <code>ContentCachingResponseWrapper</code>, <code>ShallowEtagHeaderFilter</code>, response-logging filters.</li>
+    <li>Often the best answer is to not stream through the JVM at all: return a pre-signed object storage URL or serve via a CDN.</li>
+  </ul>
+
+  <h3>Server-Sent Events with SseEmitter</h3>
+  <pre>@GetMapping(path = "/api/orders/{id}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+SseEmitter orderEvents(@PathVariable long id) {
+    SseEmitter emitter = new SseEmitter(Duration.ofMinutes(30).toMillis());
+    registry.subscribe(id, emitter);
+    emitter.onCompletion(() -&gt; registry.unsubscribe(id, emitter));
+    emitter.onTimeout(emitter::complete);
+    return emitter;                                       // Tomcat thread is released immediately
+}
+
+// Somewhere else, when the order changes (any thread)
+void publish(long orderId, OrderStatusChanged event) throws IOException {
+    for (SseEmitter e : registry.subscribers(orderId)) {
+        e.send(SseEmitter.event().id(event.eventId()).name("status").data(event));
+    }
+}</pre>
+  <p>SSE is one-way server-to-client over plain HTTP, with automatic browser reconnect (<code>Last-Event-ID</code>). Use WebSocket only when the client also needs to push messages. <code>SseEmitter</code> extends <code>ResponseBodyEmitter</code>, which streams a sequence of objects (each written by a message converter) without the SSE framing, for example newline-delimited JSON.</p>
+
+  <h3>Async request processing</h3>
+  <p>Returning <code>Callable</code>, <code>DeferredResult</code>, <code>CompletableFuture</code>, <code>StreamingResponseBody</code> or <code>SseEmitter</code> switches the request into <strong>Servlet async mode</strong>: the Tomcat worker thread returns to the pool while the response stays open. When the result is ready, the container performs an <strong>ASYNC dispatch</strong> back into the <code>DispatcherServlet</code> to write it.</p>
+  <pre>Tomcat thread 1: filters -&gt; DispatcherServlet -&gt; controller returns DeferredResult
+                 request.startAsync(), thread 1 goes back to the pool (response still open)
+... seconds later, a Kafka listener / another thread calls deferredResult.setResult(...) ...
+Tomcat thread 2: ASYNC dispatch -&gt; DispatcherServlet -&gt; return value handler writes JSON</pre>
+  <pre>// Callable: Spring runs it on the MVC task executor (Boot's applicationTaskExecutor)
+@GetMapping("/api/reports/{id}")
+Callable&lt;ReportResponse&gt; report(@PathVariable long id) {
+    return () -&gt; reportService.build(id);
+}
+
+// DeferredResult: completed later by any thread; timeout result for long polling
+@GetMapping("/api/payments/{id}/result")
+DeferredResult&lt;ResponseEntity&lt;PaymentStatus&gt;&gt; awaitPayment(@PathVariable String id) {
+    var result = new DeferredResult&lt;ResponseEntity&lt;PaymentStatus&gt;&gt;(
+            10_000L, ResponseEntity.status(HttpStatus.ACCEPTED).build());   // still pending after 10s
+    paymentEvents.onResult(id, status -&gt; result.setResult(ResponseEntity.ok(status)));
+    return result;
+}
+
+// CompletableFuture from a non-blocking client
+@GetMapping("/api/quotes")
+CompletableFuture&lt;Quote&gt; quote() {
+    return pricingClient.fetchAsync();
+}
+
+# application.yml
+spring.mvc.async.request-timeout: 30s</pre>
+  <ul>
+    <li>Interceptors implementing <code>AsyncHandlerInterceptor</code> get <code>afterConcurrentHandlingStarted</code> on the first thread instead of <code>postHandle</code>/<code>afterCompletion</code>; the latter run after the async dispatch.</li>
+    <li><code>ThreadLocal</code>s (MDC, <code>SecurityContextHolder</code>) do not follow the work to another thread automatically; Spring Security propagates its context for <code>Callable</code>, and Micrometer context propagation handles tracing.</li>
+    <li><code>Callable</code> only moves blocking work to another pool; it helps when the Tomcat pool must stay free for fast endpoints. <code>DeferredResult</code> with an event-driven completion truly holds no thread while waiting.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "On Java 21 with Boot 3.2+, <code>spring.threads.virtual.enabled=true</code> runs every request on a virtual thread, so plain blocking controllers scale without async return types. I still use <code>DeferredResult</code> or <code>SseEmitter</code> when the response depends on an external event, and <code>StreamingResponseBody</code> for large outputs, because those are about the shape of the response, not thread cost." See <a href="/spring-boot/reactive-and-virtual-threads/#virtual-threads">virtual threads</a>.</div>
+</div>
+
+<hr>
+
+<div id="error-handling-path">
+  <h2>Error handling path in short</h2>
+  <p>Where an exception is thrown decides who handles it. Inside <code>doDispatch</code> (mapping, interceptors, argument binding, the controller, serialization), the <code>HandlerExceptionResolver</code> chain runs: <code>@ExceptionHandler</code>/<code>@RestControllerAdvice</code> first, then <code>@ResponseStatus</code>, then <code>DefaultHandlerExceptionResolver</code> for standard MVC exceptions. Exceptions from filters, or ones no resolver handled, go to the container's ERROR dispatch to <code>/error</code> (<code>BasicErrorController</code>), and Spring Security answers its own 401/403 in <code>ExceptionTranslationFilter</code>. The resolver order, <code>ProblemDetail</code> and global handlers are explained in <a href="/spring-boot/exception-handling/#resolver-chain">the exception resolver chain</a>; filter-specific handling is in <a href="#q7-filter-exceptions">Q7</a>.</p>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet: which hook do I use?</h2>
+  <table>
+    <thead>
+      <tr><th>Need</th><th>Use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Authenticate every request, including static files</td><td>Spring Security (a filter)</td></tr>
+      <tr><td>Correlation ID, request timing for all URLs</td><td><code>OncePerRequestFilter</code></td></tr>
+      <tr><td>Log or modify raw request/response bodies</td><td>Filter with <code>ContentCaching*Wrapper</code></td></tr>
+      <tr><td>Check an annotation on the chosen controller method</td><td><code>HandlerInterceptor.preHandle</code></td></tr>
+      <tr><td>Inject a domain object into controller parameters</td><td><code>HandlerMethodArgumentResolver</code></td></tr>
+      <tr><td>Wrap or modify every JSON response body</td><td><code>ResponseBodyAdvice</code></td></tr>
+      <tr><td>Decrypt or audit request bodies after reading</td><td><code>RequestBodyAdvice</code></td></tr>
+      <tr><td>Transactions, retries, metrics on service methods</td><td>AOP (<code>@Transactional</code>, <code>@Retryable</code>, <code>@Timed</code>)</td></tr>
+      <tr><td>Map exceptions to HTTP responses</td><td><code>@RestControllerAdvice</code> + <code>ProblemDetail</code></td></tr>
+      <tr><td>Change JSON format globally</td><td><code>spring.jackson.*</code> or <code>Jackson2ObjectMapperBuilderCustomizer</code></td></tr>
+      <tr><td>Serve big files</td><td><code>ResponseEntity&lt;Resource&gt;</code> (ranges) or <code>StreamingResponseBody</code></td></tr>
+      <tr><td>Push updates to the browser</td><td><code>SseEmitter</code></td></tr>
+      <tr><td>Wait for an external event without holding a thread</td><td><code>DeferredResult</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#front-controller">What is the front controller pattern, and how does Boot register the DispatcherServlet?</a></li>
+    <li><a href="#front-controller">Why does adding <code>@EnableWebMvc</code> to a Boot app change behavior?</a></li>
+    <li><a href="#q1-request-trace">Trace an HTTP request through Spring MVC from the socket to the response.</a></li>
+    <li><a href="#request-flow">Walk through the DispatcherServlet flow for <code>POST /orders</code> with a JSON body: where are the body read and validated?</a></li>
+    <li><a href="#components">What do HandlerMapping, HandlerAdapter and HandlerExceptionResolver do?</a></li>
+    <li><a href="#q11-404-debugging">A new controller returns 404 although it exists. What do you check first?</a></li>
+    <li><a href="#message-converters">How do you customize Jackson without losing Boot's defaults?</a></li>
+    <li><a href="#message-converters">Which Java types do you use for timestamps and money in JSON, and why?</a></li>
+    <li><a href="#message-converters">What changes for JSON in Spring Boot 4 (Jackson 3)?</a></li>
+    <li><a href="#q3-converters-406-415">How does Spring choose the HttpMessageConverter, and what causes 406 and 415?</a></li>
+    <li><a href="#debug-415-406">A client gets 415. What does the server log say, and what do you check?</a></li>
+    <li><a href="#content-negotiation">Why is path-extension content negotiation disabled?</a></li>
+    <li><a href="#argument-resolvers">How would you implement a <code>@CurrentUser</code> parameter?</a></li>
+    <li><a href="#q2-filter-vs-interceptor">Filter vs interceptor vs AOP: differences and ordering?</a></li>
+    <li><a href="#q2-filter-vs-interceptor">Pick filter, interceptor or aspect for: a request ID, an audit of service calls, a per-handler permission check.</a></li>
+    <li><a href="#q9-posthandle">Why can't <code>postHandle</code> add a header to a <code>@ResponseBody</code> response?</a></li>
+    <li><a href="#filters-interceptors-aop">Why might a filter run twice?</a></li>
+    <li><a href="#q6-cors-security">Why does CORS work in Postman but fail in the browser after adding Spring Security?</a></li>
+    <li><a href="#cors">Why can't you combine <code>allowCredentials(true)</code> with origin <code>*</code>?</a></li>
+    <li><a href="#forwarded-headers">Redirects and <code>Location</code> headers point to <code>http://</code> behind an ALB. Why, and how do you fix it safely?</a></li>
+    <li><a href="#q4-body-logging">How do you log request and response bodies safely?</a></li>
+    <li><a href="#request-logging">Where do you put a correlation ID, and when is Micrometer Tracing's trace ID enough?</a></li>
+    <li><a href="#q5-large-download">How would you serve a 2 GB file download without running out of memory?</a></li>
+    <li><a href="#file-upload-streaming">How would you accept a 2 GB file upload?</a></li>
+    <li><a href="#file-upload-streaming">How do you limit upload size and return a clean error?</a></li>
+    <li><a href="#q10-async-vs-virtual">How do <code>DeferredResult</code> and <code>Callable</code> differ, and do virtual threads replace them?</a></li>
+    <li><a href="#q7-filter-exceptions">Why does <code>@ControllerAdvice</code> not handle an exception thrown in a filter?</a></li>
+    <li><a href="#q8-thread-exhaustion">Requests are timing out and Tomcat threads are exhausted: what do you check?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="spring-mvc-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-request-trace">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">Trace an HTTP request through Spring MVC, from the socket to the response.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Tomcat's connector accepts the connection and a worker thread parses the request. The request passes through the servlet <strong>filter chain</strong> (including Spring Security's <code>FilterChainProxy</code>) and reaches the <code>DispatcherServlet</code>. There, a <code>HandlerMapping</code> finds the controller method and its interceptors, a <code>HandlerAdapter</code> resolves the arguments (message converters plus validation), invokes the method, and writes the return value through content negotiation and an <code>HttpMessageConverter</code>. Exceptions go to <code>HandlerExceptionResolver</code>s; interceptors' <code>afterCompletion</code> and the filters unwind; Tomcat flushes the response.</p>
+      <h4>1. Network and container</h4>
+      <ul>
+        <li>The NIO connector's acceptor thread accepts the TCP connection (TLS is terminated here or at a load balancer). A poller notices data and hands the socket to a <strong>worker thread</strong> (<code>server.tomcat.threads.max</code>, default 200). If all workers are busy, connections queue up to <code>server.tomcat.accept-count</code>.</li>
+        <li><code>Http11Processor</code> parses the request line and headers (the body is read lazily), builds the request/response objects, and the <code>CoyoteAdapter</code> passes them through the Engine, Host and Context valves to the servlet mapped for the path: the <code>DispatcherServlet</code> at <code>/</code>.</li>
+      </ul>
+      <h4>2. Filter chain</h4>
+      <ul>
+        <li>Filters run in order: Boot's character encoding filter, the observation filter (starts the tracing span), then <code>DelegatingFilterProxy</code> for Spring Security at order -100, then your filters.</li>
+        <li>Spring Security's <code>FilterChainProxy</code> picks the matching <code>SecurityFilterChain</code>: CORS, CSRF, authentication (for example <code>BearerTokenAuthenticationFilter</code> validating a JWT), <code>ExceptionTranslationFilter</code> and <code>AuthorizationFilter</code>. A missing or invalid token ends here with 401; a URL rule denial with 403.</li>
+      </ul>
+      <h4>3. DispatcherServlet.doDispatch</h4>
+      <ol>
+        <li><strong>Multipart check:</strong> multipart requests are wrapped so parts are available.</li>
+        <li><strong>HandlerMapping:</strong> <code>RequestMappingHandlerMapping</code> matches the path (with <code>PathPatternParser</code>), HTTP method, <code>consumes</code>, <code>produces</code>, <code>headers</code> and <code>params</code>, picks the most specific match, and returns a <code>HandlerExecutionChain</code>: the <code>HandlerMethod</code> plus the interceptors whose path patterns match. Mismatches become 404 (<code>NoResourceFoundException</code>), 405, 415 or 406.</li>
+        <li><strong>HandlerAdapter:</strong> <code>RequestMappingHandlerAdapter</code> is selected because it supports <code>HandlerMethod</code>.</li>
+        <li><strong>preHandle:</strong> interceptors run in order; one returning <code>false</code> stops the chain.</li>
+        <li><strong>Arguments:</strong> resolvers fill each parameter. <code>@PathVariable</code>/<code>@RequestParam</code> use type conversion; <code>@RequestBody</code> uses the converter matching <code>Content-Type</code> (Jackson for JSON), then <code>@Valid</code> runs Bean Validation; <code>Pageable</code> comes from Spring Data's resolver; <code>Principal</code> from the request; custom resolvers last.</li>
+        <li><strong>Invocation:</strong> the controller method runs, through an AOP proxy if aspects apply (for example method security <code>@PreAuthorize</code>). It calls services, which have their own proxies for <code>@Transactional</code> and <code>@Cacheable</code>.</li>
+        <li><strong>Return value:</strong> for <code>@ResponseBody</code>/<code>ResponseEntity</code>, the processor negotiates the media type from <code>Accept</code> and <code>produces</code>, runs <code>ResponseBodyAdvice</code>, and the chosen converter serializes straight into the response output stream. For a <code>ResponseEntity</code> with an <code>ETag</code> on a GET, it may answer 304 here. For a view name, a <code>ModelAndView</code> is returned instead.</li>
+        <li><strong>postHandle:</strong> reverse order; for REST the body is already written.</li>
+        <li><strong>processDispatchResult:</strong> if anything above threw, the resolvers try in order: <code>ExceptionHandlerExceptionResolver</code> (your <code>@ExceptionHandler</code>/<code>@ControllerAdvice</code>, usually returning a <code>ProblemDetail</code>), <code>ResponseStatusExceptionResolver</code>, <code>DefaultHandlerExceptionResolver</code>. Otherwise views are rendered by a <code>ViewResolver</code>.</li>
+        <li><strong>afterCompletion:</strong> reverse order, always, with the exception if one occurred.</li>
+      </ol>
+      <h4>4. Unwind and fallbacks</h4>
+      <ul>
+        <li>Control returns through the filters: logging filters log, the observation filter closes the span, Security clears the <code>SecurityContextHolder</code>.</li>
+        <li>An exception no resolver handled, or one thrown by a filter, reaches the container. Boot's error page registration makes Tomcat do an ERROR dispatch to <code>/error</code>, rendered by <code>BasicErrorController</code>.</li>
+        <li>Tomcat flushes and finishes the response; with keep-alive the connection stays open for the next request, and the worker thread returns to the pool.</li>
+      </ul>
+      <h4>Where exceptions are handled</h4>
+      <table>
+        <thead>
+          <tr><th>Thrown in</th><th>Handled by</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Security filters (authn/authz)</td><td><code>ExceptionTranslationFilter</code> -&gt; entry point (401) / access denied handler (403)</td></tr>
+          <tr><td>Other filters</td><td>Container -&gt; <code>/error</code> -&gt; <code>BasicErrorController</code></td></tr>
+          <tr><td>Mapping, interceptors, argument resolution, controller, serialization</td><td><code>HandlerExceptionResolver</code> chain (<code>@ControllerAdvice</code>)</td></tr>
+          <tr><td>After the response is committed</td><td>Cannot change status; error is only logged (client may see a truncated body)</td></tr>
+        </tbody>
+      </table>
+      <div class="ans-insight">Interview differentiator: "I think of it as three rings: the container and its filters, the DispatcherServlet with its strategies, and the bean proxies around controllers and services. Knowing which ring something runs in tells me what it can see and who handles its exceptions. That is why a 401 from a JWT problem never reaches my @ControllerAdvice, why validation fails before my controller aspect runs, and why an exception after the body is streamed can't become a clean error response."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-filter-vs-interceptor">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">Filter vs interceptor: what are the differences and the ordering, and where does AOP fit?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A <strong>filter</strong> is a Servlet API component that wraps the whole <code>DispatcherServlet</code>: it sees raw requests for every URL, can wrap or replace the request and response, and runs before Spring MVC knows which controller will handle the request. A <strong>HandlerInterceptor</strong> runs inside the <code>DispatcherServlet</code> after handler mapping, so it knows the target <code>HandlerMethod</code>, but it cannot replace the request or response. <strong>AOP</strong> works on bean method calls, sees the resolved arguments and return value, and applies to any bean, not just web requests.</p>
+      <h4>Execution order</h4>
+      <pre>Filter.doFilter (before)
+  DispatcherServlet
+    Interceptor.preHandle
+      argument resolution + @Valid
+      @Around advice on the controller proxy
+        controller -&gt; service proxy (@Transactional) -&gt; service
+      @Around advice returns
+      return value serialized (response may be committed)
+    Interceptor.postHandle        (skipped if the handler threw)
+    Interceptor.afterCompletion   (always, if preHandle returned true)
+Filter.doFilter (after)</pre>
+      <h4>The same concern in all three styles</h4>
+      <pre>// Filter: every request, raw access
+public class TimingFilter extends OncePerRequestFilter {
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+            throws ServletException, IOException {
+        long start = System.nanoTime();
+        try { chain.doFilter(req, res); }
+        finally { log.info("{} {} {}ms", req.getMethod(), req.getRequestURI(), (System.nanoTime() - start) / 1_000_000); }
+    }
+}
+
+// Interceptor: knows the controller method, can read its annotations
+public class AdminOnlyInterceptor implements HandlerInterceptor {
+    public boolean preHandle(HttpServletRequest req, HttpServletResponse res, Object handler) {
+        if (handler instanceof HandlerMethod hm &amp;&amp; hm.hasMethodAnnotation(AdminOnly.class)
+                &amp;&amp; !req.isUserInRole("ADMIN")) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+        }
+        return true;
+    }
+}
+
+// Aspect: sees typed arguments, works for web, messaging and scheduled calls alike
+@Aspect
+@Component
+@Order(1)
+class AuditAspect {
+    @AfterReturning(pointcut = "@annotation(audited)", returning = "result")
+    void audit(JoinPoint jp, Audited audited, Object result) {
+        auditLog.record(audited.action(), jp.getArgs(), result);
+    }
+}</pre>
+      <h4>Ordering rules</h4>
+      <ul>
+        <li><strong>Filters:</strong> <code>@Order</code>/<code>Ordered</code> on the bean, or <code>FilterRegistrationBean.setOrder</code>; lower runs first (outermost). Spring Security sits at -100 (<code>spring.security.filter.order</code>), so put correlation-ID filters before it and filters that need the authenticated user after it.</li>
+        <li><strong>Interceptors:</strong> registration order in <code>addInterceptors</code>, or <code>.order(n)</code>; <code>preHandle</code> ascending, <code>postHandle</code>/<code>afterCompletion</code> descending.</li>
+        <li><strong>Aspects:</strong> <code>@Order</code> on the aspect class; lower is the outer advice. Relevant for <code>@Transactional</code> vs retry: the retry must wrap the transaction, not the other way round.</li>
+      </ul>
+      <h4>How I choose</h4>
+      <ul>
+        <li>Needs raw bytes, every URL, or must run before security: <strong>filter</strong>.</li>
+        <li>Needs to know the controller or its annotations, only for MVC endpoints, with <code>@ControllerAdvice</code> error handling: <strong>interceptor</strong>.</li>
+        <li>Business-level concern on typed method calls, also outside HTTP: <strong>AOP</strong>.</li>
+      </ul>
+      <table>
+        <thead>
+          <tr><th>Classic "pick one" scenario</th><th>Choice</th><th>Why</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Request/correlation ID in every log line</td><td>Filter (<code>OncePerRequestFilter</code> + MDC), or Micrometer Tracing's trace ID</td><td>Must cover every URL, including requests rejected by Spring Security</td></tr>
+          <tr><td>Audit of service calls (who changed which order)</td><td>AOP aspect on service methods</td><td>Needs typed arguments and must also cover Kafka listeners and schedulers</td></tr>
+          <tr><td>Per-handler permission check driven by an annotation</td><td>Interceptor (or <code>@PreAuthorize</code> method security)</td><td>Needs the chosen <code>HandlerMethod</code>; errors flow to <code>@ControllerAdvice</code></td></tr>
+          <tr><td>Gzip, body logging, header rewriting</td><td>Filter</td><td>Needs to wrap the raw request/response</td></tr>
+          <tr><td>Locale or tenant resolution for MVC endpoints only</td><td>Interceptor</td><td>Only mapped handlers, path patterns, no wrapping needed</td></tr>
+        </tbody>
+      </table>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li><code>postHandle</code> cannot change a <code>@ResponseBody</code> response; use <code>ResponseBodyAdvice</code> or a filter.</li>
+        <li>Exceptions in filters bypass <code>@ControllerAdvice</code>.</li>
+        <li>Filter beans are auto-registered for <code>/*</code>; a filter also added to the security chain runs twice unless its servlet registration is disabled.</li>
+        <li>Interceptors and filters are singletons: keep per-request state in request attributes or a cleared <code>ThreadLocal</code>.</li>
+        <li>AOP on controllers misses self-invocations and private methods, like all proxy-based AOP (see <a href="/spring-boot/aspect-oriented-programming/">AOP</a>).</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Filter, interceptor and aspect are three concentric layers: servlet, MVC, bean. I pick the innermost layer that has the information I need, because the inner layers get better context and error handling. The exception is anything that must happen for every request or before authentication, like correlation IDs, which belongs in a filter ordered ahead of Spring Security."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-converters-406-415">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">How does Spring choose the HttpMessageConverter, and what causes 406 and 415?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">For reading, Spring takes the request's <code>Content-Type</code> and uses the first converter whose <code>canRead(targetType, contentType)</code> is true; if none can, the result is <strong>415 Unsupported Media Type</strong>. For writing, it intersects the media types the client accepts (<code>Accept</code>) with the types the endpoint can produce (<code>produces</code>, or every type a converter can write for the return type), sorts by specificity and quality, and uses the first converter that can write the chosen type; if the intersection is empty, the result is <strong>406 Not Acceptable</strong>.</p>
+      <h4>Typical causes</h4>
+      <table>
+        <thead>
+          <tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>415 on POST</td><td>Client sends <code>text/plain</code> or no <code>Content-Type</code> to a <code>@RequestBody</code> JSON endpoint</td><td>Send <code>Content-Type: application/json</code></td></tr>
+          <tr><td>415 on HTML form post</td><td><code>application/x-www-form-urlencoded</code> to <code>@RequestBody</code></td><td>Use <code>@ModelAttribute</code> or send JSON</td></tr>
+          <tr><td>415 on PATCH</td><td><code>application/merge-patch+json</code> not in <code>consumes</code></td><td>Add it (Jackson already reads <code>application/*+json</code>)</td></tr>
+          <tr><td>406</td><td><code>Accept: application/xml</code> without <code>jackson-dataformat-xml</code></td><td>Add the converter or reject explicitly</td></tr>
+          <tr><td>415 after adding a converter</td><td><code>configureMessageConverters</code> replaced the defaults, Jackson is gone</td><td>Use <code>extendMessageConverters</code></td></tr>
+          <tr><td>500 "No serializer found for class ..."</td><td>Return type has no readable properties (no getters, private fields)</td><td>Use records or add getters</td></tr>
+          <tr><td>Error handler returns 406 instead of the error</td><td>Endpoint has <code>produces = "text/csv"</code> but the <code>@ExceptionHandler</code> returns a <code>ProblemDetail</code> (JSON)</td><td>Handle errors for that endpoint in a format it produces, or loosen <code>produces</code></td></tr>
+          <tr><td>Browser gets XML</td><td>XML converter on classpath, browser <code>Accept</code> prefers XML</td><td>Remove it or set a default content type</td></tr>
+        </tbody>
+      </table>
+      <p>The exact WARN log lines, the full checklists and a curl reproduction are in <a href="#debug-415-406">Troubleshooting 415 and 406</a>.</p>
+      <div class="ans-insight">Interview differentiator: "415 is about the request body I can't read, 406 is about the response body I can't write. I check Content-Type for the first and Accept versus produces versus registered converters for the second. And I remember that error responses go through the same negotiation, so a strict produces can turn my nice ProblemDetail into a 406."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-body-logging">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">How do you log request and response bodies safely?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Use a <code>OncePerRequestFilter</code> that wraps the request in <code>ContentCachingRequestWrapper</code> (with a size limit) and the response in <code>ContentCachingResponseWrapper</code>, logs after <code>chain.doFilter</code>, and always calls <code>copyBodyToResponse()</code> in a <code>finally</code> block. "Safely" means masking secrets and PII, truncating bodies, excluding binary and streaming endpoints, logging at DEBUG or sampled, and attaching a correlation or trace ID.</p>
+      <h4>Why it is tricky</h4>
+      <ul>
+        <li>The request body stream can be read once; reading it in a filter before the controller leaves the controller with nothing. The caching wrapper solves this by copying bytes <em>as they are read</em>, so the content is available only after the controller has consumed it.</li>
+        <li>The response wrapper buffers the whole body; forgetting <code>copyBodyToResponse()</code> sends an empty body with a 200, one of the classic production bugs.</li>
+      </ul>
+      <h4>Implementation outline</h4>
+      <p>See the full filter in <a href="#request-logging">Request and response logging</a>. The key lines:</p>
+      <pre>var req = new ContentCachingRequestWrapper(request, 8_192);   // request cache limit
+var res = new ContentCachingResponseWrapper(response);
+try {
+    chain.doFilter(req, res);
+} finally {
+    log.debug("req={} res={}", masker.mask(body(req.getContentAsByteArray())),
+                               masker.mask(body(res.getContentAsByteArray())));
+    res.copyBodyToResponse();
+}</pre>
+      <h4>Masking with Jackson</h4>
+      <pre>@Component
+class PiiMasker {
+    private static final Set&lt;String&gt; SENSITIVE = Set.of("password", "cardNumber", "cvv", "token", "ssn", "email");
+    private final ObjectMapper mapper;
+    PiiMasker(ObjectMapper mapper) { this.mapper = mapper; }
+
+    String mask(String body) {
+        if (body.isBlank()) return body;
+        try {
+            JsonNode root = mapper.readTree(body);
+            maskNode(root);
+            return mapper.writeValueAsString(root);
+        } catch (JsonProcessingException e) {
+            return "[unparseable body, " + body.length() + " chars]";   // truncated JSON: don't log raw
+        }
+    }
+
+    private void maskNode(JsonNode node) {
+        if (node instanceof ObjectNode obj) {
+            obj.properties().forEach(e -&gt; {
+                if (SENSITIVE.contains(e.getKey())) obj.put(e.getKey(), "***");
+                else maskNode(e.getValue());
+            });
+        } else if (node instanceof ArrayNode arr) {
+            arr.forEach(this::maskNode);
+        }
+    }
+}</pre>
+      <h4>Checklist</h4>
+      <ul>
+        <li>Never log <code>Authorization</code>, <code>Cookie</code>, <code>Set-Cookie</code> or API-key headers.</li>
+        <li>Exclude multipart uploads, file downloads, SSE and <code>StreamingResponseBody</code> endpoints.</li>
+        <li>Truncate (a few KB); large bodies blow up log storage and cost.</li>
+        <li>Order the filter after the correlation-ID filter, and decide whether it should run before or after Spring Security (before: also logs rejected requests).</li>
+        <li>Prefer structured logs (JSON) with <code>traceId</code> so logs join with traces.</li>
+        <li>Consider Logbook instead of hand-rolled code; it has obfuscation and body filters built in.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Body logging is a debugging tool, not an audit trail. I make it opt-in by level or sampling, mask by field name on parsed JSON rather than regex, cap the size, and exclude streaming endpoints because the response wrapper buffers everything in memory. For audit requirements I log business events explicitly instead of raw payloads."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-large-download">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">How would you serve a 2 GB file download without running out of memory?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Stream it: return <code>ResponseEntity&lt;Resource&gt;</code> with a <code>FileSystemResource</code> (or <code>StreamingResponseBody</code> for generated content) so Spring copies the data in small buffers straight to the socket. Set <code>Content-Length</code> and <code>Content-Disposition</code>, rely on Spring's automatic Range support for resumable downloads, and make sure no filter buffers the body. Often the best design is to not proxy the bytes at all and redirect to a pre-signed object-storage or CDN URL.</p>
+      <h4>Wrong vs right</h4>
+      <pre>// WRONG: 2 GB on the heap per concurrent download, plus a copy into the response buffer
+@GetMapping("/files/{id}")
+byte[] download(@PathVariable long id) throws IOException {
+    return Files.readAllBytes(storage.path(id));
+}
+
+// RIGHT: streamed in chunks, Range requests answered with 206
+@GetMapping("/files/{id}")
+ResponseEntity&lt;Resource&gt; download(@PathVariable long id) throws IOException {
+    Path path = storage.path(id);                       // resolved from a DB record, not raw user input
+    return ResponseEntity.ok()
+            .contentType(MediaType.APPLICATION_OCTET_STREAM)
+            .contentLength(Files.size(path))
+            .header(HttpHeaders.CONTENT_DISPOSITION,
+                    ContentDisposition.attachment().filename(path.getFileName().toString()).build().toString())
+            .body(new FileSystemResource(path));
+}
+
+// Generated on the fly (e.g. CSV from 5M rows): write as you read
+@GetMapping("/orders/export")
+ResponseEntity&lt;StreamingResponseBody&gt; export() {
+    return ResponseEntity.ok()
+            .contentType(MediaType.parseMediaType("text/csv"))
+            .body(out -&gt; jdbcClient.sql("SELECT id, status, total FROM orders")
+                    .query((ResultSet rs) -&gt; {                 // RowCallbackHandler: one row at a time
+                        writeCsvLine(out, rs);
+                    }));
+}</pre>
+      <h4>Things that silently break streaming</h4>
+      <ul>
+        <li>Filters that buffer: <code>ContentCachingResponseWrapper</code>, <code>ShallowEtagHeaderFilter</code>, logging filters. Exclude the path.</li>
+        <li>JDBC drivers that load the full result set (PostgreSQL needs a fetch size inside a transaction; MySQL needs streaming mode) when generating content.</li>
+        <li>Reading from S3 into a <code>byte[]</code> before returning; wrap the S3 <code>InputStream</code> in <code>InputStreamResource</code> instead (no ranges, read once).</li>
+        <li>Timeouts: <code>StreamingResponseBody</code> runs as an async request, so set <code>spring.mvc.async.request-timeout</code> high enough; also check load balancer idle timeouts.</li>
+      </ul>
+      <h4>Operational concerns</h4>
+      <ul>
+        <li>Each download occupies a connection (and, without async or virtual threads, a Tomcat thread) for minutes. 200 slow clients can exhaust the pool. Use virtual threads, a separate download service, or offload to a CDN / pre-signed URL (<code>302 Found</code> with <code>Location</code>).</li>
+        <li><strong>Range requests:</strong> <code>Range: bytes=1000000-</code> on a <code>Resource</code> returns <code>206 Partial Content</code> with <code>Content-Range</code>; this lets clients resume after a network drop and download managers parallelize.</li>
+        <li>Authorize before streaming; once bytes flow, you can't change the status code.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Memory should be O(buffer size), not O(file size). Resource or StreamingResponseBody gets me that, Range support makes it resumable, and I audit filters because one buffering filter undoes it. At scale, I stop proxying bytes through the JVM and hand out short-lived pre-signed URLs, so the app does authorization and the storage layer does bandwidth."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-cors-security">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">Why does my CORS config work with curl/Postman but fail in the browser after adding Spring Security?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">curl and Postman don't implement CORS, so they never send a preflight and never check <code>Access-Control-*</code> headers; only browsers do. In the browser, a cross-origin request with <code>Authorization</code> or <code>Content-Type: application/json</code> first sends an <code>OPTIONS</code> preflight <strong>without credentials</strong>. Spring Security runs before the <code>DispatcherServlet</code>, sees an unauthenticated request and returns 401/403 without CORS headers, so your MVC <code>addCorsMappings</code>/<code>@CrossOrigin</code> config is never reached. Fix: enable <code>http.cors(Customizer.withDefaults())</code> with a <code>CorsConfigurationSource</code>, so Security's <code>CorsFilter</code> answers preflights first.</p>
+      <h4>What the browser console shows</h4>
+      <pre>Access to fetch at 'https://api.acme.com/api/orders' from origin 'https://app.acme.com'
+has been blocked by CORS policy: Response to preflight request doesn't pass access control
+check: No 'Access-Control-Allow-Origin' header is present on the requested resource.
+
+# Reproduce the preflight with curl to see what Security returns
+curl -i -X OPTIONS https://api.acme.com/api/orders \
+  -H 'Origin: https://app.acme.com' \
+  -H 'Access-Control-Request-Method: POST' \
+  -H 'Access-Control-Request-Headers: authorization,content-type'
+# broken: HTTP/1.1 401, no Access-Control-Allow-Origin
+# fixed:  HTTP/1.1 200, Access-Control-Allow-Origin: https://app.acme.com</pre>
+      <h4>The fix</h4>
+      <pre>http.cors(Customizer.withDefaults())   // picks up the CorsConfigurationSource bean,
+                                       // or falls back to Spring MVC's CORS mappings
+    .authorizeHttpRequests(auth -&gt; auth.anyRequest().authenticated());</pre>
+      <p>Full configuration: <a href="#cors">CORS with Spring MVC and Spring Security</a>. Avoid "fixing" it by permitting all <code>OPTIONS</code> requests in the authorization rules: it works but bypasses origin checking for preflights and hides the real configuration.</p>
+      <h4>Other common causes</h4>
+      <ul>
+        <li><code>allowCredentials(true)</code> with origin <code>*</code>: rejected; use <code>allowedOriginPatterns</code>.</li>
+        <li>Missing header in <code>allowedHeaders</code> (for example <code>Idempotency-Key</code>, <code>If-Match</code>).</li>
+        <li>JavaScript can't read <code>Location</code> or <code>ETag</code>: add them to <code>exposedHeaders</code>.</li>
+        <li>Error responses without CORS headers: a 500 from <code>/error</code> may appear in the browser as a CORS error, hiding the real problem.</li>
+        <li>CORS headers added twice (gateway and app) produce an invalid duplicated <code>Access-Control-Allow-Origin</code>; configure CORS in one place.</li>
+        <li>Origin mismatch: <code>http</code> vs <code>https</code>, a port, or a trailing slash in the configured origin.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "CORS is enforced by the browser on a response it already received, so 'works in Postman' proves nothing. The key insight is ordering: the preflight carries no token and Spring Security is a filter in front of MVC, so CORS must be handled inside the security chain. I also remember that CORS is not a security control for my API, it only governs which browser origins can read responses; authentication and CSRF still do the real protection."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-filter-exceptions">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">Why does my @ControllerAdvice not handle an exception thrown in a filter, and how do you fix it?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>@ControllerAdvice</code> is invoked by <code>ExceptionHandlerExceptionResolver</code>, which only runs inside <code>DispatcherServlet.doDispatch</code>. A filter runs outside the <code>DispatcherServlet</code>, so its exceptions propagate to the servlet container, which forwards to <code>/error</code> and Boot's <code>BasicErrorController</code> renders a different JSON shape. Fix it by handling the error in the filter itself (write a <code>ProblemDetail</code>), or by delegating to the <code>HandlerExceptionResolver</code> bean so the same advice runs.</p>
+      <pre>@Component
+class ApiKeyFilter extends OncePerRequestFilter {
+    private final HandlerExceptionResolver resolver;
+    private final ApiKeyService keys;
+
+    ApiKeyFilter(@Qualifier("handlerExceptionResolver") HandlerExceptionResolver resolver, ApiKeyService keys) {
+        this.resolver = resolver;
+        this.keys = keys;
+    }
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+            throws ServletException, IOException {
+        try {
+            keys.verify(req.getHeader("X-Api-Key"));
+            chain.doFilter(req, res);
+        } catch (InvalidApiKeyException ex) {
+            resolver.resolveException(req, res, null, ex);   // same @ControllerAdvice -&gt; same ProblemDetail
+        }
+    }
+}</pre>
+      <ul>
+        <li>Catch only your own exceptions around your own logic; don't wrap <code>chain.doFilter</code> in a broad catch, or you start handling errors from everything downstream twice.</li>
+        <li>For Spring Security, customize <code>AuthenticationEntryPoint</code> and <code>AccessDeniedHandler</code> rather than <code>@ControllerAdvice</code>.</li>
+        <li>The opposite trap: <code>@ExceptionHandler(Exception.class)</code> swallows <code>AccessDeniedException</code> from <code>@PreAuthorize</code> (which happens inside MVC) and returns 500 instead of 403.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Error handling has a scope: the advice covers the DispatcherServlet, Security's ExceptionTranslationFilter covers the security chain, and /error covers everything else. I make all three produce the same ProblemDetail format so clients never see two different error shapes."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-thread-exhaustion">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">Production: requests time out and all Tomcat threads are busy. What do you check?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Thread exhaustion almost always means threads are <strong>waiting</strong>, not working. Take a thread dump to see where the 200 worker threads are blocked: usually a slow downstream call without timeouts, a full database connection pool, a lock, or slow clients on large downloads. Fix the cause (timeouts, pool sizing, circuit breakers, streaming offload), not just <code>threads.max</code>.</p>
+      <h4>Investigation steps</h4>
+      <ol>
+        <li><strong>Metrics:</strong> <code>tomcat.threads.busy</code> vs <code>tomcat.threads.config.max</code>, <code>hikaricp.connections.pending</code>, <code>http.server.requests</code> latency by URI, and <code>http.client.requests</code> for downstream calls (Actuator + Micrometer).</li>
+        <li><strong>Thread dump:</strong> <code>jcmd &lt;pid&gt; Thread.print</code> or <code>/actuator/threaddump</code>. Group <code>http-nio-8080-exec-*</code> threads by top frames.</li>
+        <li><strong>Read the frames:</strong>
+          <ul>
+            <li><code>HikariPool.getConnection</code>: pool exhausted; look for long transactions or <code>open-in-view</code> holding connections during remote calls.</li>
+            <li><code>SocketInputStream.read</code> in an HTTP client: downstream is slow and no read timeout is set.</li>
+            <li><code>BLOCKED</code> on a monitor: lock contention, often a <code>synchronized</code> cache.</li>
+            <li>Writing to the socket: slow clients or large downloads.</li>
+          </ul>
+        </li>
+      </ol>
+      <h4>Fixes</h4>
+      <ul>
+        <li>Set connect and read timeouts on every <code>RestClient</code>/<code>WebClient</code> and JDBC call; add a circuit breaker and bulkhead (Resilience4j) per downstream.</li>
+        <li><code>spring.jpa.open-in-view=false</code>; never hold a DB connection or transaction around a remote call.</li>
+        <li>Offload long work: 202 Accepted + background job, <code>DeferredResult</code>, or <a href="/spring-boot/reactive-and-virtual-threads/#virtual-threads">virtual threads</a> (<code>spring.threads.virtual.enabled=true</code>) combined with explicit concurrency limits.</li>
+        <li>Move large downloads to pre-signed URLs or a CDN.</li>
+        <li>Raising <code>server.tomcat.threads.max</code> only helps if the bottleneck really is thread count; otherwise it just moves the queue to the connection pool.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "A thread dump answers the question in two minutes: the 200 threads are all parked in the same frame. Nine times out of ten it's a downstream call without a read timeout, or Hikari waiting because transactions span remote calls. More threads or virtual threads don't fix that; timeouts and bulkheads do."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q9-posthandle">
+    <summary><span class="qa-q-num">Q9</span><span class="qa-q-text">Why can't an interceptor's postHandle add a header or wrap the body of a @ResponseBody response?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">For <code>@ResponseBody</code> and <code>ResponseEntity</code>, the return value handler writes the body through the message converter <strong>inside</strong> <code>HandlerAdapter.handle()</code>, before <code>postHandle</code> runs. Once the body has been flushed, the response is committed and headers can no longer change. Use <code>ResponseBodyAdvice</code>, which runs just before the converter writes, or set headers in <code>preHandle</code> or a filter.</p>
+      <pre>@RestControllerAdvice(basePackages = "com.acme.shop.api")
+class ApiVersionHeaderAdvice implements ResponseBodyAdvice&lt;Object&gt; {
+
+    @Override
+    public boolean supports(MethodParameter returnType, Class&lt;? extends HttpMessageConverter&lt;?&gt;&gt; converterType) {
+        return MappingJackson2HttpMessageConverter.class.isAssignableFrom(converterType);
+    }
+
+    @Override
+    public Object beforeBodyWrite(Object body, MethodParameter returnType, MediaType contentType,
+                                  Class&lt;? extends HttpMessageConverter&lt;?&gt;&gt; converterType,
+                                  ServerHttpRequest request, ServerHttpResponse response) {
+        response.getHeaders().add("X-Api-Version", "1");   // still allowed: nothing written yet
+        return body;                                       // could also wrap it in an envelope
+    }
+}</pre>
+      <ul>
+        <li><code>postHandle</code> is useful for <code>@Controller</code> views: you can add model attributes before the view renders.</li>
+        <li><code>postHandle</code> is skipped when the handler throws; cleanup belongs in <code>afterCompletion</code>.</li>
+        <li>Wrapping every response in an envelope (<code>{"data": ..., "meta": ...}</code>) via advice is possible but makes errors, <code>ResponseEntity</code> and <code>String</code> returns awkward; prefer explicit response types.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "postHandle dates from the view era, where rendering happened after it. In a REST controller the converter already wrote the body during handle(), so the right hook is ResponseBodyAdvice, which sits between the return value and the converter."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q10-async-vs-virtual">
+    <summary><span class="qa-q-num">Q10</span><span class="qa-q-text">How do Callable, DeferredResult and CompletableFuture work in Spring MVC, and do virtual threads make them obsolete?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">All three use Servlet async: the controller returns quickly, Spring calls <code>request.startAsync()</code>, the Tomcat thread goes back to the pool, and when the value is ready the container re-dispatches the request (ASYNC dispatch) to write it. <code>Callable</code> runs your blocking code on Spring's MVC task executor; <code>DeferredResult</code> is completed later by any thread (an event, a message); <code>CompletableFuture</code> is completed by whatever async API produced it. Virtual threads make <code>Callable</code>-style offloading mostly unnecessary, but <code>DeferredResult</code>, <code>SseEmitter</code> and <code>StreamingResponseBody</code> still model event-driven or streaming responses.</p>
+      <table>
+        <thead>
+          <tr><th>Type</th><th>Who completes it</th><th>Holds a thread while waiting?</th><th>Use for</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>Callable</code></td><td>Spring, on the MVC task executor</td><td>Yes, an executor thread</td><td>Isolating slow blocking work from the Tomcat pool</td></tr>
+          <tr><td><code>DeferredResult</code></td><td>Your code, from any thread</td><td>No</td><td>Long polling, waiting for a Kafka reply or webhook</td></tr>
+          <tr><td><code>CompletableFuture</code></td><td>The async API (<code>WebClient</code>, async SDK)</td><td>Depends on the API</td><td>Composing non-blocking calls</td></tr>
+          <tr><td><code>SseEmitter</code> / <code>StreamingResponseBody</code></td><td>Your code / Spring executor</td><td>No / yes while writing</td><td>Push events / large outputs</td></tr>
+          <tr><td>Virtual thread (plain blocking controller)</td><td>-</td><td>A virtual thread, which is cheap</td><td>Simple scalable blocking I/O</td></tr>
+        </tbody>
+      </table>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Async request timeout (<code>spring.mvc.async.request-timeout</code>) produces <code>AsyncRequestTimeoutException</code> (503 by default); set a sensible timeout result.</li>
+        <li>Filters run again on the ASYNC dispatch unless they extend <code>OncePerRequestFilter</code> (which skips it by default); MDC and security context must be propagated to the completing thread.</li>
+        <li>With virtual threads, the bottleneck moves to connection pools and downstream rate limits; cap concurrency with semaphores or bulkheads. See <a href="/spring-boot/reactive-and-virtual-threads/#virtual-threads">virtual threads</a> and <a href="/java/multithreading/">Multithreading</a>.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I separate two concerns: thread cost and response shape. Virtual threads solve thread cost, so I no longer wrap blocking code in Callable. But a response that waits for an external event or streams data still needs DeferredResult, SseEmitter or StreamingResponseBody, because that's about when and how the response is produced, not about which thread produces it."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q11-404-debugging">
+    <summary><span class="qa-q-num">Q11</span><span class="qa-q-text">GET /products returns 404 although ProductController exists. What do you check?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A 404 means no <code>HandlerMapping</code> matched, so the request fell through to the static resource handler, which found no file. Either the controller was never registered as a bean, or the URL the client sends is not the URL that was mapped. I check in order: component scanning, <code>@Controller</code> vs <code>@RestController</code>, the exact path (trailing slash, typos), the context path and servlet path, and what a gateway in front does to the path. <code>/actuator/mappings</code> answers most of these in one call.</p>
+      <h4>What you see</h4>
+      <pre># client (Boot's default error body, no message by default)
+{"timestamp":"2026-01-15T10:30:00.000+00:00","status":404,"error":"Not Found","path":"/products"}
+
+# server log (Spring Framework 6.1+)
+WARN  .w.s.m.s.DefaultHandlerExceptionResolver : Resolved
+  [org.springframework.web.servlet.resource.NoResourceFoundException: No static resource products.]</pre>
+      <p>"No static resource" is the giveaway: Spring found no controller mapping and tried to serve a file instead.</p>
+      <h4>Checklist, most likely first</h4>
+      <ol>
+        <li><strong>Controller package not scanned.</strong> The main class is <code>com.example.orders.OrderServiceApplication</code>, the controller is <code>com.example.api.ProductController</code>. Component scanning starts at the main class's package and goes <em>down</em>; <code>com.example.api</code> is a sibling, so the controller never becomes a bean. Fix: move it under <code>com.example.orders</code> (preferred), or <code>@SpringBootApplication(scanBasePackages = "com.example")</code>. See <a href="/spring-boot/stereotype-annotations/#component-scanning">component scanning</a>.</li>
+        <li><strong>Bean exists but is conditional:</strong> <code>@Profile("dev")</code> or <code>@ConditionalOnProperty</code> on the controller and the condition is false in this environment.</li>
+        <li><strong><code>@Controller</code> instead of <code>@RestController</code>:</strong> the method runs, but its return value is treated as a view name. Without a matching template you get a 404 from the forwarded view or a 500 with <code>Circular view path [products]: would dispatch back to the current handler URL [/products] again</code>. Explained in <a href="/spring-boot/controller-annotations/#controller-vs-restcontroller">@Controller vs @RestController</a>.</li>
+        <li><strong>Path mismatch:</strong> a typo, a missing class-level prefix (<code>/api/v1/products</code>), or a <strong>trailing slash</strong>: since Spring Framework 6 (Boot 3), <code>/products/</code> no longer matches <code>/products</code>.</li>
+        <li><strong>Context path or servlet path:</strong> with <code>server.servlet.context-path=/orders-service</code> the URL is <code>/orders-service/products</code>; <code>spring.mvc.servlet.path</code> adds another prefix.</li>
+        <li><strong>Gateway rewriting:</strong> Spring Cloud Gateway <code>StripPrefix=1</code>, an ingress rewrite or an ALB rule changes the path before it reaches the app. Call the pod directly to compare.</li>
+        <li><strong>Not a 404 problem:</strong> a wrong HTTP method gives 405, a wrong <code>Content-Type</code> 415, a wrong <code>Accept</code> 406; Spring Security gives 401/403 before MVC is reached.</li>
+      </ol>
+      <h4>Prove it instead of guessing</h4>
+      <pre># every registered mapping and which method handles it (expose the endpoint in non-prod)
+management.endpoints.web.exposure.include=health,mappings
+curl -s localhost:8080/actuator/mappings | jq '.. | .patterns? // empty' | grep products
+
+# per-request: which handler was matched (or why not)
+logging.level.org.springframework.web=DEBUG</pre>
+      <div class="ans-insight">Interview differentiator: "'No static resource' in the log tells me MVC found no mapping at all, so I stop looking at the method body. Nine times out of ten the controller sits outside the main class's package, which /actuator/mappings shows in seconds. The rest are path issues: context path, the Spring 6 trailing-slash change, or a gateway stripping a prefix."</div>
+    </div>
+  </details>
+</div>

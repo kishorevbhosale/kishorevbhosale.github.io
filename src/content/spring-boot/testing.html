@@ -1,0 +1,1474 @@
+---
+title: "Testing Spring Boot Applications – Slices, Testcontainers, Mocks & Contracts"
+description: "Spring Boot testing interview guide: the testing pyramid for microservices, Mockito unit tests, @WebMvcTest, @DataJpaTest and other slices, @SpringBootTest, @MockBean vs @MockitoBean, context caching, Testcontainers with @ServiceConnection, MockMvcTester, security testing, MockRestServiceServer and WireMock, Kafka and async tests, Surefire vs Failsafe, Pact and Spring Cloud Contract, plus a 2-minute testing strategy."
+heading: "Testing Spring Boot Applications"
+nav: "Testing Spring Boot"
+---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Testing pyramid:</strong> many fast unit tests, fewer slice tests, some integration tests with real infrastructure, contract tests between services, very few end-to-end tests.</li>
+    <li><strong><code>spring-boot-starter-test</code>:</strong> JUnit Jupiter, Mockito, AssertJ, Hamcrest, JSONassert, JsonPath, Awaitility, XMLUnit, Spring Test and Spring Boot Test. Testcontainers, WireMock and <code>spring-security-test</code> are added separately.</li>
+    <li><strong>Unit test:</strong> <code>@ExtendWith(MockitoExtension.class)</code> with <code>@Mock</code> and <code>@InjectMocks</code>; no Spring context, runs in milliseconds.</li>
+    <li><strong>Test slice:</strong> an annotation such as <code>@WebMvcTest</code> or <code>@DataJpaTest</code> that starts only the auto-configuration for one layer.</li>
+    <li><strong><code>@SpringBootTest</code>:</strong> starts the full application context; <code>webEnvironment</code> chooses a mock servlet environment or a real server on a random port.</li>
+    <li><strong><code>@MockBean</code> vs <code>@Mock</code>:</strong> <code>@MockBean</code> replaces a bean inside the Spring context and changes the context cache key; <code>@Mock</code> is a plain Mockito object with no Spring involved.</li>
+    <li><strong><code>@MockitoBean</code> (Spring Framework 6.2):</strong> replaces <code>@MockBean</code> and <code>@SpyBean</code>, which are deprecated since Spring Boot 3.4.</li>
+    <li><strong>Context caching:</strong> the TestContext framework reuses an application context across test classes that have the same configuration; every distinct mock set, profile or property set starts a new context.</li>
+    <li><strong>Testcontainers:</strong> real PostgreSQL, Kafka or Redis in Docker for tests; <code>@ServiceConnection</code> (Boot 3.1+) wires the connection properties automatically.</li>
+    <li><strong><code>@Transactional</code> test:</strong> rolls back after each test, which can hide flush, constraint and lazy-loading bugs.</li>
+    <li><strong>Async code:</strong> assert eventually with Awaitility, never with <code>Thread.sleep</code>.</li>
+    <li><strong>External HTTP:</strong> <code>@RestClientTest</code> + <code>MockRestServiceServer</code> in-process; WireMock for a real HTTP server with delays and faults.</li>
+    <li><strong>Surefire vs Failsafe:</strong> <code>*Test</code> classes run in the <code>test</code> phase, <code>*IT</code> classes in <code>integration-test</code>/<code>verify</code>; CI runs <code>./mvnw verify</code>.</li>
+    <li><strong>Contract testing:</strong> consumer-driven contracts (Pact) or provider-side contracts (Spring Cloud Contract) replace most cross-service E2E tests.</li>
+    <li><strong>Quality signals:</strong> coverage (JaCoCo) shows what was executed, mutation testing (PIT) shows what was actually asserted.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="testing-pyramid">
+  <h2>The testing pyramid for a Spring Boot microservice</h2>
+  <p>The <strong>testing pyramid</strong> says: write many cheap, fast, isolated tests at the bottom and only a few slow, broad, brittle tests at the top. For a Spring Boot microservice the layers map to concrete tools.</p>
+  <pre>                    /\
+                   /E2E\            few: critical user journeys on a deployed env
+                  /------\
+                 /Contract\         per API/topic between services (Pact / SCC)
+                /----------\
+               / Integration\       @SpringBootTest + Testcontainers (real DB, Kafka)
+              /--------------\
+             /  Slice tests   \     @WebMvcTest, @DataJpaTest, @JsonTest ...
+            /------------------\
+           /    Unit tests      \   JUnit 5 + Mockito + AssertJ, no Spring
+          /______________________\</pre>
+  <table>
+    <thead>
+      <tr><th>Layer</th><th>Tools</th><th>Catches</th><th>Speed</th><th>Rough share</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Unit</strong></td><td>JUnit 5, Mockito, AssertJ</td><td>Business rules, calculations, branching, edge cases</td><td>ms each</td><td>~60-70%</td></tr>
+      <tr><td><strong>Slice</strong></td><td><code>@WebMvcTest</code>, <code>@DataJpaTest</code>, <code>@JsonTest</code></td><td>HTTP mapping, validation, status codes, JSON shape, queries, mappings</td><td>1-3 s per context</td><td>~15-20%</td></tr>
+      <tr><td><strong>Integration</strong></td><td><code>@SpringBootTest</code> + Testcontainers + WireMock</td><td>Wiring, transactions, Flyway migrations, real SQL, Kafka serialization, config</td><td>5-30 s per context</td><td>~10-15%</td></tr>
+      <tr><td><strong>Contract</strong></td><td>Pact, Spring Cloud Contract</td><td>Breaking API or message changes between services</td><td>seconds</td><td>one per consumer-provider pair</td></tr>
+      <tr><td><strong>E2E</strong></td><td>REST Assured / Playwright on a deployed environment</td><td>Deployment, networking, real end-to-end journeys</td><td>minutes, flaky</td><td>a handful (smoke)</td></tr>
+    </tbody>
+  </table>
+  <h3>The testing honeycomb</h3>
+  <p>For microservices, Spotify popularized the <strong>testing honeycomb</strong>: most tests should be <strong>integrated tests</strong> of one service through its real boundaries (HTTP in, database and broker out), with few tests of implementation details and few fully integrated cross-service tests. The reason: a typical microservice has little complex logic and a lot of integration (mapping, persistence, messaging), so the biggest risk sits at the boundaries.</p>
+  <ul>
+    <li>Testcontainers and context caching make integrated tests cheap enough to write many of them.</li>
+    <li>Use the pyramid when the service has rich domain logic (pricing, rules engines); lean toward the honeycomb when it is mostly CRUD plus integration.</li>
+    <li>Both models agree on the top: very few end-to-end tests across services.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> do not recite percentages as law. Say "the proportions depend on where the risk is: unit tests for logic, Testcontainers-based integration tests for the boundaries, contracts between services, and only a smoke layer of E2E".</div>
+</div>
+
+<hr>
+
+<div id="starter-test">
+  <h2>What <code>spring-boot-starter-test</code> gives you</h2>
+  <pre>&lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-test&lt;/artifactId&gt;
+    &lt;scope&gt;test&lt;/scope&gt;
+&lt;/dependency&gt;</pre>
+  <table>
+    <thead>
+      <tr><th>Library</th><th>Used for</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>JUnit Jupiter</strong> (JUnit 5)</td><td>Test engine, <code>@Test</code>, <code>@ParameterizedTest</code>, <code>@Nested</code>, extensions</td></tr>
+      <tr><td><strong>Spring Test / Spring Boot Test</strong></td><td>TestContext framework, MockMvc, slices, <code>@SpringBootTest</code></td></tr>
+      <tr><td><strong>AssertJ</strong></td><td>Fluent assertions: <code>assertThat(order.total()).isEqualByComparingTo("99.90")</code></td></tr>
+      <tr><td><strong>Hamcrest</strong></td><td>Matchers used by MockMvc <code>jsonPath(..., is(...))</code></td></tr>
+      <tr><td><strong>Mockito</strong> (core + JUnit Jupiter integration)</td><td>Mocks, stubs, spies, verification</td></tr>
+      <tr><td><strong>JSONassert</strong></td><td>Lenient or strict JSON comparison</td></tr>
+      <tr><td><strong>JsonPath</strong></td><td>Extract and assert values inside JSON responses</td></tr>
+      <tr><td><strong>XMLUnit</strong></td><td>XML comparison</td></tr>
+      <tr><td><strong>Awaitility</strong></td><td>Polling assertions for asynchronous code: <code>await().atMost(...).untilAsserted(...)</code></td></tr>
+    </tbody>
+  </table>
+  <p>Not included, add explicitly when needed: <strong>Testcontainers</strong> (<code>spring-boot-testcontainers</code> plus <code>org.testcontainers:junit-jupiter</code> and the module, e.g. <code>postgresql</code>, <code>kafka</code>), <strong>spring-security-test</strong>, <strong>WireMock</strong>, <strong>ArchUnit</strong>, <strong>Pact</strong>.</p>
+  <div class="note-box"><b>Note:</b> Mockito 5 uses the <strong>inline mock maker</strong> by default, so final classes and methods can be mocked. On JDK 21+ it may print a warning about dynamically loading an agent; the long-term fix is to configure Mockito as a <code>-javaagent</code> in Surefire.</div>
+</div>
+
+<hr>
+
+<div id="unit-tests">
+  <h2>Plain unit tests with Mockito</h2>
+  <p>A <strong>unit test</strong> exercises one class with its collaborators replaced by test doubles. There is <strong>no Spring context</strong>: you create the object with <code>new</code> (or let Mockito do it). Constructor injection is what makes this trivial: dependencies are explicit, final, and can be passed in directly.</p>
+  <pre>@Service
+public class OrderService {
+    private final OrderRepository orders;
+    private final PaymentClient payments;
+    private final ApplicationEventPublisher events;
+
+    public OrderService(OrderRepository orders, PaymentClient payments,
+                        ApplicationEventPublisher events) {      // constructor injection: testable without Spring
+        this.orders = orders; this.payments = payments; this.events = events;
+    }
+
+    public Order place(PlaceOrder cmd) {
+        Order order = Order.newOrder(cmd.customerId(), cmd.lines());
+        PaymentResult result = payments.charge(order.id(), order.total());
+        if (!result.approved()) throw new PaymentDeclinedException(order.id());
+        order.markPaid(result.transactionId());
+        Order saved = orders.save(order);
+        events.publishEvent(new OrderPlaced(saved.id()));
+        return saved;
+    }
+}</pre>
+  <pre>@ExtendWith(MockitoExtension.class)                    // strict stubs: unused stubbings fail the test
+class OrderServiceTest {
+
+    @Mock OrderRepository orders;
+    @Mock PaymentClient payments;
+    @Mock ApplicationEventPublisher events;
+    @InjectMocks OrderService service;                 // constructor injection with the mocks above
+
+    @Captor ArgumentCaptor&lt;Order&gt; savedOrder;
+
+    @Test
+    void placesAndPublishesEvent_whenPaymentApproved() {
+        when(payments.charge(any(), any())).thenReturn(PaymentResult.approved("txn-1"));
+        when(orders.save(any(Order.class))).thenAnswer(inv -&gt; inv.getArgument(0));
+
+        Order result = service.place(new PlaceOrder("cust-7", List.of(line("SKU-1", 2))));
+
+        verify(orders).save(savedOrder.capture());
+        assertThat(savedOrder.getValue().status()).isEqualTo(OrderStatus.PAID);
+        assertThat(result.transactionId()).isEqualTo("txn-1");
+        verify(events).publishEvent(any(OrderPlaced.class));
+    }
+
+    @Test
+    void doesNotSave_whenPaymentDeclined() {
+        when(payments.charge(any(), any())).thenReturn(PaymentResult.declined("INSUFFICIENT_FUNDS"));
+
+        assertThatThrownBy(() -&gt; service.place(new PlaceOrder("cust-7", List.of(line("SKU-1", 1)))))
+                .isInstanceOf(PaymentDeclinedException.class);
+
+        verifyNoInteractions(orders, events);
+    }
+}</pre>
+  <h3>BDDMockito style</h3>
+  <p><strong>BDDMockito</strong> offers the same API with given/when/then wording, which reads well with given-when-then test names.</p>
+  <pre>import static org.mockito.BDDMockito.*;
+
+@Test
+void given_approvedPayment_when_place_then_orderIsPaid() {
+    given(payments.charge(any(), any())).willReturn(PaymentResult.approved("txn-1"));
+    given(orders.save(any())).willAnswer(inv -&gt; inv.getArgument(0));
+
+    Order order = service.place(cmd);
+
+    then(orders).should().save(any(Order.class));
+    assertThat(order.status()).isEqualTo(OrderStatus.PAID);
+}</pre>
+  <h3>Mockito essentials interviewers probe</h3>
+  <ul>
+    <li><strong>Stub vs verify:</strong> stub queries (<code>when(...).thenReturn</code>), verify commands (<code>verify(events).publishEvent</code>). Do not verify what you already stubbed.</li>
+    <li><strong><code>ArgumentCaptor</code>:</strong> capture the argument passed to a mock when you need to assert several of its fields.</li>
+    <li><strong>Argument matchers:</strong> if one argument uses a matcher (<code>any()</code>, <code>eq()</code>), all arguments in that call must use matchers.</li>
+    <li><strong><code>@Spy</code>:</strong> a partial mock wrapping a real object; use rarely, it usually signals a class doing too much.</li>
+    <li><strong>Strict stubs:</strong> <code>MockitoExtension</code> fails with <code>UnnecessaryStubbingException</code> for stubbings the test never uses, which keeps tests honest.</li>
+    <li><strong>Don't mock what you don't own:</strong> mocking <code>RestClient</code> or <code>JdbcTemplate</code> chains produces brittle tests; wrap them in your own client and test that client with <code>@RestClientTest</code> or WireMock.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> field injection (<code>@Autowired private</code>) forces you to use reflection or a Spring context in tests. If a unit test needs <code>@SpringBootTest</code> just to construct the class, the design is the problem.</div>
+  <div class="tip-box"><b>Interview tip:</b> state the rule "if a test does not need Spring, I do not start Spring". Business rules (<code>PricingService</code>, state transitions) are plain JUnit 5 + Mockito tests.</div>
+</div>
+
+<hr>
+
+<div id="test-slices">
+  <h2>Test slices</h2>
+  <p>A <strong>test slice</strong> is a Spring Boot test annotation that starts an application context containing only the beans and auto-configurations relevant to one layer. Component scanning is filtered (for example, <code>@WebMvcTest</code> includes <code>@Controller</code> beans but not <code>@Service</code> beans), so missing collaborators must be mocked with <code>@MockitoBean</code>.</p>
+  <table>
+    <thead>
+      <tr><th>Slice</th><th>Loads</th><th>Does not load</th><th>Test tool</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>@WebMvcTest</code></td><td>Controllers, <code>@ControllerAdvice</code>, filters, converters, <code>WebMvcConfigurer</code>, Jackson, validation, Spring Security</td><td>Services, repositories, other <code>@Component</code>s</td><td><code>MockMvc</code>, <code>MockMvcTester</code></td></tr>
+      <tr><td><code>@WebFluxTest</code></td><td>WebFlux controllers, <code>WebFluxConfigurer</code>, codecs</td><td>Services, repositories</td><td><code>WebTestClient</code></td></tr>
+      <tr><td><code>@DataJpaTest</code></td><td>Entities, Spring Data JPA repositories, <code>DataSource</code>, Flyway/Liquibase</td><td>Web layer, services</td><td><code>TestEntityManager</code></td></tr>
+      <tr><td><code>@JdbcTest</code></td><td><code>DataSource</code>, <code>JdbcTemplate</code>, <code>JdbcClient</code></td><td>JPA, web, services</td><td><code>JdbcTemplate</code></td></tr>
+      <tr><td><code>@DataJdbcTest</code></td><td>Spring Data JDBC repositories, <code>JdbcAggregateTemplate</code>, <code>DataSource</code></td><td>JPA, web, services</td><td>Repositories</td></tr>
+      <tr><td><code>@DataMongoTest</code></td><td>Mongo repositories, <code>MongoTemplate</code></td><td>Web, services</td><td><code>MongoTemplate</code></td></tr>
+      <tr><td><code>@DataRedisTest</code></td><td>Redis repositories, connection factory</td><td>Web, services</td><td>Repositories</td></tr>
+      <tr><td><code>@JsonTest</code></td><td>Jackson <code>ObjectMapper</code>, <code>@JsonComponent</code>, Jackson modules</td><td>Everything else</td><td><code>JacksonTester</code></td></tr>
+      <tr><td><code>@RestClientTest</code></td><td><code>RestTemplateBuilder</code>, <code>RestClient.Builder</code>, Jackson, the client class under test</td><td>Everything else</td><td><code>MockRestServiceServer</code></td></tr>
+    </tbody>
+  </table>
+  <p>By default, <code>@DataJpaTest</code>, <code>@DataJdbcTest</code> and <code>@JdbcTest</code> tests are <code>@Transactional</code> and roll back after each test (see <a href="#transactional-tests"><code>@Transactional</code> in tests</a> for what that hides).</p>
+  <div class="warn-box"><b>Pitfall:</b> "my service bean is missing in <code>@WebMvcTest</code>" (<code>NoSuchBeanDefinitionException</code> for <code>OrderService</code>). That is by design: slices filter component scanning and do not load <code>@Service</code> or <code>@Repository</code> beans. Mock them with <code>@MockitoBean</code>, or <code>@Import</code> a small collaborator such as a mapper.</div>
+
+  <div id="webmvctest">
+    <h3><code>@WebMvcTest</code> with MockMvc</h3>
+    <p><code>@WebMvcTest(OrderController.class)</code> starts the MVC infrastructure for one controller. Requests go through the real <code>DispatcherServlet</code>, argument resolution, validation, exception handlers and Jackson, but no real HTTP server is started.</p>
+    <pre>@WebMvcTest(OrderController.class)
+@Import(SecurityConfig.class)                          // your SecurityFilterChain is not picked up automatically
+class OrderControllerTest {
+
+    @Autowired MockMvc mvc;
+    @MockitoBean OrderService orderService;            // Boot 3.4+: replaces @MockBean
+
+    @Test
+    void returnsOrder() throws Exception {
+        given(orderService.find(42L)).willReturn(new OrderResponse(42L, "PAID", new BigDecimal("99.90")));
+
+        mvc.perform(get("/api/orders/{id}", 42)
+                    .with(jwt().authorities(new SimpleGrantedAuthority("SCOPE_orders.read"))))
+           .andExpect(status().isOk())
+           .andExpect(jsonPath("$.status").value("PAID"))
+           .andExpect(jsonPath("$.total").value(99.90));
+    }
+
+    @Test
+    void rejectsInvalidOrder() throws Exception {
+        mvc.perform(post("/api/orders")
+                    .with(jwt()).with(csrf())          // csrf() only matters if CSRF is enabled
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content("""
+                        {"customerId": "", "lines": []}
+                        """))
+           .andExpect(status().isBadRequest())
+           .andExpect(jsonPath("$.title").value("Bad Request"));   // ProblemDetail from @ControllerAdvice
+
+        then(orderService).shouldHaveNoInteractions();
+    }
+}</pre>
+    <p><code>jwt()</code> and <code>csrf()</code> come from <code>SecurityMockMvcRequestPostProcessors</code> in <code>spring-security-test</code>.</p>
+    <h4>MockMvcTester (Spring Framework 6.2, auto-configured in Boot 3.4)</h4>
+    <p><code>MockMvcTester</code> is an AssertJ-based front end for MockMvc. No checked <code>Exception</code>, no static <code>status()</code> / <code>jsonPath()</code> imports, and failures read like AssertJ messages. Boot 3.4 auto-configures it in <code>@WebMvcTest</code> and <code>@AutoConfigureMockMvc</code> tests when AssertJ is on the classpath.</p>
+    <pre>@WebMvcTest(OrderController.class)
+class OrderControllerTesterTest {
+
+    @Autowired MockMvcTester mvc;
+    @MockitoBean OrderService orderService;
+
+    @Test
+    @WithMockUser
+    void returnsOrder() {
+        given(orderService.find(42L)).willReturn(new OrderResponse(42L, "PAID", new BigDecimal("99.90")));
+
+        assertThat(mvc.get().uri("/api/orders/{id}", 42))
+                .hasStatusOk()
+                .bodyJson()
+                .extractingPath("$.status").isEqualTo("PAID");
+    }
+
+    @Test
+    @WithMockUser
+    void returns404ProblemDetail() {
+        given(orderService.find(42L)).willThrow(new OrderNotFoundException(42L));
+
+        assertThat(mvc.get().uri("/api/orders/{id}", 42))
+                .hasStatus(HttpStatus.NOT_FOUND)
+                .bodyJson().extractingPath("$.title").isEqualTo("Order not found");
+    }
+
+    @Test
+    @WithMockUser
+    void validatesRequest() {
+        assertThat(mvc.post().uri("/api/orders").with(csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                    {"customerId": null, "lines": []}
+                    """))
+                .hasStatus(HttpStatus.BAD_REQUEST);
+
+        then(orderService).shouldHaveNoInteractions();
+    }
+}</pre>
+    <ul>
+      <li>Requests are built fluently (<code>mvc.get().uri(...)</code>) and asserted with <code>assertThat(...)</code>; the request is executed lazily when the assertion runs.</li>
+      <li>Classic <code>mvc.perform(get(...)).andExpect(status().isOk())</code> still works and is not deprecated; both styles can live in the same codebase.</li>
+      <li>In a <code>@SpringBootTest</code> + <code>@AutoConfigureMockMvc</code> test you can inject <code>MockMvcTester</code> the same way.</li>
+    </ul>
+  </div>
+
+  <div id="datajpatest">
+    <h3><code>@DataJpaTest</code> with <code>TestEntityManager</code></h3>
+    <p><code>@DataJpaTest</code> configures JPA, scans <code>@Entity</code> classes and Spring Data repositories, runs Flyway/Liquibase migrations, and wraps every test in a transaction that is rolled back. By default it <strong>replaces your DataSource with an embedded database</strong> (H2, HSQLDB or Derby, whichever is on the classpath). To test against the real database engine, combine it with Testcontainers and turn the replacement off.</p>
+    <pre>@DataJpaTest
+@AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)   // keep the container DataSource
+@Testcontainers
+class OrderRepositoryTest {
+
+    @Container
+    @ServiceConnection
+    static PostgreSQLContainer&lt;?&gt; postgres = new PostgreSQLContainer&lt;&gt;("postgres:16-alpine");
+
+    @Autowired TestEntityManager em;
+    @Autowired OrderRepository orders;
+
+    @Test
+    void findsOpenOrdersOfCustomer() {
+        em.persist(Order.open("cust-1"));
+        em.persist(Order.open("cust-1").cancel());
+        em.persist(Order.open("cust-2"));
+        em.flush();                                    // push INSERTs so constraints are checked
+        em.clear();                                    // detach: the query really hits the database
+
+        List&lt;Order&gt; result = orders.findByCustomerIdAndStatus("cust-1", OrderStatus.OPEN);
+
+        assertThat(result).hasSize(1).first()
+                .extracting(Order::customerId).isEqualTo("cust-1");
+    }
+}</pre>
+    <ul>
+      <li><strong><code>TestEntityManager</code>:</strong> a test-friendly wrapper around <code>EntityManager</code> with <code>persist</code>, <code>persistAndFlush</code>, <code>find</code>, <code>flush</code> and <code>clear</code>. Use it to set up data without going through the repository under test.</li>
+      <li>Test derived queries, <code>@Query</code> JPQL/native SQL, projections, entity mappings, cascades and constraints. Do not test that <code>save()</code> works: Spring Data already tests that.</li>
+      <li><strong>Always <code>flush()</code> and <code>clear()</code> before reading back:</strong> without them the repository returns the instance from the first-level cache and no SQL runs, which hides mapping bugs, fetch-join mistakes and N+1 queries.</li>
+    </ul>
+    <div class="warn-box"><b>Pitfall:</b> a native query using PostgreSQL <code>jsonb</code> operators fails on H2, so the team adds a <code>test</code> profile with an "H2-compatible" variant of the query. The tests are green and test the wrong SQL; the bug in the real query reaches production. The fix is not a second query but the same database engine: a PostgreSQL Testcontainer with <code>@ServiceConnection</code> and <code>replace = NONE</code>, shared across tests so it stays fast.</div>
+  </div>
+
+  <h3>Other slices in one glance</h3>
+  <pre>@JsonTest
+class OrderResponseJsonTest {
+    @Autowired JacksonTester&lt;OrderResponse&gt; json;
+
+    @Test
+    void serializesMoneyAsString() throws Exception {
+        var dto = new OrderResponse(42L, "PAID", new BigDecimal("99.90"));
+        assertThat(json.write(dto)).extractingJsonPathStringValue("$.status").isEqualTo("PAID");
+        assertThat(json.parse("""
+            {"id":42,"status":"PAID","total":99.90}
+            """).getObject().id()).isEqualTo(42L);
+    }
+}</pre>
+  <p><code>@RestClientTest</code> is covered in <a href="#external-http">Testing external HTTP calls</a>.</p>
+</div>
+
+<hr>
+
+<div id="springboottest">
+  <h2><code>@SpringBootTest</code>: full context integration tests</h2>
+  <p><code>@SpringBootTest</code> finds your <code>@SpringBootApplication</code> class and starts the <strong>whole application context</strong>: all your beans and all auto-configuration. The <code>webEnvironment</code> attribute decides whether a web server runs.</p>
+  <table>
+    <thead>
+      <tr><th><code>webEnvironment</code></th><th>Server</th><th>Call it with</th><th>Notes</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>MOCK</code> (default)</td><td>None; mock servlet environment</td><td><code>MockMvc</code> via <code>@AutoConfigureMockMvc</code></td><td>Test and request run on the same thread, so a test <code>@Transactional</code> rolls back the request's work</td></tr>
+      <tr><td><code>RANDOM_PORT</code></td><td>Real embedded server on a free port</td><td><code>TestRestTemplate</code>, <code>WebTestClient</code>, <code>RestClient</code></td><td>Closest to production; inject the port with <code>@LocalServerPort</code></td></tr>
+      <tr><td><code>DEFINED_PORT</code></td><td>Real server on <code>server.port</code> (8080 default)</td><td>Same as above</td><td>Port clashes on CI; avoid</td></tr>
+      <tr><td><code>NONE</code></td><td>No web environment</td><td>Call beans directly</td><td>For batch jobs, Kafka consumers, CLI apps</td></tr>
+    </tbody>
+  </table>
+  <pre>@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@Import(TestcontainersConfiguration.class)             // shared Postgres + Kafka containers
+class PlaceOrderIT {
+
+    @Autowired TestRestTemplate rest;                  // auto-configured, base URL points at the random port
+    @Autowired OrderRepository orders;
+
+    @Test
+    void placesOrderEndToEndInsideTheService() {
+        ResponseEntity&lt;OrderResponse&gt; response = rest.postForEntity(
+                "/api/orders", new PlaceOrder("cust-1", List.of(line("SKU-1", 2))), OrderResponse.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        assertThat(orders.findById(response.getBody().id())).isPresent();
+
+        var fetched = rest.getForObject(response.getHeaders().getLocation(), OrderResponse.class);
+        assertThat(fetched.status()).isEqualTo("NEW");  // follow the Location header like a real client
+    }
+}
+
+// RestClient alternative (no auto-configured test bean in Boot 3.x)
+@LocalServerPort int port;
+RestClient client = RestClient.builder().baseUrl("http://localhost:" + port).build();
+
+// MOCK environment + MockMvc: full context, no server
+@SpringBootTest
+@AutoConfigureMockMvc
+class OrderFlowMockMvcIT {
+    @Autowired MockMvc mvc;
+}</pre>
+  <ul>
+    <li><strong><code>WebTestClient</code>:</strong> auto-configured for <code>RANDOM_PORT</code> tests when <code>spring-webflux</code> is on the test classpath; works for MVC applications too and has a fluent assertion API.</li>
+    <li><strong><code>properties</code> attribute:</strong> <code>@SpringBootTest(properties = "app.feature.x=true")</code> overrides configuration for that test class (and creates a separate cached context).</li>
+    <li><strong><code>classes</code> attribute:</strong> start only specific configuration classes instead of searching for <code>@SpringBootApplication</code>.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> with <code>RANDOM_PORT</code> the HTTP request is handled on a server thread, in a different transaction. Putting <code>@Transactional</code> on the test does <strong>not</strong> roll back what the server committed. Clean up explicitly: truncate tables in <code>@BeforeEach</code>, run a script with <code>@Sql(scripts = "/sql/cleanup.sql", executionPhase = BEFORE_TEST_METHOD)</code>, or use unique test data.</div>
+  <div class="note-box"><b>Note:</b> Spring Framework 7 (Boot 4) adds <code>RestTestClient</code>, a <code>RestClient</code>-based counterpart of <code>WebTestClient</code> for testing servlet applications. In Boot 3.x use <code>TestRestTemplate</code> or <code>WebTestClient</code>.</div>
+</div>
+
+<hr>
+
+<div id="mockbean-vs-mockitobean">
+  <h2><code>@Mock</code> vs <code>@MockBean</code> vs <code>@MockitoBean</code></h2>
+  <p><code>@Mock</code> creates a Mockito mock that lives only in your test object. <code>@MockBean</code> (Spring Boot) and <code>@MockitoBean</code> (Spring Framework 6.2) create a Mockito mock <strong>and register it in the application context</strong>, replacing any existing bean of that type, so every bean that depends on it receives the mock.</p>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th><code>@Mock</code></th><th><code>@MockBean</code> / <code>@SpyBean</code></th><th><code>@MockitoBean</code> / <code>@MockitoSpyBean</code></th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Provided by</td><td>Mockito</td><td>Spring Boot (<code>org.springframework.boot.test.mock.mockito</code>)</td><td>Spring Framework 6.2 (<code>org.springframework.test.context.bean.override.mockito</code>)</td></tr>
+      <tr><td>Spring context</td><td>None</td><td>Replaces or adds a bean</td><td>Replaces or adds a bean</td></tr>
+      <tr><td>Status</td><td>Current</td><td><strong>Deprecated in Boot 3.4</strong>, removed in Boot 4</td><td>The replacement</td></tr>
+      <tr><td>Context cache key</td><td>Not involved</td><td>Part of the key</td><td>Part of the key</td></tr>
+      <tr><td>Reset</td><td>New mock per test instance</td><td>After each test</td><td>After each test</td></tr>
+      <tr><td>Typical use</td><td>Unit tests</td><td>Legacy slice/integration tests</td><td>Slice and integration tests</td></tr>
+    </tbody>
+  </table>
+  <h3>Why it matters for speed</h3>
+  <p>Spring caches application contexts between test classes, and the cache key includes the set of bean overrides. Test class A mocking <code>PaymentClient</code> and test class B mocking <code>PaymentClient</code> plus <code>InventoryClient</code> need <strong>two different contexts</strong>. Fifty integration test classes with fifty different mock combinations can mean fifty Spring Boot startups.</p>
+  <pre>// Wrong: every IT class declares its own mix of mocks -&gt; a new context per class
+class CheckoutIT extends BaseIT { @MockitoBean PaymentClient payments; }
+class RefundIT   extends BaseIT { @MockitoBean PaymentClient payments; @MockitoBean FraudClient fraud; }
+
+// Right: one shared set of overrides in the base class -&gt; one cached context
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@Import(TestcontainersConfiguration.class)
+abstract class BaseIT {
+    @MockitoBean protected PaymentClient payments;
+    @MockitoBean protected FraudClient fraud;
+}</pre>
+  <h3>Guidance</h3>
+  <ul>
+    <li>Unit tests: plain <code>@Mock</code>, no Spring.</li>
+    <li>Slices: <code>@MockitoBean</code> for the layer below (services in <code>@WebMvcTest</code>).</li>
+    <li>Integration tests: prefer <strong>real</strong> collaborators (Testcontainers) and stub external HTTP with WireMock instead of mocking beans; when you must mock, keep the set identical across classes.</li>
+    <li>Migration from <code>@MockBean</code> is mostly a rename. One difference to know: in Spring Framework 6.2, <code>@MockitoBean</code> is declared on fields of the test class (or its superclasses/enclosing classes), not inside <code>@Configuration</code> classes as <code>@MockBean</code> allowed.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="context-caching">
+  <h2>Spring TestContext context caching</h2>
+  <p>The <strong>TestContext framework</strong> keeps started application contexts in a static cache for the lifetime of the test JVM. A test class reuses a context if its <strong>merged context configuration</strong> is equal to a cached one.</p>
+  <h3>What the cache key contains</h3>
+  <ul>
+    <li>Configuration classes and locations (<code>@SpringBootTest(classes=...)</code>, <code>@Import</code>, <code>@ContextConfiguration</code>).</li>
+    <li>Active profiles (<code>@ActiveProfiles</code>).</li>
+    <li>Property sources and inline properties (<code>@TestPropertySource</code>, <code>@SpringBootTest(properties=...)</code>).</li>
+    <li>Context initializers and the context loader.</li>
+    <li><strong>Context customizers:</strong> bean overrides (<code>@MockitoBean</code>, <code>@MockBean</code>), <code>@DynamicPropertySource</code> methods, slice type and its include/exclude filters, <code>webEnvironment</code>.</li>
+    <li>The parent context, for context hierarchies.</li>
+  </ul>
+  <h3>What breaks reuse</h3>
+  <table>
+    <thead>
+      <tr><th>Cause</th><th>Fix</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Different <code>@MockitoBean</code> sets per class</td><td>Declare the overrides once in an abstract base class</td></tr>
+      <tr><td><code>@DirtiesContext</code></td><td>Remove it; reset state (DB, mocks, caches) instead of throwing the context away</td></tr>
+      <tr><td>Per-class <code>properties</code> / <code>@TestPropertySource</code> / <code>@ActiveProfiles</code></td><td>Standardize on one test profile; use feature flags via beans</td></tr>
+      <tr><td><code>@DynamicPropertySource</code> declared in each class</td><td>Declare it once in a base class, or use <code>@ServiceConnection</code> in a shared <code>@TestConfiguration</code></td></tr>
+      <tr><td>Mix of slices and <code>@SpringBootTest</code> variants</td><td>Fine for slices (they are cheap); keep <code>@SpringBootTest</code> variants to one or two</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Cache size:</strong> default maximum is 32 contexts, evicted LRU. Change it with the system property <code>spring.test.context.cache.maxSize</code> (or in a <code>spring.properties</code> file on the test classpath). Every cached context holds threads, connection pools and containers, so a smaller cache can reduce memory and connection exhaustion.</li>
+    <li><strong>Visibility:</strong> set <code>logging.level.org.springframework.test.context.cache=DEBUG</code> to log cache hits, misses and size.</li>
+    <li>Contexts are shared only within one JVM. Surefire/Gradle forks each have their own cache.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "The first thing I check in a slow suite is how many Spring contexts start. I turn on the cache debug log, count the misses, and then remove <code>@DirtiesContext</code> and unify mocks and properties into one base class. That alone often cuts suite time by more than half."</div>
+</div>
+
+<hr>
+
+<div id="testcontainers">
+  <h2>Testcontainers: real infrastructure in tests</h2>
+  <p><strong>Testcontainers</strong> is a Java library that starts throwaway Docker containers (PostgreSQL, Kafka, Redis, MongoDB, LocalStack...) from a JUnit test and gives you their host and mapped port.</p>
+  <h3>Why not H2?</h3>
+  <ul>
+    <li><strong>SQL dialect differences:</strong> H2 compatibility modes do not cover PostgreSQL features such as <code>jsonb</code>, arrays, <code>ON CONFLICT</code>, window function details, partial indexes, sequences behavior.</li>
+    <li><strong>Migrations:</strong> your Flyway scripts are written for PostgreSQL; on H2 they either fail or you maintain a second set, which defeats the purpose.</li>
+    <li><strong>Native queries and types:</strong> <code>@Query(nativeQuery = true)</code>, JSON columns, enums, case sensitivity and locking (<code>SELECT ... FOR UPDATE SKIP LOCKED</code>) behave differently.</li>
+    <li><strong>False confidence:</strong> a test that passes on H2 proves the code works on H2. Same argument for embedded Kafka vs a real broker and for in-memory Redis fakes.</li>
+  </ul>
+  <h3>Dependencies</h3>
+  <pre>&lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-testcontainers&lt;/artifactId&gt;&lt;scope&gt;test&lt;/scope&gt;&lt;/dependency&gt;
+&lt;dependency&gt;&lt;groupId&gt;org.testcontainers&lt;/groupId&gt;&lt;artifactId&gt;junit-jupiter&lt;/artifactId&gt;&lt;scope&gt;test&lt;/scope&gt;&lt;/dependency&gt;
+&lt;dependency&gt;&lt;groupId&gt;org.testcontainers&lt;/groupId&gt;&lt;artifactId&gt;postgresql&lt;/artifactId&gt;&lt;scope&gt;test&lt;/scope&gt;&lt;/dependency&gt;
+&lt;dependency&gt;&lt;groupId&gt;org.testcontainers&lt;/groupId&gt;&lt;artifactId&gt;kafka&lt;/artifactId&gt;&lt;scope&gt;test&lt;/scope&gt;&lt;/dependency&gt;</pre>
+  <h3><code>@Testcontainers</code>, <code>@Container</code> and <code>@ServiceConnection</code></h3>
+  <ul>
+    <li><strong><code>@Testcontainers</code></strong> is a JUnit 5 extension that starts and stops fields annotated with <strong><code>@Container</code></strong>. A <code>static</code> field is shared by all tests in the class; an instance field is restarted per test.</li>
+    <li><strong><code>@ServiceConnection</code></strong> (Boot 3.1+) makes Boot create <code>ConnectionDetails</code> beans from the container (JDBC URL, username, password, bootstrap servers). These take precedence over <code>spring.datasource.*</code> or <code>spring.kafka.*</code> properties. It supports common containers such as PostgreSQL, MySQL, Kafka, MongoDB, Redis (by image name), RabbitMQ, Elasticsearch and others.</li>
+    <li><strong><code>@DynamicPropertySource</code></strong> is the general mechanism for containers without service connection support, or for your own properties (for example a WireMock base URL).</li>
+    <li><strong><code>GenericContainer</code>:</strong> Boot cannot infer the service from a generic image reliably, so name it: <code>@ServiceConnection(name = "redis")</code>.</li>
+    <li><strong>AWS services:</strong> a LocalStack container gets a service connection from Spring Cloud AWS; see <a href="/spring-boot/aws-integration/#localstack">LocalStack</a>.</li>
+  </ul>
+  <pre>@Container @ServiceConnection(name = "redis")         // generic image: tell Boot which service it is
+static GenericContainer&lt;?&gt; redis = new GenericContainer&lt;&gt;("redis:7-alpine").withExposedPorts(6379);</pre>
+  <pre>@SpringBootTest
+@Testcontainers
+class OrderEventsIT {
+
+    @Container @ServiceConnection
+    static PostgreSQLContainer&lt;?&gt; postgres = new PostgreSQLContainer&lt;&gt;("postgres:16-alpine");
+
+    @Container @ServiceConnection
+    static KafkaContainer kafka = new KafkaContainer("apache/kafka:3.8.0");   // org.testcontainers.kafka
+
+    @Container
+    static GenericContainer&lt;?&gt; fraud = new GenericContainer&lt;&gt;("acme/fraud-stub:1.4").withExposedPorts(8080);
+
+    @DynamicPropertySource                              // no service connection for a custom container
+    static void fraudProperties(DynamicPropertyRegistry registry) {
+        registry.add("fraud.base-url", () -&gt; "http://" + fraud.getHost() + ":" + fraud.getMappedPort(8080));
+    }
+
+    @Autowired KafkaTemplate&lt;String, OrderPlaced&gt; kafkaTemplate;
+    @Autowired ShipmentRepository shipments;
+
+    @Test
+    void createsShipmentWhenOrderPlacedEventArrives() {
+        kafkaTemplate.send("orders.placed", "order-42", new OrderPlaced(42L));
+
+        await().atMost(Duration.ofSeconds(10))
+               .untilAsserted(() -&gt; assertThat(shipments.findByOrderId(42L)).isPresent());
+    }
+}</pre>
+  <h3>Singleton containers and reuse</h3>
+  <p>Containers declared with <code>@Container</code> in each test class start and stop per class. For a big suite, start them <strong>once per JVM</strong>:</p>
+  <pre>@TestConfiguration(proxyBeanMethods = false)
+public class TestcontainersConfiguration {
+
+    @Bean @ServiceConnection
+    PostgreSQLContainer&lt;?&gt; postgres() {
+        return new PostgreSQLContainer&lt;&gt;("postgres:16-alpine");   // Boot starts it and stops it with the context
+    }
+
+    @Bean @ServiceConnection
+    KafkaContainer kafka() {
+        return new KafkaContainer("apache/kafka:3.8.0");
+    }
+}
+
+// Classic alternative: a static container started once in an abstract base class
+abstract class AbstractIT {
+    static final PostgreSQLContainer&lt;?&gt; POSTGRES = new PostgreSQLContainer&lt;&gt;("postgres:16-alpine");
+    static { POSTGRES.start(); }                        // stopped by Ryuk when the JVM exits
+}</pre>
+  <ul>
+    <li>Declaring containers as <strong>beans</strong> in a shared <code>@TestConfiguration</code> ties them to the cached context, so every test class that imports the same configuration reuses both the context and the containers.</li>
+    <li><strong>Reuse across runs (local only):</strong> <code>.withReuse(true)</code> plus <code>testcontainers.reuse.enable=true</code> in <code>~/.testcontainers.properties</code> keeps the container alive between test runs. Do not rely on it in CI.</li>
+  </ul>
+  <h3>Running the app locally with Testcontainers</h3>
+  <p>Boot 3.1+ can reuse the same configuration to run the application during development, with no local database installation:</p>
+  <pre>// src/test/java/com/shop/TestOrderServiceApplication.java
+public class TestOrderServiceApplication {
+    public static void main(String[] args) {
+        SpringApplication.from(OrderServiceApplication::main)
+                .with(TestcontainersConfiguration.class)
+                .run(args);
+    }
+}
+// run with: ./mvnw spring-boot:test-run   or   ./gradlew bootTestRun</pre>
+  <div class="warn-box"><b>Pitfall:</b> pin image tags (<code>postgres:16-alpine</code>, not <code>latest</code>) and match the production major version. A floating tag makes the build non-reproducible and can break CI overnight.</div>
+</div>
+
+<hr>
+
+<div id="transactional-tests">
+  <h2><code>@Transactional</code> in tests</h2>
+  <p>When a test method (or class) is <code>@Transactional</code>, the TestContext framework starts a transaction before the test and <strong>rolls it back</strong> afterwards. <code>@DataJpaTest</code>, <code>@DataJdbcTest</code> and <code>@JdbcTest</code> are transactional by default. It gives you isolation for free, but it changes the behavior you are testing.</p>
+  <ul>
+    <li><strong>Keeping data:</strong> <code>@Commit</code> (or <code>@Rollback(false)</code>) on the method or class commits instead; <code>TestTransaction</code> controls the transaction from inside the test.</li>
+    <li><strong>Hides flush problems:</strong> Hibernate may never send the SQL, so unique constraint, not-null and <code>@Version</code> checks and database triggers never fire. Call <code>flush()</code> explicitly.</li>
+    <li><strong>Hides the real transaction boundary:</strong> production code with the default <code>REQUIRED</code> propagation joins the test transaction, so you never test where the service's transaction really starts, commits or rolls back.</li>
+    <li><strong>Hides lazy loading bugs:</strong> the persistence context stays open for the whole test, so accessing a lazy collection works in the test and throws <code>LazyInitializationException</code> in production.</li>
+    <li><strong>First-level cache:</strong> <code>findById</code> returns the same in-memory instance you just saved; call <code>clear()</code> so you read from the database.</li>
+    <li><strong>No commit:</strong> <code>@TransactionalEventListener(phase = AFTER_COMMIT)</code> listeners never fire, and <code>REQUIRES_NEW</code> work in another transaction is not rolled back.</li>
+    <li><strong>Does not cover server threads:</strong> useless for <code>RANDOM_PORT</code> tests (see above).</li>
+  </ul>
+  <pre>@Test
+@Transactional
+void lazyLinesLoadedOnlyInsideTransaction() {
+    Long id = orderService.place(cmd).id();
+    em.flush();
+    em.clear();                                        // simulate a new request: empty persistence context
+
+    Order order = orders.findById(id).orElseThrow();
+    assertThat(order.getLines()).hasSize(2);           // still inside tx: passes here, may fail in prod
+}
+
+// Commit inside a test when you really need it
+TestTransaction.flagForCommit();
+TestTransaction.end();                                 // AFTER_COMMIT listeners now run</pre>
+  <p>Background on propagation, lazy loading and transaction boundaries: <a href="/spring-boot/transactions/">Transactions</a> and <a href="/spring-boot/spring-data-jpa/">Spring Data JPA</a>.</p>
+  <div class="tip-box"><b>Interview tip:</b> "For repository slices I like transactional rollback. For service-level integration tests I prefer no test transaction and a table cleanup step, because I want the real commit, the real flush, and the same lazy-loading behavior as production."</div>
+</div>
+
+<hr>
+
+<div id="security-testing">
+  <h2>Security testing</h2>
+  <p><code>spring-security-test</code> provides annotations and MockMvc post-processors to run a request as a given user without a real login or a real token.</p>
+  <pre>@Test
+@WithMockUser(username = "alice", roles = "ADMIN")    // populates the SecurityContext with a UsernamePasswordAuthenticationToken
+void adminCanCancel() throws Exception {
+    mvc.perform(post("/api/orders/42/cancel").with(csrf())).andExpect(status().isNoContent());
+}
+
+@Test
+void resourceServerChecksScope() throws Exception {
+    mvc.perform(get("/api/orders/42")
+                .with(jwt().jwt(j -&gt; j.subject("alice").claim("tenant", "acme"))
+                           .authorities(new SimpleGrantedAuthority("SCOPE_orders.read"))))
+       .andExpect(status().isOk());
+}
+
+@Test
+void anonymousIsRejected() throws Exception {
+    mvc.perform(get("/api/orders/42")).andExpect(status().isUnauthorized());
+}
+
+@Test
+void missingWriteScopeIsForbidden() throws Exception {
+    mvc.perform(post("/api/orders").with(jwt())        // authenticated, but no SCOPE_orders.write
+                .contentType(MediaType.APPLICATION_JSON).content(validJson))
+       .andExpect(status().isForbidden());
+}</pre>
+  <p>In a <code>@WebMvcTest</code>, your <code>SecurityFilterChain</code> is in a <code>@Configuration</code> class the slice does not scan: add <code>@Import(SecurityConfig.class)</code>, otherwise Boot's default security applies and your rules are untested.</p>
+  <h3>Method security</h3>
+  <p><code>@PreAuthorize</code> is enforced by a proxy around the service bean, so test it on the injected bean (never on an instance created with <code>new</code>) and assert <code>AccessDeniedException</code>.</p>
+  <pre>@SpringBootTest
+class OrderServiceSecurityTest {
+    @Autowired OrderService orderService;              // the proxied bean
+
+    @Test
+    @WithMockUser(username = "bob", roles = "CUSTOMER")
+    void customerCannotRefundOthersOrder() {
+        assertThatThrownBy(() -&gt; orderService.refund(42L))     // @PreAuthorize("hasRole('ADMIN')")
+                .isInstanceOf(AccessDeniedException.class);
+    }
+
+    @Test
+    @WithUserDetails("alice@shop.example")            // loads the principal from your UserDetailsService
+    void adminCanRefund() {
+        assertThatCode(() -&gt; orderService.refund(42L)).doesNotThrowAnyException();
+    }
+}</pre>
+  <ul>
+    <li><code>@WithMockUser</code> builds a principal from the annotation; <code>@WithUserDetails</code> uses your real <code>UserDetailsService</code>, so custom principal types and authorities are realistic.</li>
+    <li><code>jwt()</code> skips token decoding entirely; to test the real decoder and issuer validation, use an integration test with a test identity provider container or a locally signed token.</li>
+    <li>Always test the negative paths: 401 without credentials, 403 with the wrong role or scope.</li>
+  </ul>
+  <p>How the filter chain and tokens work: <a href="/spring-boot/spring-security/">Spring Security</a> and <a href="/spring-boot/jwt-oauth2-oidc/">JWT, OAuth2 and OIDC</a>.</p>
+</div>
+
+<hr>
+
+<div id="external-http">
+  <h2>Testing external HTTP calls</h2>
+  <p>Your service's HTTP clients are where timeouts, retries, error mapping and serialization go wrong. Mocking the client bean skips all of that, so test the client against a fake server instead. Which client you build (<code>RestClient</code>, <code>WebClient</code>, <code>@HttpExchange</code> interfaces) is covered in <a href="/spring-boot/spring-cloud-microservices/#http-clients">HTTP clients</a>.</p>
+  <table>
+    <thead>
+      <tr><th>Tool</th><th>How it works</th><th>Good for</th><th>Cannot test</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>MockRestServiceServer</code> via <code>@RestClientTest</code></td><td>In-process: replaces the request factory of <code>RestClient</code>/<code>RestTemplate</code></td><td>URL, headers, body, JSON mapping, 4xx/5xx mapping; fast slice</td><td>Real sockets: read timeouts, connection pools, TLS</td></tr>
+      <tr><td><strong>WireMock</strong> (JUnit extension, <code>wiremock-spring-boot</code>, or a Testcontainers module)</td><td>Real HTTP server on a random port</td><td>Delays, faults, connection resets, retries, circuit breakers</td><td>Behavior of the real provider (use contracts)</td></tr>
+      <tr><td><code>MockWebServer</code> (OkHttp)</td><td>Lightweight real HTTP server with a response queue</td><td>Common for <code>WebClient</code> tests</td><td>Same as WireMock, with fewer matching features</td></tr>
+    </tbody>
+  </table>
+
+  <h3><code>@RestClientTest</code> with <code>MockRestServiceServer</code></h3>
+  <p><code>@RestClientTest(PaymentClient.class)</code> starts a slice with Jackson, the auto-configured <code>RestClient.Builder</code> and <code>RestTemplateBuilder</code>, and the named client. <code>MockRestServiceServer</code> is bound to those builders, so the client must be built from the injected builder, not from <code>RestClient.create()</code>.</p>
+  <pre>@RestClientTest(PaymentClient.class)
+@TestPropertySource(properties = "payments.base-url=http://payments")
+class PaymentClientTest {
+    @Autowired PaymentClient client;                   // built from the auto-configured RestClient.Builder
+    @Autowired MockRestServiceServer server;
+
+    @Test
+    void mapsApprovedResponse() {
+        server.expect(requestTo("http://payments/payments/42"))
+              .andExpect(method(HttpMethod.GET))
+              .andRespond(withSuccess("""
+                  {"status":"APPROVED","transactionId":"txn-1"}
+                  """, MediaType.APPLICATION_JSON));
+
+        assertThat(client.status(42L).approved()).isTrue();
+        server.verify();                               // every expectation was met
+    }
+
+    @Test
+    void mapsServerErrorToDomainException() {
+        server.expect(requestTo("http://payments/payments/42")).andRespond(withServerError());
+
+        assertThatThrownBy(() -&gt; client.status(42L)).isInstanceOf(PaymentUnavailableException.class);
+    }
+}
+
+// Without a Spring context: bind to a builder yourself (Spring Framework 6.1+ for RestClient)
+RestClient.Builder builder = RestClient.builder().baseUrl("http://payments");
+MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+PaymentClient client = new PaymentClient(builder.build());</pre>
+
+  <h3>WireMock for real HTTP, latency and faults</h3>
+  <p><strong>WireMock</strong> runs a real HTTP server that returns stubbed responses. Unlike <code>MockRestServiceServer</code>, it exercises the real HTTP stack, so it is the tool for "how do you test a 3-second downstream timeout?". Use the JUnit 5 <code>WireMockExtension</code>, or <code>@EnableWireMock</code> from the <code>wiremock-spring-boot</code> integration.</p>
+  <pre>@SpringBootTest
+class PaymentClientIT {
+
+    @RegisterExtension
+    static WireMockExtension paymentsApi = WireMockExtension.newInstance()
+            .options(wireMockConfig().dynamicPort()).build();
+
+    @DynamicPropertySource
+    static void props(DynamicPropertyRegistry r) {
+        r.add("payments.base-url", () -&gt; paymentsApi.getRuntimeInfo().getHttpBaseUrl());
+        r.add("payments.read-timeout", () -&gt; "1s");   // short timeout in tests keeps them fast
+    }
+
+    @Autowired PaymentClient client;
+
+    @Test
+    void timesOutAndMapsToRetryableError() {
+        paymentsApi.stubFor(post(urlEqualTo("/payments"))
+                .willReturn(aResponse().withFixedDelay(3_000).withStatus(200)));   // slower than the client timeout
+
+        assertThatThrownBy(() -&gt; client.charge(42L, new BigDecimal("10.00")))
+                .isInstanceOf(PaymentUnavailableException.class);
+    }
+}</pre>
+  <h3>Unhappy paths every client needs</h3>
+  <ul>
+    <li><strong>Timeouts:</strong> a fixed delay longer than the read timeout; assert the mapped exception and that the test finishes quickly.</li>
+    <li><strong>5xx and 429:</strong> correct retry count (only for idempotent calls), then a clean error or fallback.</li>
+    <li><strong>Malformed or unexpected JSON:</strong> unknown fields, missing fields, an HTML error page with status 200.</li>
+    <li><strong>Connection faults:</strong> <code>Fault.CONNECTION_RESET_BY_PEER</code>, <code>Fault.EMPTY_RESPONSE</code>.</li>
+    <li><strong>Sustained failure:</strong> the circuit breaker opens and calls fail fast. Scenario walkthrough in <a href="#q10-downstream">Q10</a>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="async-testing">
+  <h2>Testing messaging, async code, events and scheduled jobs</h2>
+  <h3>Awaitility for anything eventually consistent</h3>
+  <p><strong>Awaitility</strong> polls a condition until it passes or a timeout expires. It replaces <code>Thread.sleep</code>, which is either too short (flaky) or too long (slow).</p>
+  <pre>// Wrong: arbitrary sleep
+orderService.place(cmd);
+Thread.sleep(2000);
+assertThat(emails.sent()).hasSize(1);
+
+// Right: poll until true, fail after 5 s
+orderService.place(cmd);
+await().atMost(Duration.ofSeconds(5))
+       .pollInterval(Duration.ofMillis(100))
+       .untilAsserted(() -&gt; assertThat(emails.sent()).hasSize(1));</pre>
+  <p>How <code>@Async</code>, events and scheduling work internally: <a href="/spring-boot/async-scheduling-events/">Async, Scheduling and Events</a>. Why <code>@Async</code> is skipped without a proxy: <a href="/spring-boot/aspect-oriented-programming/">Aspect-Oriented Programming</a>.</p>
+  <h3>Strategies for <code>@Async</code></h3>
+  <ul>
+    <li><strong>Unit test the logic directly:</strong> without a Spring proxy, an <code>@Async</code> method runs synchronously on the calling thread.</li>
+    <li><strong>Integration test the behavior:</strong> let it run asynchronously and assert the outcome with Awaitility. If the method returns <code>CompletableFuture</code>, call <code>future.get(5, SECONDS)</code> or use AssertJ's <code>assertThat(future).succeedsWithin(Duration.ofSeconds(5))</code>.</li>
+  </ul>
+  <h3>Kafka: Testcontainers or <code>@EmbeddedKafka</code></h3>
+  <p>Two ways to get a broker in tests. For consumers, send a real record and await the side effect (the Testcontainers example in <a href="#testcontainers">Testcontainers</a> does exactly that). For producers, read the topic back with a test consumer.</p>
+  <pre>@SpringBootTest
+@EmbeddedKafka(partitions = 1, topics = "orders.placed",
+               bootstrapServersProperty = "spring.kafka.bootstrap-servers")   // point Boot at the embedded broker
+class OrderPublisherTest {
+
+    @Autowired OrderService orderService;
+    @Autowired EmbeddedKafkaBroker broker;
+
+    @Test
+    void publishesOrderPlaced() {
+        Map&lt;String, Object&gt; props = KafkaTestUtils.consumerProps("test-group", "true", broker);
+        try (Consumer&lt;String, String&gt; consumer = new DefaultKafkaConsumerFactory&lt;&gt;(
+                props, new StringDeserializer(), new StringDeserializer()).createConsumer()) {
+            broker.consumeFromAnEmbeddedTopic(consumer, "orders.placed");
+
+            orderService.place(cmd);
+
+            ConsumerRecord&lt;String, String&gt; record = KafkaTestUtils.getSingleRecord(consumer, "orders.placed");
+            assertThat(record.key()).isEqualTo("order-42");
+        }
+    }
+}</pre>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th><code>@EmbeddedKafka</code> (<code>spring-kafka-test</code>)</th><th>Testcontainers <code>KafkaContainer</code> + <code>@ServiceConnection</code></th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Broker</td><td>In-JVM broker started by Spring Kafka</td><td>The real Kafka image in Docker</td></tr>
+      <tr><td>Needs Docker</td><td>No</td><td>Yes</td></tr>
+      <tr><td>Fidelity</td><td>Good for producer/consumer logic</td><td>Same version and config as production; also Schema Registry and other containers</td></tr>
+      <tr><td>Wiring</td><td><code>bootstrapServersProperty</code> or <code>spring.embedded.kafka.brokers</code></td><td>Automatic via <code>@ServiceConnection</code></td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>Use unique keys or topics per test; a consumer group shared across tests can receive records from a previous test.</li>
+    <li>For SQS, SNS and S3, use a LocalStack container; see <a href="/spring-boot/aws-integration/#localstack">LocalStack</a>. Messaging design (outbox, idempotent consumers) is in <a href="/spring-boot/spring-cloud-microservices/#messaging">Messaging</a>.</li>
+  </ul>
+  <h3>Application events</h3>
+  <pre>@SpringBootTest
+@RecordApplicationEvents                               // Spring Framework 5.3.3+
+class OrderEventsTest {
+    @Autowired ApplicationEvents events;
+    @Autowired OrderService orderService;
+
+    @Test
+    void publishesOrderPlaced() {
+        orderService.place(cmd);
+        assertThat(events.stream(OrderPlaced.class)).hasSize(1);
+    }
+}</pre>
+  <h3><code>@Scheduled</code> jobs and time</h3>
+  <ul>
+    <li><strong>Call the method directly</strong> in a test; you are testing what the job does, not that Spring's scheduler ticks. Disable scheduling in tests by putting <code>@EnableScheduling</code> on a configuration class guarded by a property, e.g. <code>@ConditionalOnProperty("app.scheduling.enabled")</code>.</li>
+    <li><strong>Inject a <code>Clock</code> bean</strong> instead of calling <code>Instant.now()</code>, so a test can freeze time.</li>
+  </ul>
+  <pre>@Bean Clock clock() { return Clock.systemUTC(); }
+
+@Service
+class ExpireUnpaidOrdersJob {
+    private final OrderRepository orders; private final Clock clock;
+    ExpireUnpaidOrdersJob(OrderRepository orders, Clock clock) { this.orders = orders; this.clock = clock; }
+
+    @Scheduled(cron = "0 */5 * * * *")
+    void expire() {
+        orders.expireUnpaidBefore(Instant.now(clock).minus(Duration.ofMinutes(30)));
+    }
+}
+
+// Unit test: fixed time, deterministic assertion
+var clock = Clock.fixed(Instant.parse("2026-01-01T10:00:00Z"), ZoneOffset.UTC);
+new ExpireUnpaidOrdersJob(orders, clock).expire();
+verify(orders).expireUnpaidBefore(Instant.parse("2026-01-01T09:30:00Z"));</pre>
+</div>
+
+<hr>
+
+<div id="other-test-tools">
+  <h2>Other testing tools you are expected to know</h2>
+  <h3><code>@ConfigurationProperties</code> and auto-configuration with <code>ApplicationContextRunner</code></h3>
+  <p><code>ApplicationContextRunner</code> builds a tiny context per assertion in milliseconds. It is the standard way to test configuration properties binding, validation and conditional beans.</p>
+  <pre>class PaymentsPropertiesTest {
+    private final ApplicationContextRunner runner = new ApplicationContextRunner()
+            .withUserConfiguration(PaymentsConfig.class);   // @EnableConfigurationProperties(PaymentsProperties.class)
+
+    @Test
+    void bindsTimeout() {
+        runner.withPropertyValues("payments.base-url=https://pay", "payments.timeout=2s")
+              .run(ctx -&gt; {
+                  assertThat(ctx).hasSingleBean(PaymentsProperties.class);
+                  assertThat(ctx.getBean(PaymentsProperties.class).timeout()).isEqualTo(Duration.ofSeconds(2));
+              });
+    }
+
+    @Test
+    void failsFastWithoutBaseUrl() {                     // @Validated + @NotBlank on baseUrl
+        runner.run(ctx -&gt; assertThat(ctx).hasFailed());
+    }
+}</pre>
+  <h3>Configuration helpers</h3>
+  <table>
+    <thead>
+      <tr><th>Annotation / tool</th><th>Purpose</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>@TestConfiguration</code></td><td>Extra beans for tests; not picked up by component scanning, so it must be imported or nested</td></tr>
+      <tr><td><code>@Import</code></td><td>Add a configuration class (e.g. <code>SecurityConfig</code>, <code>TestcontainersConfiguration</code>) to a slice or test</td></tr>
+      <tr><td><code>@TestPropertySource</code></td><td>Override properties with highest precedence for that test class</td></tr>
+      <tr><td><code>@ActiveProfiles("test")</code></td><td>Activate profiles; keep it to one shared profile to protect the context cache</td></tr>
+      <tr><td><code>@DynamicPropertySource</code></td><td>Properties computed at runtime (container ports)</td></tr>
+      <tr><td><code>@Sql("/sql/orders.sql")</code></td><td>Run SQL scripts before (default) or after a test method to seed or clean data</td></tr>
+      <tr><td><code>@MockitoSpyBean</code></td><td>Wrap a real bean in a Mockito spy to verify calls or stub one method; replaces <code>@SpyBean</code></td></tr>
+      <tr><td><code>OutputCaptureExtension</code></td><td>Assert on log/console output: inject <code>CapturedOutput</code></td></tr>
+    </tbody>
+  </table>
+  <pre>@ExtendWith(OutputCaptureExtension.class)
+class AuditLoggingTest {
+    @Test
+    void logsWithoutCardNumber(CapturedOutput output) {
+        auditLogger.paymentReceived(payment);
+        assertThat(output).contains("payment received").doesNotContain("4111111111111111");
+    }
+}</pre>
+</div>
+
+<hr>
+
+<div id="contract-testing">
+  <h2>Contract testing</h2>
+  <p>A <strong>contract test</strong> checks that two services agree on an API (HTTP or messages) without deploying both at the same time. In <strong>consumer-driven contracts</strong>, each consumer states exactly which requests it sends and which response fields it relies on; the provider then proves it satisfies every consumer's expectations. The provider can change anything no consumer uses, and a breaking change fails the provider's build, not production.</p>
+  <h3>Pact</h3>
+  <pre>Consumer (order-service)                Pact Broker              Provider (payment-service)
+  unit test against Pact mock server
+      |  writes pact JSON  -----------&gt;  stores pact, versions
+      |                                       |  -----------&gt;  replays each interaction
+      |                                       |  &lt;-----------  publishes verification result
+  can-i-deploy order-service@sha to prod? &lt;--+--&gt;  can-i-deploy payment-service@sha?</pre>
+  <pre>// Consumer side (order-service)
+@ExtendWith(PactConsumerTestExt.class)
+@PactTestFor(providerName = "payment-service")
+class PaymentClientPactTest {
+
+    @Pact(consumer = "order-service")
+    V4Pact paymentStatus(PactDslWithProvider builder) {
+        return builder
+                .given("payment 42 is approved")                       // provider state
+                .uponReceiving("get payment status")
+                    .path("/payments/42").method("GET")
+                .willRespondWith()
+                    .status(200)
+                    .body(new PactDslJsonBody()
+                            .stringType("status", "APPROVED")          // match by type, not exact value
+                            .stringType("transactionId", "txn-1"))
+                .toPact(V4Pact.class);
+    }
+
+    @Test
+    void readsStatus(MockServer mockServer) {
+        var client = new PaymentClient(RestClient.builder().baseUrl(mockServer.getUrl()).build());
+        assertThat(client.status(42L).approved()).isTrue();
+    }
+}
+
+// Provider side (payment-service)
+@Provider("payment-service")
+@PactBroker                                            // fetch pacts from the broker
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+class PaymentProviderPactTest {
+    @LocalServerPort int port;
+    @Autowired PaymentRepository payments;
+
+    @BeforeEach
+    void target(PactVerificationContext ctx) { ctx.setTarget(new HttpTestTarget("localhost", port)); }
+
+    @TestTemplate
+    @ExtendWith(PactVerificationInvocationContextProvider.class)
+    void verify(PactVerificationContext ctx) { ctx.verifyInteraction(); }
+
+    @State("payment 42 is approved")
+    void approvedPayment() { payments.save(Payment.approved(42L, "txn-1")); }
+}</pre>
+  <p>In CI, each service asks the broker before deploying: <code>pact-broker can-i-deploy --pacticipant order-service --version $GIT_SHA --to-environment production</code>. It answers yes only if this version's contracts have been verified against the versions currently deployed.</p>
+  <h3>Spring Cloud Contract</h3>
+  <p><strong>Spring Cloud Contract</strong> is <strong>provider-driven in workflow</strong> (contracts live in the provider repo, although consumers can propose them by pull request). Contracts are written in a Groovy, YAML, Java or Kotlin DSL. The build plugin then:</p>
+  <ul>
+    <li><strong>generates provider tests</strong> (they extend a base class you write that sets up MockMvc or the web context) that verify the provider implementation, and</li>
+    <li><strong>generates WireMock stubs</strong> packaged as a <code>stubs</code> jar, which consumers run with <strong>Stub Runner</strong>: <code>@AutoConfigureStubRunner(ids = "com.shop:payment-service:+:stubs:8090")</code>.</li>
+  </ul>
+  <pre># payment-service/src/test/resources/contracts/getPaymentStatus.yml
+request:
+  method: GET
+  url: /payments/42
+response:
+  status: 200
+  headers:
+    Content-Type: application/json
+  body:
+    status: APPROVED
+    transactionId: txn-1</pre>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>Pact</th><th>Spring Cloud Contract</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Who writes the contract</td><td>Consumer, in its tests</td><td>Provider repo (consumers may contribute)</td></tr>
+      <tr><td>Contract format</td><td>Pact JSON generated from consumer tests</td><td>Groovy/YAML/Java/Kotlin DSL</td></tr>
+      <tr><td>Sharing</td><td>Pact Broker / PactFlow</td><td>Stubs jar in Maven repo (or Git)</td></tr>
+      <tr><td>Provider verification</td><td>Replays pacts against running provider</td><td>Generated JUnit tests</td></tr>
+      <tr><td>Consumer side</td><td>Pact mock server</td><td>Stub Runner with WireMock stubs</td></tr>
+      <tr><td>Polyglot</td><td>Yes (JVM, JS, Go, .NET, Python...)</td><td>JVM-centric (Docker mode for others)</td></tr>
+      <tr><td>Deployment gate</td><td><code>can-i-deploy</code> with environments</td><td>No built-in equivalent</td></tr>
+    </tbody>
+  </table>
+  <div class="note-box"><b>Note:</b> contract tests verify the <strong>shape and semantics of the interface</strong>, not the business behavior of the provider. They replace most cross-service E2E tests, which are slow, flaky and need a full environment. Keep a few E2E smoke tests for critical journeys on top.</div>
+</div>
+
+<hr>
+
+<div id="quality-tools">
+  <h2>Test quality, speed and hygiene</h2>
+  <h3>Mutation testing with PIT</h3>
+  <p><strong>Mutation testing</strong> changes your production code in small ways (flip <code>&gt;</code> to <code>&gt;=</code>, remove a method call, return <code>null</code>) and reruns the tests. If no test fails, the <strong>mutant survived</strong>: that line is executed but not really asserted. <strong>PIT</strong> (<code>pitest-maven</code> with <code>pitest-junit5-plugin</code>) is the standard JVM tool. Run it on domain modules or in a nightly job; it is slow on a whole codebase.</p>
+  <h3>ArchUnit for architecture rules</h3>
+  <pre>@AnalyzeClasses(packages = "com.shop.orders")
+class ArchitectureTest {
+
+    @ArchTest
+    static final ArchRule controllersDoNotUseRepositories =
+            noClasses().that().resideInAPackage("..web..")
+                       .should().dependOnClassesThat().resideInAPackage("..repository..");
+
+    @ArchTest
+    static final ArchRule noFieldInjection =
+            noFields().should().beAnnotatedWith(Autowired.class);
+}</pre>
+  <p>With <strong>Spring Modulith</strong>, one test verifies that application modules only use each other's public API and have no cycles:</p>
+  <pre>@Test
+void verifiesModuleStructure() {
+    ApplicationModules.of(OrderServiceApplication.class).verify();
+}</pre>
+  <p>More on module boundaries in <a href="/spring-boot/spring-cloud-microservices/#modulith">Spring Modulith</a>.</p>
+  <h3>Coverage</h3>
+  <ul>
+    <li><strong>JaCoCo</strong> measures line and branch coverage. A common gate is 70-80% on changed code in the pull request, not a global number.</li>
+    <li><strong>Coverage is not quality:</strong> a test with no assertions gives 100% coverage. Use coverage to find untested code, mutation score to judge the assertions.</li>
+    <li>Exclude generated code, configuration classes and DTOs instead of writing tests just to raise the number.</li>
+  </ul>
+  <h3>Flaky test prevention</h3>
+  <ul>
+    <li>No <code>Thread.sleep</code>; use Awaitility with a clear timeout.</li>
+    <li>No dependence on test order or shared mutable state; unique IDs per test, clean tables before (not after) each test.</li>
+    <li>Inject <code>Clock</code>; never assert on <code>LocalDate.now()</code> near midnight or across time zones.</li>
+    <li>Random ports and Testcontainers instead of fixed ports and shared environments.</li>
+    <li>Quarantine a flaky test immediately with a ticket; a red build people ignore is worse than a missing test.</li>
+  </ul>
+  <h3>Parallel execution</h3>
+  <pre># src/test/resources/junit-platform.properties
+junit.jupiter.execution.parallel.enabled=true
+junit.jupiter.execution.parallel.mode.default=same_thread
+junit.jupiter.execution.parallel.mode.classes.default=concurrent</pre>
+  <ul>
+    <li>Run test <strong>classes</strong> concurrently but methods in the same thread; Spring integration tests share a cached context, so they must not depend on mutable shared state (database rows, mock stubbing).</li>
+    <li>Alternatively, fork JVMs (<code>forkCount</code> in <a href="#surefire-failsafe">Surefire/Failsafe</a>) for isolation. Each fork has its own context cache and containers.</li>
+  </ul>
+  <h3>Naming and test data</h3>
+  <ul>
+    <li><strong>Names that describe behavior:</strong> <code>given_declinedPayment_when_place_then_orderNotSaved</code> or <code>placeOrder_rejectsDeclinedPayment</code>; use <code>@DisplayName</code> and <code>@Nested</code> for grouping.</li>
+    <li><strong>Test data builders:</strong> one builder with valid defaults; each test overrides only the field it cares about.</li>
+  </ul>
+  <pre>Order order = anOrder().withCustomer("cust-1").withStatus(OrderStatus.OPEN).withLine("SKU-1", 2).build();</pre>
+</div>
+
+<hr>
+
+<div id="surefire-failsafe">
+  <h2>Surefire vs Failsafe: unit and integration test phases</h2>
+  <p>Maven runs tests with two plugins. Splitting them lets the fast feedback loop stay fast and gives integration tests a proper setup and teardown phase. Maven lifecycle basics are on <a href="/spring-boot/maven/">Maven</a>.</p>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>Surefire (<code>maven-surefire-plugin</code>)</th><th>Failsafe (<code>maven-failsafe-plugin</code>)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Phase</td><td><code>test</code></td><td><code>integration-test</code>, then <code>verify</code></td></tr>
+      <tr><td>Default includes</td><td><code>**/Test*.java</code>, <code>**/*Test.java</code>, <code>**/*Tests.java</code>, <code>**/*TestCase.java</code></td><td><code>**/IT*.java</code>, <code>**/*IT.java</code>, <code>**/*ITCase.java</code></td></tr>
+      <tr><td>Typical content</td><td>Unit tests and slices</td><td><code>@SpringBootTest</code> with Testcontainers, WireMock</td></tr>
+      <tr><td>On failure</td><td>Fails the build immediately</td><td>Records failures in <code>integration-test</code>, fails the build in <code>verify</code>, so <code>post-integration-test</code> cleanup still runs</td></tr>
+      <tr><td>Skip</td><td><code>-DskipTests</code> (skips both)</td><td><code>-DskipITs</code> (Failsafe only)</td></tr>
+    </tbody>
+  </table>
+  <pre>&lt;!-- spring-boot-starter-parent preconfigures the executions; you only declare the plugin --&gt;
+&lt;build&gt;
+  &lt;plugins&gt;
+    &lt;plugin&gt;
+      &lt;groupId&gt;org.apache.maven.plugins&lt;/groupId&gt;
+      &lt;artifactId&gt;maven-failsafe-plugin&lt;/artifactId&gt;
+    &lt;/plugin&gt;
+  &lt;/plugins&gt;
+&lt;/build&gt;</pre>
+  <pre>./mvnw test        # Surefire only: unit + slice tests, the inner dev loop
+./mvnw verify      # Surefire, package, then Failsafe: what CI runs
+./mvnw verify -DskipITs   # quick packaging without the slow integration tests</pre>
+  <ul>
+    <li><strong>Naming is the switch:</strong> <code>PlaceOrderIT</code> runs in Failsafe, <code>OrderControllerTest</code> in Surefire. A class named <code>PlaceOrderIntegrationTest</code> ends with <code>Test</code> and silently runs in Surefire.</li>
+    <li><strong>Run <code>verify</code>, not <code>integration-test</code>:</strong> invoking the <code>integration-test</code> phase directly never reaches the goal that fails the build, so a red IT can look green.</li>
+    <li><strong>Fat jar caveat:</strong> Failsafe puts the packaged jar on the test classpath by default, but a repackaged Boot jar keeps classes under <code>BOOT-INF/classes</code>. The Boot parent therefore sets Failsafe's <code>classesDirectory</code> to <code>target/classes</code>; without the parent, set it yourself.</li>
+    <li>Gradle has no built-in equivalent: create a separate <code>integrationTest</code> source set or <code>Test</code> task (or use JVM Test Suites) and wire it into <code>check</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet: which test for which question?</h2>
+  <table>
+    <thead>
+      <tr><th>I want to verify...</th><th>Use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>A pricing rule or state transition</td><td>Unit test, Mockito, AssertJ</td></tr>
+      <tr><td>URL mapping, validation, 400/404 responses, JSON fields</td><td><code>@WebMvcTest</code> + MockMvc / <code>MockMvcTester</code></td></tr>
+      <tr><td>Who may call an endpoint</td><td><code>@WebMvcTest</code> + <code>@Import(SecurityConfig)</code> + <code>jwt()</code> / <code>@WithMockUser</code></td></tr>
+      <tr><td>A custom query, mapping or migration</td><td><code>@DataJpaTest</code> + PostgreSQL Testcontainer</td></tr>
+      <tr><td>Jackson serialization of a DTO</td><td><code>@JsonTest</code></td></tr>
+      <tr><td>My HTTP client's error and timeout handling</td><td><code>@RestClientTest</code> or WireMock</td></tr>
+      <tr><td>Property binding and conditional beans</td><td><code>ApplicationContextRunner</code></td></tr>
+      <tr><td>The whole flow: HTTP, transaction, DB, Kafka</td><td><code>@SpringBootTest(RANDOM_PORT)</code> + Testcontainers</td></tr>
+      <tr><td>An async listener or <code>@Async</code> side effect</td><td>Integration test + Awaitility</td></tr>
+      <tr><td>A Kafka producer or consumer</td><td>Kafka Testcontainer + <code>@ServiceConnection</code>, or <code>@EmbeddedKafka</code></td></tr>
+      <tr><td>Method security rules</td><td>Injected bean + <code>@WithMockUser</code>, expect <code>AccessDeniedException</code></td></tr>
+      <tr><td>Fast build vs full build</td><td><code>./mvnw test</code> (Surefire) vs <code>./mvnw verify</code> (Failsafe <code>*IT</code>)</td></tr>
+      <tr><td>Compatibility with another service</td><td>Pact or Spring Cloud Contract</td></tr>
+      <tr><td>Layering and dependency rules</td><td>ArchUnit</td></tr>
+      <tr><td>Whether tests actually assert anything</td><td>PIT mutation testing</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#q1-pyramid">What is your testing pyramid for a Spring Boot microservice?</a></li>
+    <li><a href="#testing-pyramid">What is the testing honeycomb and when does it fit better than the pyramid?</a></li>
+    <li><a href="#starter-test">What does <code>spring-boot-starter-test</code> contain, and what must you add yourself?</a></li>
+    <li><a href="#unit-tests">Why does constructor injection make unit testing easier? When do you use <code>ArgumentCaptor</code>, and what are strict stubs?</a></li>
+    <li><a href="#test-slices">What does <code>@WebMvcTest</code> load and not load, and why is my <code>@Service</code> bean missing in it?</a></li>
+    <li><a href="#q1-pyramid">Which test annotation for: controller validation, a custom JPQL query on Postgres, the whole flow with DB and Redis, rules in <code>PricingService</code>?</a></li>
+    <li><a href="#q3-webmvctest-vs-springboottest"><code>@WebMvcTest</code> vs <code>@SpringBootTest</code>: when to use which?</a></li>
+    <li><a href="#datajpatest">What does <code>@DataJpaTest</code> configure by default, and how do you use a real database with it?</a></li>
+    <li><a href="#springboottest">What are the <code>webEnvironment</code> options of <code>@SpringBootTest</code>?</a></li>
+    <li><a href="#springboottest">Why doesn't <code>@Transactional</code> on the test roll back data in a <code>RANDOM_PORT</code> test?</a></li>
+    <li><a href="#q2-mockbean">What is the difference between <code>@Mock</code>, <code>@MockBean</code> and <code>@MockitoBean</code>?</a></li>
+    <li><a href="#context-caching">How is the test context cache key computed, and what breaks caching?</a></li>
+    <li><a href="#q4-testcontainers">Why use Testcontainers instead of H2, and what does <code>@ServiceConnection</code> replace?</a></li>
+    <li><a href="#transactional-tests">What are the pitfalls of <code>@Transactional</code> on tests?</a></li>
+    <li><a href="#security-testing">How do you test secured endpoints and method security?</a></li>
+    <li><a href="#q7-async">How do you test <code>@Async</code> methods and events?</a></li>
+    <li><a href="#async-testing">How do you test a Kafka producer or consumer: <code>@EmbeddedKafka</code> or Testcontainers?</a></li>
+    <li><a href="#async-testing">How do you test a <code>@Scheduled</code> job or time-dependent code?</a></li>
+    <li><a href="#external-http">How do you test an HTTP client, and why is <code>MockRestServiceServer</code> not enough for a 3-second downstream timeout?</a></li>
+    <li><a href="#q5-contract">What is contract testing, how does Pact work, and how does it compare with Spring Cloud Contract?</a></li>
+    <li><a href="#surefire-failsafe">Surefire vs Failsafe: which tests run where, and why does CI run <code>mvn verify</code>?</a></li>
+    <li><a href="#q6-slow-suite">Your test suite takes 20 minutes: how do you speed it up?</a></li>
+    <li><a href="#quality-tools">Why is coverage not a quality metric, and what is mutation testing?</a></li>
+    <li><a href="#q8-flaky">A test fails randomly on CI: how do you find the cause?</a></li>
+    <li><a href="#q1-pyramid">Describe your testing strategy in 2 minutes.</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="testing-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-pyramid">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">Unit vs slice vs integration tests: what is your testing pyramid?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A <strong>unit test</strong> tests one class with mocked collaborators and no Spring context. A <strong>slice test</strong> starts only one layer of Spring (<code>@WebMvcTest</code>, <code>@DataJpaTest</code>). An <strong>integration test</strong> starts the full application (<code>@SpringBootTest</code>) against real infrastructure in Testcontainers. My pyramid is roughly 60-70% unit, 15-20% slice, 10-15% integration, plus contract tests between services and a handful of E2E smoke tests, adjusted toward more integration tests when the service is mostly integration code.</p>
+      <h4>The layers, with what each one catches</h4>
+      <table>
+        <thead>
+          <tr><th>Layer</th><th>Example</th><th>Catches</th><th>Misses</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Unit</td><td><code>OrderServiceTest</code> with <code>@Mock PaymentClient</code></td><td>Logic, branches, edge cases</td><td>Wiring, SQL, JSON, transactions</td></tr>
+          <tr><td>Web slice</td><td><code>@WebMvcTest(OrderController.class)</code></td><td>Mapping, validation, status codes, security rules, JSON</td><td>Service behavior, database</td></tr>
+          <tr><td>Data slice</td><td><code>@DataJpaTest</code> + Postgres container</td><td>Queries, mappings, constraints, migrations</td><td>Web, business flow</td></tr>
+          <tr><td>Integration</td><td><code>@SpringBootTest(RANDOM_PORT)</code> + Postgres + Kafka + WireMock</td><td>Wiring, config, transactions, serialization, async flows</td><td>Other services' real behavior</td></tr>
+          <tr><td>Contract</td><td>Pact consumer and provider tests</td><td>API and message incompatibilities</td><td>Business correctness of provider</td></tr>
+          <tr><td>E2E</td><td>Smoke test on staging</td><td>Deployment, infra, networking</td><td>Edge cases (too slow to cover)</td></tr>
+        </tbody>
+      </table>
+      <h4>One feature, tested at three levels</h4>
+      <pre>// Unit: the rule
+@Test void declinedPaymentDoesNotSaveOrder() { ... verifyNoInteractions(orders); }
+
+// Slice: the HTTP contract of my own API
+@WebMvcTest(OrderController.class)
+class OrderControllerTest {
+    @Test void declinedPaymentReturns402ProblemDetail() throws Exception {
+        given(orderService.place(any())).willThrow(new PaymentDeclinedException(42L));
+        mvc.perform(post("/api/orders").with(jwt()).contentType(APPLICATION_JSON).content(validJson))
+           .andExpect(status().isPaymentRequired())
+           .andExpect(jsonPath("$.type").value("https://shop.example/problems/payment-declined"));
+    }
+}
+
+// Integration: the real flow, real DB, stubbed payment provider
+class PlaceOrderIT extends BaseIT {
+    @Test void declinedPaymentLeavesNoOrderRow() {
+        paymentsApi.stubFor(post("/payments").willReturn(okJson("{\"status\":\"DECLINED\"}")));
+        var response = rest.postForEntity("/api/orders", cmd, ProblemDetail.class);
+        assertThat(response.getStatusCode().value()).isEqualTo(402);
+        assertThat(orderRepository.count()).isZero();
+    }
+}</pre>
+      <h4>Rules I follow</h4>
+      <ul>
+        <li>Test each behavior at the <strong>lowest level that can catch the bug</strong>. Do not re-test every validation rule in an integration test.</li>
+        <li>Integration tests cover the <strong>happy path plus the important failure paths</strong> of each flow (downstream timeout, duplicate message, constraint violation).</li>
+        <li>Real infrastructure via Testcontainers; mocks only at the edges you do not own (WireMock for external HTTP).</li>
+        <li>One shared context for integration tests, so adding a test costs seconds, not a new Spring startup.</li>
+      </ul>
+      <h4>Which annotation for which test?</h4>
+      <ul>
+        <li><strong>Controller validation and error mapping:</strong> <code>@WebMvcTest</code> + <code>@MockitoBean</code> services.</li>
+        <li><strong>A custom JPQL or native query against Postgres:</strong> <code>@DataJpaTest</code> + <code>@AutoConfigureTestDatabase(replace = NONE)</code> + a Postgres Testcontainer with <code>@ServiceConnection</code>.</li>
+        <li><strong>The whole order flow with database and Redis:</strong> <code>@SpringBootTest(webEnvironment = RANDOM_PORT)</code> + Testcontainers, run by Failsafe as <code>*IT</code>.</li>
+        <li><strong>Business rules in <code>PricingService</code>:</strong> plain JUnit + Mockito, no Spring.</li>
+      </ul>
+      <h4>My 2-minute testing strategy for a microservice</h4>
+      <p>A script you can say aloud, roughly 20 seconds per point:</p>
+      <ol>
+        <li><strong>Principle:</strong> "I test where the risk is, as fast as possible. Logic gets unit tests; boundaries get integration tests against real infrastructure; service-to-service compatibility gets contract tests; E2E is only a smoke layer."</li>
+        <li><strong>Unit tests:</strong> "Domain and service classes are tested with JUnit 5, Mockito and AssertJ, without Spring. Constructor injection makes that trivial. These run in milliseconds and cover branches and edge cases."</li>
+        <li><strong>Slice tests:</strong> "Controllers with <code>@WebMvcTest</code> and MockMvc or <code>MockMvcTester</code>: status codes, validation, error responses, JSON shape and security rules. Repositories with <code>@DataJpaTest</code> against a PostgreSQL Testcontainer, because H2 lies about dialect and migrations. HTTP clients with <code>@RestClientTest</code>."</li>
+        <li><strong>Integration tests:</strong> "A handful of <code>@SpringBootTest(RANDOM_PORT)</code> tests per service with Testcontainers for Postgres and Kafka using <code>@ServiceConnection</code>, and WireMock for downstream HTTP, including timeouts and 5xx. Async flows are asserted with Awaitility. They are named <code>*IT</code> and run by Failsafe in <code>mvn verify</code>."</li>
+        <li><strong>Speed:</strong> "All integration tests extend one base class with the same containers and the same <code>@MockitoBean</code> set, so Spring starts one context for the whole suite. No <code>@DirtiesContext</code>."</li>
+        <li><strong>Contracts:</strong> "Between services we use consumer-driven contracts with Pact. The provider verifies pacts in its pipeline, and <code>can-i-deploy</code> gates every deployment."</li>
+        <li><strong>E2E and quality gates:</strong> "A few E2E smoke tests after deployment to staging. JaCoCo coverage on changed code, PIT on core domain modules, ArchUnit for layering rules, and flaky tests get quarantined with a ticket the same day."</li>
+      </ol>
+      <p>End with a number that proves it works: "The whole suite runs in about four minutes on CI, with roughly 70% unit, 20% slice and 10% integration tests."</p>
+      <div class="ans-insight">Interview differentiator: "I don't treat the pyramid as a quota. I ask where the bugs come from. In a CRUD-heavy microservice most production incidents are at the boundaries: a migration, a serialization change, a timeout. So I invest in fast integration tests with real containers and keep unit tests for the code that has real logic. The pyramid shape is the outcome, not the goal."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-mockbean">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text"><code>@MockBean</code> vs <code>@Mock</code> (and <code>@MockitoBean</code> in 3.4+): what's the difference and why does it matter for test speed?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>@Mock</code> is pure Mockito: a mock object in the test instance, no Spring involved. <code>@MockBean</code> creates a Mockito mock and <strong>puts it into the Spring application context</strong>, replacing the real bean so other beans get it injected. Since Spring Boot 3.4, <code>@MockBean</code> and <code>@SpyBean</code> are deprecated in favor of Spring Framework 6.2's <code>@MockitoBean</code> and <code>@MockitoSpyBean</code>. Because bean overrides are part of the context cache key, every distinct combination of mocked beans forces a new application context, which is a top cause of slow suites.</p>
+      <h4>Side by side</h4>
+      <pre>// Unit test: no Spring, milliseconds
+@ExtendWith(MockitoExtension.class)
+class OrderServiceTest {
+    @Mock PaymentClient payments;
+    @InjectMocks OrderService service;
+}
+
+// Slice: the controller is a real bean, the service is replaced in the context
+@WebMvcTest(OrderController.class)
+class OrderControllerTest {
+    @MockitoBean OrderService orderService;            // was @MockBean before Boot 3.4
+}</pre>
+      <h4>Why it slows suites down</h4>
+      <p>Class A mocks <code>{PaymentClient}</code>, class B mocks <code>{PaymentClient, FraudClient}</code>: two cache keys, two full Spring Boot startups, two sets of connection pools. With 40 classes and 40 mock mixes you get up to 40 startups, and the cache evicts contexts beyond 32. The cache key and the fix (one abstract base class with one override set; WireMock and Testcontainers instead of bean mocks) are in <a href="#context-caching">Context caching</a> and <a href="#mockbean-vs-mockitobean"><code>@Mock</code> vs <code>@MockBean</code> vs <code>@MockitoBean</code></a>. Overrides are reset after each test, so stubbing does not leak between tests.</p>
+      <div class="warn-box"><b>Pitfall:</b> <code>@SpyBean</code> / <code>@MockitoSpyBean</code> on a bean behind an AOP proxy (for example <code>@Transactional</code>) spies the proxied bean; verifying internal self-calls will not work because self-invocation bypasses the proxy.</div>
+      <div class="ans-insight">Interview differentiator: "<code>@MockBean</code> is not a better <code>@Mock</code>; it is a context modification. I treat every bean override as having a cost of one potential Spring startup, so overrides live in one base class and integration tests use real containers and WireMock instead. When we moved to Boot 3.4 we migrated to <code>@MockitoBean</code>, which is largely a rename but cannot be declared inside <code>@Configuration</code> classes."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-webmvctest-vs-springboottest">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text"><code>@WebMvcTest</code> vs <code>@SpringBootTest</code>: when to use which?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Use <code>@WebMvcTest</code> to test the <strong>web layer contract</strong> of a controller: request mapping, validation, status codes, exception handling, JSON and security, with services mocked. It starts in a second or two. Use <code>@SpringBootTest</code> when you need the <strong>whole application wired together</strong>: real services, transactions, repositories, messaging and configuration, ideally with Testcontainers and a real server on a random port.</p>
+      <table>
+        <thead>
+          <tr><th>Aspect</th><th><code>@WebMvcTest</code></th><th><code>@SpringBootTest</code></th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Context</td><td>MVC slice: controllers, advice, filters, converters, Jackson, security</td><td>Everything</td></tr>
+          <tr><td>Collaborators</td><td><code>@MockitoBean</code> services</td><td>Real beans</td></tr>
+          <tr><td>Server</td><td>None (MockMvc)</td><td>Mock (default) or real (<code>RANDOM_PORT</code>)</td></tr>
+          <tr><td>Startup</td><td>~1-2 s</td><td>5-30 s with containers</td></tr>
+          <tr><td>Best for</td><td>400/404/409 paths, validation, ProblemDetail, auth rules</td><td>Flows across layers, transactions, Kafka, migrations</td></tr>
+          <tr><td>Count</td><td>Many (one class per controller)</td><td>Few, sharing one context</td></tr>
+        </tbody>
+      </table>
+      <h4>Common mistakes</h4>
+      <ul>
+        <li><strong>Using <code>@SpringBootTest</code> for everything:</strong> slow, and when it fails you do not know which layer broke.</li>
+        <li><strong><code>@WebMvcTest</code> without a controller argument:</strong> loads all controllers, so you must mock dependencies of all of them.</li>
+        <li><strong>Missing security config:</strong> your <code>SecurityFilterChain</code> lives in a <code>@Configuration</code> class that the slice does not scan; without <code>@Import(SecurityConfig.class)</code> Boot's default security applies and your authorization rules are untested.</li>
+        <li><strong>A <code>@Component</code> the controller needs</strong> (a mapper, a clock) is not in the slice: <code>@Import</code> it or mock it.</li>
+        <li><strong><code>@SpringBootTest</code> + <code>@AutoConfigureMockMvc</code></strong> is a middle ground: full context, no network; good for flows where you also want MockMvc's assertions.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "A slice test answers 'is my HTTP API correct?', a <code>@SpringBootTest</code> answers 'does the system work when wired together?'. I write one <code>@WebMvcTest</code> per controller covering every error branch, and a few <code>@SpringBootTest</code> flows that share one context. If a slice test needs more than two or three <code>@MockitoBean</code>s, the controller is probably doing too much."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-testcontainers">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">Why use Testcontainers instead of H2?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Because H2 is a different database. Tests that pass on H2 prove the code works on H2, not on PostgreSQL. Testcontainers runs the <strong>same engine and version as production</strong> in Docker, so Flyway migrations, native queries, JSON types, locking and constraint behavior are actually tested. With Boot 3.1+ <code>@ServiceConnection</code> the setup is a few lines, and a shared container keeps it fast.</p>
+      <h4>Things that break on H2 but not in production (or vice versa)</h4>
+      <ul>
+        <li><code>jsonb</code> columns and operators, arrays, <code>ON CONFLICT DO UPDATE</code>, <code>FOR UPDATE SKIP LOCKED</code>.</li>
+        <li>Flyway scripts using PostgreSQL syntax (or two sets of migrations that drift apart).</li>
+        <li>Identifier case sensitivity, reserved words, sequence and identity semantics.</li>
+        <li>Transaction isolation and locking behavior in concurrency tests.</li>
+        <li>Same story for Kafka (embedded broker vs real broker configuration) and Redis.</li>
+      </ul>
+      <p>The classic failure mode: a team writes an "H2-compatible" copy of a <code>jsonb</code> native query in a test profile, so the suite tests SQL that never runs in production (see the pitfall in <a href="#datajpatest"><code>@DataJpaTest</code></a>). Two queries is never the fix; one database engine is.</p>
+      <h4>Setup</h4>
+      <pre>@TestConfiguration(proxyBeanMethods = false)
+class TestcontainersConfiguration {
+    @Bean @ServiceConnection
+    PostgreSQLContainer&lt;?&gt; postgres() { return new PostgreSQLContainer&lt;&gt;("postgres:16-alpine"); }
+}
+
+@DataJpaTest
+@AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
+@Import(TestcontainersConfiguration.class)
+class OrderRepositoryTest { ... }</pre>
+      <h4>Costs and how to manage them</h4>
+      <ul>
+        <li><strong>Needs Docker</strong> on dev machines and CI runners (or Testcontainers Cloud).</li>
+        <li><strong>Startup time:</strong> a few seconds per container; start once per JVM via a shared configuration or singleton pattern, and reuse locally with <code>withReuse(true)</code>.</li>
+        <li><strong>Isolation:</strong> a shared database needs cleanup between tests: truncate tables, or rely on transactional rollback in repository slices.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "We had a migration that used a PostgreSQL partial index; it passed every H2 test and failed on deploy. Since moving to Testcontainers, the database in our tests is the database in production, the same Flyway scripts run, and the extra cost is about five seconds per CI run because the container starts once."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-contract">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">What is contract testing and how does Pact work?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Contract testing verifies that a consumer and a provider agree on an interface, each tested in isolation, without a shared environment. With Pact (consumer-driven), the consumer's unit tests run against a Pact mock server and record the interactions they rely on into a <strong>pact file</strong>. The pact is published to a <strong>Pact Broker</strong>; the provider's build fetches it and replays each interaction against the real provider, setting up data through <code>@State</code> methods. The verification result goes back to the broker, and <code>can-i-deploy</code> decides whether a given version is safe to release.</p>
+      <h4>Workflow</h4>
+      <ol>
+        <li><strong>Consumer test:</strong> define expected request and response (with type matchers such as <code>stringType</code>), call your real client against the mock server.</li>
+        <li><strong>Publish:</strong> CI publishes the pact tagged with the consumer's version (git SHA) and branch.</li>
+        <li><strong>Provider verification:</strong> <code>@Provider</code> test starts the app (<code>RANDOM_PORT</code>), <code>@State("payment 42 is approved")</code> prepares data, Pact replays requests and compares responses.</li>
+        <li><strong>Webhooks:</strong> a changed pact can trigger the provider's verification build.</li>
+        <li><strong>Gate:</strong> <code>can-i-deploy --pacticipant order-service --version $SHA --to-environment production</code>; after deploying, <code>record-deployment</code> tells the broker what runs where.</li>
+      </ol>
+      <h4>Why it matters</h4>
+      <ul>
+        <li>The provider knows exactly which fields consumers use, so it can safely remove the rest.</li>
+        <li>A breaking change fails the provider's build in minutes instead of failing an E2E suite (or production).</li>
+        <li>No need for a full environment with every service at the right version.</li>
+      </ul>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Over-specifying: asserting exact values or every field makes contracts brittle. Match by type and only include what the consumer reads.</li>
+        <li>Contracts are not functional tests of the provider; they check the interface, not that the payment logic is correct.</li>
+        <li>Without <code>can-i-deploy</code> in the pipeline, you have tests but no safety net.</li>
+        <li>Messaging works too: Pact supports message pacts for Kafka events.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "We replaced a nightly cross-service E2E suite that was red half the time with Pact contracts and <code>can-i-deploy</code>. Each team deploys independently, and breaking changes show up in the provider's PR build. We kept five E2E smoke tests for the money paths."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-slow-suite">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">Your Spring test suite takes 20 minutes. How do you speed it up?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Measure first, then attack the biggest cost, which is almost always <strong>the number of Spring contexts started</strong>. I enable the context cache debug log, find what makes contexts differ (varying <code>@MockBean</code> sets, <code>@DirtiesContext</code>, per-class properties and profiles), and consolidate integration tests onto one base class. Then I push tests down the pyramid, start containers once, and parallelize.</p>
+      <h4>Step by step</h4>
+      <ol>
+        <li><strong>Measure:</strong> Surefire/Gradle reports for the slowest classes; <code>logging.level.org.springframework.test.context.cache=DEBUG</code> to count context misses; look for "Started ...Application in" lines in the log.</li>
+        <li><strong>Remove <code>@DirtiesContext</code>:</strong> replace it with explicit cleanup of the state that was dirtied (tables, caches, mocks).</li>
+        <li><strong>Unify bean overrides:</strong> one abstract base class with the same <code>@MockitoBean</code> set, the same <code>@Import</code>, the same profile and properties.</li>
+        <li><strong>Start containers once:</strong> shared <code>@TestConfiguration</code> with <code>@ServiceConnection</code> beans or a singleton container; never <code>@Container</code> per class in dozens of classes.</li>
+        <li><strong>Push tests down:</strong> a validation rule does not need <code>@SpringBootTest</code>; move it to a unit or <code>@WebMvcTest</code> test.</li>
+        <li><strong>Remove sleeps:</strong> replace <code>Thread.sleep</code> with Awaitility; shorten client timeouts in the test profile.</li>
+        <li><strong>Parallelize:</strong> JUnit class-level concurrency for unit tests; Surefire/Failsafe <code>forkCount</code> for integration tests; split CI into parallel jobs by module.</li>
+        <li><strong>Cheaper startup:</strong> <code>spring.main.lazy-initialization=true</code> in the test profile can help (but can hide wiring errors), disable unneeded schedulers and listeners, keep the JVM warm in the IDE.</li>
+        <li><strong>Build-level:</strong> run only affected modules in PR builds (Gradle build cache, Maven incremental builds), run PIT and long suites nightly.</li>
+      </ol>
+      <pre># Typical before/after
+Before: 38 contexts started, 9 @DirtiesContext, Postgres started per class  -&gt; 20 min
+After:   3 contexts (web slices aside), shared containers, Awaitility         -&gt;  5 min</pre>
+      <div class="ans-insight">Interview differentiator: "Slow Spring suites are a context-cache problem far more often than a 'too many tests' problem. I count context startups before touching anything. Getting from 38 contexts to 3 did more than any parallelization, and it also made the suite less flaky because fewer contexts were fighting over database connections."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-async">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">How do you test code that uses <code>@Async</code> or publishes events?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Split it: unit-test the logic synchronously (without a Spring proxy, an <code>@Async</code> method just runs on the calling thread), and in integration tests let it run asynchronously and assert the eventual outcome with <strong>Awaitility</strong>, never with <code>Thread.sleep</code>. For events, assert publication with <code>@RecordApplicationEvents</code> or a mocked <code>ApplicationEventPublisher</code>, and test listeners separately; remember that <code>@TransactionalEventListener</code> only fires after a commit.</p>
+      <h4>Publishing side</h4>
+      <p>In a unit test, <code>verify(events).publishEvent(new OrderPlaced(42L))</code>; in a Spring test, <code>@RecordApplicationEvents</code> (example in <a href="#async-testing">Testing messaging and async code</a>). For Kafka, read the topic back with a test consumer.</p>
+      <h4>Listener / async side</h4>
+      <pre>@Component
+class OrderEmailListener {
+    @Async
+    @TransactionalEventListener                        // AFTER_COMMIT by default
+    void on(OrderPlaced e) { emailClient.sendConfirmation(e.orderId()); }
+}
+
+class OrderEmailIT extends BaseIT {                    // no @Transactional on the test: we need a real commit
+    @Test
+    void sendsEmailAfterCommit() {
+        orderService.place(cmd);
+        await().atMost(Duration.ofSeconds(5))
+               .untilAsserted(() -&gt; verify(emailClient).sendConfirmation(anyLong()));
+    }
+}</pre>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li><strong>Test-managed transaction rolls back:</strong> <code>AFTER_COMMIT</code> listeners never run; drop <code>@Transactional</code> or use <code>TestTransaction.flagForCommit()</code> and <code>TestTransaction.end()</code>.</li>
+        <li><strong>Exceptions disappear:</strong> exceptions from <code>void @Async</code> methods go to the <code>AsyncUncaughtExceptionHandler</code>, not to the caller; assert on the side effect or the handler.</li>
+        <li><strong>Leaking work between tests:</strong> async tasks from test A can finish during test B; use unique IDs per test and assert on your own data.</li>
+        <li><strong>Making it synchronous everywhere</strong> (a synchronous executor in tests) hides concurrency bugs; do it only in focused tests where ordering is not the point.</li>
+        <li>For Kafka consumers, send a real message to a Kafka Testcontainer and await the database row or outgoing message.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I test async code at two levels: the logic synchronously, the behavior asynchronously with Awaitility and a timeout. The bug I see most is a <code>@Transactional</code> test that silently prevents an <code>AFTER_COMMIT</code> listener from running, so the test passes while proving nothing."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-flaky">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">A Spring integration test passes locally but fails randomly on CI. How do you find the cause?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Flaky tests almost always come from <strong>shared state, timing or environment</strong>. I reproduce by running the test repeatedly and in the CI order, then look for leaked data between tests in a shared context, fixed sleeps or too-short timeouts, time and time-zone dependence, fixed ports, and test-order dependence. The fix is determinism, not retries.</p>
+      <h4>Checklist</h4>
+      <ul>
+        <li><strong>Order dependence:</strong> run the class alone, then the module with the CI order; JUnit's <code>@TestMethodOrder(MethodOrderer.Random.class)</code> exposes hidden coupling.</li>
+        <li><strong>Shared database rows:</strong> the cached context and container are shared; one test's data affects another's <code>count()</code>. Use unique IDs and clean before each test.</li>
+        <li><strong>Mock state:</strong> a mock stubbed by a parallel test class sharing the same context.</li>
+        <li><strong>Timing:</strong> <code>Thread.sleep</code>, async work from a previous test, Kafka consumer group rebalancing; use Awaitility with generous timeouts.</li>
+        <li><strong>Time:</strong> <code>LocalDate.now()</code>, CI running in UTC vs your laptop in IST; inject <code>Clock</code>.</li>
+        <li><strong>Resources:</strong> CI runners with less CPU make timeouts fire; too many cached contexts exhaust database connections.</li>
+        <li><strong>Unordered results:</strong> asserting list order from a query without <code>ORDER BY</code>, or from a <code>HashMap</code>.</li>
+      </ul>
+      <pre>@RepeatedTest(50)                                      // reproduce locally
+void placesOrder() { ... }</pre>
+      <div class="ans-insight">Interview differentiator: "I quarantine the test the same day with a ticket so the build stays trustworthy, then fix the root cause. Automatic retries hide real race conditions, sometimes in production code, so I only allow them for known infrastructure flakiness, never as a default."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q9-lazy">
+    <summary><span class="qa-q-num">Q9</span><span class="qa-q-text">All tests pass, but production throws <code>LazyInitializationException</code>. How is that possible?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Most likely the tests are <code>@Transactional</code> (or the code was only tested through <code>@DataJpaTest</code>, which is transactional by default). The test transaction keeps the persistence context open for the whole test method, so a lazy association is loaded on access. In production, the transaction ends when the service method returns, and with <code>spring.jpa.open-in-view=false</code> the controller or mapper touching the collection fails.</p>
+      <h4>How to make the test honest</h4>
+      <ul>
+        <li>Remove <code>@Transactional</code> from service-level integration tests and clean up data explicitly.</li>
+        <li>In repository tests, call <code>em.flush()</code> and <code>em.clear()</code> before reading, so entities are reloaded and detached.</li>
+        <li>Test through the HTTP layer with <code>RANDOM_PORT</code>, which runs the request in its own transaction like production.</li>
+        <li>Use the same <code>spring.jpa.open-in-view</code> setting in tests and production.</li>
+      </ul>
+      <h4>Fixing the actual bug</h4>
+      <ul>
+        <li>Fetch what the use case needs: <code>JOIN FETCH</code>, <code>@EntityGraph</code>, or a DTO projection.</li>
+        <li>Map to DTOs inside the transactional service method.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "A test transaction is a different runtime model from production. I use rollback for repository slices, but for flows I want the real transaction boundaries, otherwise the test suite systematically hides lazy-loading, flush-time constraint violations and after-commit listeners."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q10-downstream">
+    <summary><span class="qa-q-num">Q10</span><span class="qa-q-text">How do you test that your service handles a slow or failing downstream service correctly?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">I stub the downstream with <strong>WireMock</strong> in an integration test and make it misbehave: fixed delays longer than the client timeout, 503 responses, connection resets, malformed bodies. Then I assert the observable behavior of my service: the right error response or fallback, the number of retries, and that the circuit breaker opens. Mocking the client bean would skip the HTTP stack, timeouts and retry configuration, which is exactly what can break.</p>
+      <pre>@Test
+void retriesTwiceThenReturns503() {
+    paymentsApi.stubFor(post("/payments").willReturn(aResponse().withStatus(503)));
+
+    var response = rest.postForEntity("/api/orders", cmd, ProblemDetail.class);
+
+    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+    paymentsApi.verify(3, postRequestedFor(urlEqualTo("/payments")));   // 1 call + 2 retries
+}
+
+@Test
+void timesOut() {
+    paymentsApi.stubFor(post("/payments").willReturn(aResponse().withFixedDelay(5_000)));
+    // test profile sets the client read timeout to 1s so this test is fast
+}
+
+@Test
+void survivesConnectionReset() {
+    paymentsApi.stubFor(post("/payments").willReturn(aResponse().withFault(Fault.CONNECTION_RESET_BY_PEER)));
+}</pre>
+      <ul>
+        <li>Setup (WireMock extension, base URL via <code>@DynamicPropertySource</code>) and the tool comparison are in <a href="#external-http">Testing external HTTP calls</a>.</li>
+        <li>Set short timeouts in the test profile so these tests take seconds.</li>
+        <li>Verify retries are only applied to idempotent or idempotency-keyed operations.</li>
+        <li>Contract tests (Pact) cover the "shape is correct" side; WireMock covers "my service copes when it is not".</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Every external dependency gets three tests: happy path, timeout and 5xx. Most outages I have seen were not caused by our logic but by a client with no timeout or a retry storm, and both are trivial to catch with WireMock fault injection."</div>
+    </div>
+  </details>
+</div>

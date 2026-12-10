@@ -1,0 +1,870 @@
+---
+title: "Spring WebFlux, Project Reactor & Virtual Threads in Spring Boot 3"
+description: "Spring Boot concurrency models for interviews: the blocking I/O problem, Reactive Streams and backpressure, Reactor Mono/Flux operators and schedulers, WebFlux, WebClient and R2DBC, blocking the event loop, virtual threads with spring.threads.virtual.enabled, pinning, and a decision guide for MVC vs WebFlux."
+heading: "Reactive WebFlux & Virtual Threads"
+nav: "WebFlux & Virtual Threads"
+---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>The problem:</strong> thread-per-request MVC parks one platform thread per waiting request; 200 threads and 200 ms calls cap you at about 1,000 req/s.</li>
+    <li><strong>Three answers:</strong> bigger thread pools, reactive (few event-loop threads that never block) or virtual threads (cheap threads that make blocking cheap).</li>
+    <li><strong>Reactive Streams:</strong> <code>Publisher</code>, <code>Subscriber</code>, <code>Subscription</code>, <code>Processor</code>; the subscriber pulls with <code>request(n)</code>, which is <strong>backpressure</strong>.</li>
+    <li><strong><code>Mono</code> / <code>Flux</code>:</strong> 0..1 and 0..N elements; both are lazy: <strong>nothing happens until someone subscribes</strong>.</li>
+    <li><strong><code>flatMap</code> vs <code>concatMap</code>:</strong> concurrent and unordered vs sequential and ordered; <code>flatMapSequential</code> is concurrent with ordered output.</li>
+    <li><strong><code>Schedulers.boundedElastic()</code>:</strong> the pool for wrapping unavoidable blocking calls with <code>subscribeOn</code>.</li>
+    <li><strong>Reactor <code>Context</code>:</strong> replaces <code>ThreadLocal</code> in a reactive chain; Micrometer context propagation bridges it to MDC and tracing.</li>
+    <li><strong>WebFlux:</strong> non-blocking web stack on Netty by default with about one event-loop thread per core; works with <code>WebClient</code>, R2DBC and reactive drivers.</li>
+    <li><strong>Cardinal sin:</strong> blocking an event-loop thread (JDBC, JPA, <code>.block()</code>, <code>Thread.sleep</code>) stalls every request on that thread; detect it with <strong>BlockHound</strong>.</li>
+    <li><strong>Virtual threads (Boot 3.2+, Java 21):</strong> <code>spring.threads.virtual.enabled=true</code> moves Tomcat/Jetty requests, <code>@Async</code>, scheduling and Kafka/RabbitMQ listeners to virtual threads.</li>
+    <li><strong>Pinning:</strong> on Java 21 to 23, blocking inside <code>synchronized</code> pins the carrier thread; fixed in Java 24 (JEP 491).</li>
+    <li><strong>Limits move, they don't vanish:</strong> with virtual threads the Hikari pool (default 10) and downstream rate limits become the bottleneck; bound them with semaphores or concurrency limits.</li>
+    <li><strong>Neither model speeds up CPU-bound work</strong> or a single request; both improve throughput for I/O-bound concurrency.</li>
+    <li><strong>Default choice today:</strong> MVC + virtual threads for typical request/response services; WebFlux for streaming, backpressure or a fully non-blocking stack.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="blocking-io">
+  <h2>The problem: blocking I/O</h2>
+  <p>Classic Spring MVC on Tomcat is <strong>thread-per-request</strong>: each request occupies one platform thread from start to finish (see <a href="/spring-boot/servlets/">Servlets</a>). When the code waits 200 ms for a database or a downstream HTTP call, that thread does nothing but still cannot serve anyone else.</p>
+  <ul>
+    <li><strong>Little's law:</strong> throughput = concurrency / latency. With Tomcat's default 200 threads and 200 ms per request, the ceiling is 200 / 0.2 s = <strong>about 1,000 req/s</strong>. Further requests queue, even with the CPU at 10%.</li>
+    <li><strong>Why not 100,000 threads?</strong> A platform thread is a wrapper around an OS thread: around 1 MB of reserved stack and kernel scheduling. Thousands are fine; hundreds of thousands are not.</li>
+    <li><strong>The symptom in production:</strong> high latency with low CPU. Threads are waiting, not working (the full diagnosis is in <a href="/spring-boot/debugging-troubleshooting/#performance-jvm">Debugging: performance and JVM issues</a>).</li>
+  </ul>
+  <table>
+    <thead>
+      <tr><th>Model</th><th>Idea</th><th>Code style</th><th>Main cost</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Bigger pools</strong></td><td>More platform threads</td><td>Plain imperative</td><td>Memory and context switching; limited headroom</td></tr>
+      <tr><td><strong>Reactive (WebFlux + Reactor)</strong></td><td>A few event-loop threads that never block; work resumes on callbacks</td><td><code>Mono</code>/<code>Flux</code> pipelines</td><td>Learning curve, harder debugging, needs non-blocking libraries end to end</td></tr>
+      <tr><td><strong>Virtual threads (Java 21)</strong></td><td>Millions of cheap JVM-managed threads; blocking just unmounts the thread</td><td>Plain imperative</td><td>Pinning on older JDKs; downstream limits still apply</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview tip:</b> open any concurrency-model question with Little's law. It shows you know the bottleneck is "threads held while waiting", which both reactive and virtual threads attack from different directions.</div>
+</div>
+
+<hr>
+
+<div id="reactor-basics">
+  <h2>Reactive Streams and Project Reactor basics</h2>
+  <h3>The Reactive Streams specification and backpressure</h3>
+  <p><strong>Reactive Streams</strong> is a small specification (also in the JDK as <code>java.util.concurrent.Flow</code>) for asynchronous stream processing with non-blocking <strong>backpressure</strong>. It has four interfaces:</p>
+  <ul>
+    <li><strong><code>Publisher&lt;T&gt;</code>:</strong> produces items; has one method, <code>subscribe(Subscriber)</code>.</li>
+    <li><strong><code>Subscriber&lt;T&gt;</code>:</strong> receives <code>onSubscribe</code>, then zero or more <code>onNext</code>, then at most one terminal <code>onComplete</code> or <code>onError</code>.</li>
+    <li><strong><code>Subscription</code>:</strong> the link between them: <code>request(n)</code> and <code>cancel()</code>.</li>
+    <li><strong><code>Processor&lt;T, R&gt;</code>:</strong> both a subscriber and a publisher (a processing stage).</li>
+  </ul>
+  <pre>Publisher                         Subscriber
+    |  &lt;---- subscribe(subscriber) ----  |
+    |  ---- onSubscribe(subscription) -&gt; |
+    |  &lt;---- request(10) --------------  |   backpressure: "I can take 10"
+    |  ---- onNext x 10 --------------&gt;  |
+    |  &lt;---- request(10) --------------  |
+    |  ---- onNext ... onComplete -----&gt; |</pre>
+  <p><strong>Backpressure</strong> means the consumer tells the producer how much it can handle, so a fast producer cannot overwhelm a slow consumer. In Reactor you control it with <code>limitRate(n)</code>, or decide what to do with overflow from a source that cannot slow down (a UI event stream, a market feed) with <code>onBackpressureBuffer</code>, <code>onBackpressureDrop</code> or <code>onBackpressureLatest</code>.</p>
+  <div class="note-box"><b>Note:</b> backpressure works end to end only if every hop supports it. Over HTTP, Reactor Netty translates demand into TCP flow control (it stops reading from the socket); R2DBC drivers translate it into fetching rows on demand. A blocking JDBC call in the chain breaks it.</div>
+
+  <h3>Mono and Flux</h3>
+  <ul>
+    <li><strong><code>Mono&lt;T&gt;</code>:</strong> 0 or 1 element, then complete or error. Think of an async <code>Optional</code>: <code>findById</code>, a single HTTP response.</li>
+    <li><strong><code>Flux&lt;T&gt;</code>:</strong> 0 to N elements (possibly infinite): query results, a server-sent event stream, Kafka records.</li>
+  </ul>
+  <pre>Flux.fromIterable(skus)
+    .flatMap(sku -&gt; inventoryClient.stock(sku), 8)    // concurrent, at most 8 calls in flight, unordered
+    .filter(stock -&gt; stock.available() &gt; 0)
+    .map(StockDto::from)
+    .timeout(Duration.ofSeconds(2))                     // deadline for the whole stream
+    .onErrorResume(TimeoutException.class, e -&gt; Flux.empty())
+    .collectList();                                     // Mono&lt;List&lt;StockDto&gt;&gt;</pre>
+
+  <h3>Nothing happens until you subscribe</h3>
+  <p>Building a chain only describes the work (<strong>assembly time</strong>). Data flows only when something calls <code>subscribe()</code> (<strong>subscription time</strong>). In WebFlux, the framework subscribes to the <code>Mono</code>/<code>Flux</code> your controller returns, so you almost never call <code>subscribe()</code> yourself.</p>
+  <pre>// WRONG: the chain is built and thrown away; nothing is saved
+public Mono&lt;Void&gt; place(Order order) {
+    orderRepository.save(order);                       // returns a Mono that nobody subscribes to
+    return Mono.empty();
+}
+
+// RIGHT: return the chain so the framework subscribes to it
+public Mono&lt;Order&gt; place(Order order) {
+    return orderRepository.save(order)
+            .flatMap(saved -&gt; events.publish(new OrderPlaced(saved.id())).thenReturn(saved));
+}</pre>
+  <ul>
+    <li><strong>Each subscription re-executes the chain:</strong> subscribing twice to a <code>WebClient</code> <code>Mono</code> sends two HTTP requests. Use <code>cache()</code> if you really need the result twice.</li>
+    <li><strong>Eager arguments are not lazy:</strong> <code>Mono.just(expensiveCall())</code> runs <code>expensiveCall()</code> immediately, at assembly, on the calling thread. Use <code>Mono.fromCallable(...)</code> or <code>Mono.defer(...)</code> (see <a href="#q7-lazy-evaluation">the lazy evaluation trap</a>).</li>
+    <li><strong>Calling <code>subscribe()</code> inside a handler</strong> creates fire-and-forget work: errors are lost, there is no backpressure, and the request completes before the work does.</li>
+  </ul>
+
+  <h3>Operator cheat sheet</h3>
+  <table>
+    <thead>
+      <tr><th>Operator</th><th>Use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>map</code></td><td>Synchronous 1:1 transform (no I/O inside)</td></tr>
+      <tr><td><code>flatMap</code></td><td>Async transform to a publisher; concurrent (default 256 inner subscriptions), <strong>order not preserved</strong></td></tr>
+      <tr><td><code>concatMap</code></td><td>Async, one at a time, order preserved</td></tr>
+      <tr><td><code>flatMapSequential</code></td><td>Concurrent, but output reordered to match input</td></tr>
+      <tr><td><code>zip</code> / <code>zipWith</code></td><td>Combine results of independent parallel calls into a tuple or object</td></tr>
+      <tr><td><code>switchIfEmpty</code> / <code>defaultIfEmpty</code></td><td>Handle "not found" (empty <code>Mono</code>)</td></tr>
+      <tr><td><code>onErrorResume</code> / <code>onErrorReturn</code> / <code>onErrorMap</code></td><td>Fallback publisher, fallback value, translate the exception</td></tr>
+      <tr><td><code>retryWhen(Retry.backoff(3, Duration.ofMillis(200)))</code></td><td>Retries with exponential backoff and jitter (re-subscribes upstream)</td></tr>
+      <tr><td><code>timeout(Duration)</code></td><td>Deadline; emits <code>TimeoutException</code> and cancels upstream</td></tr>
+      <tr><td><code>subscribeOn(scheduler)</code></td><td>Where the <strong>source</strong> runs (subscription goes upstream), position in the chain doesn't matter</td></tr>
+      <tr><td><code>publishOn(scheduler)</code></td><td>Switch threads for the <strong>downstream</strong> operators after it</td></tr>
+      <tr><td><code>doOnNext</code> / <code>doOnError</code> / <code>doFinally</code></td><td>Side effects such as logging and metrics; do not put business logic here</td></tr>
+      <tr><td><code>cache</code> / <code>share</code> / <code>replay</code></td><td>Turn a cold publisher into a shared (hot) one</td></tr>
+      <tr><td><code>limitRate(n)</code></td><td>Request upstream in batches of n (backpressure tuning)</td></tr>
+    </tbody>
+  </table>
+  <pre>Mono&lt;Payment&gt; charge(Order order) {
+    return paymentClient.charge(order)
+            .timeout(Duration.ofSeconds(2))                              // per-attempt deadline
+            .retryWhen(Retry.backoff(3, Duration.ofMillis(200))
+                    .filter(e -&gt; e instanceof WebClientRequestException)) // retry I/O errors only, never 4xx
+            .onErrorMap(e -&gt; new PaymentUnavailableException(order.id(), e));
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> <code>retryWhen</code> re-subscribes, so it re-executes everything upstream of it. Put it right after the call you want to retry, and only retry idempotent operations (a retried <code>POST /charges</code> without an idempotency key can charge twice).</div>
+
+  <h3>Cold vs hot publishers</h3>
+  <ul>
+    <li><strong>Cold:</strong> starts producing for each subscriber from the beginning. Most publishers are cold: a <code>WebClient</code> call, an R2DBC query, <code>Flux.range</code>. Two subscribers mean two executions.</li>
+    <li><strong>Hot:</strong> produces regardless of subscribers; late subscribers miss earlier items. Examples: a price-tick stream, <code>Sinks.many().multicast()</code>, or a cold publisher turned hot with <code>share()</code> / <code>publish().autoConnect()</code>. <code>cache()</code> / <code>replay()</code> also replay past items to late subscribers.</li>
+  </ul>
+  <pre>Sinks.Many&lt;PriceTick&gt; sink = Sinks.many().multicast().onBackpressureBuffer();
+Flux&lt;PriceTick&gt; ticks = sink.asFlux();                  // hot: every SSE client shares one stream
+
+void onMarketUpdate(PriceTick tick) {
+    sink.tryEmitNext(tick);                              // returns a result instead of throwing; check it
+}</pre>
+
+  <h3>Schedulers: which thread runs what</h3>
+  <p>Reactor is concurrency-agnostic: operators run on whatever thread delivers the signal (in WebFlux, usually a Netty event-loop thread) unless you switch with a <code>Scheduler</code>.</p>
+  <table>
+    <thead>
+      <tr><th>Scheduler</th><th>Threads</th><th>Use for</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>Schedulers.parallel()</code></td><td>One per CPU core</td><td>Short CPU-bound work; <strong>never block here</strong></td></tr>
+      <tr><td><code>Schedulers.boundedElastic()</code></td><td>Grows on demand, capped at 10 x cores, with a bounded task queue</td><td>Wrapping <strong>blocking</strong> calls (legacy SDK, JDBC, file I/O)</td></tr>
+      <tr><td><code>Schedulers.single()</code></td><td>One reusable thread</td><td>Low-volume sequential work</td></tr>
+      <tr><td><code>Schedulers.fromExecutorService(...)</code></td><td>Your executor</td><td>A dedicated, separately sized pool per blocking dependency</td></tr>
+    </tbody>
+  </table>
+  <pre>Mono&lt;Invoice&gt; invoice(long id) {
+    return Mono.fromCallable(() -&gt; legacyBillingSdk.fetchInvoice(id))  // lazy: runs at subscription
+            .subscribeOn(Schedulers.boundedElastic());                 // off the event loop
+}</pre>
+
+  <h3>Context instead of ThreadLocal</h3>
+  <p>A reactive request hops between threads, so <code>ThreadLocal</code>-based state (MDC, the old tracing libraries, <code>SecurityContextHolder</code>, JPA transactions) does not follow it. Reactor provides an immutable, subscription-scoped <strong><code>Context</code></strong> that travels <strong>upstream</strong> from the subscriber.</p>
+  <pre>Mono&lt;Order&gt; find(long id) {
+    return Mono.deferContextual(ctx -&gt;
+            repository.findByIdAndTenant(id, ctx.get("tenantId")));
+}
+
+// written downstream (for example in a WebFilter), read upstream
+find(42).contextWrite(Context.of("tenantId", "acme"));</pre>
+  <ul>
+    <li><strong>Security:</strong> WebFlux stores the authentication in the Reactor <code>Context</code>; read it with <code>ReactiveSecurityContextHolder.getContext()</code>, not <code>SecurityContextHolder</code>.</li>
+    <li><strong>MDC and tracing:</strong> the Micrometer <strong>context-propagation</strong> library restores <code>ThreadLocal</code> values from the <code>Context</code> on each operator. Enable it with <code>Hooks.enableAutomaticContextPropagation()</code> or, in Boot 3.2+, <code>spring.reactor.context-propagation=auto</code>. Details are in <a href="/spring-boot/actuator-observability/#tracing">Observability: tracing</a>.</li>
+  </ul>
+
+  <h3>Testing reactive code</h3>
+  <p>Use <code>StepVerifier</code> from <code>reactor-test</code> to subscribe and assert signals, and <code>WebTestClient</code> for WebFlux endpoints (see <a href="/spring-boot/testing/">Testing</a>). Never assert by calling <code>block()</code> on a chain that contains timeouts or delays; use virtual time instead.</p>
+  <pre>StepVerifier.create(stockService.available(List.of("SKU-1", "SKU-2")))
+        .expectNextMatches(list -&gt; list.size() == 2)
+        .verifyComplete();
+
+StepVerifier.withVirtualTime(() -&gt; paymentService.charge(order))   // retries with backoff, no real waiting
+        .thenAwait(Duration.ofSeconds(5))
+        .expectError(PaymentUnavailableException.class)
+        .verify();</pre>
+</div>
+
+<hr>
+
+<div id="webflux">
+  <h2>Spring WebFlux</h2>
+  <p><strong>Spring WebFlux</strong> (<code>spring-boot-starter-webflux</code>) is the reactive, non-blocking counterpart of Spring MVC. It runs on <strong>Reactor Netty</strong> by default; it can also run on Tomcat, Jetty or Undertow through the Servlet non-blocking I/O API. The request flow mirrors MVC: <code>DispatcherHandler</code> instead of <code>DispatcherServlet</code>, <code>WebFilter</code> instead of servlet filters, <code>HttpMessageReader</code>/<code>Writer</code> instead of message converters.</p>
+
+  <h3>The Netty event loop</h3>
+  <pre>Reactor Netty
+             +---------------------------------------------------+
+  requests   |  event-loop threads (about 1 per core, min 4)     |
+  ---------&gt; |  reactor-http-nio-1 .. reactor-http-nio-N         |
+             |   - read request, run your chain until it awaits  |
+             |   - register a callback, return to the loop       |
+             |   - resume on another I/O event (DB row, HTTP)    |
+             +---------------------------------------------------+
+  A blocked event-loop thread stops every connection assigned to it.</pre>
+  <p>A handful of threads serve thousands of concurrent connections because no thread ever waits: when your chain reaches an I/O operation, the thread goes back to the loop and the chain resumes when the data arrives. That is also why one blocking call is so damaging (see <a href="#blocking-event-loop">blocking the event loop</a>).</p>
+
+  <h3>Annotated controllers</h3>
+  <p>The same <code>@RestController</code> annotations as MVC (see <a href="/spring-boot/controller-annotations/">Controller annotations</a>), but returning <code>Mono</code>/<code>Flux</code>:</p>
+  <pre>@RestController
+@RequestMapping("/api/v1/products")
+class ProductController {
+    private final ProductRepository repo;              // R2DBC reactive repository
+    private final WebClient pricing;
+    private final PriceTickService priceTicks;
+
+    ProductController(ProductRepository repo, WebClient.Builder builder, PriceTickService priceTicks) {
+        this.repo = repo;
+        this.pricing = builder.baseUrl("http://pricing-service").build();   // Boot builder: instrumented
+        this.priceTicks = priceTicks;
+    }
+
+    @GetMapping("/{id}")
+    Mono&lt;ProductView&gt; get(@PathVariable Long id) {
+        return repo.findById(id)
+                .switchIfEmpty(Mono.error(new ProductNotFoundException(id)))   // empty Mono = not found
+                .zipWith(pricing.get().uri("/prices/{id}", id)
+                                .retrieve().bodyToMono(Price.class),
+                         ProductView::new);                                    // DB and HTTP in parallel
+    }
+
+    @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    Flux&lt;PriceTick&gt; stream() {
+        return priceTicks.stream();                                            // server-sent events
+    }
+}</pre>
+  <p><code>@ControllerAdvice</code> / <code>@ExceptionHandler</code> and <code>ProblemDetail</code> work the same way (see <a href="/spring-boot/exception-handling/">Exception handling</a>), and so does Bean Validation on <code>@RequestBody</code>.</p>
+
+  <h3>Functional endpoints</h3>
+  <p>An alternative, lambda-based model: a <code>RouterFunction</code> maps requests to <code>HandlerFunction</code>s. It is explicit (no annotation scanning), easy to compose and test, and popular for small services and gateways. Both models can coexist.</p>
+  <pre>@Configuration
+class OrderRoutes {
+    @Bean
+    RouterFunction&lt;ServerResponse&gt; orderRouter(OrderHandler handler) {
+        return RouterFunctions.route()
+                .GET("/api/v1/orders/{id}", handler::get)
+                .POST("/api/v1/orders", handler::create)
+                .build();
+    }
+}
+
+@Component
+class OrderHandler {
+    private final OrderRepository repo;
+    OrderHandler(OrderRepository repo) { this.repo = repo; }
+
+    Mono&lt;ServerResponse&gt; get(ServerRequest request) {
+        long id = Long.parseLong(request.pathVariable("id"));
+        return repo.findById(id)
+                .flatMap(order -&gt; ServerResponse.ok().bodyValue(order))
+                .switchIfEmpty(ServerResponse.notFound().build());
+    }
+
+    Mono&lt;ServerResponse&gt; create(ServerRequest request) {
+        return request.bodyToMono(Order.class)
+                .flatMap(repo::save)
+                .flatMap(saved -&gt; ServerResponse.created(URI.create("/api/v1/orders/" + saved.id()))
+                                                .bodyValue(saved));
+    }
+}</pre>
+
+  <h3>WebClient</h3>
+  <p><code>WebClient</code> is the non-blocking HTTP client. Inject the auto-configured <code>WebClient.Builder</code> so you get Boot's codecs and observation (metrics and trace propagation). Timeouts, connection pools and the comparison with <code>RestClient</code> and <code>@HttpExchange</code> interfaces are covered in <a href="/spring-boot/spring-cloud-microservices/#http-clients">HTTP clients</a>.</p>
+  <pre>Mono&lt;Price&gt; price(long id) {
+    return pricing.get().uri("/prices/{id}", id)
+            .retrieve()
+            .onStatus(HttpStatusCode::is4xxClientError,
+                      resp -&gt; Mono.error(new PriceNotFoundException(id)))
+            .bodyToMono(Price.class)
+            .timeout(Duration.ofSeconds(2));
+}</pre>
+  <div class="note-box"><b>Note:</b> <code>WebClient</code> also works inside an MVC app, but in a blocking app <code>RestClient</code> (Framework 6.1) is simpler. Pulling in WebFlux only for <code>WebClient</code> is fine: when both <code>spring-webmvc</code> and <code>spring-webflux</code> are on the classpath, Boot starts a <strong>servlet</strong> (MVC) application. Force reactive with <code>spring.main.web-application-type=reactive</code>.</div>
+
+  <h3>Data access: R2DBC and reactive drivers</h3>
+  <ul>
+    <li><strong>R2DBC</strong> (Reactive Relational Database Connectivity) is the non-blocking SQL API; Spring Data R2DBC gives <code>ReactiveCrudRepository</code> and <code>R2dbcEntityTemplate</code>. It is <strong>not JPA</strong>: no lazy loading, no persistence context, no dirty checking, no cascades.</li>
+    <li>Reactive drivers also exist for MongoDB, Redis (Lettuce), Cassandra and Elasticsearch.</li>
+    <li><strong>JPA and JDBC are blocking</strong>; using them in WebFlux means offloading every call to <code>boundedElastic</code>, which gives up most of the benefit.</li>
+    <li><strong>Transactions:</strong> <code>@Transactional</code> works on methods returning <code>Mono</code>/<code>Flux</code> when a <code>ReactiveTransactionManager</code> (for example <code>R2dbcTransactionManager</code>) is present; the transaction is bound to the Reactor <code>Context</code>, not a thread. <code>TransactionalOperator</code> is the programmatic option. See <a href="/spring-boot/transactions/">Transactions</a>.</li>
+  </ul>
+  <pre>interface ProductRepository extends ReactiveCrudRepository&lt;Product, Long&gt; {
+    Flux&lt;Product&gt; findByCategory(String category);
+}</pre>
+
+  <h3>Reactive security, briefly</h3>
+  <p>Spring Security has a parallel reactive API: <code>@EnableWebFluxSecurity</code>, a <code>SecurityWebFilterChain</code> bean built from <code>ServerHttpSecurity</code>, <code>ReactiveUserDetailsService</code>, <code>@EnableReactiveMethodSecurity</code> and <code>ReactiveSecurityContextHolder</code>. The concepts are the same as in <a href="/spring-boot/spring-security/">Spring Security</a>; only the types change.</p>
+  <pre>@Bean
+SecurityWebFilterChain api(ServerHttpSecurity http) {
+    return http
+            .authorizeExchange(ex -&gt; ex
+                    .pathMatchers("/actuator/health/**").permitAll()
+                    .anyExchange().authenticated())
+            .oauth2ResourceServer(o -&gt; o.jwt(Customizer.withDefaults()))
+            .build();
+}</pre>
+
+  <h3>Debugging reactive code</h3>
+  <ul>
+    <li>Stack traces show Reactor internals, not your call path, because the code that assembled the chain is not on the stack when it fails.</li>
+    <li><strong><code>checkpoint("load-product")</code>:</strong> cheap, adds a named marker to error traces; fine in production.</li>
+    <li><strong><code>ReactorDebugAgent.init()</code></strong> (<code>reactor-tools</code>): adds assembly information with low overhead by instrumenting bytecode.</li>
+    <li><strong><code>Hooks.onOperatorDebug()</code>:</strong> full assembly traces but expensive; development only.</li>
+    <li><strong><code>log()</code> operator:</strong> prints every signal (<code>onSubscribe</code>, <code>request</code>, <code>onNext</code>, <code>cancel</code>), which is great for understanding backpressure and cancellation.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="blocking-event-loop">
+  <h2>The cardinal sin: blocking the event loop</h2>
+  <p>WebFlux has roughly one event-loop thread per CPU core. If eight handlers on an eight-core box each make a 2-second JDBC call, <strong>the whole server freezes for 2 seconds</strong>: no new requests are read, health checks time out, and Kubernetes may restart the pod.</p>
+  <pre>// WRONG: JPA is blocking; this runs on a Netty event-loop thread
+@GetMapping("/{id}")
+Mono&lt;Order&gt; get(@PathVariable Long id) {
+    return Mono.just(jpaRepository.findById(id).orElseThrow());   // blocks at assembly time
+}
+
+// RIGHT (preferred): a non-blocking driver end to end
+@GetMapping("/{id}")
+Mono&lt;Order&gt; get(@PathVariable Long id) {
+    return r2dbcRepository.findById(id)
+            .switchIfEmpty(Mono.error(new OrderNotFoundException(id)));
+}
+
+// ACCEPTABLE (unavoidable blocking library): isolate it on boundedElastic
+@GetMapping("/{id}")
+Mono&lt;Order&gt; get(@PathVariable Long id) {
+    return Mono.fromCallable(() -&gt; jpaRepository.findById(id).orElseThrow())
+            .subscribeOn(Schedulers.boundedElastic());
+}</pre>
+
+  <h3>What counts as blocking</h3>
+  <ul>
+    <li>JDBC, JPA/Hibernate, <code>RestTemplate</code> and <code>RestClient</code>, blocking SDKs (older AWS SDK clients, legacy SOAP clients).</li>
+    <li><code>Thread.sleep</code>, <code>Future.get()</code>, <code>CompletableFuture.join()</code>, <code>CountDownLatch.await()</code>, contended <code>synchronized</code> blocks.</li>
+    <li>File I/O (<code>Files.readAllBytes</code>), <code>InetAddress.getByName</code> DNS lookups, <code>SecureRandom</code> seeding on some systems.</li>
+    <li><strong>Calling <code>.block()</code> inside a handler:</strong> on a Netty thread Reactor detects it and throws <code>IllegalStateException: block()/blockFirst()/blockLast() are blocking, which is not supported in thread reactor-http-nio-N</code>. On other threads it silently blocks.</li>
+    <li>Heavy CPU work (large JSON transforms, image resizing, BCrypt) also hogs the loop; move it to <code>Schedulers.parallel()</code> or a dedicated pool.</li>
+  </ul>
+
+  <h3>Detecting it with BlockHound</h3>
+  <p><strong>BlockHound</strong> is a Java agent that instruments JDK blocking methods and throws <code>BlockingOperationError</code> when one is called from a thread marked non-blocking (Reactor's <code>parallel</code> and Netty event-loop threads). Install it in tests so a blocking call fails the build instead of a production night.</p>
+  <pre>&lt;dependency&gt;
+  &lt;groupId&gt;io.projectreactor.tools&lt;/groupId&gt;
+  &lt;artifactId&gt;blockhound&lt;/artifactId&gt;
+  &lt;scope&gt;test&lt;/scope&gt;
+&lt;/dependency&gt;
+
+@BeforeAll
+static void installBlockHound() {
+    BlockHound.install();     // on JDK 13+ also run tests with -XX:+AllowRedefinitionToAddDeleteMethods
+}</pre>
+  <p>In production, the signs are: event-loop threads in <code>RUNNABLE</code>/<code>WAITING</code> inside JDBC or socket-read frames in a thread dump, latency rising for every endpoint at once, and low CPU.</p>
+
+  <h3>Other reactive pitfalls</h3>
+  <ol>
+    <li><strong>Forgetting to return or subscribe:</strong> the chain never runs (no error, no log).</li>
+    <li><strong><code>ThreadLocal</code>-based libraries:</strong> MDC, legacy tracing, JPA transactions and <code>SecurityContextHolder</code> lose their values between operators.</li>
+    <li><strong><code>@Transactional</code> with JPA in WebFlux:</strong> does not work across thread hops; use a <code>ReactiveTransactionManager</code> with R2DBC.</li>
+    <li><strong>Unbounded <code>flatMap</code></strong> against a downstream service: 256 concurrent calls by default; pass a concurrency argument.</li>
+    <li><strong>Swallowed errors:</strong> <code>onErrorResume(e -&gt; Mono.empty())</code> everywhere hides failures; log and count them.</li>
+  </ol>
+  <div class="warn-box"><b>Pitfall:</b> wrapping every blocking call in <code>boundedElastic</code> "to make it reactive" gives you thread-per-request with extra complexity and a 10 x cores thread cap. If most of your I/O is blocking, choose MVC with virtual threads instead (see the <a href="#decision-guide">decision guide</a>).</div>
+</div>
+
+<hr>
+
+<div id="virtual-threads">
+  <h2>Virtual threads in Spring Boot 3.2+</h2>
+  <p>A <strong>virtual thread</strong> (Java 21) is a <code>java.lang.Thread</code> scheduled by the JVM, not the OS. It is <strong>mounted</strong> on a small pool of <strong>carrier</strong> platform threads (a <code>ForkJoinPool</code> sized to the core count); when it blocks on I/O, the JVM <strong>unmounts</strong> it, keeps its stack on the heap, and runs another virtual thread on the carrier. Blocking becomes cheap, so plain imperative code scales like reactive code for I/O-bound workloads. The JVM mechanics, the API and the platform-vs-virtual comparison are on <a href="/java/java-17-25-features/#virtual-threads">Java 17-25 features: virtual threads</a>; this section covers what changes in a Spring Boot application.</p>
+
+  <h3>Turning it on</h3>
+  <pre>spring:
+  threads:
+    virtual:
+      enabled: true      # requires Java 21+; ignored on older JDKs
+  main:
+    keep-alive: true     # only if the app has no non-daemon thread (e.g. only scheduled jobs)</pre>
+
+  <h3>What the property switches</h3>
+  <table>
+    <thead>
+      <tr><th>Component</th><th>Platform threads (default)</th><th>With <code>spring.threads.virtual.enabled=true</code></th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Tomcat / Jetty request handling</td><td>Bounded pool (<code>server.tomcat.threads.max=200</code>)</td><td>A new virtual thread per request; the thread-pool max no longer caps concurrency (<code>max-connections</code> still does)</td></tr>
+      <tr><td><code>applicationTaskExecutor</code> (<code>@Async</code>, async MVC, <code>CompletableFuture</code> via the executor)</td><td><code>ThreadPoolTaskExecutor</code> (core 8, unbounded queue)</td><td><code>SimpleAsyncTaskExecutor</code> with virtual threads: no pool, no queue (limit with <code>spring.task.execution.simple.concurrency-limit</code>)</td></tr>
+      <tr><td>Task scheduler (<code>@Scheduled</code>)</td><td><code>ThreadPoolTaskScheduler</code>, 1 thread</td><td><code>SimpleAsyncTaskScheduler</code>: each execution on a new virtual thread</td></tr>
+      <tr><td>Kafka and RabbitMQ listener containers</td><td>Platform consumer threads</td><td>Listener threads are virtual</td></tr>
+      <tr><td>Your own <code>new ThreadPoolExecutor(...)</code></td><td>Platform</td><td><strong>Unchanged</strong>: Boot only switches the beans it auto-configures</td></tr>
+    </tbody>
+  </table>
+  <p>Blocking calls made on these threads (JDBC, <code>RestClient</code>, the AWS SDK) benefit automatically, with no code change. Executor and scheduler details are on <a href="/spring-boot/async-scheduling-events/">Async, scheduling and events</a>.</p>
+
+  <h3>Gotchas</h3>
+  <ol>
+    <li><strong>Pinning (Java 21 to 23):</strong> a virtual thread cannot unmount while it blocks inside a <code>synchronized</code> block or a native frame, so it holds its carrier. With only a few carriers, a handful of pinned threads stall everything. Java 24 (JEP 491) fixed it for <code>synchronized</code>. On 21, prefer <code>ReentrantLock</code> around blocking I/O in hot paths and keep JDBC drivers and client libraries up to date (many replaced <code>synchronized</code> with locks for this reason). Detect with <code>-Djdk.tracePinnedThreads=full</code> (21 to 23) or the JFR event <code>jdk.VirtualThreadPinned</code>.</li>
+    <li><strong>Downstream limits don't disappear; pools become semaphores.</strong> Tomcat no longer throttles you at 200 threads, so 10,000 concurrent requests can now reach a Hikari pool of 10 connections. They queue in <code>getConnection()</code> and fail after <code>connection-timeout</code> (30 s) with <code>SQLTransientConnectionException</code>. Size the pool for the database, and limit concurrency explicitly per scarce resource: a <code>Semaphore</code>, a Resilience4j bulkhead (see <a href="/spring-boot/spring-cloud-microservices/#resilience4j">Resilience4j</a>), or <code>@ConcurrencyLimit</code> in Spring Framework 7.</li>
+    <li><strong>Don't pool virtual threads.</strong> Create one per task (<code>Executors.newVirtualThreadPerTaskExecutor()</code>); a fixed pool of virtual threads only re-adds the limit you wanted to remove, and in the wrong place.</li>
+    <li><strong><code>ThreadLocal</code> still works but multiplies:</strong> one copy per virtual thread, and there may be a million threads. Don't cache heavy objects (formatters, buffers) in <code>ThreadLocal</code>s. Scoped values (final in Java 25) are the long-term replacement.</li>
+    <li><strong>CPU-bound work gains nothing:</strong> the carrier count equals the core count. Keep CPU-heavy work on a sized platform pool.</li>
+    <li><strong>Virtual threads are daemon threads:</strong> an app whose only work is scheduled jobs on virtual threads exits after startup; set <code>spring.main.keep-alive=true</code>.</li>
+    <li><strong>Context propagation is unchanged:</strong> a new virtual thread does not inherit MDC or <code>SecurityContext</code>; use a <code>TaskDecorator</code> as with any executor (see <a href="/spring-boot/async-scheduling-events/#async-context">what does not propagate to async threads</a>).</li>
+  </ol>
+  <pre>// Bound a scarce downstream: virtual threads wait cheaply for a permit instead of a pooled thread
+@Component
+class FraudCheckClient {
+    private final Semaphore permits = new Semaphore(50);     // the partner allows 50 concurrent calls
+    private final RestClient restClient;
+
+    FraudCheckClient(RestClient.Builder builder) {
+        this.restClient = builder.baseUrl("https://fraud.partner.example").build();
+    }
+
+    FraudScore score(Order order) throws InterruptedException {
+        if (!permits.tryAcquire(500, TimeUnit.MILLISECONDS)) {
+            throw new FraudCheckBusyException();             // fail fast instead of piling up
+        }
+        try {
+            return restClient.post().uri("/score").body(order).retrieve().body(FraudScore.class);
+        } finally {
+            permits.release();
+        }
+    }
+}</pre>
+
+  <h3>Parallel fan-out with virtual threads</h3>
+  <p>Virtual threads make blocking fan-out cheap: start each call on its own thread and wait for all of them. Use Boot's <code>applicationTaskExecutor</code> (virtual when the property is on) so a single <code>TaskDecorator</code> bean propagates MDC and trace context.</p>
+  <pre>@Service
+class ProductPageService {
+    private final AsyncTaskExecutor executor;
+    private final CatalogClient catalog;
+    private final PricingClient pricing;
+    private final InventoryClient inventory;
+
+    ProductPageService(@Qualifier("applicationTaskExecutor") AsyncTaskExecutor executor,
+                       CatalogClient catalog, PricingClient pricing, InventoryClient inventory) {
+        this.executor = executor;
+        this.catalog = catalog;
+        this.pricing = pricing;
+        this.inventory = inventory;
+    }
+
+    ProductPage load(long id) throws Exception {
+        var product = CompletableFuture.supplyAsync(() -&gt; catalog.get(id), executor);
+        var price   = CompletableFuture.supplyAsync(() -&gt; pricing.get(id), executor);
+        var stock   = CompletableFuture.supplyAsync(() -&gt; inventory.get(id), executor);
+        CompletableFuture.allOf(product, price, stock).get(1, TimeUnit.SECONDS);   // overall deadline
+        return new ProductPage(product.join(), price.join(), stock.join());
+    }
+}</pre>
+  <div class="note-box"><b>Note:</b> <code>CompletableFuture.supplyAsync(task)</code> without an executor uses the common <code>ForkJoinPool</code>: platform threads, sized to cores, no context propagation. Always pass the executor. Structured concurrency (still a preview API in Java 25) is the future way to express this fan-out with automatic cancellation.</div>
+  <div class="tip-box"><b>Interview tip:</b> "Virtual threads remove the thread-count bottleneck, so the next bottleneck becomes visible: connection pools, partner rate limits, database capacity. When I enable them I review every pool and add explicit concurrency limits where Tomcat's 200 threads used to protect us by accident."</div>
+</div>
+
+<hr>
+
+<div id="decision-guide">
+  <h2>Decision guide: MVC + platform threads vs MVC + virtual threads vs WebFlux</h2>
+  <p>This is the design-round answer. Choose by workload, existing libraries and team skill, not by fashion.</p>
+  <table>
+    <thead>
+      <tr><th>Criterion</th><th>MVC + platform threads</th><th>MVC + virtual threads</th><th>WebFlux</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Programming model</td><td>Imperative, blocking</td><td>Imperative, blocking</td><td>Reactive pipelines</td></tr>
+      <tr><td>Concurrency limit</td><td>Thread pool size (200)</td><td>Downstream pools and limits</td><td>Downstream pools and limits</td></tr>
+      <tr><td>JPA / JDBC / blocking SDKs</td><td>Yes</td><td>Yes</td><td>Only by offloading (loses the benefit)</td></tr>
+      <tr><td>Streaming, backpressure (SSE, WebSocket)</td><td>Limited (<code>SseEmitter</code>, <code>StreamingResponseBody</code>)</td><td>Limited (same APIs)</td><td>First-class (<code>Flux</code>, backpressure)</td></tr>
+      <tr><td>Debugging, stack traces</td><td>Easy</td><td>Easy</td><td>Hard</td></tr>
+      <tr><td><code>ThreadLocal</code> libraries</td><td>Work</td><td>Work (watch memory)</td><td>Need context propagation</td></tr>
+      <tr><td>Main risk</td><td>Thread starvation under slow I/O</td><td>Pinning (Java 21 to 23), overwhelming downstreams</td><td>Blocking the event loop, team learning curve</td></tr>
+      <tr><td>CPU-bound work</td><td>Sized pool: right choice</td><td>No gain</td><td>No gain</td></tr>
+    </tbody>
+  </table>
+  <table>
+    <thead>
+      <tr><th>Situation</th><th>Choose</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Typical CRUD or business service, JPA, blocking libraries, team knows MVC</td><td><strong>MVC + virtual threads</strong> (the default today)</td></tr>
+      <tr><td>Very high concurrency, I/O-bound, streaming (SSE/WebSocket), backpressure needed, fully reactive stack (R2DBC, reactive drivers)</td><td><strong>WebFlux</strong></td></tr>
+      <tr><td>API gateway or proxy with many slow upstream calls</td><td>WebFlux (Spring Cloud Gateway is reactive; an MVC variant also exists, see <a href="/spring-boot/spring-cloud-microservices/#gateway">Gateway</a>)</td></tr>
+      <tr><td>CPU-heavy computation</td><td>MVC with sized platform thread pools; neither model helps</td></tr>
+      <tr><td>Streaming large result sets to clients</td><td>WebFlux <code>Flux</code>, or MVC <code>StreamingResponseBody</code></td></tr>
+      <tr><td>Still on Java 17</td><td>MVC + platform threads (tune pools), or WebFlux if the workload demands it</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview tip:</b> "Virtual threads give most of WebFlux's scalability for request/response workloads while keeping simple imperative code, debuggability and JPA. I'd choose WebFlux when I need streaming and backpressure, or when the stack is already fully non-blocking."</div>
+</div>
+
+<hr>
+
+<div id="measuring">
+  <h2>Measuring it</h2>
+  <p>Never switch concurrency models on belief. Prove the bottleneck, change one thing, and measure again.</p>
+  <ul>
+    <li><strong>Load test</strong> (Gatling, k6, JMeter) at increasing concurrency, with realistic downstream latency (use WireMock delays or a staging environment). Watch where throughput stops growing and p99 latency bends upward.</li>
+    <li><strong>Metrics to watch</strong> (see <a href="/spring-boot/actuator-observability/#metrics">Micrometer metrics</a>):
+      <ul>
+        <li><code>http.server.requests</code> p95/p99 and throughput.</li>
+        <li><code>tomcat.threads.busy</code> vs <code>tomcat.threads.config.max</code> for platform threads (requires <code>server.tomcat.mbeanregistry.enabled=true</code>); saturated busy threads with low CPU means you are waiting on I/O.</li>
+        <li><code>hikaricp.connections.pending</code> and <code>hikaricp.connections.acquire</code>: rising pending is the classic sign that virtual threads moved the bottleneck to the pool.</li>
+        <li><code>process.cpu.usage</code>, <code>jvm.gc.pause</code>, <code>jvm.threads.live</code>.</li>
+      </ul>
+    </li>
+    <li><strong>Thread dumps with virtual threads:</strong> <code>jcmd &lt;pid&gt; Thread.dump_to_file -format=json dump.json</code>. Classic <code>jstack</code> and <code>/actuator/threaddump</code> show carriers, not the individual virtual threads, so they are much less useful.</li>
+    <li><strong>Pinning:</strong> record a JFR session and look for <code>jdk.VirtualThreadPinned</code> events.</li>
+    <li><strong>WebFlux:</strong> a thread dump where <code>reactor-http-nio-*</code> threads sit in JDBC or socket-read frames proves the event loop is blocked.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> a good hands-on exercise: build <code>/api/v1/aggregate/{id}</code> that calls three downstream endpoints of 300 ms each, (1) sequentially in MVC, (2) in parallel with <code>CompletableFuture</code> on virtual threads, (3) with WebFlux <code>Mono.zip</code>. Load test all three at 500 concurrent users and compare p99 latency and thread counts.</div>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet</h2>
+  <table>
+    <thead>
+      <tr><th>Topic</th><th>One-liner</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Is WebFlux faster?</td><td>Not per request; it gives more throughput under high concurrency with fewer threads.</td></tr>
+      <tr><td><code>Mono</code> vs <code>CompletableFuture</code></td><td>Lazy, cancellable, re-subscribable, backpressure-aware vs eager, already running.</td></tr>
+      <tr><td><code>subscribeOn</code> vs <code>publishOn</code></td><td>Where the source runs vs where downstream operators run.</td></tr>
+      <tr><td>Blocking call in WebFlux</td><td><code>Mono.fromCallable(...).subscribeOn(Schedulers.boundedElastic())</code>, or switch to MVC.</td></tr>
+      <tr><td>JPA in WebFlux</td><td>Possible only by offloading; use R2DBC or MVC.</td></tr>
+      <tr><td>Virtual threads property</td><td><code>spring.threads.virtual.enabled=true</code> (Boot 3.2+, Java 21+).</td></tr>
+      <tr><td>Pinning</td><td>Blocking inside <code>synchronized</code> on Java 21 to 23; fixed in 24 (JEP 491).</td></tr>
+      <tr><td>Virtual threads and the DB</td><td>Do not make the DB faster; the bottleneck moves to Hikari and the DB.</td></tr>
+      <tr><td>Context in reactive code</td><td>Reactor <code>Context</code> plus <code>spring.reactor.context-propagation=auto</code> for MDC/tracing.</td></tr>
+      <tr><td>Detect blocking</td><td>BlockHound in tests; thread dumps of <code>reactor-http-nio-*</code> in production.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#blocking-io">Why does thread-per-request MVC hit a ceiling under slow I/O, and what are the three ways out?</a></li>
+    <li><a href="#webflux">What is WebFlux, and what server does it run on by default?</a></li>
+    <li><a href="#reactor-basics">What is the difference between <code>Mono</code> and <code>Flux</code>?</a></li>
+    <li><a href="#q2-backpressure">What is backpressure?</a></li>
+    <li><a href="#reactor-basics">Why does "nothing happen until you subscribe", and who subscribes in WebFlux?</a></li>
+    <li><a href="#q5-flatmap-concatmap"><code>map</code> vs <code>flatMap</code> vs <code>concatMap</code>?</a></li>
+    <li><a href="#reactor-basics">What is the difference between a cold and a hot publisher?</a></li>
+    <li><a href="#reactor-basics"><code>subscribeOn</code> vs <code>publishOn</code>, and when do you use <code>boundedElastic</code>?</a></li>
+    <li><a href="#reactor-basics">Why doesn't <code>ThreadLocal</code> work in reactive code, and what replaces it?</a></li>
+    <li><a href="#q3-never-block">Why is blocking the event loop catastrophic in WebFlux, and how do you detect it?</a></li>
+    <li><a href="#webflux">Can you use JPA and <code>@Transactional</code> with WebFlux?</a></li>
+    <li><a href="#webflux">Annotated controllers vs functional endpoints: what is the difference?</a></li>
+    <li><a href="#virtual-threads">What does <code>spring.threads.virtual.enabled=true</code> change in Boot?</a></li>
+    <li><a href="#virtual-threads">What is pinning, and how was it fixed in Java 24?</a></li>
+    <li><a href="#virtual-threads">Should you pool virtual threads?</a></li>
+    <li><a href="#q9-hikari-timeouts">Your MVC service with virtual threads now gets Hikari timeouts under load. Why?</a></li>
+    <li><a href="#q4-faster">Does enabling virtual threads make my app faster?</a></li>
+    <li><a href="#q1-webflux-vs-vt">MVC + virtual threads vs WebFlux: which and when?</a></li>
+    <li><a href="#decision-guide">Choose a stack for (a) a CRUD admin API with JPA and (b) live price streaming to 50,000 browsers.</a></li>
+    <li><a href="#q8-aggregator">Design an aggregator that fans out to six downstream services at 3,000 req/s.</a></li>
+    <li><a href="#q10-mono-vs-future"><code>Mono</code> vs <code>CompletableFuture</code>?</a></li>
+    <li><a href="#measuring">How would you measure whether a concurrency change helped?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="reactive-and-virtual-threads-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-webflux-vs-vt">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">WebFlux vs Spring MVC with virtual threads: which would you choose, and when?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">For a typical request/response service on Java 21+, I choose <strong>Spring MVC with virtual threads</strong>: it removes the thread-per-request ceiling for I/O-bound work while keeping imperative code, readable stack traces, <code>ThreadLocal</code>-based libraries and JPA. I choose <strong>WebFlux</strong> when the workload is streaming (SSE, WebSocket, large <code>Flux</code> responses), needs end-to-end backpressure, or the stack is already non-blocking (R2DBC, reactive drivers, a gateway).</p>
+      <h4>How each one scales</h4>
+      <ul>
+        <li><strong>Virtual threads:</strong> each request still gets its own thread, but blocking unmounts it from the carrier, so 10,000 waiting requests cost 10,000 small heap stacks instead of 10,000 OS threads.</li>
+        <li><strong>WebFlux:</strong> no thread waits at all; a few event-loop threads multiplex all connections and resume work on I/O events.</li>
+        <li>For request/response, both reach similar throughput; the difference is in code style, ecosystem and failure modes.</li>
+      </ul>
+      <h4>Decision factors I'd walk through</h4>
+      <table>
+        <thead>
+          <tr><th>Question</th><th>Points to</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Do we use JPA, JDBC or blocking SDKs?</td><td>MVC + virtual threads</td></tr>
+          <tr><td>Do clients consume long-lived streams with flow control?</td><td>WebFlux</td></tr>
+          <tr><td>Is the team fluent in Reactor?</td><td>If not, MVC + virtual threads</td></tr>
+          <tr><td>Are we on Java 21+ (ideally 24+ for no <code>synchronized</code> pinning)?</td><td>If not, platform threads or WebFlux</td></tr>
+          <tr><td>Is the work CPU-bound?</td><td>Neither; sized platform pool</td></tr>
+        </tbody>
+      </table>
+      <h4>Pitfalls in both</h4>
+      <ul>
+        <li>Neither model protects downstream systems: with either one you need connection pool sizing, timeouts and concurrency limits.</li>
+        <li>Mixing badly: WebFlux with JPA wrapped everywhere in <code>boundedElastic</code> is the worst of both worlds.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I see virtual threads as making the simple model scale, and WebFlux as the right tool for streaming. So my default is MVC plus virtual threads, and I pick WebFlux deliberately for gateways, SSE or a fully reactive data path, and then I enforce no-blocking with BlockHound in CI."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-backpressure">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">What is backpressure, and how does it work in Reactor and WebFlux?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Backpressure</strong> is the consumer telling the producer how much data it can handle, so a fast producer cannot overwhelm a slow consumer and blow up memory. In Reactive Streams it is pull-based: the <code>Subscriber</code> calls <code>Subscription.request(n)</code> and the <code>Publisher</code> may emit at most <code>n</code> items until more is requested.</p>
+      <h4>In practice</h4>
+      <ul>
+        <li><strong>Operators propagate demand:</strong> <code>flatMap(fn, 8)</code> keeps at most 8 inner publishers active; <code>limitRate(100)</code> requests upstream in batches of 100.</li>
+        <li><strong>Sources that cannot slow down</strong> (UI events, market ticks) need an overflow strategy: <code>onBackpressureBuffer(maxSize)</code>, <code>onBackpressureDrop()</code> or <code>onBackpressureLatest()</code>.</li>
+        <li><strong>Across the network:</strong> Reactor Netty maps demand to TCP flow control: if the client reads slowly, the server stops pulling from the <code>Flux</code>. R2DBC fetches rows as they are requested.</li>
+      </ul>
+      <pre>Flux&lt;Order&gt; exportOrders() {
+    return orderRepository.findAllByStatus(SHIPPED)   // R2DBC: rows fetched on demand
+            .limitRate(500)                           // request upstream in batches of 500
+            .concatMap(this::enrich);                 // one at a time, in order
+}</pre>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>A blocking step (JDBC <code>findAll()</code> into a <code>List</code>) loads everything into memory before the stream starts: backpressure is lost.</li>
+        <li><code>onBackpressureBuffer()</code> without a size is an unbounded buffer, so a memory leak waiting to happen.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Backpressure is only as strong as the weakest hop. I check that every stage, from the database driver to the HTTP connection, propagates demand; otherwise somewhere there is a hidden unbounded buffer."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-never-block">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">Why must you never block in WebFlux, and how do you detect it?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">WebFlux serves all connections with about one event-loop thread per core. A blocking call (JDBC, <code>RestTemplate</code>, <code>Thread.sleep</code>, <code>.block()</code>) holds one of those few threads, and every other connection assigned to it stalls. A handful of slow blocking calls can freeze the whole server, including health checks. I detect it with <strong>BlockHound</strong> in tests and with thread dumps in production.</p>
+      <h4>Detection</h4>
+      <ul>
+        <li><strong>BlockHound</strong> in the test suite: <code>BlockHound.install()</code> throws <code>BlockingOperationError</code> when a blocking JDK method runs on a non-blocking thread.</li>
+        <li><strong>Reactor's own check:</strong> <code>.block()</code> on a Netty thread throws <code>IllegalStateException ... not supported in thread reactor-http-nio-N</code>.</li>
+        <li><strong>Production signs:</strong> all endpoints slow at once with low CPU; thread dump shows <code>reactor-http-nio-*</code> threads in JDBC, socket read or lock frames.</li>
+        <li><strong>Code review:</strong> any <code>Mono.just(blockingCall())</code>, <code>.block()</code>, JPA repository or <code>RestTemplate</code> in a reactive class.</li>
+      </ul>
+      <h4>Fixes in order of preference</h4>
+      <ol>
+        <li>Use a non-blocking driver or client (R2DBC, <code>WebClient</code>, reactive Redis).</li>
+        <li>Isolate unavoidable blocking: <code>Mono.fromCallable(...).subscribeOn(Schedulers.boundedElastic())</code> (see <a href="#q6-blocking-library">Q6</a>).</li>
+        <li>If most of the code is blocking, move the service to MVC with virtual threads.</li>
+      </ol>
+      <div class="ans-insight">Interview differentiator: "In a reactive service I treat a blocking call like a memory leak: it works in dev and fails under load. So BlockHound runs in CI, and in production I alert on event-loop latency, not just endpoint latency."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-faster">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">Does enabling virtual threads make my application faster?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Not per request. Virtual threads are <strong>cheaper, not faster</strong>: a single request takes the same time. They raise <strong>throughput under high concurrency for I/O-bound work</strong>, because waiting no longer consumes a scarce platform thread. If the service is CPU-bound, not saturated, or limited by the database, you will see little or no gain, and you may expose new bottlenecks.</p>
+      <h4>When it helps</h4>
+      <ul>
+        <li>Requests spend most of their time waiting on I/O (DB, HTTP calls, queues).</li>
+        <li>Tomcat's busy threads were saturated at <code>threads.max</code> while CPU stayed low.</li>
+      </ul>
+      <h4>When it doesn't, or hurts</h4>
+      <ul>
+        <li><strong>CPU-bound work:</strong> carriers equal cores; no extra capacity.</li>
+        <li><strong>Database-bound:</strong> more concurrent requests hit the same 10-connection Hikari pool; pending connections and timeouts rise (see <a href="#q9-hikari-timeouts">Q9</a>).</li>
+        <li><strong>Pinning on Java 21 to 23:</strong> <code>synchronized</code> around I/O can make it worse than platform threads.</li>
+        <li><strong>Heavy <code>ThreadLocal</code> caches:</strong> memory grows with the number of threads.</li>
+      </ul>
+      <h4>How I'd prove it</h4>
+      <p>Load test before and after at rising concurrency; compare throughput, p99, <code>hikaricp.connections.pending</code>, CPU and GC; check JFR for <code>jdk.VirtualThreadPinned</code>.</p>
+      <div class="ans-insight">Interview differentiator: "Virtual threads change where the queue forms. Before, requests queued for a Tomcat thread; after, they queue for a database connection. So the switch is a one-line config change but a capacity-planning exercise."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-flatmap-concatmap">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text"><code>map</code> vs <code>flatMap</code> vs <code>concatMap</code> (and <code>flatMapSequential</code>)?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>map</code> is a synchronous 1:1 transform. <code>flatMap</code> maps each element to a publisher and subscribes to them <strong>concurrently</strong>, emitting results as they arrive, so <strong>order is not preserved</strong>. <code>concatMap</code> subscribes to them <strong>one at a time</strong>, so order is preserved but there is no concurrency. <code>flatMapSequential</code> runs them concurrently but buffers results to emit them in input order.</p>
+      <pre>Flux&lt;String&gt; skus = Flux.just("A", "B", "C");
+
+skus.map(String::toLowerCase);                        // sync, no I/O allowed inside
+skus.flatMap(sku -&gt; inventory.stock(sku), 8);          // up to 8 calls in parallel; e.g. C, A, B
+skus.concatMap(sku -&gt; inventory.stock(sku));           // A, then B, then C: sequential
+skus.flatMapSequential(sku -&gt; inventory.stock(sku));   // parallel calls, output A, B, C</pre>
+      <table>
+        <thead>
+          <tr><th>Operator</th><th>Concurrent</th><th>Ordered</th><th>Use when</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>map</code></td><td>-</td><td>Yes</td><td>Pure in-memory transform</td></tr>
+          <tr><td><code>flatMap</code></td><td>Yes (default 256)</td><td>No</td><td>Independent calls, order irrelevant</td></tr>
+          <tr><td><code>concatMap</code></td><td>No</td><td>Yes</td><td>Order matters or calls must not overlap (per-account ledger updates)</td></tr>
+          <tr><td><code>flatMapSequential</code></td><td>Yes</td><td>Yes</td><td>Parallel speed but ordered output (paginated export)</td></tr>
+        </tbody>
+      </table>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Doing I/O inside <code>map</code> (for example <code>map(id -&gt; repo.findById(id).block())</code>) blocks the event loop.</li>
+        <li>Unbounded <code>flatMap</code> on 10,000 elements fires 256 concurrent calls at a downstream; always pass a concurrency limit.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "<code>flatMap</code>'s concurrency argument is my bulkhead. I size it to what the downstream can take, the same way I'd size a connection pool."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-blocking-library">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">How do you call a blocking library from WebFlux?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">First look for a non-blocking alternative (R2DBC, <code>WebClient</code>, an async SDK client). If none exists, wrap the call lazily with <code>Mono.fromCallable</code> and move it off the event loop with <code>subscribeOn(Schedulers.boundedElastic())</code>, or onto a dedicated, sized executor for that dependency. Add a timeout, because a blocked worker thread is still a held resource.</p>
+      <pre>// WRONG: runs immediately on the event loop, and Mono.just captures the result eagerly
+Mono&lt;Report&gt; report(long id) {
+    return Mono.just(legacyReportClient.generate(id));
+}
+
+// RIGHT: lazy, isolated, bounded in time
+Mono&lt;Report&gt; report(long id) {
+    return Mono.fromCallable(() -&gt; legacyReportClient.generate(id))
+            .subscribeOn(Schedulers.boundedElastic())
+            .timeout(Duration.ofSeconds(3));
+}
+
+// BETTER for a heavily used dependency: its own pool, so it cannot starve others
+private final Scheduler reportScheduler =
+        Schedulers.fromExecutorService(Executors.newFixedThreadPool(20), "report");</pre>
+      <h4>Why <code>subscribeOn</code> and not <code>publishOn</code></h4>
+      <p><code>subscribeOn</code> decides where the <strong>source</strong> (the callable) runs. <code>publishOn</code> only moves operators placed after it, so the blocking callable would still run on the event loop.</p>
+      <h4>Limits</h4>
+      <ul>
+        <li><code>boundedElastic</code> is capped (10 x cores threads plus a bounded queue); under heavy load tasks queue or are rejected.</li>
+        <li><code>ThreadLocal</code> context (MDC, transactions) does not follow the hop unless context propagation is enabled.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Offloading is a containment strategy, not an architecture. If more than one or two dependencies need it, the service is really blocking, and MVC with virtual threads is the honest choice."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-lazy-evaluation">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">What is the <code>Mono.just</code> vs <code>Mono.defer</code> lazy evaluation trap?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>Mono.just(value)</code> takes an already computed value: the argument is evaluated <strong>eagerly</strong> by Java at assembly time, on the calling thread, once, even if nobody subscribes. <code>Mono.defer(() -&gt; ...)</code> and <code>Mono.fromCallable(() -&gt; ...)</code> are <strong>lazy</strong>: the supplier runs at subscription time, on the subscribing thread, and again for every subscription and every retry.</p>
+      <pre>// Trap 1: the fallback call happens on every request, even when the cache hits
+return cache.get(id)
+        .switchIfEmpty(Mono.just(callPricingService(id)));     // evaluated immediately
+
+// Fix
+return cache.get(id)
+        .switchIfEmpty(Mono.defer(() -&gt; pricingClient.price(id)));
+
+// Trap 2: retry never re-reads the token; the same expired value is reused
+Mono.just(tokenStore.current())
+    .flatMap(token -&gt; client.call(token))
+    .retryWhen(Retry.backoff(3, Duration.ofMillis(100)));
+
+// Fix: re-evaluated on each (re)subscription
+Mono.defer(() -&gt; Mono.just(tokenStore.current()))
+    .flatMap(token -&gt; client.call(token))
+    .retryWhen(Retry.backoff(3, Duration.ofMillis(100)));</pre>
+      <h4>Rule of thumb</h4>
+      <ul>
+        <li><code>Mono.just</code> / <code>Flux.just</code>: constants and values you already have.</li>
+        <li><code>Mono.fromCallable</code>: a synchronous computation or (offloaded) blocking call.</li>
+        <li><code>Mono.defer</code>: a supplier that itself returns a <code>Mono</code>, or anything that must be re-evaluated per subscription.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The question I ask in review is 'when does this line execute?' If the answer is 'when the chain is built' and the line does I/O or reads mutable state, it needs <code>defer</code> or <code>fromCallable</code>."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-aggregator">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">Design an aggregator service: each request fans out to 6 downstream services (100 to 400 ms each), 3,000 req/s peak, team experienced in MVC, JPA for a small config table. MVC + virtual threads or WebFlux?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Both can work; <strong>MVC + virtual threads</strong> is the pragmatic choice. Blocking fan-out is cheap on virtual threads, the team's skills fit, JPA stays usable for the config table, and debugging stays simple. I'd pick WebFlux only if the service needed streaming, backpressure or was part of a fully reactive stack. Either way, the hard part is protecting the downstreams, not the threading.</p>
+      <h4>Fan-out on virtual threads</h4>
+      <pre>Aggregate aggregate(long id) throws Exception {
+    // executor = Boot's applicationTaskExecutor: virtual threads + TaskDecorator for trace context
+    var profile  = CompletableFuture.supplyAsync(() -&gt; profileClient.get(id), executor);
+    var orders   = CompletableFuture.supplyAsync(() -&gt; orderClient.recent(id), executor);
+    var loyalty  = CompletableFuture.supplyAsync(() -&gt; loyaltyClient.get(id), executor)
+                                    .completeOnTimeout(Loyalty.unknown(), 400, TimeUnit.MILLISECONDS);
+    // ... three more calls
+    try {
+        CompletableFuture.allOf(profile, orders, loyalty /*, ... */).get(1, TimeUnit.SECONDS);
+    } catch (TimeoutException e) {
+        Stream.of(profile, orders, loyalty).forEach(f -&gt; f.cancel(true));   // don't leak work
+        throw new AggregateTimeoutException(id);
+    }
+    return new Aggregate(profile.join(), orders.join(), loyalty.join() /*, ... */);
+}</pre>
+      <h4>The same in WebFlux, for comparison</h4>
+      <pre>Mono&lt;Aggregate&gt; aggregate(long id) {
+    return Mono.zip(profileClient.get(id),
+                    orderClient.recent(id),
+                    loyaltyClient.get(id).timeout(Duration.ofMillis(400))
+                                 .onErrorReturn(Loyalty.unknown()))
+            .map(t -&gt; new Aggregate(t.getT1(), t.getT2(), t.getT3()))
+            .timeout(Duration.ofSeconds(1));
+}</pre>
+      <h4>What actually makes it work</h4>
+      <ul>
+        <li><strong>Per-client timeouts</strong> shorter than the overall deadline.</li>
+        <li><strong>Circuit breakers with fallbacks</strong> for non-critical parts, so the response can be partial (see <a href="/spring-boot/spring-cloud-microservices/#resilience4j">Resilience4j</a>).</li>
+        <li><strong>Bulkheads / concurrency limits per downstream</strong>, so one slow service cannot absorb all capacity.</li>
+        <li><strong>Outbound connection pools sized for concurrency:</strong> by Little's law, 3,000 req/s x 6 calls x about 0.3 s is roughly 5,400 concurrent outbound calls across the fleet; divide by the instance count and size each HTTP client pool accordingly.</li>
+        <li><strong>Context propagation</strong> so all six calls share the incoming trace id.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I'd show the interviewer the Little's law number first, because it drives pool sizes and instance count no matter which threading model we pick. Then I choose virtual threads for team velocity and debuggability, and note that structured concurrency will eventually replace the hand-written cancellation."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q9-hikari-timeouts">
+    <summary><span class="qa-q-num">Q9</span><span class="qa-q-text">After enabling virtual threads, the service throws Hikari connection timeouts under load. Why, and how do you fix it?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Tomcat's 200-thread pool used to cap concurrency, and so protected the 10-connection Hikari pool by accident. With virtual threads every request gets a thread, so thousands of requests reach <code>getConnection()</code> at once, queue there, and fail after <code>connection-timeout</code> (30 s by default) with <code>SQLTransientConnectionException: Connection is not available, request timed out</code>. The bottleneck moved from threads to the pool and the database.</p>
+      <h4>How to confirm</h4>
+      <ul>
+        <li><code>hikaricp.connections.pending</code> high, <code>hikaricp.connections.active</code> pinned at the maximum.</li>
+        <li>Database CPU or lock waits: is the DB itself saturated?</li>
+        <li>Long transactions holding connections (slow queries, remote calls inside <code>@Transactional</code>).</li>
+      </ul>
+      <h4>Fixes</h4>
+      <ol>
+        <li><strong>Shorten connection hold time:</strong> no HTTP calls inside transactions; fix slow queries; avoid OSIV (see <a href="/spring-boot/transactions/">Transactions</a>).</li>
+        <li><strong>Size the pool for the database,</strong> not for the request count (a bigger pool on a saturated DB makes things worse; see <a href="/spring-boot/spring-data-jpa/">Spring Data JPA</a> for HikariCP sizing).</li>
+        <li><strong>Add an explicit concurrency limit</strong> in front of the data layer (a <code>Semaphore</code> with a short acquire timeout, or a bulkhead) and fail fast with 503 instead of waiting 30 s.</li>
+        <li><strong>Lower <code>connection-timeout</code></strong> so overload is visible quickly and load shedding kicks in.</li>
+        <li>Check for pinning on Java 21 to 23 if threads hold connections longer than expected.</li>
+      </ol>
+      <div class="ans-insight">Interview differentiator: "Before virtual threads, the thread pool was an implicit admission-control mechanism. After switching, I make admission control explicit, with limits per scarce resource, otherwise the first load spike turns into a wall of 30-second timeouts."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q10-mono-vs-future">
+    <summary><span class="qa-q-num">Q10</span><span class="qa-q-text"><code>Mono</code> vs <code>CompletableFuture</code>: what is the difference?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A <code>CompletableFuture</code> is <strong>eager</strong>: the work is already running when you get it, it runs once, and cancelling it does not stop the underlying computation. A <code>Mono</code> is <strong>lazy</strong> (cold): it is a recipe that runs on each subscription, can be retried by re-subscribing, propagates cancellation upstream (an HTTP call is aborted), carries a <code>Context</code>, and composes with the full Reactor operator set.</p>
+      <table>
+        <thead>
+          <tr><th>Aspect</th><th><code>CompletableFuture</code></th><th><code>Mono</code></th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Starts</td><td>On creation</td><td>On subscription</td></tr>
+          <tr><td>Re-execution / retry</td><td>No (result is cached)</td><td>Yes, each subscription re-runs</td></tr>
+          <tr><td>Cancellation</td><td>Marks the future only</td><td>Propagates upstream and frees resources</td></tr>
+          <tr><td>Multiple values</td><td>No</td><td>Use <code>Flux</code></td></tr>
+          <tr><td>Context</td><td>None (<code>ThreadLocal</code> only)</td><td>Reactor <code>Context</code></td></tr>
+        </tbody>
+      </table>
+      <p>Convert with <code>Mono.fromFuture(() -&gt; client.callAsync())</code> (the supplier form keeps it lazy) and <code>mono.toFuture()</code>.</p>
+      <div class="ans-insight">Interview differentiator: "The supplier overload of <code>Mono.fromFuture</code> matters: passing an already created future makes the Mono eager and un-retryable, which defeats the point."</div>
+    </div>
+  </details>
+</div>

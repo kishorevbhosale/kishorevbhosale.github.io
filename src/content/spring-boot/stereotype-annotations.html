@@ -1,98 +1,589 @@
 ---
-title: "Spring Stereotype Annotations – @Component, @Service, @Repository"
-description: "Learn Spring Boot stereotype annotations: @Component, @Service, @Repository, and @Controller. Understand their roles, use cases, and how Spring auto-detects them."
+title: "Spring Stereotype Annotations – @Component, @Service, @Repository, @Bean"
+description: "Spring stereotype annotations interview guide: @Component, @Service, @Repository exception translation, @Controller vs @RestController, @Configuration and @Bean, component scanning, custom stereotypes, bean naming, @PostConstruct and @PreDestroy, with examples."
 heading: "Stereotype Annotations"
 nav: "Stereotype Annotations"
 redirectFrom:
   - /design/pages/spring_boot/stereotype_annotations.html
 ---
-<h2>Stereotype Annotations</h2>
-            <p>Spring Boot provides stereotype annotations to mark classes as Spring-managed components, making them easier to detect and manage in the Spring container. 
-                These annotations are used to define specialized beans with specific roles in a Spring application.
-            </p>
-            <img src="/images/bean7.PNG" class="img-narrow" alt="Bean 7 diagram">
-            
-            <hr>
-            <h2>1. @Component</h2>
-            <ul>
-                <li>The generic stereotype annotation that marks a class as a Spring Bean.</li>
-                <li>Spring automatically detects classes annotated with @Component and registers them as beans.</li>
-            </ul>
-            <pre>    import org.springframework.stereotype.Component;
-    <b>@Component</b>
-    public class MyComponent {
-        public void doSomething() {
-            System.out.println("Doing something...");
-        }
-    }                
-            </pre>
 
-            
-            <hr>
-            <h2>2. @Service</h2>
-            <ul>
-                <li>The <b>@Service</b> annotation is typically applied to classes in the service layer, where business logic is implemented and external API calls are handled.</li>
-            </ul>
-            <pre>    import org.springframework.stereotype.Service;
-    <b>@Service</b>
-    public class MyService {
-        public String getServiceName() {
-            return "My Business Service";
-        }
-    }                   
-            </pre>
-            
-            <hr>
-            <h2>3. @Repository</h2>
-            <ul>
-                <li>The <b>@Repository</b> annotation is used for classes that manage database operations, such as insert, update, delete, and query actions.</li>
-            </ul>
-            <pre>    import org.springframework.stereotype.Repository;
-    <b>@Repository</b>
-    public class MyRepository {
-        public void saveData(String data) {
-            System.out.println("Saving data: " + data);
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Stereotype annotation:</strong> marks a class as a Spring-managed component and states its architectural role.</li>
+    <li><strong><code>@Component</code>:</strong> the generic stereotype; <code>@Service</code>, <code>@Repository</code>, <code>@Controller</code> and <code>@Configuration</code> are all meta-annotated with it.</li>
+    <li><strong><code>@Service</code>:</strong> business logic layer; no extra behavior today, only intent (and a target for pointcuts).</li>
+    <li><strong><code>@Repository</code>:</strong> data access layer; adds translation of vendor persistence exceptions into Spring's <code>DataAccessException</code> hierarchy.</li>
+    <li><strong><code>@Controller</code> / <code>@RestController</code>:</strong> web layer; <code>@RestController</code> = <code>@Controller</code> + <code>@ResponseBody</code>.</li>
+    <li><strong><code>@Configuration</code> + <code>@Bean</code>:</strong> explicit bean factory methods, for third-party classes and conditional or factory logic.</li>
+    <li><strong><code>@Bean</code> method parameters:</strong> are resolved as dependencies, like constructor parameters.</li>
+    <li><strong><code>destroyMethod</code>:</strong> inferred by default: a public <code>close()</code> or <code>shutdown()</code> is called on shutdown.</li>
+    <li><strong>Component scanning:</strong> <code>ClassPathBeanDefinitionScanner</code> reads classes under the base package and registers bean definitions for stereotype-annotated ones.</li>
+    <li><strong>Default base package:</strong> the package of the class carrying <code>@ComponentScan</code> (in Boot, the <code>@SpringBootApplication</code> class), so put it in the root package.</li>
+    <li><strong>Default bean name:</strong> simple class name with the first letter lower-cased (<code>OrderService</code> to <code>orderService</code>); <code>URLParser</code> stays <code>URLParser</code>.</li>
+    <li><strong><code>@PostConstruct</code> / <code>@PreDestroy</code>:</strong> <code>jakarta.annotation</code> lifecycle callbacks; <code>@PreDestroy</code> is not called for prototype beans.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="stereotypes-overview">
+  <h2>What stereotype annotations are</h2>
+  <ul>
+    <li><strong>Purpose:</strong> tell Spring "create and manage an instance of this class" without writing a <code>@Bean</code> method, and document which layer the class belongs to.</li>
+    <li><strong>How they are detected:</strong> component scanning finds every class annotated with <code>@Component</code> or with an annotation that is itself meta-annotated with <code>@Component</code>.</li>
+    <li><strong>All of them are specializations of <code>@Component</code>:</strong> look at the source of <code>@Service</code> and you see <code>@Component</code> on it.</li>
+    <li><strong>Role-specific behavior</strong> exists only for some: <code>@Repository</code> (exception translation), <code>@Controller</code> (request mapping detection), <code>@Configuration</code> (bean method proxying).</li>
+  </ul>
+  <img src="/images/bean7.PNG" class="img-narrow" alt="Bean 7 diagram">
+  <table>
+    <thead>
+      <tr><th>Annotation</th><th>Layer</th><th>Extra behavior beyond <code>@Component</code></th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>@Component</code></td><td>Any (utilities, adapters, mappers)</td><td>None</td></tr>
+      <tr><td><code>@Service</code></td><td>Business / application service</td><td>None (semantic only)</td></tr>
+      <tr><td><code>@Repository</code></td><td>Persistence (DAO)</td><td>Persistence exception translation</td></tr>
+      <tr><td><code>@Controller</code></td><td>Web (MVC views)</td><td>Detected by <code>RequestMappingHandlerMapping</code> for <code>@RequestMapping</code> methods</td></tr>
+      <tr><td><code>@RestController</code></td><td>Web (REST)</td><td>As <code>@Controller</code>, plus <code>@ResponseBody</code> on every method</td></tr>
+      <tr><td><code>@Configuration</code></td><td>Configuration</td><td>Holds <code>@Bean</code> methods; CGLIB proxy for inter-bean calls (full mode)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="component">
+  <h2><code>@Component</code></h2>
+  <ul>
+    <li>The generic stereotype that marks a class as a Spring bean.</li>
+    <li>Use it for classes that are not clearly a service, repository or controller: mappers, validators, clients, schedulers, event listeners.</li>
+    <li>An optional value sets the bean name: <code>@Component("priceCalculator")</code>.</li>
+  </ul>
+  <pre>import org.springframework.stereotype.Component;
+
+@Component
+public class OrderNumberGenerator {
+
+    private final Clock clock;
+
+    public OrderNumberGenerator(Clock clock) {      // injected; single constructor needs no @Autowired
+        this.clock = clock;
+    }
+
+    public String next() {
+        return "ORD-" + clock.millis();
+    }
+}</pre>
+</div>
+
+<hr>
+
+<div id="service">
+  <h2><code>@Service</code></h2>
+  <ul>
+    <li>Applied to classes in the service layer, where business logic lives, transactions are demarcated and external APIs are orchestrated.</li>
+    <li>Technically identical to <code>@Component</code>; the value is readability, consistent layering and the ability to target the layer in AOP pointcuts (<code>@within(org.springframework.stereotype.Service)</code>).</li>
+  </ul>
+  <pre>import org.springframework.stereotype.Service;
+
+@Service
+public class OrderService {
+
+    private final OrderRepository orders;
+    private final PaymentGateway payments;
+
+    public OrderService(OrderRepository orders, PaymentGateway payments) {
+        this.orders = orders;
+        this.payments = payments;
+    }
+
+    @Transactional                                     // service layer owns the transaction boundary
+    public Order place(OrderRequest request) {
+        Order order = orders.save(Order.from(request));
+        payments.charge(order.id(), order.total());
+        return order;
+    }
+}</pre>
+</div>
+
+<hr>
+
+<div id="repository">
+  <h2><code>@Repository</code> and exception translation</h2>
+  <ul>
+    <li>Marks data access classes (DAOs) that insert, update, delete and query data.</li>
+    <li><strong>Extra behavior:</strong> <code>PersistenceExceptionTranslationPostProcessor</code> (a <code>BeanPostProcessor</code>, auto-configured by Boot) wraps every <code>@Repository</code> bean in a proxy. When a method throws a vendor-specific <code>RuntimeException</code> (Hibernate, JPA, MongoDB driver...), the proxy asks the registered <code>PersistenceExceptionTranslator</code> beans to convert it into Spring's unchecked <code>DataAccessException</code> hierarchy.</li>
+    <li><strong>Why it matters:</strong> the service layer catches <code>DuplicateKeyException</code> or <code>DataIntegrityViolationException</code> without knowing whether the DAO uses JPA, JDBC or MongoDB.</li>
+    <li><strong>Spring Data repository interfaces</strong> (<code>JpaRepository</code>) don't need the annotation: their proxies get exception translation automatically.</li>
+  </ul>
+  <pre>@Repository
+public class JpaInventoryDao {
+
+    @PersistenceContext
+    private EntityManager em;
+
+    public void reserve(String sku, int qty) {
+        em.persist(new Reservation(sku, qty));
+        em.flush();               // a unique-key violation surfaces here as a Hibernate/JPA exception
+    }
+}
+
+@Service
+public class InventoryService {
+    public void reserve(String sku, int qty) {
+        try {
+            dao.reserve(sku, qty);
+        } catch (DataIntegrityViolationException e) {   // Spring type, thanks to @Repository
+            throw new AlreadyReservedException(sku, e);
         }
     }
-                                   
-            </pre>
-            
-            <hr>
+}</pre>
+  <ul>
+    <li><strong>Hierarchy examples:</strong> <code>DataAccessException</code> has subclasses such as <code>DataIntegrityViolationException</code>, <code>DuplicateKeyException</code>, <code>OptimisticLockingFailureException</code>, <code>QueryTimeoutException</code> and <code>TransientDataAccessException</code> (retryable).</li>
+    <li><code>JdbcTemplate</code> translates <code>SQLException</code> itself via <code>SQLExceptionTranslator</code>, with or without <code>@Repository</code>.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> with JPA, many constraint violations are only detected at flush or commit time, which happens after the DAO method returns. Then the exception comes from the transaction commit, not from the <code>@Repository</code> proxy, and the service's <code>try/catch</code> around the DAO call never sees it. Call <code>flush()</code> inside the repository when you need to handle the error there. More in <a href="/spring-boot/spring-data-jpa/">Spring Data JPA</a> and <a href="/spring-boot/transactions/">transactions</a>.</div>
+</div>
 
-            <h2>4. @Controller/ @RestController</h2>
-            <ul>
-                <li><b>@Controller</b> is used in Spring MVC to define classes that handle HTTP requests and return views (like JSP or Thymeleaf).</li>
-                <li><b>@RestController</b> is a specialized version of `@Controller` that combines `@Controller` and `@ResponseBody`, 
-                    and is used to handle RESTful web services, returning data directly in JSON or XML format instead of views.</li>
-            </ul>
-            <pre>    import org.springframework.web.bind.annotation.RestController;
-    import org.springframework.web.bind.annotation.GetMapping;              
-    @RestController
-    public class MyRestController {              
-        @GetMapping("/api/data")
-        public String getData() {
-            return "This is data from REST API";
-        }
-    }                
-            </pre>
-            
-            <h2>@PostConstruct</h2>
-            <img src="/images/bean8.PNG" alt="Bean 8 diagram">
-            
-            <h2>@PreDestroy</h2>
-            <img src="/images/bean9.PNG" alt="Bean 9 diagram">
-            
-            <h2>@Configuration</h2>
-            <p>A <b>@Configuration</b> class is a special type of Spring component that is used to define Spring beans through methods annotated with <b>@Bean</b>. 
-                This approach allows you to configure your application using Java code instead of XML. 
-            A <b>@Configuration</b> class can also include other configuration classes and allow for component scanning.</p>
-            <pre>    import org.springframework.context.annotation.Bean;
-    import org.springframework.context.annotation.Configuration;
-    <b>@Configuration</b>
-    public class AppConfig {
-        <b>@Bean</b>
-        public MyService myService() {
-            return new MyService();
-        }
+<hr>
+
+<div id="controller">
+  <h2><code>@Controller</code> and <code>@RestController</code></h2>
+  <ul>
+    <li><strong><code>@Controller</code></strong> marks a Spring MVC web controller. Handler methods usually return a view name (Thymeleaf, JSP) resolved by a <code>ViewResolver</code>.</li>
+    <li><strong><code>@RestController</code></strong> is a composed annotation: <code>@Controller</code> + <code>@ResponseBody</code>. Return values are written to the HTTP response body by an <code>HttpMessageConverter</code> (JSON via Jackson by default) instead of being treated as view names.</li>
+    <li>Spring MVC's <code>RequestMappingHandlerMapping</code> registers <code>@RequestMapping</code> methods of beans annotated with <code>@Controller</code>.</li>
+  </ul>
+  <pre>import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/api/orders")
+public class OrderController {
+
+    private final OrderService orderService;
+
+    public OrderController(OrderService orderService) {
+        this.orderService = orderService;
     }
-            </pre>
+
+    @GetMapping("/{id}")
+    public OrderResponse get(@PathVariable long id) {      // serialized to JSON
+        return orderService.find(id);
+    }
+}
+
+@Controller
+public class HomeController {
+    @GetMapping("/")
+    public String home(Model model) {
+        model.addAttribute("featured", catalog.featured());
+        return "home";                                     // view name -&gt; templates/home.html
+    }
+}</pre>
+  <p>Mapping annotations are covered in <a href="/spring-boot/controller-annotations/">controller annotations</a>, and request dispatching in <a href="/spring-boot/spring-mvc-internals/">Spring MVC internals</a>.</p>
+</div>
+
+<hr>
+
+<div id="configuration-bean">
+  <h2><code>@Configuration</code> and <code>@Bean</code></h2>
+  <p>A <code>@Configuration</code> class is a component whose <code>@Bean</code> methods are bean factory methods: Spring calls each method once (for singletons) and registers the returned object as a bean. It replaces XML configuration with type-safe Java.</p>
+  <pre>import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration
+public class AppConfig {
+
+    @Bean
+    public MyService myService() {
+        return new MyService();
+    }
+}</pre>
+
+  <h3>When to use <code>@Bean</code> instead of <code>@Component</code></h3>
+  <ul>
+    <li><strong>Third-party classes:</strong> you cannot annotate <code>RestClient</code>, <code>ObjectMapper</code>, <code>Clock</code> or an AWS SDK client, so you create them in a <code>@Bean</code> method.</li>
+    <li><strong>Construction logic:</strong> builders, conditional selection, computed settings.</li>
+    <li><strong>Several beans of the same class</strong> with different configuration (two <code>DataSource</code>s, two <code>RestClient</code>s).</li>
+    <li><strong>Conditional registration:</strong> <code>@Profile</code>, <code>@ConditionalOnProperty</code> on the method.</li>
+    <li><strong>Keep domain code free of Spring annotations</strong> when you want a framework-agnostic core.</li>
+  </ul>
+  <pre>@Configuration
+public class ClientsConfig {
+
+    @Bean
+    public Clock clock() {                                       // third-party class
+        return Clock.systemUTC();
+    }
+
+    @Bean
+    public RestClient paymentsClient(RestClient.Builder builder,  // parameters = dependencies
+                                     PaymentsProperties props) {
+        return builder.baseUrl(props.baseUrl())
+                      .defaultHeader("X-Api-Key", props.apiKey())
+                      .build();
+    }
+
+    @Bean
+    @ConditionalOnProperty(name = "payments.provider", havingValue = "stripe")
+    public PaymentGateway stripeGateway(RestClient paymentsClient) {
+        return new StripePaymentGateway(paymentsClient);
+    }
+}</pre>
+
+  <h3><code>@Bean</code> attributes</h3>
+  <table>
+    <thead>
+      <tr><th>Attribute</th><th>Meaning</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>name</code> / <code>value</code></td><td>Bean name and aliases; default is the method name</td></tr>
+      <tr><td><code>initMethod</code></td><td>Method called after injection, e.g. <code>initMethod = "start"</code></td></tr>
+      <tr><td><code>destroyMethod</code></td><td>Called at shutdown; default <code>"(inferred)"</code> detects a public no-arg <code>close()</code> or <code>shutdown()</code> (and <code>AutoCloseable</code>); set <code>""</code> to disable</td></tr>
+      <tr><td><code>autowireCandidate</code></td><td><code>false</code> excludes the bean from by-type autowiring</td></tr>
+    </tbody>
+  </table>
+  <pre>@Bean(name = {"ordersDataSource", "primaryDs"}, destroyMethod = "close")
+public HikariDataSource ordersDataSource(DataSourceProperties props) {
+    return props.initializeDataSourceBuilder().type(HikariDataSource.class).build();
+}
+
+@Bean(destroyMethod = "")      // container must NOT close a JNDI-managed resource it doesn't own
+public DataSource legacyDs() { ... }</pre>
+  <ul>
+    <li><strong>Method parameters are dependencies:</strong> Spring resolves them by type (with <code>@Qualifier</code> if needed), so you rarely need <code>@Autowired</code> fields in config classes.</li>
+    <li><strong>Static <code>@Bean</code> methods</strong> are used for post-processor beans (e.g. <code>PropertySourcesPlaceholderConfigurer</code>) so they can be created without instantiating the configuration class early; see <a href="/spring-boot/spring-beans/#post-processors">why post-processors are static</a>.</li>
+  </ul>
+
+  <h3>Full vs lite mode (brief)</h3>
+  <p>By default a <code>@Configuration</code> class runs in <strong>full mode</strong>: Spring subclasses it with CGLIB, so a call from one <code>@Bean</code> method to another returns the container's singleton. With <code>@Configuration(proxyBeanMethods = false)</code>, or <code>@Bean</code> methods in a plain <code>@Component</code>, it runs in <strong>lite mode</strong>: no subclass, faster startup, and such a call creates a new unmanaged object, so take dependencies as method parameters (Boot's auto-configurations do exactly that). The mechanics, what breaks and the restrictions are on <a href="/spring-boot/spring-beans/#configuration-proxying">@Configuration proxying</a>.</p>
+  <div class="tip-box"><b>Interview tip:</b> "<code>@Component</code> is for classes I own and want detected by scanning; <code>@Bean</code> is for classes I don't own or whose creation needs logic. In both cases the result is just a bean definition, so injection, scopes and lifecycle work the same."</div>
+</div>
+
+<hr>
+
+<div id="component-scanning">
+  <h2>Component scanning</h2>
+  <h3>How it works</h3>
+  <ol>
+    <li><code>@ComponentScan</code> (included in <code>@SpringBootApplication</code>) is processed by <code>ConfigurationClassPostProcessor</code> early in <code>refresh()</code>.</li>
+    <li>It delegates to <code>ClassPathBeanDefinitionScanner</code>, which lists <code>.class</code> resources under <code>classpath*:com/shop/**/*.class</code>.</li>
+    <li>Each class file is read with ASM metadata readers <strong>without loading the class</strong>, and checked against include filters (by default: annotated with <code>@Component</code> or a meta-annotation of it) and exclude filters.</li>
+    <li>Only concrete, independent classes qualify: not interfaces, not abstract classes, not non-static inner classes.</li>
+    <li>For each match a bean definition is registered with a generated name; no instance exists yet.</li>
+  </ol>
+
+  <h3>Base package rules</h3>
+  <ul>
+    <li><strong>Default:</strong> the package of the annotated class, and all its sub-packages.</li>
+    <li><strong>Why the main class must be in the root package:</strong> <code>@SpringBootApplication</code> in <code>com.shop</code> scans <code>com.shop.order</code> and <code>com.shop.payment</code>; if it sits in <code>com.shop.app</code>, the sibling packages are silently ignored. The same base package is used for <code>@Entity</code> scanning and Spring Data repository detection.</li>
+    <li><strong>Never</strong> put the main class in the default (unnamed) package: Boot would scan every jar on the classpath.</li>
+  </ul>
+  <pre>com.shop
+ |- ShopApplication.java        @SpringBootApplication  -&gt; scans com.shop.**
+ |- order/OrderService.java     found
+ |- payment/StripeGateway.java  found
+com.shared.audit
+ |- AuditService.java           NOT found unless added explicitly</pre>
+  <pre>@SpringBootApplication
+@ComponentScan(basePackageClasses = {ShopApplication.class, AuditService.class})   // type-safe, refactor-friendly
+public class ShopApplication { }
+
+// or string packages
+@ComponentScan(basePackages = {"com.shop", "com.shared.audit"})</pre>
+  <div class="warn-box"><b>Pitfall:</b> declaring your own <code>@ComponentScan</code> on the <code>@SpringBootApplication</code> class replaces its default exclude filters (<code>TypeExcludeFilter</code> and <code>AutoConfigurationExcludeFilter</code>). Prefer <code>@SpringBootApplication(scanBasePackages = ...)</code>, or <code>@Import</code> a configuration class from the shared library.</div>
+
+  <h3>Include and exclude filters</h3>
+  <pre>@Configuration
+@ComponentScan(
+    basePackages = "com.shop",
+    includeFilters = @ComponentScan.Filter(type = FilterType.ANNOTATION, classes = PaymentProvider.class),
+    excludeFilters = {
+        @ComponentScan.Filter(type = FilterType.REGEX, pattern = "com\\.shop\\.legacy\\..*"),
+        @ComponentScan.Filter(type = FilterType.ASSIGNABLE_TYPE, classes = DebugController.class)
+    })
+public class ScanConfig { }</pre>
+  <ul>
+    <li>Filter types: <code>ANNOTATION</code>, <code>ASSIGNABLE_TYPE</code>, <code>REGEX</code>, <code>ASPECTJ</code>, <code>CUSTOM</code> (your <code>TypeFilter</code>).</li>
+    <li><code>useDefaultFilters = false</code> turns off <code>@Component</code> detection, so only your include filters apply.</li>
+    <li>For environment-based selection, prefer <code>@Profile</code> or <code>@ConditionalOnProperty</code> over exclude filters.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="custom-stereotypes">
+  <h2>Meta-annotations and custom stereotypes</h2>
+  <ul>
+    <li><strong>A meta-annotation</strong> is an annotation placed on another annotation. Spring's annotation model follows meta-annotations, which is why <code>@Service</code> counts as <code>@Component</code>.</li>
+    <li><strong>Composed annotations</strong> combine several annotations into one, e.g. <code>@RestController</code>, <code>@GetMapping</code>, <code>@SpringBootApplication</code>.</li>
+    <li>You can create your own to encode team conventions and to target them in pointcuts or scan filters.</li>
+  </ul>
+  <pre>@Target(ElementType.TYPE)
+@Retention(RetentionPolicy.RUNTIME)       // must be RUNTIME, or Spring can't see it
+@Documented
+@Service
+@Transactional(readOnly = true)
+public @interface ReadOnlyService {
+    @AliasFor(annotation = Component.class)
+    String value() default "";            // allows @ReadOnlyService("reportService")
+}
+
+@ReadOnlyService
+public class SalesReportService { ... }  // registered as a bean, read-only transactions by default</pre>
+  <div class="note-box"><b>Note:</b> class-level <code>@Transactional</code> applies through the transaction proxy, so all the usual proxy rules (public methods, no self-invocation) still apply. See <a href="/spring-boot/transactions/">transactions</a>.</div>
+</div>
+
+<hr>
+
+<div id="bean-naming">
+  <h2>Default bean naming</h2>
+  <ul>
+    <li><strong>Scanned components:</strong> <code>AnnotationBeanNameGenerator</code> takes the simple class name and applies <code>java.beans.Introspector.decapitalize</code>: <code>OrderService</code> becomes <code>orderService</code>.</li>
+    <li><strong>Special case:</strong> if the first two characters are upper case, the name is unchanged: <code>URLParser</code> stays <code>URLParser</code>, <code>HTMLRenderer</code> stays <code>HTMLRenderer</code>.</li>
+    <li><strong><code>@Bean</code> methods:</strong> the method name (<code>paymentsClient</code>), unless <code>name</code> is set.</li>
+    <li><strong>Explicit names:</strong> <code>@Service("stripe")</code> or <code>@Bean("stripe")</code>.</li>
+    <li><strong>Name clashes:</strong> two scanned classes <code>com.a.OrderMapper</code> and <code>com.b.OrderMapper</code> both want <code>orderMapper</code>, which fails with <code>ConflictingBeanDefinitionException</code>. Boot also disables bean definition overriding by default (<code>spring.main.allow-bean-definition-overriding=false</code>), so a <code>@Bean</code> reusing an existing name fails with <code>BeanDefinitionOverrideException</code>.</li>
+  </ul>
+  <pre>@Component class OrderService { }        // "orderService"
+@Component class URLParser { }           // "URLParser"
+@Component("fx") class FxRateClient { }  // "fx"
+
+@Bean RestClient paymentsClient() { ... }               // "paymentsClient"</pre>
+  <div class="warn-box"><b>Pitfall:</b> code like <code>@Qualifier("uRLParser")</code> or <code>getBean("urlParser")</code> fails for <code>URLParser</code>. If a bean name is part of a contract (qualifiers, <code>Map&lt;String, T&gt;</code> keys), set it explicitly.</div>
+</div>
+
+<hr>
+
+<div id="lifecycle-annotations">
+  <h2><code>@PostConstruct</code> and <code>@PreDestroy</code></h2>
+  <ul>
+    <li><strong>Package:</strong> <code>jakarta.annotation.PostConstruct</code> and <code>jakarta.annotation.PreDestroy</code> in Boot 3 (they were <code>javax.annotation</code> before and were removed from the JDK in Java 11; Boot starters bring <code>jakarta.annotation-api</code>).</li>
+    <li><strong>Processed by</strong> <code>CommonAnnotationBeanPostProcessor</code>, registered automatically by the application context.</li>
+    <li><strong><code>@PostConstruct</code></strong> runs once after all dependencies are injected and before the bean is handed out. Use it for validation, building caches from injected config, or registering with something.</li>
+    <li><strong><code>@PreDestroy</code></strong> runs when the context closes (graceful shutdown) for singletons: release resources, flush buffers, stop consumers.</li>
+    <li><strong>Good uses of <code>@PostConstruct</code>:</strong> validating injected configuration and failing fast, building in-memory structures from injected values, short local setup. Avoid slow remote calls: they block context startup and delay readiness.</li>
+    <li><strong>Ordering</strong> relative to <code>InitializingBean</code>, init-methods, Aware callbacks and BeanPostProcessors: see <a href="/spring-boot/spring-beans/#init-destroy-options">init and destroy options</a> and the <a href="/spring-boot/spring-beans/#bean-lifecycle">full lifecycle</a>.</li>
+  </ul>
+  <h3>@PostConstruct</h3>
+  <img src="/images/bean8.PNG" alt="Bean 8 diagram">
+  <h3>@PreDestroy</h3>
+  <img src="/images/bean9.PNG" alt="Bean 9 diagram">
+  <pre>import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
+
+@Component
+public class ExchangeRateCache {
+
+    private final FxRateClient client;
+    private final ScheduledExecutorService refresher = Executors.newSingleThreadScheduledExecutor();
+    private volatile Map&lt;String, BigDecimal&gt; rates = Map.of();
+
+    public ExchangeRateCache(FxRateClient client) {
+        this.client = client;          // in the constructor, injection is done but no proxies/callbacks yet
+    }
+
+    @PostConstruct
+    void start() {                     // dependencies are ready here
+        refresher.scheduleAtFixedRate(() -&gt; rates = client.fetchAll(), 0, 5, TimeUnit.MINUTES);
+    }
+
+    @PreDestroy
+    void stop() {                      // called on context close, not for prototype beans
+        refresher.shutdown();
+    }
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> <code>@PreDestroy</code> is never called for <strong>prototype</strong> beans (the caller must clean up), and it won't run on <code>kill -9</code> or <code>System.halt</code>. <code>@PostConstruct</code> runs on the raw object before AOP proxies exist, so a <code>@Transactional</code> method called from it runs without a transaction; why, and where to move that work, is answered in <a href="/spring-boot/spring-beans/#q6-postconstruct-transactional">@PostConstruct and @Transactional</a>.</div>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet</h2>
+  <table>
+    <thead>
+      <tr><th>Need</th><th>Use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>My own class, generic role</td><td><code>@Component</code></td></tr>
+      <tr><td>Business logic, transactions</td><td><code>@Service</code></td></tr>
+      <tr><td>DAO with vendor exception translation</td><td><code>@Repository</code></td></tr>
+      <tr><td>JSON API</td><td><code>@RestController</code></td></tr>
+      <tr><td>Server-rendered views</td><td><code>@Controller</code></td></tr>
+      <tr><td>Third-party class or factory logic</td><td><code>@Bean</code> in a <code>@Configuration</code> class</td></tr>
+      <tr><td>Scan another package</td><td><code>scanBasePackages</code> / <code>basePackageClasses</code>, or <code>@Import</code></td></tr>
+      <tr><td>Startup / shutdown hook on a bean</td><td><code>@PostConstruct</code> / <code>@PreDestroy</code></td></tr>
+      <tr><td>Startup work needing the full app</td><td><code>ApplicationRunner</code> or <code>@EventListener(ApplicationReadyEvent.class)</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#stereotypes-overview">What is a stereotype annotation?</a></li>
+    <li><a href="#q1-stereotypes-difference">What is the difference between @Component, @Service, @Repository and @Controller? Are they interchangeable?</a></li>
+    <li><a href="#q4-repository">What does @Repository add beyond @Component?</a></li>
+    <li><a href="#repository">Which exception hierarchy does Spring translate persistence errors into?</a></li>
+    <li><a href="#controller">What is the difference between @Controller and @RestController?</a></li>
+    <li><a href="#q2-bean-vs-component">@Bean vs @Component: when do you use each?</a></li>
+    <li><a href="#configuration-bean">How are @Bean method parameters resolved?</a></li>
+    <li><a href="#configuration-bean">What does the default destroyMethod of @Bean do?</a></li>
+    <li><a href="#configuration-bean">What is the difference between full and lite configuration mode?</a></li>
+    <li><a href="#q3-scanning">How does component scanning work, and why might a bean not be found?</a></li>
+    <li><a href="#component-scanning">Why should the main class sit in the root package?</a></li>
+    <li><a href="#component-scanning">How do you scan a package outside the main class's package?</a></li>
+    <li><a href="#custom-stereotypes">How do you create a custom stereotype annotation?</a></li>
+    <li><a href="#bean-naming">What is the default bean name of <code>URLParser</code>?</a></li>
+    <li><a href="#lifecycle-annotations">When are @PostConstruct and @PreDestroy called, and when are they not?</a></li>
+    <li><a href="#lifecycle-annotations">What are good uses of @PostConstruct, and why is a @Transactional method called from it not transactional?</a></li>
+    <li><a href="#q6-two-beans-same-name">Two classes with the same simple name break startup. Why, and how do you fix it?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="stereotype-annotations-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-stereotypes-difference">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">What is the difference between @Component, @Service, @Repository and @Controller? Are they interchangeable?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">All four register the class as a bean through component scanning, because <code>@Service</code>, <code>@Repository</code> and <code>@Controller</code> are meta-annotated with <code>@Component</code>. They differ in intent and in what other infrastructure does with them: <code>@Repository</code> enables persistence exception translation and <code>@Controller</code> makes Spring MVC register its request-mapping methods. <code>@Service</code> adds nothing beyond semantics. So <code>@Component</code> and <code>@Service</code> are interchangeable, but swapping a <code>@Repository</code> or <code>@Controller</code> for <code>@Component</code> loses behavior.</p>
+      <h4>What breaks if you swap them</h4>
+      <table>
+        <thead>
+          <tr><th>Change</th><th>Effect</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>@Service</code> to <code>@Component</code></td><td>Nothing functional; less readable, layer pointcuts no longer match</td></tr>
+          <tr><td><code>@Repository</code> to <code>@Component</code></td><td>Vendor exceptions (e.g. Hibernate's <code>ConstraintViolationException</code>) leak to the service instead of <code>DataIntegrityViolationException</code></td></tr>
+          <tr><td><code>@RestController</code> to <code>@Component</code></td><td>The class is a bean, but its <code>@GetMapping</code> methods are not mapped: 404 for every endpoint</td></tr>
+          <tr><td><code>@Controller</code> without <code>@ResponseBody</code> for an API</td><td>The returned string is treated as a view name</td></tr>
+        </tbody>
+      </table>
+      <h4>Proof: <code>@Service</code> source</h4>
+      <pre>@Target(ElementType.TYPE)
+@Retention(RetentionPolicy.RUNTIME)
+@Documented
+@Component                                   // that's all it is
+public @interface Service {
+    @AliasFor(annotation = Component.class)
+    String value() default "";
+}</pre>
+      <div class="ans-insight">Interview differentiator: "They're the same to the scanner but not to the rest of the framework. I use the precise stereotype because it buys free behavior (exception translation, MVC mapping), keeps layering visible in code review and lets me write ArchUnit rules or pointcuts per layer."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-bean-vs-component">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">@Bean vs @Component: when do you use each?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>@Component</code> is a class-level annotation: Spring finds the class by scanning and instantiates it via its constructor. <code>@Bean</code> is a method-level annotation in a configuration class: you write the code that creates the object and Spring registers the return value. Use <code>@Component</code> for your own classes, and <code>@Bean</code> for third-party classes, multiple differently configured instances of one class, and any creation that needs logic or conditions.</p>
+      <table>
+        <thead>
+          <tr><th></th><th><code>@Component</code></th><th><code>@Bean</code></th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Placed on</td><td>Class</td><td>Method (usually in <code>@Configuration</code>)</td></tr>
+          <tr><td>Discovered by</td><td>Component scanning</td><td>Processing the configuration class</td></tr>
+          <tr><td>Instantiation</td><td>Spring calls the constructor</td><td>Your method body</td></tr>
+          <tr><td>Third-party classes</td><td>Not possible</td><td>Yes</td></tr>
+          <tr><td>Several instances of one type</td><td>Awkward</td><td>Natural, one method each</td></tr>
+          <tr><td>Default name</td><td>Decapitalized class name</td><td>Method name</td></tr>
+          <tr><td>Lifecycle methods</td><td><code>@PostConstruct</code> / <code>@PreDestroy</code></td><td>Same, plus <code>initMethod</code> / <code>destroyMethod</code> (inferred close)</td></tr>
+        </tbody>
+      </table>
+      <pre>@Configuration
+public class DataSourceConfig {
+
+    @Bean
+    @Primary
+    @ConfigurationProperties("app.datasource.orders")
+    public HikariDataSource ordersDataSource() {          // two beans of the same third-party type
+        return new HikariDataSource();
+    }
+
+    @Bean
+    @ConfigurationProperties("app.datasource.reporting")
+    public HikariDataSource reportingDataSource() {
+        return new HikariDataSource();
+    }
+}</pre>
+      <div class="warn-box"><b>Pitfall:</b> in a <code>@Component</code> class (lite mode), calling one <code>@Bean</code> method from another creates a second, unmanaged instance; take dependencies as method parameters (<a href="/spring-boot/spring-beans/#configuration-proxying">full vs lite</a>).</div>
+      <div class="ans-insight">Interview differentiator: "Both produce a bean definition; the question is who owns the construction code. If I own the class and construction is just 'call the constructor', scanning is enough. If I don't own it or there's a decision involved, it belongs in a @Bean method where it's explicit and testable."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-scanning">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">How does component scanning work, and why might a bean not be found (NoSuchBeanDefinitionException)?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>@ComponentScan</code> is processed by <code>ConfigurationClassPostProcessor</code>, which uses <code>ClassPathBeanDefinitionScanner</code> to read class files under the base package (by default the package of the annotated class) with ASM, without loading them. Classes matching the include filters (anything carrying <code>@Component</code> directly or as a meta-annotation) become bean definitions. A bean is "not found" when it was never registered, or was registered but filtered out by a condition or profile.</p>
+      <h4>Scanning-related causes of NoSuchBeanDefinitionException</h4>
+      <ol>
+        <li><strong>Package outside the scan root:</strong> the main class is in <code>com.shop.app</code> and the bean in <code>com.shop.payment</code>.</li>
+        <li><strong>Missing stereotype</strong> on the implementation (annotation put on the interface instead, which is ignored).</li>
+        <li><strong>Not a candidate class:</strong> abstract, an interface, or a non-static inner class.</li>
+        <li><strong>Excluded</strong> by a scan filter, or by a custom <code>@ComponentScan</code> that replaced Boot's default filters.</li>
+      </ol>
+      <p>Non-scanning causes (inactive profile or condition, missing starter, test slices), the exact error text and how to confirm each are listed with the exception on <a href="/spring-boot/autowiring/#exceptions">Autowiring: NoSuchBean vs NoUniqueBean</a>.</p>
+      <pre>// quick check in a test or a debugger
+assertThat(context.getBeanNamesForType(PaymentGateway.class)).isNotEmpty();</pre>
+      <div class="ans-insight">Interview differentiator: "First I check whether the definition exists at all (actuator/beans or the conditions report), then why: wrong package, inactive profile or a condition. In multi-module builds the classic one is a shared module in a different root package; I import its @Configuration explicitly rather than widening the scan to com.**."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-repository">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">What does @Repository add beyond @Component?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Persistence exception translation. <code>PersistenceExceptionTranslationPostProcessor</code> (auto-configured by Boot) advises every <code>@Repository</code> bean with a proxy that catches runtime exceptions from the persistence technology and converts them, via the available <code>PersistenceExceptionTranslator</code>s (for JPA, the <code>EntityManagerFactory</code> bean and its dialect), into Spring's unchecked <code>DataAccessException</code> hierarchy. Callers then depend on Spring's portable exceptions instead of Hibernate or driver classes.</p>
+      <h4>How it works</h4>
+      <pre>Service --calls--&gt; [proxy: PersistenceExceptionTranslationInterceptor] --&gt; JpaOrderDao
+                          catch RuntimeException e
+                          -&gt; translator.translateExceptionIfPossible(e)
+                          -&gt; throw DataIntegrityViolationException (or rethrow e if untranslatable)</pre>
+      <h4>Useful translated types</h4>
+      <ul>
+        <li><code>DuplicateKeyException</code>, <code>DataIntegrityViolationException</code>: constraint violations, map to 409.</li>
+        <li><code>OptimisticLockingFailureException</code>: concurrent update, retry or 409.</li>
+        <li><code>TransientDataAccessException</code> subclasses (e.g. <code>QueryTimeoutException</code>): safe to retry.</li>
+        <li><code>EmptyResultDataAccessException</code>: expected one row, got none.</li>
+      </ul>
+      <h4>Nuances</h4>
+      <ul>
+        <li>Only runtime exceptions are translated; checked exceptions declared on the method pass through.</li>
+        <li>Spring Data repositories already get translation; <code>JdbcTemplate</code> translates <code>SQLException</code> on its own.</li>
+        <li>Errors raised at commit time come from the transaction manager, which also translates for JPA, but outside your DAO.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "@Repository is the one stereotype with real runtime behavior beyond registration. It's what lets my global exception handler map DataIntegrityViolationException to a 409 regardless of whether the DAO uses JPA, JDBC or Mongo, and it keeps vendor types out of the service layer."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-two-beans-same-name">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">Scenario: after merging a module, startup fails with ConflictingBeanDefinitionException. What happened?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Two scanned classes have the same simple name in different packages (e.g. <code>com.shop.order.OrderMapper</code> and <code>com.shop.billing.OrderMapper</code>), so the default name generator gives both the bean name <code>orderMapper</code>. Bean names must be unique in a context. Fix it by giving one an explicit name (<code>@Component("billingOrderMapper")</code>), renaming a class, or configuring a fully-qualified name generator for scanning.</p>
+      <pre>@Component("billingOrderMapper")
+public class OrderMapper { ... }        // in com.shop.billing
+
+// or, for a whole app (bean names become fully qualified class names)
+@SpringBootApplication(nameGenerator = FullyQualifiedAnnotationBeanNameGenerator.class)
+public class ShopApplication { }</pre>
+      <ul>
+        <li>The related <code>BeanDefinitionOverrideException</code> appears when a <code>@Bean</code> uses a name that already exists; Boot disables overriding by default to prevent one definition silently replacing another.</li>
+        <li>Don't "fix" it with <code>spring.main.allow-bean-definition-overriding=true</code>: which bean wins then depends on registration order.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Boot made overriding fail-fast on purpose; silently replacing a bean is far worse than a startup error. I fix the naming at the source and keep overriding disabled."</div>
+    </div>
+  </details>
+</div>

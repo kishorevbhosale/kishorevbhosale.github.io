@@ -1,851 +1,1063 @@
 ---
-title: "Java Memory Management – Heap, Stack, Garbage Collection & JVM Internals"
-description: "Java Memory Management interview guide for 2026. Master heap, stack, garbage collection, PermGen vs Metaspace, reference types, memory leaks, and JVM tuning with examples."
+title: "Java Memory Management & GC – Heap, G1, ZGC, OOM and Production Debugging"
+description: "Java memory management and garbage collection interview guide: heap regions, metaspace, thread stacks, TLAB, escape analysis, Serial/Parallel/G1/ZGC/Shenandoah internals, GC log reading, JVM flags, container awareness, memory-leak patterns, OOM types, heap dumps with MAT, thread dumps, JFR, async-profiler and an end-to-end OOM investigation."
 heading: "Memory Management"
 nav: "Memory Management"
 redirectFrom:
   - /design/pages/java/memory_management.html
 ---
-<div id="Quick-Revision">
-    <h2>Quick Revision</h2>
-    <ul>
-        <li><strong>Automatic Garbage Collection:</strong> Java uses garbage collection to automatically manage memory by removing unreferenced objects.</li>
-        <li><strong>Heap Memory:</strong> Divided into Young Generation, Old Generation, and sometimes Metaspace (Java 8+); used for object storage.</li>
-        <li><strong>Stack Memory:</strong> Stores method call details, local variables, and references; is thread-specific.</li>
-        <li><strong>Method Area:</strong> Stores class metadata, including runtime constant pool and static variables; shared by all threads.</li>
-        <li><strong>Program Counter (PC):</strong> Tracks the next instruction to be executed in each thread.</li>
-        <li><strong>Native Method Stack:</strong> Manages native method execution via JNI (Java Native Interface).</li>
-        <li><strong>Memory Leaks in Java:</strong> Can occur when references to unused objects are unintentionally maintained.</li>
-        <li><strong>Garbage Collection Algorithms:</strong> JVM uses algorithms like Mark-and-Sweep, Copying, and Generational GC for memory cleanup.</li>
-        <li><strong>Finalization:</strong> The <b>finalize()</b> method is used but discouraged in favor of modern garbage collection practices.</li>
-        <li><strong>Escape Analysis:</strong> JVM optimization determines if an object can be allocated on the stack instead of the heap for faster access.</li>
-        <li><strong>Soft/Weak References:</strong> Special references (Soft, Weak, and Phantom) help in advanced memory management scenarios.</li>
-        <li><strong>OutOfMemoryError:</strong> Indicates insufficient heap, stack, or Metaspace memory, requiring tuning via JVM options.</li>
-        <li><strong>Java Memory Model (JMM):</strong> Defines rules for visibility and ordering of variables in a multi-threaded environment.</li>
-        <li><strong>Memory Monitoring Tools:</strong> Tools like VisualVM, JConsole, and profilers help analyze and manage JVM memory usage.</li>
-        <li><strong>Thread-Specific Allocation:</strong> Each thread gets its own stack but shares heap memory with other threads.</li>
-        <li><strong>Volatile Keyword:</strong> Ensures visibility of changes to variables across threads but does not guarantee atomicity.</li>
-        <li><strong>Metaspace (Java 8+):</strong> Replaces PermGen and dynamically resizes to store class metadata.</li>
-        <li><strong>JVM Tuning:</strong> Optimize memory with JVM options like <b>-Xms</b>, <b>-Xmx</b>, and <b>-XX</b> flags for garbage collection.</li>
-    </ul>
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Runtime areas:</strong> heap (objects, shared), metaspace (class metadata, native memory), per-thread stack, PC register and native stack, code cache (JIT output) and direct buffers (off-heap).</li>
+    <li><strong>Generations:</strong> young = Eden + two survivor spaces, old = tenured objects promoted after <code>-XX:MaxTenuringThreshold</code> (default 15) young GCs, because most objects die young.</li>
+    <li><strong>Cheap allocation:</strong> each thread bumps a pointer in its own TLAB, and C2 escape analysis removes non-escaping allocations entirely.</li>
+    <li><strong>PermGen to Metaspace (Java 8):</strong> class metadata moved from a fixed-size heap-adjacent pool to auto-growing native memory.</li>
+    <li><strong>Reachability:</strong> the GC traces from GC roots (stacks, statics, JNI handles); unreachable cycles are garbage, there is no reference counting.</li>
+    <li><strong>References:</strong> strong, soft (cleared under memory pressure), weak (cleared at next GC), phantom (cleanup via <code>Cleaner</code>); <code>finalize()</code> is deprecated for removal (Java 18).</li>
+    <li><strong>Collectors:</strong> Serial (small heaps), Parallel (throughput), G1 (default since Java 9), ZGC and Shenandoah (low latency); CMS was removed in Java 14.</li>
+    <li><strong>G1:</strong> equal-size regions, soft pause goal <code>-XX:MaxGCPauseMillis</code> (200 ms), concurrent marking from IHOP (45%, adaptive), then mixed GCs.</li>
+    <li><strong>ZGC and Shenandoah:</strong> concurrent compaction with load barriers; ZGC is generational since 21 and generational-only since 24, Shenandoah's generational mode is a product feature in 25.</li>
+    <li><strong>Key flags:</strong> <code>-XX:MaxRAMPercentage</code> (or <code>-Xms</code>/<code>-Xmx</code>), <code>-XX:+HeapDumpOnOutOfMemoryError</code>, <code>-XX:+ExitOnOutOfMemoryError</code>, <code>-Xlog:gc*</code>.</li>
+    <li><strong>GC logs:</strong> a rising heap-after-GC floor means a leak; also watch Full GCs, humongous allocations, evacuation failures and <code>Real</code> far above <code>User</code>.</li>
+    <li><strong>Leak patterns:</strong> unbounded static maps and caches, <code>ThreadLocal</code> without <code>remove()</code>, listeners never deregistered, unclosed resources, high-cardinality metrics, classloader leaks.</li>
+    <li><strong>OOM kinds:</strong> heap space, GC overhead, Metaspace, direct buffer, native thread; a container OOMKilled (exit 137) is not a Java exception.</li>
+    <li><strong>Toolbox:</strong> <code>jcmd</code>, Eclipse MAT, JFR + JMC, async-profiler; for CPU spikes map the hot <code>top -H</code> thread id (hex) to <code>nid</code> in a thread dump.</li>
+    <li><strong>Containers:</strong> cgroup-aware since Java 10 (8u191); default max heap is 25% of the limit, so set <code>MaxRAMPercentage</code> to about 70–75.</li>
+  </ul>
 </div>
+
 <hr>
 
-<div id="Memory-JVM">
-    <h2>What Kinds of Memory Does the JVM Manage?</h2>
-    <p>The Java Virtual Machine (JVM) manages several types of memory, categorized into distinct areas:</p>
-    <img src="/images/jvm_memory.PNG" alt="Jvm memory diagram">
-
-    <ul>
-        <div>
-            <b>JVM Memory Components: Detailed Explanation</b>
-            <ul>
-                <li>
-                    <strong>Stack:</strong> 
-                    - Holds references to heap objects and value types (primitives).  
-                    - Each thread has its own stack memory, isolated from other threads.  
-                    - Allocated per thread, with no cross-access between thread stacks.
-                </li>
-                <li>
-                    <strong>Heap:</strong> 
-                    - Stores the actual objects in memory.  
-                    - Shared across all threads in a single JVM instance.  
-                    - Managed via garbage collection to reclaim unused memory.
-                </li>
-                <li>
-                    <strong>Program Counter (PC) Register:</strong>  
-                    - Holds the address of the current instruction being executed.  
-                    - If the current method is native, the PC remains undefined.  
-                    - Used by JVM to track execution flow, pointing to the Method Area.
-                </li>
-                <li>
-                    <strong>Method Area and Runtime Constant Pool:</strong>  
-                    - Shared across all threads, contains per-class elements like constants, fields, method data, and constructors.  
-                    - Historically stored in PermGen space until Java 7, which was replaced by Metaspace in Java 8.  
-                    - Metaspace uses native memory and dynamically scales up to the available system memory.
-                </li>
-                <li>
-                    <strong>Native Stack:</strong>  
-                    - Stores frames for methods written in native languages like C or C++.  
-                    - When a thread calls a native method, it switches from the Java stack to the native stack.  
-                    - If the native method invokes a Java method, the thread returns to the Java stack.  
-                    - Not all JVMs support native methods, but those that do maintain a native stack per thread.
-                </li>
-            </ul>
-        </div>
-            <p>
-        These memory areas ensure the smooth execution of Java programs by handling object storage, method calls, and native operations.
-    </p>
-</ul></div>
-<hr>
-
-<div id="Parts-Heap">
-    <h2>Different Parts of the Heap in Java</h2>
-    <p>The heap in Java is divided into multiple regions to optimize garbage collection and memory management. Here's a detailed explanation of the parts:</p>
-    <img src="/images/jvm_memory_1.PNG" alt="Jvm memory 1 diagram">
-
-    <ul>
-        <li>
-            <strong>Eden Space:</strong>
-            <ul>
-                <li>This is where new objects are initially allocated memory.</li>
-                <li>Most objects are short-lived and are quickly garbage collected in this area.</li>
-                <li>Garbage collection in Eden is performed by the minor GC.</li>
-                <li>When the Eden space is full, surviving objects are moved to the Survivor Spaces.</li>
-            </ul>
-        </li>
-        <li>
-            <strong>First Survivor Space:</strong>
-            <ul>
-                <li>This is a small area where objects that survive a garbage collection in the Eden space are moved.</li>
-                <li>Its purpose is to hold objects temporarily before they are promoted to the Old Generation.</li>
-                <li>If an object survives multiple garbage collections, it will eventually be moved to the Old Generation.</li>
-            </ul>
-        </li>
-        <li>
-            <strong>Second Survivor Space:</strong>
-            <ul>
-                <li>This is another small area similar to the First Survivor Space.</li>
-                <li>During garbage collection, objects are swapped between the two Survivor Spaces.</li>
-                <li>The swapping alternates between the First and Second Survivor Spaces to manage memory efficiently.</li>
-            </ul>
-        </li>
-        <li>
-            <strong>Old Generation:</strong>
-            <ul>
-                <li>Also known as the "Tenured Generation," it holds objects that have a longer lifespan.</li>
-                <li>Objects are moved here after surviving multiple garbage collection cycles in the young generation.</li>
-                <li>Garbage collection in this space is done by the major GC, which is more expensive and less frequent than minor GC.</li>
-                <li>Since this space contains objects with a long lifespan, garbage collection here is less frequent but takes more time.</li>
-            </ul>
-        </li>
-    </ul>
-    <b>Heap Generations Overview:</b>
-    <ul>
-        <li><strong>Young Generation:</strong> Includes Eden Space, First Survivor Space, and Second Survivor Space.</li>
-        <li><strong>Old Generation:</strong> Contains long-lived objects.</li>
-    </ul>
-    <p><strong>Heap Size Limits:</strong> The theoretical maximum heap limit for a 32-bit JVM is 4GB, but practical limits are lower due to constraints like swap memory, kernel address space, memory fragmentation, and VM overhead.</p>
+<div id="jvm-memory-areas">
+  <h2>JVM runtime memory areas</h2>
+  <p>A JVM process uses far more than the heap. Interviewers ask this to check you know <strong>why a JVM with <code>-Xmx2g</code> can use 3 GB of RAM</strong>, and which area each <code>OutOfMemoryError</code> comes from.</p>
+  <img src="/images/jvm_memory.PNG" alt="JVM memory structure: method area, heap, per-thread stacks with frames, PC registers and native method stacks">
+  <table>
+    <thead>
+      <tr><th>Area</th><th>What lives there</th><th>Scope</th><th>Sized by</th><th>Error when exhausted</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Heap</td><td>All objects and arrays, interned strings, static fields (stored with the <code>Class</code> object)</td><td>Shared</td><td><code>-Xms</code>, <code>-Xmx</code>, <code>MaxRAMPercentage</code></td><td>OOM: Java heap space / GC overhead limit exceeded</td></tr>
+      <tr><td>Metaspace (method area)</td><td>Class metadata: bytecode, method and field data, runtime constant pool</td><td>Shared, native memory</td><td><code>-XX:MaxMetaspaceSize</code> (unlimited by default)</td><td>OOM: Metaspace / Compressed class space</td></tr>
+      <tr><td>Thread stack</td><td>One frame per method call: local variables, operand stack, frame data. Primitives and references only, never objects</td><td>Per thread</td><td><code>-Xss</code> (default 1 MB on x64 Linux)</td><td><code>StackOverflowError</code> (too deep) or OOM: unable to create native thread (too many)</td></tr>
+      <tr><td>PC register</td><td>Address of the current bytecode instruction (undefined while running native code)</td><td>Per thread</td><td>Fixed</td><td>None</td></tr>
+      <tr><td>Native method stack</td><td>Frames of native (C/C++) methods called through JNI</td><td>Per thread</td><td>OS / <code>-Xss</code></td><td><code>StackOverflowError</code></td></tr>
+      <tr><td>Code cache</td><td>Machine code produced by the JIT compilers</td><td>Shared</td><td><code>-XX:ReservedCodeCacheSize</code> (240 MB with tiered compilation)</td><td>Warning "CodeCache is full. Compiler has been disabled": the app keeps running, but slowly</td></tr>
+      <tr><td>Direct / off-heap buffers</td><td><code>ByteBuffer.allocateDirect</code>, NIO, Netty pooled buffers, memory-mapped files</td><td>Shared, native memory</td><td><code>-XX:MaxDirectMemorySize</code> (defaults to the max heap size)</td><td>OOM: Direct buffer memory</td></tr>
+      <tr><td>GC and JVM internals</td><td>Card tables, remembered sets, mark bitmaps, JIT compiler arenas, symbol table, <code>malloc</code> arenas</td><td>Shared, native memory</td><td>Indirectly (GC choice, heap size)</td><td>Native allocation failure (<code>hs_err_pid*.log</code>) or container OOMKilled</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview tip:</b> "Process memory = heap + metaspace + code cache + thread stacks × threads + direct buffers + GC structures + malloc. That is why I size the container larger than <code>-Xmx</code>, and why I use Native Memory Tracking when RSS grows but the heap does not."</div>
 </div>
+
 <hr>
 
-<div id="PermGen-Space">
-    <h2>What is PermGen Space?</h2>
-    <p>PermGen (Permanent Generation) is a memory pool in the HotSpot JVM used to store metadata about the virtual machine itself and user-defined classes. It holds reflective data, such as class and method objects, and is unique to the HotSpot JVM.</p>
-    <b>Key Characteristics of PermGen:</b>
-    <ul>
-        <li>Contains metadata for user-defined classes (not part of the Java language).</li>
-        <li>Stores static content, including:
-            <ul>
-                <li>Static methods</li>
-                <li>Primitive static variables</li>
-                <li>References to static objects</li>
-            </ul>
-        </li>
-        <li>Holds additional information such as bytecode, class names, and Just-In-Time (JIT) compiler data.</li>
-        <li>Prior to Java 7, the String Pool was also stored in PermGen.</li>
-        <li>With Java 8, PermGen was replaced by <strong>Metaspace</strong>, which is more flexible and addresses many of the issues with PermGen.</li>
-    </ul>
-    <img src="/images/jvm_memory_2.PNG" alt="Jvm memory 2 diagram">
+<div id="heap-generations">
+  <h2>Heap generations and the life of an object</h2>
+  <p>Generational collectors (Serial, Parallel, G1, generational ZGC and Shenandoah) split the heap because of the <strong>weak generational hypothesis</strong>: most objects die young, and the few that survive tend to live long. Collecting only the young generation is cheap because its cost depends on the number of <strong>live</strong> objects, not on its size.</p>
 
-    <b>Relation to Heap:</b>
-    <ul>
-        <li>PermGen is separate from the main heap but contiguous to it in memory layout.</li>
-        <li>It is not considered part of the Java Heap space.</li>
-    </ul>
-    <b>Challenges with PermGen:</b>
-    <ul>
-        <li>PermGen is prone to <b>OutOfMemoryError</b> if its size limit is exceeded.</li>
-        <li>The garbage collection of PermGen is tied to the old generation, leading to inefficiencies if either space fills up.</li>
-        <li>Limited by the <b>-XX:MaxPermSize</b> flag. If the metadata exceeds this value, the application encounters an <strong>Out of Memory (OOM)</strong> error.</li>
-    </ul>
-    <b>Configuration Options:</b>
-    <ul>
-        <li><strong>-XX:PermSize:</strong> Sets the initial or minimum size of the PermGen space.</li>
-        <li><strong>-XX:MaxPermSize:</strong> Sets the maximum size of the PermGen space.</li>
-    </ul>
-    <b>Transition to Metaspace:</b>
-    <p>Starting with Java 8, PermGen was replaced by Metaspace, which uses native memory instead of heap memory. This change resolved many of the limitations of PermGen, such as fixed-size constraints.</p>
+  <h3>The regions</h3>
+  <ul>
+    <li><strong>Eden:</strong> where almost every new object is allocated (inside a thread's <a href="#tlab">TLAB</a>). When Eden fills up, a young (minor) GC runs.</li>
+    <li><strong>Survivor spaces S0 and S1:</strong> two equal spaces, one of which is always empty. Each young GC copies live objects from Eden and the in-use survivor space into the empty one, then swaps their roles. Copying compacts automatically, so the young generation never fragments.</li>
+    <li><strong>Old (tenured) generation:</strong> objects that survived enough young GCs. It is larger and collected less often; its collection must also compact (or, in G1, evacuate regions) to avoid fragmentation.</li>
+  </ul>
+
+  <h3>Life of an object</h3>
+  <ol>
+    <li><code>new Order()</code> bumps the pointer in the thread's TLAB in Eden. Its <strong>age</strong> (stored in 4 bits of the object header) is 0.</li>
+    <li>Eden fills up. The young GC stops the application, finds live objects starting from GC roots <strong>plus old-to-young references</strong> recorded in the card table or remembered set, and copies them to the empty survivor space with age 1. Eden is now entirely free.</li>
+    <li>Each further young GC copies the object between S0 and S1 and increments its age.</li>
+    <li>At age <code>-XX:MaxTenuringThreshold</code> (default 15, which is also the maximum because the age has 4 bits), or earlier if the survivor space is too full, the object is <strong>promoted</strong> to old.</li>
+    <li>Objects too large for the young generation can be allocated directly in old; in G1 they become <a href="#g1-deep-dive">humongous objects</a>.</li>
+  </ol>
+  <div class="warn-box"><b>Pitfall:</b> premature promotion is the usual cause of old-generation growth that is not a leak. If survivor spaces are too small, or the allocation rate spikes, medium-lived objects such as request buffers get promoted, fill the old generation and trigger expensive old, mixed or Full GCs. The GC log shows this as old regions growing after each young GC.</div>
+
+  <h3>Minor, major, mixed and Full GC</h3>
+  <table>
+    <thead>
+      <tr><th>Term</th><th>What is collected</th><th>Trigger</th><th>Cost</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Minor / young GC</td><td>Eden + survivors</td><td>Eden full</td><td>Short STW pause, proportional to live young objects</td></tr>
+      <tr><td>Major / old GC</td><td>Old generation (often together with young)</td><td>Old occupancy threshold</td><td>Concurrent in G1/ZGC/Shenandoah; STW in Serial/Parallel</td></tr>
+      <tr><td>Mixed GC (G1)</td><td>Young + the old regions with the most garbage (see <a href="#g1-deep-dive">G1 internals</a>)</td><td>After concurrent marking</td><td>STW, bounded by the pause target</td></tr>
+      <tr><td>Full GC</td><td>Entire heap (and metaspace), compacted</td><td>Allocation failure in old, evacuation failure, metaspace threshold, <code>System.gc()</code></td><td>Longest STW pause; for G1/ZGC it means the concurrent collector fell behind</td></tr>
+    </tbody>
+  </table>
+  <p>"Minor" and "major" are informal terms, not defined in the JVM specification. In interviews, name the actual pause from the GC log, for example <code>Pause Young (Mixed)</code> or <code>Pause Full (G1 Compaction Pause)</code>.</p>
 </div>
+
 <hr>
 
-<div id="Metaspace">
-    <h2>What is Metaspace?</h2>
-    <p>With the introduction of JDK 8, the concept of PermGen space has been replaced by Metaspace. The metadata information previously stored in PermGen is now relocated to native memory, under the Metaspace. This transition aligns with practices used by other JVM implementations like Oracle JRockit and IBM JVM.</p>
-    <b>Key Features of Metaspace:</b>
-    <ul>
-        <li>No longer requires contiguous memory within the Java heap. Instead, metadata resides in native memory.</li>
-        <li>Mitigates the challenges associated with tuning PermGen, such as its dependency on factors like the number of classes, size of constant pools, and method sizes.</li>
-        <li>Improves garbage collection efficiency by eliminating the need for specialized code for metadata in each garbage collector.</li>
-        <li>Enables more flexible management of metadata, allowing for seamless handling during garbage collection and simplifying future memory deallocation processes.</li>
-    </ul>
+<div id="permgen-metaspace">
+  <h2>PermGen vs Metaspace (Java 8)</h2>
+  <p>PermGen (Permanent Generation) was a fixed-size HotSpot memory pool, contiguous with the heap and collected together with the old generation. It stored class metadata. Java 8 replaced it with <strong>Metaspace</strong>, which stores class metadata in <strong>native memory</strong> and grows as needed.</p>
+  <img src="/images/jvm_memory_2.PNG" alt="Java 7 heap with PermGen versus Java 8 heap with Metaspace in native memory">
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>PermGen (Java 7 and earlier)</th><th>Metaspace (Java 8+)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Location</td><td>Reserved next to the Java heap</td><td>Native memory outside the heap</td></tr>
+      <tr><td>Size</td><td>Fixed maximum: <code>-XX:PermSize</code>, <code>-XX:MaxPermSize</code> (often 64–256 MB)</td><td>Unlimited by default; cap with <code>-XX:MaxMetaspaceSize</code></td></tr>
+      <tr><td>GC trigger</td><td>PermGen full, then Full GC</td><td>Reaching <code>-XX:MetaspaceSize</code> (a high-water mark, not an initial size) triggers a GC that can unload classes; the mark then adjusts</td></tr>
+      <tr><td>Interned strings and statics</td><td>Moved out of PermGen to the heap in Java 7</td><td>On the heap</td></tr>
+      <tr><td>Typical error</td><td>OOM: PermGen space</td><td>OOM: Metaspace or OOM: Compressed class space</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Why it changed</h3>
+  <ul>
+    <li>Sizing PermGen was guesswork: it depended on the number of classes, constant pool sizes and method sizes, and redeploys in app servers kept exhausting it.</li>
+    <li>Collectors no longer need special code for a metadata generation.</li>
+    <li>It aligned HotSpot with JRockit and IBM J9, which never had PermGen.</li>
+  </ul>
+
+  <h3>Compressed class space</h3>
+  <p>With compressed class pointers (the default on 64-bit), the <code>Klass</code> structures sit in a separate reserved region of metaspace, sized by <code>-XX:CompressedClassSpaceSize</code> (default 1 GB). That is why you can get "OOM: Compressed class space" while total metaspace still has room.</p>
+  <div class="warn-box"><b>Pitfall:</b> unlimited does not mean safe. A classloader leak (redeploys, Groovy or script engines, runtime proxies, CGLIB/ByteBuddy classes generated per request) grows metaspace until the container is killed. In production, set <code>-XX:MaxMetaspaceSize</code> so you get a clear OOM with a stack trace instead of an OOMKilled pod.</div>
 </div>
+
 <hr>
 
-<div id="PermGen-Metaspace">
-    <h2>Difference Between PermGen and Metaspace</h2>
-    <p>The primary difference between PermGen and Metaspace lies in their memory management. While PermGen is contiguous within the Java heap, Metaspace is external to the Java heap and resides in native memory. This separation from the heap means that Metaspace's size is not fixed and instead, it dynamically adjusts its allocation based on the available resources of the host operating system.</p>
-    <b>Key Differences:</b>
-    <ul>
-        <li><strong>Memory Location:</strong> PermGen is part of the Java heap, whereas Metaspace is part of native memory outside the heap.</li>
-        <li><strong>Size Management:</strong> PermGen has a fixed maximum size, whereas Metaspace automatically expands its size up to the available memory on the host system.</li>
-    </ul>
+<div id="thread-stacks">
+  <h2>Thread stacks</h2>
+  <p>Each platform thread gets its own stack in <strong>native memory</strong>, reserved at thread creation with size <code>-Xss</code> (default 1 MB on x64 Linux; only the touched pages consume RAM). Every method call pushes a <strong>frame</strong> holding the local variable array, the operand stack and frame data (return address, reference to the constant pool). The frame is popped when the method returns, so stack memory needs no GC.</p>
+  <ul>
+    <li><strong>Stack contents:</strong> primitives and <strong>references</strong> only. The objects they point to are on the heap (unless <a href="#escape-analysis">escape analysis</a> removed them).</li>
+    <li><strong>Thread safety:</strong> local variables are confined to one thread, so they never need synchronization. The objects they reference may still be shared.</li>
+    <li><strong>GC roots:</strong> every reference in every live frame is a GC root. A long-running method that holds a reference to a large object keeps it alive.</li>
+    <li><strong><code>StackOverflowError</code>:</strong> recursion that is too deep (or unbounded). Fix the recursion; increase <code>-Xss</code> only for legitimately deep stacks such as parsers.</li>
+    <li><strong>Too many threads:</strong> 2,000 threads × 1 MB reserved, plus kernel structures, exhausts native memory or the process/pid limit, giving "OOM: unable to create native thread". The usual cause is a thread leak (a new executor per request) or an unbounded <code>newCachedThreadPool</code>.</li>
+    <li><strong>Virtual threads (Java 21):</strong> their stacks are stored as stack-chunk objects <strong>on the heap</strong> and grow on demand, which is why millions are affordable. Deep stacks in millions of virtual threads still consume heap.</li>
+  </ul>
 </div>
+
 <hr>
 
-<div id="HotSpot">
-    <h2>What is Java HotSpot?</h2>
-    <p>Java HotSpot is a high-performance implementation of the Java Virtual Machine (JVM) developed by Oracle Corporation. It enables Java applications to run efficiently across various hardware and operating systems.</p>
-    <b>Key Features of Java HotSpot</b>
-    <ul>
-      <li>
-        <strong>Just-In-Time (JIT) Compilation:</strong>
-        HotSpot uses JIT compilation to dynamically convert frequently executed bytecode into native machine code, significantly improving performance.
-      </li>
-      <li>
-        <strong>Garbage Collection:</strong>
-        HotSpot includes advanced garbage collection mechanisms to manage memory efficiently and reduce pauses caused by memory management.
-      </li>
-      <li>
-        <strong>Code Optimization:</strong>
-        It identifies "hot spots" in the code, applying optimizations such as inlining and loop unrolling to enhance execution speed.
-      </li>
-      <li>
-        <strong>Platform Independence:</strong>
-        It supports running Java applications on multiple operating systems and architectures without modification.
-      </li>
-      <li>
-        <strong>Thread Management:</strong>
-        HotSpot provides robust multithreading support for concurrent applications, ensuring efficient CPU utilization.
-      </li>
-      <pre>C:\Users\user&gt;java --version
-java 17.0.12 2024-07-16 LTS
-Java(TM) SE Runtime Environment Oracle GraalVM 17.0.12+8.1 (build 17.0.12+8-LTS-jvmci-23.0-b41)
-<b>Java HotSpot(TM)</b> 64-Bit Server VM Oracle GraalVM 17.0.12+8.1 (build 17.0.12+8-LTS-jvmci-23.0-b41, mixed mode, sharing)
-      </pre>
-    </ul>
+<div id="tlab">
+  <h2>Thread-local allocation buffers (TLAB)</h2>
+  <p>A <strong>thread-local allocation buffer</strong> is a chunk of Eden handed to one thread. Because only that thread allocates in it, allocation is a <strong>bump-the-pointer</strong> operation: check that <code>top + size &lt;= end</code>, return <code>top</code>, and advance <code>top</code>. No lock or CAS is needed, so a <code>new</code> is roughly as cheap as a stack allocation in C.</p>
+  <ul>
+    <li><strong>Refill:</strong> when the TLAB is exhausted, the thread retires it (the leftover tail is filled with a dummy object) and takes a new one from Eden using a CAS. TLAB sizes adapt per thread based on allocation rate.</li>
+    <li><strong>Outside-TLAB allocation:</strong> objects too big for the current TLAB are allocated directly in Eden (slow path, with a CAS) or in old / humongous regions.</li>
+    <li><strong>Visibility to profilers:</strong> JFR's <code>ObjectAllocationInNewTLAB</code> and <code>ObjectAllocationOutsideTLAB</code> events (and <code>ObjectAllocationSample</code>) sample allocations at TLAB refills. That is how allocation profiling stays cheap.</li>
+    <li><strong>Flags:</strong> <code>-XX:+UseTLAB</code> is on by default; tuning TLAB size is almost never needed.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "Allocation is cheap because of TLABs. What costs money is the allocation <strong>rate</strong>, because it drives GC frequency, and the <strong>survival</strong> rate, because copying live objects is the real GC work."</div>
 </div>
+
 <hr>
 
-<div id="Java-Interpreter">
-    <h2>What is the Java Interpreter?</h2>
-    <p>The Java Interpreter is a component of the Java runtime environment that directly executes Java bytecode instructions. Bytecode is the intermediate representation of Java programs, generated by the Java compiler, and is platform-independent.</p>
-    <b>Key Features of the Java Interpreter</b>
-    <ul>
-      <li>
-        <strong>Direct Execution:</strong>
-        It reads and executes Java bytecode line by line, translating it into actions on the host machine.
-      </li>
-      <li>
-        <strong>Platform Independence:</strong>
-        Bytecode executed by the interpreter can run on any platform with a compatible Java Virtual Machine (JVM).
-      </li>
-      <li>
-        <strong>Simplicity:</strong>
-        It eliminates the need to compile Java code to native machine code, allowing for rapid testing and debugging.
-      </li>
-      <li>
-        <strong>Slower Performance:</strong>
-        Compared to Just-In-Time (JIT) compilation, interpretation is slower because it translates bytecode line by line rather than optimizing frequently executed code.
-      </li>
-      <li>
-        <strong>Legacy Use:</strong>
-        Modern JVMs like Java HotSpot often combine interpretation with JIT compilation for better performance.</li>
-    </ul>
-</div>
-<hr>
+<div id="escape-analysis">
+  <h2>Escape analysis</h2>
+  <p>Escape analysis is a C2 JIT optimization (<code>-XX:+DoEscapeAnalysis</code>, on by default) that works out whether an object can be seen outside the method or thread that created it.</p>
+  <table>
+    <thead>
+      <tr><th>Escape state</th><th>Meaning</th><th>Optimization</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>NoEscape</code></td><td>Object used only inside the method (after inlining)</td><td><strong>Scalar replacement:</strong> no object is allocated; its fields become local variables in registers or on the stack</td></tr>
+      <tr><td><code>ArgEscape</code></td><td>Passed to a callee but not stored globally</td><td><strong>Lock elision</strong> (synchronizing on it is removed); no allocation removal</td></tr>
+      <tr><td><code>GlobalEscape</code></td><td>Stored in a field or static, returned, or passed to another thread</td><td>None: normal heap allocation</td></tr>
+    </tbody>
+  </table>
+<pre>record Point(int x, int y) {}          // Java 16+
 
-<div id="JIT">
-    <h2>Working of the JIT Compiler</h2>
-    <p>
-      A Just-In-Time (JIT) compiler operates after a program has started execution, dynamically converting bytecode or virtual machine instructions into the host CPU's native machine code. This process occurs "just-in-time" to optimize program performance.
-    </p>
-    <b>Key Characteristics of JIT Compilation</b>
-    <ul>
-      <li>
-        <strong>Dynamic Compilation:</strong>
-        JIT compiles code during runtime, taking advantage of runtime information to perform optimizations that a traditional static compiler cannot, such as inlining frequently used functions.
-      </li>
-      <li>
-        <strong>Platform Neutrality:</strong>
-        Java programs are initially compiled into platform-independent bytecode. The JIT compiler translates this bytecode into platform-specific machine code for faster execution.
-      </li>
-      <li>
-        <strong>Performance Optimization:</strong>
-        After a method is compiled, the JVM directly invokes the compiled code rather than interpreting bytecode, significantly improving performance for heavily used methods.
-      </li>
-      <li>
-        <strong>Startup vs. Peak Performance:</strong>
-        Compiling all methods at startup can cause delays. Instead, the JVM uses an invocation count threshold to determine which methods to compile, focusing on frequently called ("hot") methods for optimization.
-      </li>
-      <li>
-        <strong>Sampling for Hot Spots:</strong>
-        A sampler thread periodically monitors application threads to identify heavily executed methods. These "hot" methods are prioritized for JIT optimization.
-      </li>
-      <li>
-        <strong>Fallback to Interpretation:</strong>
-        Less frequently used methods are not compiled immediately or may remain interpreted to conserve resources like processor time and memory.
-      </li>
-      <li>
-        <strong>Optional Disabling:</strong>
-        JIT compilation can be disabled, in which case the JVM interprets the entire program, although at a cost to performance.
-      </li>
-    </ul>
-    <b>Advantages and Trade-offs</b>
-    <p>
-      The JIT compiler improves Java program performance to approach that of native applications, but its dynamic nature requires a balance between compilation time, memory usage, and runtime performance. Optimization opportunities are greatest during the program's early stages, with diminishing returns as execution stabilizes.
-    </p>
-</div>
-<hr>
-
-<div id="Code-Cache">
-    <h2>What is the Code Cache in Java HotSpot?</h2>
-    <p>
-        In order to run JVM bytecode on different platforms, it needs to be converted to machine instructions. 
-        The JIT compiler is responsible for this compilation as the program is executed. 
-        When the JVM compiles bytecode to assembly instructions, it stores those instructions in a special non-heap data area called Code Cache.
-    </p>
-</div>  
-<hr>
-
-<div id="Reference-Types">
-    <h2>Reference Types in Java</h2>
-    <p>
-      In Java, references are used to access objects stored in memory. The Java programming language provides four types of references to manage memory and the lifecycle of objects, especially in relation to garbage collection.
-    </p>
-    <b>Types of References</b>
-    <ul>
-      <li>
-        <strong>Strong Reference:</strong>
-        <p>The most commonly used type of reference. Any object that has a strong reference will not be eligible for garbage collection unless the reference is explicitly set to <b>null</b>.</p>
-        <pre>String str = "Hello, World!";</pre>
-      </li>
-      <li>
-        <strong>Weak Reference:</strong>
-        <p>Objects with weak references are eligible for garbage collection when no strong references exist. Weak references are used for objects like caches and mappings.</p>
-        <pre>WeakReference&lt;String&gt; weakRef = new WeakReference&lt;&gt;(new String("WeakReference"));</pre>
-      </li>
-      <li>
-        <strong>Soft Reference:</strong>
-        <p>Soft references allow objects to stay in memory as long as sufficient memory is available. They are useful for implementing memory-sensitive caches.</p>
-        <pre>SoftReference&lt;String&gt; softRef = new SoftReference&lt;&gt;(new String("SoftReference"));</pre>
-      </li>
-      <li>
-        <strong>Phantom Reference:</strong>
-        <p>Phantom references are used to schedule cleanup actions before an object is reclaimed by the garbage collector. They are created using the <b>PhantomReference</b> class.</p>
-        <pre>PhantomReference&lt;String&gt; phantomRef = new PhantomReference&lt;&gt;(new String("Phantom"), refQueue);</pre>
-      </li>
-    </ul>
-    <b>Summary</b>
-    <table>
-      <thead>
-        <tr>
-          <th>Reference Type</th>
-          <th>Garbage Collection Eligibility</th>
-          <th>Use Case</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr>
-          <td>Strong Reference</td>
-          <td>Not collected until explicitly nullified</td>
-          <td>Default reference type</td>
-        </tr>
-        <tr>
-          <td>Weak Reference</td>
-          <td>Collected when no strong references exist</td>
-          <td>Caches, maps</td>
-        </tr>
-        <tr>
-          <td>Soft Reference</td>
-          <td>Collected when memory is low</td>
-          <td>Memory-sensitive caches</td>
-        </tr>
-        <tr>
-          <td>Phantom Reference</td>
-          <td>Collected after finalize action</td>
-          <td>Post-mortem cleanup</td>
-        </tr>
-      </tbody>
-    </table>
-</div>
-<hr>
-
-<div id="ReferenceQueue">
-    <h2>What is the Use of ReferenceQueue?</h2>
-    <p>
-      A <strong>ReferenceQueue</strong> in Java is a utility class used in conjunction with reference types like <b>WeakReference</b>, <b>SoftReference</b>, and <b>PhantomReference</b>. It provides a mechanism to track when a referent object is about to be or has been reclaimed by the garbage collector.
-    </p>
-    <b>Key Uses of ReferenceQueue</b>
-    <ul>
-      <li>
-        <strong>Cleanup Actions:</strong>
-        Enables applications to perform cleanup operations or resource management when an object is no longer reachable and ready for garbage collection.
-      </li>
-      <li>
-        <strong>Monitoring Object Lifecycles:</strong>
-        Helps track the lifecycle of objects and identify when they are no longer in use, which is especially useful in caches or resource pools.
-      </li>
-      <li>
-        <strong>Post-GC Notifications:</strong>
-        Provides a way to get notified when the garbage collector processes a reference, allowing specific actions to be triggered.
-      </li>
-    </ul>
-    <b>How ReferenceQueue Works</b>
-    <p>
-      When creating a <b>WeakReference</b>, <b>SoftReference</b>, or <b>PhantomReference</b>, you can associate it with a <b>ReferenceQueue</b>. When the garbage collector determines that the referent object is eligible for collection, the reference object is enqueued in the associated <b>ReferenceQueue</b>.
-    </p>
-    <p>
-      The <b>ReferenceQueue</b> is a powerful tool for managing object lifecycles and implementing custom memory management strategies. 
-      It is particularly useful for advanced use cases like caching, resource cleanup, or integrating garbage collection events with application logic.
-    </p>
-</div>
-<hr>
-
-<div id="GC">
-    <h2>What is a Garbage Collector?</h2>
-    <p>
-      In Java, the <strong>Garbage Collector (GC)</strong> is a component of the Java Virtual Machine (JVM) responsible for automatic memory management. Its primary role is to reclaim memory occupied by objects that are no longer reachable or needed by the application, ensuring efficient use of system resources and preventing memory leaks.
-    </p>
-    <b>Key Features of Garbage Collection</b>
-    <ul>
-      <li>
-        <strong>Automatic Memory Management:</strong>
-        The GC eliminates the need for developers to manually allocate and deallocate memory, reducing the risk of programming errors.
-      </li>
-      <li>
-        <strong>Detection of Unused Objects:</strong>
-        The GC identifies objects that are no longer reachable from the application code and frees their associated memory.
-      </li>
-      <li>
-        <strong>Heap Management:</strong>
-        It manages the Java heap, the memory area where all objects are stored, by organizing memory into regions like Eden, Survivor, and Old generations.
-      </li>
-    </ul>
-    <b>How the Garbage Collector Works</b>
-    <p>
-      The GC employs algorithms to identify and remove unreachable objects:
-    </p>
-    <ul>
-      <li>
-        <strong>Mark-and-Sweep:</strong>
-        The GC marks objects that are still reachable from root references and sweeps away the rest.
-      </li>
-      <li>
-        <strong>Generational Collection:</strong>
-        The heap is divided into generations:
-        <ul>
-          <li><strong>Young Generation:</strong> Newly created objects. Frequent GC occurs here.</li>
-          <li><strong>Old Generation:</strong> Long-lived objects promoted from the Young Generation.</li>
-          <li><strong>Permanent Generation (before Java 8):</strong> Metadata and class information.</li>
-        </ul>
-      </li>
-      <li>
-        <strong>Compaction:</strong>
-        After garbage collection, memory may be compacted to reduce fragmentation and improve allocation efficiency.
-      </li>
-    </ul>
-    <b>Types of Garbage Collectors</b>
-    <p>
-      Java provides several types of garbage collectors, which can be selected using JVM options:
-    </p>
-    <ul>
-      <li><strong>Serial GC:</strong> Single-threaded collector, suitable for single-threaded applications.</li>
-      <li><strong>Parallel GC:</strong> Multi-threaded collector, designed for high throughput.</li>
-      <li><strong>CMS (Concurrent Mark-Sweep) GC:</strong> Minimizes pause times for applications requiring low latency.</li>
-      <li><strong>G1 GC:</strong> Balances throughput and low latency, divides the heap into regions.</li>
-      <li><strong>ZGC:</strong> Ultra-low latency collector for large heaps.</li>
-    </ul>
-    <b>Advantages</b>
-    <ul>
-      <li>Reduces the burden of manual memory management.</li>
-      <li>Prevents common memory issues like leaks and dangling pointers.</li>
-      <li>Improves developer productivity and application reliability.</li>
-    </ul>
-
-</div>
-<hr>
-
-<div id="How-GC">
-    <h2>How Garbage Collection Process in Java</h2>
-    <p>
-      Garbage collection in Java is a mechanism to automatically manage memory by reclaiming memory occupied by objects that are no longer reachable. The garbage collection process is integral to the JVM's memory management, involving multiple memory areas and distinct phases.
-    </p>
-    <b>Memory Structure</b>
-    <p>
-      The JVM divides the heap memory into the following regions:
-    </p>
-    <ul>
-      <li><strong>Eden Memory:</strong> Where new objects are initially allocated.</li>
-      <li><strong>Survivor Spaces:</strong> Two spaces (A and B) used to hold objects that survive garbage collection.</li>
-      <li><strong>Old/Tenured Generation:</strong> Memory area for long-lived objects promoted from the young generation.</li>
-    </ul>
-    <b>Garbage Collection in the Young Generation</b>
-    <p>
-      The young generation consists of the Eden memory and the two survivor spaces. Here's how the garbage collection process works:
-    </p>
-    <ul>
-      <li>
-        <strong>Object Creation:</strong> New objects are allocated in Eden memory. This space fills up quickly due to its limited size.
-      </li>
-      <li>
-        <strong>First GC Run:</strong>
-        <ul>
-          <li>The garbage collector marks live objects in Eden memory.</li>
-          <li>Unreachable objects are collected as garbage.</li>
-          <li>Surviving objects are moved to one of the survivor spaces (e.g., survivor space A).</li>
-        </ul>
-      </li>
-      <li>
-        <strong>Second GC Run:</strong>
-        <ul>
-          <li>Surviving objects from Eden memory and survivor space A are moved to the unused survivor space (e.g., survivor space B).</li>
-          <li>Unused memory in Eden and survivor space A is reclaimed.</li>
-        </ul>
-      </li>
-      <li>
-        <strong>Object Promotion:</strong>
-        After surviving a certain number of garbage collection cycles, objects are promoted to the old generation.
-      </li>
-    </ul>
-    <b>Purpose of Two Survivor Spaces</b>
-    <p>
-      The two survivor spaces are designed to prevent memory fragmentation. After each garbage collection cycle:
-    </p>
-    <ul>
-      <li>Live objects are copied from Eden and the in-use survivor space to the unused survivor space.</li>
-      <li>This movement consolidates memory, avoiding fragmentation and eliminating the need for compaction in the young generation.</li>
-    </ul>
-    <b>Garbage Collection in the Old Generation</b>
-    <p>
-      Once objects are promoted to the old generation, garbage collection occurs less frequently but involves more intensive processing:
-    </p>
-    <ul>
-      <li>
-        <strong>Full GC:</strong> When the old generation becomes full, garbage collection is triggered to reclaim memory.
-      </li>
-      <li>
-        <strong>Memory Compaction:</strong> Unlike the young generation, compaction is necessary to reduce fragmentation in the old generation.
-      </li>
-    </ul>
-    <b>Conclusion</b>
-    <p>
-      The garbage collection process efficiently manages memory by reclaiming unused objects, promoting long-lived objects, and optimizing memory layout. It ensures the smooth functioning of Java applications while reducing the need for manual memory management.
-    </p>
-</div>
-<hr>
-
-<div id="GC-Run">
-    <h2>Can We Force the Garbage Collector to Run?</h2>
-    <p>
-      In Java, it is not possible to force the garbage collector to run. The methods <b>System.gc()</b> and <b>Runtime.getRuntime().gc()</b> can be used to suggest that garbage collection should be performed, but these are merely hints to the JVM. The decision to perform garbage collection is entirely up to the JVM and its internal algorithms.
-    </p>
-    <b>Key Points</b>
-    <ul>
-      <li>
-        <strong>System.gc() and Runtime.getRuntime().gc():</strong>
-        These methods signal the JVM to prioritize garbage collection, but they do not guarantee that the garbage collector will be invoked immediately.
-      </li>
-      <li>
-        <strong>JVM's Discretion:</strong>
-        The JVM uses its own heuristics and optimizations to determine the best time to perform garbage collection, aiming to minimize performance overhead.
-      </li>
-      <li>
-        <strong>Reason for No Direct Control:</strong>
-        Java’s memory management is designed to abstract the complexity of manual memory handling. Giving developers direct control over garbage collection could lead to inefficiencies and performance degradation.
-      </li>
-    </ul>
-    <b>Code Example</b>
-    <pre>  public class GarbageCollectorExample {
-      public static void main(String[] args) {
-          // Suggesting garbage collection
-          System.gc();
-          Runtime.getRuntime().gc();
-          
-          // No guarantee that GC will run immediately
-          System.out.println("Garbage collection suggested.");
-      }
-  }
-    </pre>
-    <b>Conclusion</b>
-    <p>
-      While <b>System.gc()</b> and <b>Runtime.getRuntime().gc()</b> can be used to suggest garbage collection, they do not force it. The JVM's garbage collector operates autonomously to optimize application performance and memory management.
-    </p>
-</div>
-<hr>
-
-<div id="MinorGC-MajorGC">
-    <h2>What is MinorGC and MajorGC?</h2>
-    <p>
-      In Java, garbage collection is categorized based on the memory region it operates on. These terms, although commonly used, do not have formal definitions in the JVM specification or garbage collection research papers.
-    </p>
-    <b>MinorGC</b>
-    <ul>
-      <li>
-        <strong>Definition:</strong> A garbage collection event that occurs in the young generation of the heap memory.
-      </li>
-      <li>
-        <strong>Trigger:</strong> Happens when the Eden space in the young generation is full.
-      </li>
-      <li>
-        <strong>Impact:</strong> Typically fast as it deals with a smaller portion of the heap, and most objects in the young generation are short-lived.
-      </li>
-      <li>
-        <strong>Outcome:</strong> Surviving objects are moved to one of the survivor spaces or, after multiple collections, promoted to the old generation.
-      </li>
-    </ul>
-    <b>MajorGC</b>
-    <ul>
-      <li>
-        <strong>Definition:</strong> A garbage collection event that occurs in the old generation of the heap memory.
-      </li>
-      <li>
-        <strong>Trigger:</strong> Happens when the old generation becomes full.
-      </li>
-      <li>
-        <strong>Impact:</strong> Slower compared to MinorGC as it processes a larger portion of the heap and involves memory compaction to avoid fragmentation.
-      </li>
-      <li>
-        <strong>Outcome:</strong> Reclaims memory from the old generation. It may cause significant application pauses, depending on the GC algorithm used.
-      </li>
-    </ul>
-    <b>FullGC</b>
-    <ul>
-      <li>
-        <strong>Definition:</strong> A garbage collection event that runs on both the young and old generations.
-      </li>
-      <li>
-        <strong>Trigger:</strong> Can be triggered explicitly or as a fallback when other GC efforts are insufficient.
-      </li>
-      <li>
-        <strong>Impact:</strong> Usually results in the longest pause times since it encompasses the entire heap.
-      </li>
-    </ul>
-    <b>Relationship Between MinorGC and MajorGC</b>
-    <p>
-      MajorGCs are often triggered by MinorGCs. For instance, when surviving objects from the young generation fill the old generation during promotion, a MajorGC may be required. This interdependence makes it challenging to separate the two processes entirely.
-    </p>
-    <b>Conclusion</b>
-    <p>
-      While MinorGC and MajorGC are widely used terms, they are not formally defined in the JVM specification. They provide a convenient way to describe garbage collection activity in different regions of the heap, helping developers understand and optimize memory management in Java applications.
-    </p>
-</div>
-<hr>
-
-<div id="memory-leak">
-    <h2>What is a memory leak?</h2>
-    <p>
-        A memory leak in Java is a situation where some objects are no longer used by an application, but the Garbage Collector fails to recognize them as unused. 
-        This leads to the OutOfMemoryError if those unused objects contribute to the heap usage significantly enough that the next memory allocation request by the application cannot be fulfilled.
-    </p>
-    <h2>How to Avoid Memory Leaks in Java</h2> 
-    <ul>
-        <b>Avoid Unwanted Object References</b>
-        <p>✔ Set objects to <b>null</b> when they are no longer needed.</p>
-        <p>✔ Use <b>WeakReference</b> or <b>SoftReference</b> for objects that can be garbage collected.</p>
-    
-        <b>Use Weak References in Collections</b>
-        <p>✔ Replace <b>HashMap</b> with <b>WeakHashMap</b> to avoid strong references.</p>
-        <p>✔ Use <b>ConcurrentLinkedQueue</b> for caching objects efficiently.</p>
-    
-        <b>Deregister Event Listeners &amp; Callbacks</b>
-        <p>✔ Remove listeners manually when they are no longer needed.</p>
-        <p>✔ Use <b>removeActionListener()</b> for UI components.</p>
-    
-        <b>Close JDBC, I/O, and Network Resources</b>
-        <p>✔ Always close database connections, file streams, and sockets.</p>
-        <p>✔ Use <b>try-with-resources</b> to manage resources automatically.</p>
-    
-        <b>Avoid Memory Leaks in Inner Classes</b>
-        <p>✔ Use <b>static</b> inner classes to avoid unintended references to the outer class.</p>
-        <p>✔ If anonymous inner classes are used, ensure they don’t hold long-lived references.</p>
-    
-        <b>Use Proper Caching Strategies</b>
-        <p>✔ Implement LRU (Least Recently Used) caches using <b>LinkedHashMap</b> or <b>Guava Cache</b>.</p>
-        <p>✔ Clear cache entries periodically to avoid excessive memory usage.</p>
-    
-        <b>Enable JVM Monitoring &amp; Heap Analysis</b>
-        <p>✔ Use <b>VisualVM</b>, <b>JProfiler</b>, or <b>Eclipse MAT</b> to detect memory leaks.</p>
-        <p>✔ Analyze heap dumps to identify objects consuming memory unnecessarily.</p>
-    
-        <b>Tune Garbage Collection (GC)</b>
-        <p>✔ Use GC logging (<b>-XX:+PrintGCDetails</b>) to monitor memory usage.</p>
-        <p>✔ Choose the right GC algorithm (<b>G1GC</b>, <b>ZGC</b>) for optimized performance.</p>
-    </ul>
-</div>
-<hr>
-
-<div id="Heap-Dump-GraalVM">
-  <h2>How to Generate and Analyze Heap Dump in GraalVM</h2>
-
-  <div>
-      <b> Enable Heap Dump Generation</b>
-      <p> Run your Java application with the following JVM option:</p>
-      <pre>-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=heapdump.hprof</pre>
-      <p>This automatically generates a heap dump when an OutOfMemoryError occurs.</p>
-  </div>
-
-  <div>
-      <b> Manually Generate Heap Dump</b>
-      <p>You can manually create a heap dump using one of the following methods:</p>
-      
-      <b> Using `jcmd` (Recommended in GraalVM)</b>
-      <pre>jcmd <pid> GC.heap_dump heapdump.hprof</pid></pre>
-
-      <b> Using `jmap` (Alternative)</b>
-      <pre>jmap -dump:live,format=b,file=heapdump.hprof <pid></pid></pre>
-
-      <b> Using GraalVM’s Native Image (If running native binary)</b>
-      <p>If you are using GraalVM’s **native-image**, enable heap dump support using:</p>
-      <pre>-XX:+HeapDumpAfterFullGC</pre>
-  </div>
-
-  <div>
-      <b> Analyze Heap Dump with VisualVM</b>
-      <p>GraalVM provides VisualVM as a profiling tool.</p>
-      
-      <b> Open Heap Dump in VisualVM</b>
-      <pre>visualvm</pre>
-      <p>Steps:</p>
-      <ul>
-          <li>Open VisualVM.</li>
-          <li>Go to **File → Load Heap Dump**.</li>
-          <li>Choose the `heapdump.hprof` file.</li>
-          <li>Analyze **biggest memory consumers** and **retained size of objects**.</li>
-      </ul>
-  </div>
-
-  <div>
-      <b> Analyze Heap Dump with Eclipse MAT (Memory Analyzer Tool)</b>
-      <p>For advanced memory leak detection:</p>
-      <ul>
-          <li>Download &amp; Install **Eclipse MAT** from: <a href="https://www.eclipse.org/mat/" target="_blank" rel="noopener">Eclipse MAT</a></li>
-          <li>Open **heapdump.hprof** file in MAT.</li>
-          <li>Click on **"Leak Suspects Report"** to find memory leaks.</li>
-      </ul>
-  </div>
-
-  <div>
-      <b> Fix Memory Issues</b>
-      <p>Based on the heap dump analysis, you can:</p>
-      <ul>
-          <li>Reduce **unnecessary object retention**.</li>
-          <li>Use **Weak References** for caches.</li>
-          <li>Close **JDBC connections, files, and network sockets** properly.</li>
-          <li>Optimize **Garbage Collection (GC) settings** in GraalVM.</li>
-      </ul>
-  </div>
-
-  <div>
-      <b> Summary</b>
-      <ul>
-          <li>Generate heap dump using **jcmd**, **jmap**, or GraalVM’s options.</li>
-          <li>Analyze heap dump in **VisualVM** or **Eclipse MAT**.</li>
-          <li>Find memory leaks by checking **object retention size**.</li>
-          <li>Fix issues by **optimizing memory usage and garbage collection**.</li>
-      </ul>
-  </div>
-</div>
-<hr>
-
-<div id="handle-memory-leak">
-  <h2>How you handled Memory leak in your project?</h2>
-  <p>
-    In one of our high-traffic microservices, we encountered an OutOfMemoryError (OOM) in production. 
-    The service was responsible for handling real-time user sessions, and over time, it started consuming more memory than expected.
-  </p>
-  <div>
-      <b>Step 1: Identifying the Issue</b>
-      <ul>
-          <li>The application crashed intermittently with <b>OutOfMemoryError</b>.</li>
-          <li>Increased Garbage Collection (GC) time led to slow performance.</li>
-          <li>The service restarted frequently, affecting availability.</li>
-      </ul>
-
-      <b>Initial Debugging</b>
-      <ul>
-          <li>Checked logs and found <b>java.lang.OutOfMemoryError: Java heap space</b>.</li>
-          <li>Used Prometheus + Grafana to monitor heap usage trends.</li>
-          <li>Found that memory usage was steadily increasing over time.</li>
-      </ul>
-  </div>
-  <hr class="thin-line">
-
-  <div>
-    <b>Step 2: Debugging Using Heap Dump</b>
-    <ul>
-        <li>Captured Heap Dump using the following command:</li>
-    </ul>
-    <pre>jcmd &lt;PID&gt; GC.heap_dump heapdump.hprof</pre>
-    <ul>
-        <li>Used VisualVM and Eclipse MAT to analyze the heap dump.</li>
-    </ul>
-
-    <b>Findings from Heap Dump Analysis</b>
-    <ul>
-        <li>Large number of active user session objects were retained.</li>
-        <li>Static HashMap was holding user sessions indefinitely, preventing GC from clearing them.</li>
-    </ul>
-  </div>
-  <hr class="thin-line">
-
-  <div>
-    <b>Step 3: Root Cause Analysis</b>
-    <p>The <b>UserSessionManager</b> class was using a static HashMap to store user sessions:</p>
-    <pre>public class UserSessionManager {
-private static final Map&lt;String, UserSession&gt; sessionCache = new HashMap&lt;&gt;();
-
-public static void addSession(String sessionId, UserSession session) {
-    sessionCache.put(sessionId, session);
+int distanceSquared(int x1, int y1, int x2, int y2) {
+    Point a = new Point(x1, y1);       // never escapes
+    Point b = new Point(x2, y2);       // never escapes
+    int dx = a.x() - b.x(), dy = a.y() - b.y();
+    return dx * dx + dy * dy;          // after C2: zero allocations, only int arithmetic
 }
+
+int increment(int value) {
+    Object lock = new Object();        // never escapes, so no other thread can ever lock it
+    synchronized (lock) {              // after C2: lock elided and the allocation removed
+        return value + 1;
+    }
+}</pre>
+  <ul>
+    <li><strong>HotSpot does not stack-allocate objects.</strong> It removes them entirely through scalar replacement. Saying "the object is allocated on the stack" is a common interview inaccuracy.</li>
+    <li>It only applies to <strong>hot, C2-compiled</strong> code, and depends on inlining. A call that is too big to inline makes the argument escape.</li>
+    <li>That is why short-lived wrappers, iterators and <code>Optional</code> in hot loops often cost nothing, and why micro-benchmarks need JMH to avoid misleading results.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="execution-engine">
+  <h2>HotSpot execution engine: interpreter, JIT and code cache</h2>
+  <p>HotSpot is the standard OpenJDK JVM (shown as "64-Bit Server VM" by <code>java -version</code>). It is named after its strategy: start by interpreting everything, measure, and compile only the "hot spots" to native code.</p>
+<pre>$ java -version
+openjdk version "25.0.1" 2025-10-21 LTS
+OpenJDK Runtime Environment Temurin-25.0.1+8 (build 25.0.1+8-LTS)
+OpenJDK 64-Bit Server VM Temurin-25.0.1+8 (build 25.0.1+8-LTS, mixed mode, sharing)</pre>
+  <ul>
+    <li><strong>Interpreter:</strong> executes bytecode instruction by instruction and collects profiling data (invocation counts, branch frequencies, receiver types). Starts instantly but runs slowly.</li>
+    <li><strong>Tiered compilation:</strong> methods move up tiers as they get hot: level 0 interpreter, level 3 C1 (fast compile, with profiling), level 4 C2 (slow compile, aggressive optimization using the profile). "mixed mode" in the version string means interpreter plus JIT.</li>
+    <li><strong>C2 optimizations:</strong> inlining (the most important), escape analysis, loop unrolling, vectorization, dead-code elimination, and speculative optimizations such as devirtualizing a call site that has only seen one type.</li>
+    <li><strong>Deoptimization:</strong> if a speculation becomes wrong (a second type appears at that call site), the compiled code is thrown away and the method goes back to the interpreter, then is recompiled.</li>
+    <li><strong>Code cache:</strong> compiled code is stored in a non-heap area (segmented since Java 9 into non-method, profiled and non-profiled segments). Inspect with <code>jcmd &lt;pid&gt; Compiler.codecache</code>.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> right after a deploy the C1 and C2 compiler threads burn CPU and latency is higher until the JIT warms up. That explains many "CPU spike after deploy" alerts that settle within minutes. Mitigations: warm-up traffic before joining the load balancer, the AOT cache (Java 24, JEP 483; Java 25 adds method profiles, JEP 515), or GraalVM native image.</div>
+</div>
+
+<hr>
+
+<div id="reference-types">
+  <h2>Reference types and <code>ReferenceQueue</code></h2>
+  <p>The <code>java.lang.ref</code> classes let code hold an object without fully preventing its collection. The GC treats each kind differently.</p>
+  <table>
+    <thead>
+      <tr><th>Reference</th><th>Cleared by GC when</th><th><code>get()</code></th><th>Typical use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Strong (<code>Foo f = new Foo()</code>)</td><td>Never while reachable</td><td>Not applicable</td><td>Normal code</td></tr>
+      <tr><td><code>SoftReference</code></td><td>Only softly reachable and memory is needed; always before an OOM is thrown</td><td>Object until cleared</td><td>Memory-sensitive caches (but see the pitfall below)</td></tr>
+      <tr><td><code>WeakReference</code></td><td>At the next GC once only weakly reachable</td><td>Object until cleared</td><td><code>WeakHashMap</code> keys, canonicalizing maps, listener registries</td></tr>
+      <tr><td><code>PhantomReference</code></td><td>After the object is unreachable; enqueued for cleanup</td><td>Always <code>null</code></td><td>Releasing native resources (<code>java.lang.ref.Cleaner</code>)</td></tr>
+    </tbody>
+  </table>
+<pre>ReferenceQueue&lt;Object&gt; queue = new ReferenceQueue&lt;&gt;();
+WeakReference&lt;byte[]&gt; ref = new WeakReference&lt;&gt;(new byte[1024], queue);
+// ... after the array becomes unreachable and a GC runs:
+Reference&lt;?&gt; cleared = queue.remove(1000);   // the WeakReference object itself is enqueued
+
+// Replacement for finalize(): Cleaner, which uses phantom references internally (Java 9+)
+class NativeBuffer implements AutoCloseable {
+    private static final Cleaner CLEANER = Cleaner.create();
+    private final Cleaner.Cleanable cleanable;
+
+    NativeBuffer(long address) {
+        this.cleanable = CLEANER.register(this, new Release(address)); // Release must not reference 'this'
+    }
+
+    @Override
+    public void close() { cleanable.clean(); }                  // explicit close is the normal path
+
+    private record Release(long address) implements Runnable {  // Java 16+; nested records are static
+        public void run() { freeNative(address); }              // safety net if close() was forgotten
+    }
+}</pre>
+  <ul>
+    <li><strong><code>ReferenceQueue</code>:</strong> when the GC clears a reference registered with a queue, it enqueues the <strong>reference object</strong>, so your code can remove map entries or free native memory. <code>WeakHashMap</code> uses this to expunge stale entries.</li>
+    <li><strong><code>finalize()</code>:</strong> deprecated for removal since Java 18 (JEP 421); use try-with-resources or <code>Cleaner</code>. Finalizable objects need at least two GC cycles to be reclaimed, run on one unprioritized thread, and can resurrect themselves. A slow finalizer causes a memory leak because the finalizer queue grows faster than it drains.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> soft-reference caches are a trap in servers. They are cleared only under memory pressure, so the heap stays near full, GCs get longer, and then everything is evicted at once. Use a bounded cache (Caffeine with <code>maximumSize</code> / <code>expireAfterWrite</code>) instead. Also, <code>WeakHashMap</code> is not a cache: entries vanish when the <strong>key</strong> is no longer strongly referenced, and a value that references its own key is never collected.</div>
+</div>
+
+<hr>
+
+<div id="how-gc-works">
+  <h2>How garbage collection works</h2>
+  <p>The garbage collector reclaims memory occupied by objects the program can no longer reach. Java does not use reference counting: it traces the object graph, so cycles of unreachable objects are collected without extra work.</p>
+
+  <h3>Finding live objects: tracing from GC roots</h3>
+  <ul>
+    <li><strong>GC roots:</strong> references in thread stack frames and registers, static fields of loaded classes, JNI global references, objects used as monitors, and JVM-internal references.</li>
+    <li><strong>Marking:</strong> starting from the roots, the GC visits every reachable object (tri-color marking: white = not seen, gray = seen but children not scanned, black = done). Whatever stays white is garbage.</li>
+    <li><strong>Old-to-young pointers:</strong> to collect only the young generation, the GC must know which old objects point into it without scanning the whole old generation. A <strong>write barrier</strong> records such writes in a <strong>card table</strong> (and in G1, per-region <strong>remembered sets</strong>).</li>
+  </ul>
+
+  <h3>Reclaiming memory: three basic strategies</h3>
+  <table>
+    <thead>
+      <tr><th>Strategy</th><th>How</th><th>Pros / cons</th><th>Used for</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Mark-sweep</td><td>Free dead objects in place, maintain free lists</td><td>No copying, but fragmentation and slower allocation</td><td>CMS (removed in Java 14)</td></tr>
+      <tr><td>Mark-compact</td><td>Slide live objects together</td><td>No fragmentation, but expensive on big heaps</td><td>Serial/Parallel old generation, Full GC</td></tr>
+      <tr><td>Copying / evacuation</td><td>Copy live objects to an empty area, free the old area as a whole</td><td>Cost ∝ live objects only, compacts as a side effect; needs spare space</td><td>Young generation, G1/ZGC/Shenandoah regions</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Stop-the-world, safepoints and concurrency</h3>
+  <ul>
+    <li><strong>Stop-the-world (STW):</strong> application threads are paused so the object graph cannot change while the GC works on it.</li>
+    <li><strong>Safepoint:</strong> threads can only be stopped at safepoints (method returns, loop back-edges). If one thread runs a long counted loop with no safepoint poll, every other thread waits: this <strong>time-to-safepoint</strong> shows up as a pause that the GC phase timings do not explain (<code>-Xlog:safepoint</code>).</li>
+    <li><strong>Concurrent collectors</strong> (G1 marking, ZGC, Shenandoah) do most work while the application runs and use <strong>barriers</strong> (code injected on reference reads or writes) to stay correct as the application mutates the graph. The price is CPU and some throughput.</li>
+  </ul>
+
+  <h3>Forcing a GC</h3>
+  <p>You cannot. <code>System.gc()</code> and <code>Runtime.getRuntime().gc()</code> are hints. In practice HotSpot usually runs a Full GC on <code>System.gc()</code>, which is exactly why calling it in server code is harmful. <code>-XX:+DisableExplicitGC</code> ignores the call, and <code>-XX:+ExplicitGCInvokesConcurrent</code> turns it into a concurrent cycle in G1. Be careful with disabling it: the JDK calls <code>System.gc()</code> to reclaim direct buffers when allocation reaches <code>MaxDirectMemorySize</code>. For diagnostics, use <code>jcmd &lt;pid&gt; GC.run</code>.</p>
+</div>
+
+<hr>
+
+<div id="gc-algorithms">
+  <h2>Garbage collectors compared</h2>
+  <p>Every collector trades off three things: <strong>throughput</strong> (share of CPU time not spent in GC), <strong>latency</strong> (pause length) and <strong>footprint</strong> (extra memory). You can optimize two at the expense of the third.</p>
+  <table>
+    <thead>
+      <tr><th>Collector</th><th>Flag</th><th>Young / old</th><th>Typical pauses</th><th>Best for</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Serial</td><td><code>-XX:+UseSerialGC</code></td><td>STW copying / STW mark-compact, one thread</td><td>Proportional to heap; fine below ~100 MB</td><td>Small heaps, 1-CPU containers, CLI tools</td></tr>
+      <tr><td>Parallel</td><td><code>-XX:+UseParallelGC</code></td><td>Same algorithms, many threads</td><td>Hundreds of ms to seconds on big heaps</td><td>Batch and ETL jobs where only total runtime matters</td></tr>
+      <tr><td>G1 (default since Java 9)</td><td><code>-XX:+UseG1GC</code></td><td>Region-based, STW evacuation plus concurrent marking</td><td>Targets 200 ms by default; 10–100 ms is typical when tuned</td><td>General-purpose services, heaps from ~1 GB to tens of GB</td></tr>
+      <tr><td>ZGC</td><td><code>-XX:+UseZGC</code></td><td>Generational, concurrent mark and relocate</td><td>&lt; 1 ms, independent of heap size</td><td>Latency-critical services, large heaps (up to 16 TB)</td></tr>
+      <tr><td>Shenandoah</td><td><code>-XX:+UseShenandoahGC</code></td><td>Concurrent mark and evacuation (optional generational mode)</td><td>A few ms, independent of heap size</td><td>Low latency on OpenJDK builds, also with small and medium heaps</td></tr>
+      <tr><td>Epsilon</td><td><code>-XX:+UnlockExperimentalVMOptions -XX:+UseEpsilonGC</code></td><td>Allocates, never collects</td><td>None, until OOM</td><td>Performance testing, very short-lived jobs</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Serial:</strong> single-threaded, everything STW. JVM ergonomics pick it automatically when the JVM sees fewer than 2 CPUs or less than 1792 MB of memory, which surprises people in small containers.</li>
+    <li><strong>Parallel (throughput collector):</strong> uses all cores for STW young and old collections. It has the lowest GC CPU overhead and simplest barriers, so it gives the best throughput, but pauses grow with the heap. Its overhead check (<code>-XX:+UseGCOverheadLimit</code>) is what throws "GC overhead limit exceeded".</li>
+    <li><strong>G1, ZGC and Shenandoah:</strong> see <a href="#g1-deep-dive">G1 internals</a> and <a href="#zgc-shenandoah">ZGC and Shenandoah internals</a>.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "Parallel for throughput, G1 for balanced latency and throughput (it is the default for a reason), ZGC or Shenandoah when the p99 latency budget is in single-digit milliseconds or the heap is very large and I have CPU headroom for concurrent GC."</div>
+</div>
+
+<hr>
+
+<div id="g1-deep-dive">
+  <h2>G1 internals: regions, IHOP, mixed GCs and the pause target</h2>
+
+  <h3>Regions</h3>
+  <ul>
+    <li>The heap is divided into about 2,048 equal <strong>regions</strong> of 1–32 MB (a power of two chosen from the heap size; override with <code>-XX:G1HeapRegionSize</code>).</li>
+    <li>Each region is dynamically Eden, Survivor, Old, Humongous or free. Generations are logical sets of regions, not contiguous areas, so G1 can resize the young generation at every GC to meet the pause target.</li>
+    <li><strong>Humongous objects</strong> (half a region or more, for example a 3 MB <code>byte[]</code> with 4 MB regions) get contiguous regions of their own. They are expensive: allocation can trigger a GC, they waste the tail of the last region, and they fragment the heap.</li>
+    <li>Each region has a <strong>remembered set</strong> listing which other regions point into it, so a region can be evacuated without scanning the whole heap. A post-write barrier and refinement threads keep the remembered sets up to date.</li>
+  </ul>
+
+  <h3>The G1 cycle</h3>
+  <ol>
+    <li><strong>Young-only phase:</strong> STW young GCs evacuate live objects from Eden and Survivor regions into new Survivor or Old regions.</li>
+    <li><strong>Concurrent start:</strong> when old-generation occupancy crosses the <strong>Initiating Heap Occupancy Percent (IHOP)</strong>, the next young GC also marks the roots (<code>Pause Young (Concurrent Start)</code>).</li>
+    <li><strong>Concurrent marking:</strong> marks live objects across the old generation while the application runs, using an SATB (snapshot-at-the-beginning) pre-write barrier to stay correct.</li>
+    <li><strong>Remark (STW):</strong> finishes marking, processes weak references and unloads classes.</li>
+    <li><strong>Cleanup (STW, short):</strong> frees completely empty regions and ranks old regions by how much garbage they hold.</li>
+    <li><strong>Space-reclamation phase:</strong> a series of mixed GCs (up to <code>-XX:G1MixedGCCountTarget</code>, default 8) collect young regions plus a share of the old regions with the most garbage ("garbage first"). Regions more than 85% live (<code>G1MixedGCLiveThresholdPercent</code>) are skipped as not worth copying. Then G1 returns to young-only.</li>
+    <li><strong>Fallback:</strong> if there is no free region to copy into, an <strong>evacuation failure</strong> ("To-space exhausted") occurs, which is expensive, and if allocation still cannot succeed, a Full GC compacts the whole heap STW (multi-threaded since Java 10). In a tuned G1 service, a Full GC is an incident.</li>
+  </ol>
+
+  <h3>IHOP</h3>
+  <p><code>-XX:InitiatingHeapOccupancyPercent</code> (default 45) is only the <strong>starting</strong> value. With adaptive IHOP (on by default) G1 learns how long marking takes and how fast the old generation fills, and starts marking early enough to finish before the heap is full. If logs show marking finishing too late (evacuation failures or Full GCs right after a concurrent cycle), lower IHOP or add headroom with <code>-XX:G1ReservePercent</code> (default 10).</p>
+
+  <h3>Pause target</h3>
+  <ul>
+    <li><code>-XX:MaxGCPauseMillis</code> (default 200) is a <strong>soft goal</strong>. G1 uses it to size the young generation and to choose how many old regions to add to each mixed GC. Since Java 12, mixed collections are split into mandatory and optional parts so G1 can stop early and stay within the target (JEP 344).</li>
+    <li>A lower target means a smaller young generation, so more frequent GCs, more premature promotion and lower throughput. Do not set it to 10 ms and expect ZGC behavior.</li>
+    <li><strong>Do not set <code>-Xmn</code> or <code>NewRatio</code> with G1:</strong> fixing the young size disables the pause-time control.</li>
+    <li>For symptom-to-flag tuning (humongous allocations, to-space exhausted, long mixed GCs), see the patterns table in <a href="#gc-logs">Reading GC logs</a>.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "G1 manages the heap as regions. Young GCs evacuate Eden; when the old generation crosses IHOP it marks concurrently, then mixed GCs evacuate the old regions with the most garbage, sized to fit the pause target. A Full GC means marking started too late or the heap is too small or leaking."</div>
+</div>
+
+<hr>
+
+<div id="zgc-shenandoah">
+  <h2>ZGC and Shenandoah internals</h2>
+  <p>The hard part of low-latency GC is <strong>compaction</strong>: moving an object while application threads may be reading it. Both collectors solve it with <strong>read (load) barriers</strong>, so the application can never see a stale address.</p>
+
+  <h3>ZGC: colored pointers and load barriers</h3>
+  <ul>
+    <li><strong>Colored pointers:</strong> ZGC stores GC metadata in unused bits of each 64-bit reference (whether it is marked, and whether it already points to the object's current location). Because the state lives in the pointer, the GC can tell if a reference is "good" without touching the object.</li>
+    <li><strong>Load barrier:</strong> every time the application loads a reference from a heap field, the JIT inserts a fast check of the color bits. If the color is good (the usual case), the code continues. If not, a slow path marks the object, or looks up its new address in forwarding tables (relocating it first if needed), and then <strong>heals</strong> the field in place so the next load takes the fast path.</li>
+    <li><strong>Phases:</strong> Pause Mark Start, concurrent mark, Pause Mark End, concurrent select relocation set, Pause Relocate Start, concurrent relocate. The three pauses only handle roots; thread stacks are scanned concurrently since Java 16 (JEP 376). That is why pause time does not grow with heap or live-set size.</li>
+    <li><strong>Generational ZGC</strong> (Java 21, default in 23, only mode since 24) adds young and old generations plus <strong>store barriers</strong> to maintain remembered sets. It collects short-lived objects much more cheaply. It also dropped the multi-mapped heap, which used to make RSS look 3× too big in monitoring.</li>
+    <li><strong>Costs:</strong> no compressed oops (8-byte references, so more memory on small heaps), barrier CPU overhead, and it needs <strong>spare CPU</strong> for its concurrent threads.</li>
+    <li><strong>Failure mode, allocation stall:</strong> if the application allocates faster than ZGC can reclaim, threads block until memory is freed. The log says "Allocation Stall" and latency spikes. The fix is more heap headroom (<code>-Xmx</code>, optionally with <code>-XX:SoftMaxHeapSize</code>), more CPU, or lower allocation.</li>
+  </ul>
+
+  <h3>Shenandoah: concurrent evacuation</h3>
+  <ul>
+    <li>Region-based like G1, but evacuates and updates references <strong>concurrently</strong>. Since Java 13 it uses <strong>load-reference barriers</strong>, which replaced the earlier Brooks forwarding-pointer word in every object.</li>
+    <li>Supports compressed oops, so its footprint on heaps below 32 GB is smaller than ZGC's.</li>
+    <li>Under pressure it first <strong>paces</strong> (slows down allocating threads), then runs a <strong>degenerated</strong> STW cycle, and only then a Full GC.</li>
+    <li>Generational mode is a product feature in Java 25 (<code>-XX:ShenandoahGCMode=generational</code>, JEP 521); the default mode is still non-generational.</li>
+    <li>Ships in most OpenJDK distributions (Temurin, Corretto, Red Hat builds) but not in Oracle JDK.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="jvm-flags">
+  <h2>Production JVM flags</h2>
+  <table>
+    <thead>
+      <tr><th>Flag</th><th>Purpose</th><th>Guidance</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>-Xms</code> / <code>-Xmx</code></td><td>Initial / maximum heap</td><td>Set equal on servers to avoid resize pauses and to fail fast if memory is missing</td></tr>
+      <tr><td><code>-XX:MaxRAMPercentage</code></td><td>Max heap as % of the container limit (default 25)</td><td>Use instead of <code>-Xmx</code> in containers: 70–75 for 2 GB+ limits, lower for small containers. Pair with <code>-XX:InitialRAMPercentage</code></td></tr>
+      <tr><td><code>-XX:+UseG1GC</code> / <code>-XX:+UseZGC</code></td><td>Choose the collector</td><td>Set it explicitly so small containers do not silently get Serial</td></tr>
+      <tr><td><code>-XX:MaxGCPauseMillis</code></td><td>G1 pause goal (default 200)</td><td>Lower carefully (100 is common); not used by ZGC</td></tr>
+      <tr><td><code>-XX:+HeapDumpOnOutOfMemoryError</code>, <code>-XX:HeapDumpPath</code></td><td>Write an <code>.hprof</code> on heap OOM</td><td>Always on. The path must be a volume that survives the restart and has free space ≥ heap size</td></tr>
+      <tr><td><code>-XX:+ExitOnOutOfMemoryError</code></td><td>Exit (code 3) on the first OOM</td><td>Always on in orchestrated environments; a JVM that survived an OOM is in an unknown state</td></tr>
+      <tr><td><code>-Xlog:gc*</code></td><td>GC logging</td><td>Always on, to a rotated file (see <a href="#gc-logs">Reading GC logs</a>)</td></tr>
+      <tr><td><code>-XX:MaxMetaspaceSize</code></td><td>Cap metaspace</td><td>Set (for example 256m–512m) to turn a classloader leak into a clear error</td></tr>
+      <tr><td><code>-XX:MaxDirectMemorySize</code></td><td>Cap direct buffers</td><td>Set explicitly for Netty / NIO-heavy services and include it in the memory budget</td></tr>
+      <tr><td><code>-Xss</code></td><td>Thread stack size</td><td>Default 1 MB; lower (512k) only for services with thousands of platform threads</td></tr>
+      <tr><td><code>-XX:NativeMemoryTracking=summary</code></td><td>Enable NMT (~5% overhead)</td><td>Needed to explain RSS above heap; can only be enabled at startup</td></tr>
+      <tr><td><code>-XX:StartFlightRecording</code></td><td>Continuous JFR</td><td>Low overhead; gives history right up to an incident</td></tr>
+      <tr><td><code>-XX:ActiveProcessorCount</code></td><td>Override detected CPUs</td><td>Fixes thread-pool and GC-thread sizing when CPU limits are fractional or missing</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Baseline for a containerized service (Java 21+)</h3>
+<pre>JAVA_TOOL_OPTIONS="
+    -XX:+UseG1GC
+    -XX:MaxRAMPercentage=75 -XX:InitialRAMPercentage=75
+    -XX:MaxMetaspaceSize=256m
+    -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/dumps
+    -XX:+ExitOnOutOfMemoryError
+    -Xlog:gc*,safepoint:file=/logs/gc.log:time,uptime,level,tags:filecount=10,filesize=20m
+    -XX:StartFlightRecording=disk=true,maxage=6h,settings=default,dumponexit=true,filename=/dumps/
+"
+# Check what the JVM actually chose:
+java -XX:+PrintFlagsFinal -version | grep -E 'Use.*GC |MaxHeapSize|MaxRAMPercentage'
+jcmd &lt;pid&gt; VM.flags</pre>
+</div>
+
+<hr>
+
+<div id="container-awareness">
+  <h2>JVM in Docker and Kubernetes</h2>
+  <p>Since Java 10 (backported to 8u191) the JVM is <strong>container-aware</strong> (<code>-XX:+UseContainerSupport</code>, on by default). It reads the cgroup memory limit and CPU quota instead of the host's RAM and core count. cgroup v2 is supported since Java 15 (backported to 11.0.16 and 8u372). Older JVMs in a container see the host's 256 GB and size the heap accordingly, then get OOMKilled.</p>
+
+  <h3>Memory</h3>
+  <ul>
+    <li><strong>Default max heap = 25% of the container limit.</strong> A 4 GB pod gets a 1 GB heap and wastes 3 GB. Set <code>-XX:MaxRAMPercentage</code>.</li>
+    <li><strong>Never set <code>-Xmx</code> equal to the container limit.</strong> Budget the rest: metaspace (100–300 MB), code cache (50–250 MB), threads (count × up to 1 MB), direct buffers, GC structures (a few % of heap for G1, more for ZGC), malloc arenas.</li>
+    <li><strong>Java OOM vs OOMKilled:</strong> the heap limit gives a Java <code>OutOfMemoryError</code> with a stack trace and heap dump. The cgroup limit gives a kernel <code>SIGKILL</code> (exit code 137, reason <code>OOMKilled</code>) with no dump and no Java log line. If pods are OOMKilled while heap graphs look fine, the problem is native memory (see <a href="#oom-kinds">Native Memory Tracking</a>).</li>
+    <li>glibc can create many malloc arenas on machines with many cores. Setting <code>MALLOC_ARENA_MAX=2</code> is a common fix for slowly growing RSS.</li>
+  </ul>
+
+  <h3>CPU</h3>
+  <ul>
+    <li><code>Runtime.availableProcessors()</code> is derived from the CPU <strong>limit</strong> (quota). Since Java 19 CPU shares (requests) are ignored; before that, a pod with a small CPU request and no limit could see only 1 CPU.</li>
+    <li>That number sizes GC threads, the JIT compiler threads, <code>ForkJoinPool.commonPool()</code> and many framework thread pools. With 1 CPU the JVM also picks Serial GC (see <a href="#gc-algorithms">Garbage collectors compared</a>).</li>
+    <li><strong>CFS throttling:</strong> with a 2-CPU limit, 8 GC threads can use the whole 100 ms quota in 25 ms and then be frozen for the rest of the period. In GC logs this appears as <code>Real</code> time much higher than <code>User</code> / threads. Check the <code>container_cpu_cfs_throttled_periods_total</code> metric.</li>
+  </ul>
+<pre># What does the JVM see inside the container? (Linux)
+java -XshowSettings:system -version
+jcmd &lt;pid&gt; VM.info | grep -A 15 'container'</pre>
+</div>
+
+<hr>
+
+<div id="gc-logs">
+  <h2>Reading GC logs (<code>-Xlog:gc*</code>)</h2>
+  <p>Since Java 9 all logging uses <code>-Xlog:&lt;tags&gt;=&lt;level&gt;:&lt;output&gt;:&lt;decorators&gt;:&lt;options&gt;</code> (JEP 158, JEP 271). The old <code>-XX:+PrintGCDetails</code> and <code>-Xloggc</code> flags are deprecated aliases.</p>
+<pre># Production: everything GC-related at info level, rotated files
+-Xlog:gc*:file=/logs/gc.log:time,uptime,level,tags:filecount=10,filesize=20m
+
+# Lighter: one line per GC
+-Xlog:gc:file=/logs/gc.log:time,uptime
+
+# Turn logging on in a RUNNING JVM, no restart needed
+jcmd &lt;pid&gt; VM.log output=/tmp/gc.log what=gc*=info decorators=time,uptime,level,tags</pre>
+
+  <h3>Anatomy of a G1 young pause</h3>
+  <p>Example with 4 MB regions and a 10 GB heap (only the uptime decorator shown):</p>
+<pre>[3605.112s][info][gc,start    ] GC(1287) Pause Young (Normal) (G1 Evacuation Pause)
+[3605.112s][info][gc,task     ] GC(1287) Using 8 workers of 8 for evacuation
+[3605.155s][info][gc,phases   ] GC(1287)   Merge Heap Roots: 0.4ms
+[3605.155s][info][gc,phases   ] GC(1287)   Evacuate Collection Set: 38.9ms
+[3605.155s][info][gc,phases   ] GC(1287)   Post Evacuate Collection Set: 2.1ms
+[3605.155s][info][gc,heap     ] GC(1287) Eden regions: 612-&gt;0(598)
+[3605.155s][info][gc,heap     ] GC(1287) Survivor regions: 24-&gt;38(77)
+[3605.155s][info][gc,heap     ] GC(1287) Old regions: 1402-&gt;1431
+[3605.155s][info][gc,heap     ] GC(1287) Humongous regions: 87-&gt;87
+[3605.155s][info][gc          ] GC(1287) Pause Young (Normal) (G1 Evacuation Pause) 8436M-&gt;6178M(10240M) 42.315ms
+[3605.155s][info][gc,cpu      ] GC(1287) User=0.31s Sys=0.01s Real=0.04s</pre>
+  <ul>
+    <li><strong><code>GC(1287)</code>:</strong> the GC id; all lines of one collection share it.</li>
+    <li><strong><code>Pause Young (Normal) (G1 Evacuation Pause)</code>:</strong> pause type and cause. Other causes: <code>G1 Humongous Allocation</code>, <code>Metadata GC Threshold</code>, <code>System.gc()</code>.</li>
+    <li><strong><code>Eden regions: 612-&gt;0(598)</code>:</strong> Eden emptied; next Eden target is 598 regions. <code>Old regions: 1402-&gt;1431</code> means 29 regions (116 MB) were <strong>promoted</strong> in this GC.</li>
+    <li><strong><code>8436M-&gt;6178M(10240M) 42.315ms</code>:</strong> heap used before and after (committed size), and the pause length. The <strong>after</strong> value over time is your leak indicator.</li>
+    <li><strong><code>User=0.31s Real=0.04s</code>:</strong> 8 threads × 0.04 s ≈ 0.32 s, so the GC threads were busy the whole time. Healthy.</li>
+  </ul>
+
+  <h3>Lines that mean trouble</h3>
+<pre>GC(1301) Pause Young (Concurrent Start) (G1 Humongous Allocation) ...   &lt;- huge arrays forcing GCs
+GC(1302) Pause Remark 9100M-&gt;8900M(10240M) 161.002ms                     &lt;- slow reference processing
+GC(1306) Pause Young (Mixed) (G1 Evacuation Pause) ...                   &lt;- normal after marking
+GC(1310) To-space exhausted   (newer JDKs: "Evacuation Failure")          &lt;- no free regions to copy into
+GC(1311) Pause Full (G1 Compaction Pause) 10180M-&gt;9950M(10240M) 4812.004ms &lt;- 5 s pause, reclaimed only 2%
+GC(1311) User=0.40s Sys=0.05s Real=4.81s                                  &lt;- Real &gt;&gt; User: GC was not on CPU</pre>
+
+  <h3>Log patterns and what to do</h3>
+  <table>
+    <thead>
+      <tr><th>Pattern</th><th>Meaning</th><th>Next step</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Heap-after-GC floor rising across hours ("sawtooth with a rising floor")</td><td>Memory leak, or a cache that never stops growing</td><td><a href="#q3-memory-leak">Find the leak</a></td></tr>
+      <tr><td>Full GC that frees almost nothing</td><td>Live set ≈ heap: leak or undersized heap. OOM is near</td><td>Heap dump now</td></tr>
+      <tr><td>Young pauses growing (or above target) while heap-after-GC is stable</td><td>More live objects in young: higher survival rate, for example new code retaining more per request</td><td>Allocation and survival profiling with JFR or async-profiler <code>alloc</code>; check <code>Real</code> vs <code>User</code> for throttling</td></tr>
+      <tr><td>Old regions grow fast after each young GC</td><td>High promotion rate / premature promotion</td><td>More young space or heap; reduce medium-lived objects</td></tr>
+      <tr><td>Frequent <code>G1 Humongous Allocation</code></td><td>Large arrays (big JSON responses, byte buffers) at half a region or more</td><td>Stream instead of buffering, or raise <code>-XX:G1HeapRegionSize</code> so they are no longer humongous</td></tr>
+      <tr><td>To-space exhausted / evacuation failure, then <code>Pause Full</code></td><td>Marking started too late, heap too small, or a leak</td><td>More heap, lower IHOP, raise <code>G1ReservePercent</code>; look for a leak</td></tr>
+      <tr><td>Mixed GCs too long</td><td>Too many old regions per mixed GC</td><td>Raise <code>G1MixedGCCountTarget</code> to spread them over more GCs</td></tr>
+      <tr><td>Long <code>Pause Remark</code></td><td>Many weak or soft references, finalizers or class unloading</td><td>Reduce them; check for a soft-reference cache</td></tr>
+      <tr><td><code>Pause Full (System.gc())</code></td><td>Explicit call, often from a library</td><td>Remove the call or use <code>-XX:+ExplicitGCInvokesConcurrent</code></td></tr>
+      <tr><td><code>Metadata GC Threshold</code> pauses</td><td>Metaspace growth from class generation</td><td>Find what generates classes; size metaspace</td></tr>
+      <tr><td><code>Real</code> ≫ (<code>User</code> + <code>Sys</code>) / threads</td><td>GC threads not running: CPU throttling, swapping, noisy neighbor</td><td>Check cgroup throttling and swap; reduce GC threads</td></tr>
+      <tr><td><code>Sys</code> high</td><td>Kernel work: page faults, transparent huge pages, swap</td><td><code>-XX:+AlwaysPreTouch</code>, disable swap, check THP</td></tr>
+      <tr><td>Pauses the phases do not explain</td><td>Time-to-safepoint (a thread slow to reach a safepoint)</td><td><code>-Xlog:safepoint</code>, JFR safepoint events</td></tr>
+      <tr><td>ZGC: <code>Allocation Stall</code></td><td>Allocation outpaces concurrent GC</td><td>More heap headroom or CPU, reduce allocation</td></tr>
+    </tbody>
+  </table>
+  <div class="note-box"><b>Note:</b> GCeasy, GCViewer or JDK Mission Control turn a log into pause histograms, allocation and promotion rates and heap-after-GC charts. In interviews, explain what you read in the log yourself rather than just naming a tool.</div>
+</div>
+
+<hr>
+
+<div id="memory-leak-patterns">
+  <h2>Memory leak patterns</h2>
+  <p>A Java memory leak is an object the application no longer needs but which is still <strong>reachable</strong> from a GC root, so the GC must keep it. The heap-after-GC floor rises until the JVM spends all its time in GC and finally throws <code>OutOfMemoryError</code>.</p>
+
+  <h3>Static or long-lived collections that only grow</h3>
+<pre>// BAD: entries are added per session and never removed
+public class SessionRegistry {
+    private static final Map&lt;String, UserSession&gt; SESSIONS = new ConcurrentHashMap&lt;&gt;();
+    public static void add(String id, UserSession s) { SESSIONS.put(id, s); }
 }
-    </pre>
-    <ul>
-        <li>Sessions were never removed, leading to a memory leak.</li>
-        <li>As more users logged in, the <b>sessionCache</b> grew indefinitely.</li>
-    </ul>
-  </div>
-  <hr class="thin-line">
 
-  <div>
-    <b>Step 4: Solution &amp; Fix</b><br>
+// GOOD: bounded and expiring cache, with metrics
+private static final Cache&lt;String, UserSession&gt; SESSIONS = Caffeine.newBuilder()
+        .maximumSize(200_000)
+        .expireAfterAccess(Duration.ofMinutes(30))
+        .recordStats()
+        .build();</pre>
+  <p>The same pattern hides in unbounded queues (<code>Executors.newFixedThreadPool</code> uses an unbounded <code>LinkedBlockingQueue</code>), memoization maps, and <code>HashMap</code> keys whose <code>hashCode()</code> changes after insertion so <code>remove()</code> never finds them.</p>
 
-    <b>1. Used WeakHashMap Instead of HashMap</b>
-    <ul>
-        <li>Replaced HashMap with WeakHashMap to allow garbage collection when sessions are no longer referenced:</li>
-    </ul>
-    <pre>private static final Map&lt;String, UserSession&gt; sessionCache = new WeakHashMap&lt;&gt;();
-    </pre>
+  <h3><code>ThreadLocal</code> in thread pools</h3>
+<pre>private static final ThreadLocal&lt;RequestContext&gt; CTX = new ThreadLocal&lt;&gt;();
 
-    <b>2. Implemented Session Timeout &amp; Cleanup Mechanism</b>
-    <ul>
-        <li>Introduced <b>ScheduledExecutorService</b> to periodically remove inactive sessions.</li>
-    </ul>
-    <pre>ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1);
-scheduler.scheduleAtFixedRate(() -&gt; {
-sessionCache.entrySet().removeIf(entry -&gt; entry.getValue().isExpired());
-}, 10, 10, TimeUnit.MINUTES);
-    </pre>
+void handle(Request req) {
+    CTX.set(new RequestContext(req));       // value strongly referenced by the pool thread
+    try {
+        process(req);
+    } finally {
+        CTX.remove();                       // without this, the value lives as long as the thread
+    }
+}</pre>
+  <p>The <code>ThreadLocalMap</code> key is weak but the <strong>value is strong</strong>, and pool threads never die. In app servers the value can also pin the whole web-app classloader after a redeploy, causing a metaspace leak. See <a href="/java/multithreading/#threadLocal">ThreadLocal on the multithreading page</a>.</p>
 
-    <b>3. Optimized JVM Heap Settings</b>
-    <ul>
-        <li>Increased Heap Size for better memory allocation:</li>
-    </ul>
-    <pre>-Xms512m -Xmx2g</pre>
-    <ul>
-        <li>Tuned Garbage Collector (G1GC) settings:</li>
-    </ul>
-    <pre>-XX:+UseG1GC -XX:InitiatingHeapOccupancyPercent=45</pre>
-  </div>
-  <hr class="thin-line">
+  <h3>Listeners and callbacks that are never deregistered</h3>
+<pre>// BAD: the bus now references this widget forever
+class PriceWidget {
+    PriceWidget(EventBus bus) {
+        bus.register(this::onPrice);
+    }
+}
 
-  <div>
-      <b>Step 5: Validation &amp; Results</b>
-      <ul>
-          <li>Re-deployed the fix and monitored memory usage.</li>
-          <li>Heap usage remained stable, preventing OutOfMemoryError.</li>
-          <li>Garbage Collection (GC) times improved, reducing CPU load.</li>
-          <li>User sessions were correctly removed after timeout.</li>
-      </ul>
-  </div>
+// GOOD: keep the subscription and release it in close() / @PreDestroy
+class PriceWidget implements AutoCloseable {
+    private final Subscription sub;
+    PriceWidget(EventBus bus) { sub = bus.subscribe(this::onPrice); }
+    @Override public void close() { sub.unsubscribe(); }
+}</pre>
+  <p>Lambdas and method references that use instance members, anonymous classes and non-static inner classes capture <code>this</code>, so a registered callback keeps its whole enclosing object alive.</p>
+
+  <h3>Unclosed resources</h3>
+<pre>// BAD: leaks a file descriptor when process() throws (or if close() is never called)
+InputStream in = Files.newInputStream(path);
+process(in);
+
+// GOOD: try-with-resources closes in reverse order, even on exceptions
+try (Connection c = ds.getConnection();
+     PreparedStatement ps = c.prepareStatement(SQL);
+     ResultSet rs = ps.executeQuery()) {
+    // ...
+}
+try (Stream&lt;String&gt; lines = Files.lines(path)) {   // Files.lines/list/walk need closing too
+    // ...
+}</pre>
+  <p>Symptoms are often outside the heap: exhausted connection pools, "Too many open files", growing native memory. Also close HTTP response bodies, or the client's connection pool leaks.</p>
+
+  <h3>Less obvious leaks</h3>
+  <ul>
+    <li><strong>High-cardinality metrics:</strong> Micrometer or Prometheus tags containing user ids or URLs with path parameters create a new meter per value, forever.</li>
+    <li><strong>Classloader leaks:</strong> anything in a parent classloader (JDBC <code>DriverManager</code>, a thread started by the app, a <code>ThreadLocal</code>) that references an app class pins the whole app classloader and all its classes after a redeploy.</li>
+    <li><strong>Generated classes:</strong> creating a new proxy, script or generated class per request grows metaspace.</li>
+    <li><strong>Finalizers or cleaners</strong> slower than the allocation rate.</li>
+    <li><strong>Huge sessions</strong> or request-scoped data stored in long-lived beans (a Spring singleton with a mutable list field).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="oom-kinds">
+  <h2><code>OutOfMemoryError</code> types</h2>
+  <p>The message after <code>java.lang.OutOfMemoryError:</code> tells you which memory area ran out. Read it first; it decides every next step.</p>
+  <table>
+    <thead>
+      <tr><th>Message</th><th>Area</th><th>Typical causes</th><th>First diagnostic</th><th>Fix</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>Java heap space</code></td><td>Heap</td><td>Leak; one huge request (a whole table or file loaded into memory); heap too small for the real live set</td><td>Heap dump (automatic with <code>HeapDumpOnOutOfMemoryError</code>), MAT; GC log heap-after-GC trend</td><td>Fix the leak, stream or paginate, bound caches; raise heap only if the live set is legitimately bigger</td></tr>
+      <tr><td><code>GC overhead limit exceeded</code></td><td>Heap (Parallel GC)</td><td>Over 98% of time in GC recovering under 2% of heap: a leak in slow motion</td><td>Same as heap space</td><td>Same as heap space. Do not just disable the check</td></tr>
+      <tr><td><code>Requested array size exceeds VM limit</code></td><td>Heap</td><td>Array of about <code>Integer.MAX_VALUE</code> elements, often a bug in size calculation</td><td>Stack trace</td><td>Fix the code</td></tr>
+      <tr><td><code>Metaspace</code> / <code>Compressed class space</code></td><td>Native (class metadata)</td><td>Classloader leak on redeploy, classes generated at runtime, very many classes</td><td><code>jcmd VM.metaspace</code>, <code>jcmd VM.classloader_stats</code>; class count in JFR; heap dump grouped by classloader</td><td>Fix the leak or class generation; raise <code>MaxMetaspaceSize</code> if the class count is legitimate</td></tr>
+      <tr><td><code>Direct buffer memory</code></td><td>Native (NIO)</td><td>Direct <code>ByteBuffer</code>s not released (their memory is freed only when the buffer object is GC'd); Netty buffers not released; limit too low</td><td>NMT "Other"; Netty leak detector (<code>-Dio.netty.leakDetection.level=paranoid</code> in tests); <code>BufferPoolMXBean</code></td><td>Release or pool buffers; raise <code>MaxDirectMemorySize</code> within the container budget</td></tr>
+      <tr><td><code>unable to create native thread</code></td><td>OS / native</td><td>Thread leak; process or pid limit (<code>ulimit -u</code>, Kubernetes <code>pids</code> limit); native memory exhausted</td><td>Thread count metric, thread dump grouped by name, <code>grep Threads /proc/&lt;pid&gt;/status</code></td><td>Fix the leak (an executor created per request), bound pools, use virtual threads, raise limits</td></tr>
+      <tr><td>OOMKilled, exit code 137 (not a Java exception)</td><td>Whole process vs cgroup limit</td><td><code>-Xmx</code> too close to the limit; native growth (threads, direct memory, malloc arenas, JNI)</td><td><code>kubectl describe pod</code>; NMT summary and diff; RSS vs heap graphs</td><td>Lower <code>MaxRAMPercentage</code> or raise the limit; cap native areas; <code>MALLOC_ARENA_MAX</code> (see <a href="#container-awareness">containers</a>)</td></tr>
+      <tr><td>Native allocation failure, <code>hs_err_pid*.log</code></td><td>Native (malloc/mmap failed)</td><td>Machine out of RAM or swap; JNI leak</td><td>The hs_err file (memory map, threads, last events)</td><td>Reduce footprint, fix the native leak</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Native Memory Tracking (NMT)</h3>
+  <p>Use NMT when RSS is larger than the heap and growing:</p>
+<pre># Start with: -XX:NativeMemoryTracking=summary
+jcmd &lt;pid&gt; VM.native_memory baseline
+# ... wait while memory grows ...
+jcmd &lt;pid&gt; VM.native_memory summary.diff    # which category grew: Java Heap, Class, Thread, Code, GC, Internal, Other (direct buffers)...</pre>
+  <div class="warn-box"><b>Common mistake:</b> catching <code>OutOfMemoryError</code>. Any thread can be hit, including in the middle of updating shared state, so the JVM may be inconsistent afterwards. Let it die with <code>-XX:+ExitOnOutOfMemoryError</code>, keep the heap dump, and let the orchestrator restart it. <code>StackOverflowError</code> is also an <code>Error</code>, but it is not an OOM and does not need a heap dump.</div>
+</div>
+
+<hr>
+
+<div id="heap-dump-mat">
+  <h2>Heap dumps and Eclipse MAT</h2>
+
+  <h3>Capture</h3>
+<pre># Automatically on heap OOM (always configure this)
+-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/dumps
+
+# On demand: preferred tool. Dumps LIVE objects only (forces a full GC first)
+jcmd &lt;pid&gt; GC.heap_dump /dumps/app-$(date +%s).hprof
+jcmd &lt;pid&gt; GC.heap_dump -all /dumps/all.hprof        # include unreachable objects too
+
+# Older equivalent
+jmap -dump:live,format=b,file=/dumps/app.hprof &lt;pid&gt;
+
+# Kubernetes: the image often has only a JRE (no jcmd); attach a debug container with a JDK
+kubectl debug -it &lt;pod&gt; --image=eclipse-temurin:21-jdk --target=app -- jcmd 1 GC.heap_dump /tmp/h.hprof
+kubectl cp &lt;pod&gt;:/tmp/h.hprof ./h.hprof</pre>
+  <ul>
+    <li><strong>Taking a dump pauses the JVM</strong> for seconds to minutes on multi-GB heaps, and the file is about the size of the used heap. Take the instance out of the load balancer first, and make sure liveness probes will not kill it during the dump.</li>
+    <li>Heap dumps contain <strong>everything in memory</strong>: passwords, tokens, personal data. Treat them as secrets: encrypted storage, restricted access, delete after analysis.</li>
+    <li><code>jcmd</code> must run as the same OS user as the JVM and needs the attach mechanism (disabled by <code>-XX:+DisableAttachMechanism</code>).</li>
+    <li>GraalVM native-image binaries have no <code>jcmd</code> attach by default; build them with <code>--enable-monitoring=heapdump</code> and trigger a dump with a signal.</li>
+    <li>For a lightweight first look without a dump file, diff two class histograms (see <a href="#q3-memory-leak">Finding a memory leak without a restart</a>).</li>
+  </ul>
+
+  <h3>Key concepts in MAT</h3>
+  <ul>
+    <li><strong>Shallow heap:</strong> memory of the object itself (header + fields). A <code>HashMap</code> object is only about 48 bytes.</li>
+    <li><strong>Retained heap:</strong> memory that would be freed if this object were collected: everything only reachable through it. The same <code>HashMap</code> can retain 2 GB.</li>
+    <li><strong>Dominator:</strong> X dominates Y if every path from the GC roots to Y goes through X. The <strong>dominator tree</strong> shows who is responsible for keeping memory alive.</li>
+  </ul>
+
+  <h3>MAT workflow</h3>
+  <ol>
+    <li><strong>Leak Suspects report</strong> (offered when the dump opens): points at objects retaining a large share of the heap, for example "One instance of <code>com.acme.PricingCache</code> loaded by <code>app</code> occupies 2,147,000,000 (71%) bytes".</li>
+    <li><strong>Dominator tree</strong>, sorted by retained heap: expand the biggest entries down to the collection or array that actually holds the data.</li>
+    <li><strong>Histogram:</strong> instance counts per class. Millions of a domain class (<code>QuoteKey</code>, <code>UserSession</code>) is the clue. Group by classloader for metaspace leaks.</li>
+    <li><strong>Path to GC Roots, excluding weak/soft/phantom references:</strong> shows <strong>why</strong> the object is still alive, for example <code>static PricingCache.ENTRIES</code> or <code>Thread "http-nio-8080-exec-12" → threadLocals</code>.</li>
+    <li><strong>Compare two dumps</strong> (or two histograms) taken minutes or hours apart: the classes whose counts keep growing are the leak. A single dump only shows what is big, not what is growing.</li>
+    <li><strong>Inspect values</strong> of a few leaked objects (or use OQL, for example <code>SELECT * FROM java.util.HashMap h WHERE h.size &gt; 100000</code>) to see what is in them. That usually reveals the bug, such as a key containing a timestamp.</li>
+  </ol>
+  <div class="tip-box"><b>Best practice:</b> MAT needs RAM of roughly the dump size. Parse multi-GB dumps headless on a large machine with <code>./ParseHeapDump.sh app.hprof org.eclipse.mat.api:suspects</code> (set <code>-Xmx</code> in <code>MemoryAnalyzer.ini</code>), then open the indexed result in the GUI. VisualVM and IntelliJ can also open <code>.hprof</code> files for quick looks.</div>
+</div>
+
+<hr>
+
+<div id="thread-dump">
+  <h2>Thread dumps</h2>
+<pre>jcmd &lt;pid&gt; Thread.print -l &gt; td1.txt      # -l adds ownable synchronizers (ReentrantLock owners)
+jstack -l &lt;pid&gt; &gt; td1.txt                  # same output, older tool
+kill -3 &lt;pid&gt;                               # prints to the JVM's stdout (container logs)
+jcmd &lt;pid&gt; Thread.dump_to_file -format=json td.json   # Java 21+: includes virtual threads</pre>
+  <p>Take <strong>three dumps 5–10 seconds apart</strong>. One dump is a snapshot; a thread stuck in the same frame in all three is really stuck, and a frame that is <code>RUNNABLE</code> in all three is a hot spot.</p>
+
+  <h3>Anatomy of one thread</h3>
+<pre>"http-nio-8080-exec-7" #45 daemon prio=5 os_prio=0 cpu=48213.55ms elapsed=3605.11s tid=0x00007f3c2c1a8800 nid=0x3039 waiting for monitor entry  [0x00007f3bf2ffd000]
+   java.lang.Thread.State: BLOCKED (on object monitor)
+        at com.acme.pricing.PricingCache.get(PricingCache.java:42)
+        - waiting to lock &lt;0x00000006c1a2b3c8&gt; (a java.util.HashMap)
+        at com.acme.pricing.QuoteService.quote(QuoteService.java:88)
+        ...
+   Locked ownable synchronizers:
+        - None</pre>
+  <ul>
+    <li><strong>Name:</strong> tells you the pool (Tomcat exec, Kafka consumer, HikariCP housekeeper). Give your own pools meaningful names with a <code>ThreadFactory</code>.</li>
+    <li><strong><code>cpu=</code>:</strong> the CPU time this thread has used. Compare it between two dumps to find the threads burning CPU.</li>
+    <li><strong><code>nid=0x3039</code>:</strong> the native OS thread id in hex. It matches the TID in <code>top -H</code> (decimal 12345). This is the link used in <a href="#cpu-spike">CPU spike triage</a>.</li>
+    <li><strong>Lock lines:</strong> <code>- locked &lt;addr&gt;</code> = monitor held; <code>- waiting to lock &lt;addr&gt;</code> = blocked on it; <code>- parking to wait for &lt;addr&gt;</code> = waiting on a <code>java.util.concurrent</code> lock or condition. Search the dump for the address to find the owner.</li>
+  </ul>
+
+  <h3>Reading the states</h3>
+  <table>
+    <thead>
+      <tr><th>State / pattern</th><th>Usually means</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>RUNNABLE</code> in your code in every dump</td><td>Hot loop or heavy computation; note that <code>RUNNABLE</code> in <code>socketRead0</code> or <code>epollWait</code> is just waiting on IO</td></tr>
+      <tr><td>Many <code>BLOCKED</code> on the same lock address</td><td>Lock contention; one owner is slow (often doing IO while holding the lock)</td></tr>
+      <tr><td>Many <code>WAITING (parking)</code> in <code>HikariPool.getConnection</code></td><td>Connection pool exhausted: slow queries or leaked connections</td></tr>
+      <tr><td><code>WAITING</code> in <code>LinkedBlockingQueue.take</code> / <code>ThreadPoolExecutor.getTask</code></td><td>Idle pool worker: normal</td></tr>
+      <tr><td>"Found one Java-level deadlock"</td><td>Lock-ordering deadlock; see <a href="/java/multithreading/#q3-deadlock-production">deadlock in production</a></td></tr>
+      <tr><td>Thousands of threads with the same name pattern</td><td>Thread leak, which leads to "unable to create native thread"</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="jfr-async-profiler">
+  <h2>JFR and async-profiler</h2>
+
+  <h3>JDK Flight Recorder (JFR)</h3>
+  <p>Built into the JVM. It records events (GC pauses and phases, allocation samples, CPU samples, lock contention, IO, safepoints, class loading, thread starts) into a ring buffer with about <strong>1% overhead</strong> with the <code>default</code> settings and about 2% with <code>profile</code>. Safe to run continuously in production.</p>
+<pre># Start on a running JVM, no restart
+jcmd &lt;pid&gt; JFR.start name=incident settings=profile duration=5m filename=/dumps/incident.jfr
+
+# Continuous recording from startup, dump the last hours when something happens
+-XX:StartFlightRecording=disk=true,maxage=6h,settings=default
+jcmd &lt;pid&gt; JFR.dump filename=/dumps/last6h.jfr
+
+# Memory leak without a heap dump: Old Object Sample events plus paths to GC roots
+jcmd &lt;pid&gt; JFR.start name=leak settings=profile
+jcmd &lt;pid&gt; JFR.dump name=leak path-to-gc-roots=true filename=/dumps/leak.jfr
+
+# Analyze from the command line (jfr view: Java 21+) or open in JDK Mission Control (JMC)
+jfr summary incident.jfr
+jfr view gc-pauses incident.jfr
+jfr view hot-methods incident.jfr
+jfr view allocation-by-class incident.jfr
+jfr print --events jdk.OldObjectSample leak.jfr</pre>
+
+  <h3>async-profiler</h3>
+  <p>An open-source sampling profiler that attaches to a running JVM. It combines HotSpot-specific stack walking with Linux <code>perf_events</code>, so it has <strong>no safepoint bias</strong> and shows Java, native (JNI, libc) and kernel frames in one <strong>flame graph</strong>.</p>
+<pre># CPU flame graph for 30 s
+asprof -d 30 -e cpu -f /tmp/cpu.html &lt;pid&gt;
+
+# Allocation flame graph: who allocates the most bytes
+asprof -d 60 -e alloc -f /tmp/alloc.html &lt;pid&gt;
+
+# Only allocations still alive at the end (leak hunting)
+asprof -d 300 -e alloc --live -f /tmp/live.html &lt;pid&gt;
+
+# Wall-clock per thread: where request threads WAIT (IO, locks, pools)
+asprof -d 30 -e wall -t -f /tmp/wall.html &lt;pid&gt;
+
+# Lock contention
+asprof -d 30 -e lock -f /tmp/lock.html &lt;pid&gt;
+
+# Containers often block perf_events: use a timer-based CPU mode instead
+asprof -d 30 -e itimer -f /tmp/cpu.html &lt;pid&gt;</pre>
+  <p><strong>Reading a flame graph:</strong> the x-axis is the share of samples (not time order), the y-axis is stack depth. Look for <strong>wide plateaus</strong> at the top: those frames are where the CPU or allocations actually go.</p>
+
+  <h3>JFR vs async-profiler</h3>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>JFR</th><th>async-profiler</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Install</td><td>In the JDK</td><td>Separate native library</td></tr>
+      <tr><td>Always-on in production</td><td>Yes, designed for it</td><td>Usually on demand</td></tr>
+      <tr><td>Strength</td><td>Broad context: GC, safepoints, locks, IO, old-object samples, history before an incident</td><td>Precise CPU, allocation, wall-clock and lock flame graphs including native and kernel frames</td></tr>
+      <tr><td>Weakness</td><td>Java frames only for CPU sampling</td><td>No GC or JVM event timeline; <code>perf_events</code> may be restricted in containers</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="cpu-spike">
+  <h2>CPU spike triage</h2>
+  <p>The goal is to answer one question quickly: <strong>which threads are burning CPU, and are they GC, JIT or application threads?</strong></p>
+<pre># 1. Which threads? (top -H shows threads; TID is decimal)
+top -H -p &lt;pid&gt;
+#   or without top:  ps -L -o tid,pcpu,comm -p &lt;pid&gt; | sort -k2 -nr | head
+
+# 2. Convert the hottest TID to hex and find it in a thread dump
+printf '%x\n' 12345            # 3039
+jcmd &lt;pid&gt; Thread.print -l &gt; td.txt
+grep -A 25 'nid=0x3039' td.txt
+
+# 3. Profile for 30 s to see the whole picture
+asprof -d 30 -e cpu -f /tmp/cpu.html &lt;pid&gt;</pre>
+  <table>
+    <thead>
+      <tr><th>Hot threads are</th><th>Diagnosis</th><th>Action</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>GC Thread#N</code>, <code>G1 Conc#N</code>, ZGC or Shenandoah workers, <code>VM Thread</code></td><td>A memory problem, not a code problem: heap nearly full, GC running back to back</td><td>Check GC logs and heap-after-GC; go to <a href="#q3-memory-leak">leak investigation</a></td></tr>
+      <tr><td><code>C2 CompilerThread</code> / <code>C1 CompilerThread</code>, right after start</td><td>JIT warm-up (see <a href="#execution-engine">execution engine</a>)</td><td>Usually settles; warm up before taking traffic</td></tr>
+      <tr><td>Application threads, same frame in every dump</td><td>Hot loop, catastrophic regex backtracking, huge JSON (de)serialization, logging in a loop, busy spin, a <code>while (true)</code> retry without backoff</td><td>Flame graph, then fix the code; roll back if the spike started with a deploy</td></tr>
+      <tr><td>Application threads spinning in <code>HashMap</code> or <code>TreeMap</code> methods</td><td>Unsynchronized map used by several threads (corrupted structure)</td><td>Use <code>ConcurrentHashMap</code></td></tr>
+      <tr><td>Nothing at 100% but pod CPU at its limit and latency high</td><td>CFS throttling: the limit is too low for the number of busy threads</td><td>Raise the CPU limit or reduce threads (<code>-XX:ActiveProcessorCount</code>, GC threads)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="q1-long-gc-pauses">
+  <h2>Long GC pauses after a deploy</h2>
+  <p>Answer it as an incident: <strong>mitigate, find what changed, read the GC log, profile, fix, verify</strong>. The deploy is the main clue: something in it changed the allocation pattern, the live set, the JVM or the environment.</p>
+
+  <h3>1. Confirm and mitigate</h3>
+  <ul>
+    <li>Confirm the pauses are GC: GC pause metrics or JFR <code>GarbageCollection</code> events line up with the latency spikes. If GC time is small, the cause is elsewhere (locks, downstream calls, safepoints).</li>
+    <li>If user impact is serious, <strong>roll back</strong> (or shift traffic to the old version) first and investigate on a canary. Keep one bad instance out of rotation for evidence.</li>
+  </ul>
+
+  <h3>2. List what changed in the deploy</h3>
+  <ul>
+    <li>Application code: new cache, bigger batches, a feature that loads more data per request, a new library version.</li>
+    <li>JVM version, base image or flags: a different GC, lost <code>-Xmx</code> / <code>MaxRAMPercentage</code>, new <code>MaxGCPauseMillis</code>.</li>
+    <li>Deployment spec: lower memory or CPU limit, more replicas sharing a node, a JVM now seeing 1 CPU and choosing Serial GC.</li>
+    <li>Traffic or data: the deploy coincided with a batch, a marketing event or a bigger tenant.</li>
+  </ul>
+  <p>Compare the effective configuration of old and new pods: <code>jcmd &lt;pid&gt; VM.flags</code>, <code>jcmd &lt;pid&gt; VM.command_line</code> and the first lines of the GC log (they print GC, heap size and CPU count).</p>
+
+  <h3>3. Read the GC log</h3>
+  <p>Identify which pause type got longer and map it with the patterns table in <a href="#gc-logs">Reading GC logs</a>. After a deploy the usual culprits are higher survival from new code (longer young pauses), new large-array allocations (humongous pauses), a new library calling <code>System.gc()</code>, runtime class generation (<code>Metadata GC Threshold</code>), a leak (Full GCs freeing little) or a lower CPU limit throttling GC threads (<code>Real</code> ≫ <code>User</code>).</p>
+
+  <h3>4. Profile old vs new</h3>
+  <ul>
+    <li>Record JFR on an old and a new instance under similar load and compare allocation rate (MB/s), top allocating stack traces and GC pause histograms: <code>jfr view allocation-by-class</code>, <code>jfr view gc-pauses</code>.</li>
+    <li>An allocation-rate jump with the same traffic points directly at the new code path.</li>
+  </ul>
+
+  <h3>5. Fix and verify</h3>
+  <ul>
+    <li>Fix the root cause in code first. Tune flags only when the workload legitimately changed.</li>
+    <li>Verify on a canary with production traffic: p99 latency, GC pause p99, GC time % (keep it below about 5%), heap-after-GC flat.</li>
+    <li>Prevent recurrence: alert on GC pause p99 and GC time %, and make allocation rate a performance-test gate.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> model answer: "First I confirm the latency correlates with GC pauses and roll back or canary if the impact is serious. Then I diff what changed: code, JVM flags, base image, container limits. In the GC log I identify which pause got longer: young pauses mean higher survival, humongous allocations mean big arrays, Full GCs freeing little mean a leak, and Real time far above User means CPU throttling. I compare JFR allocation profiles of the old and new versions to find the code path, fix it, and verify that GC p99 and heap-after-GC are back to baseline on the canary."</div>
+</div>
+
+<hr>
+
+<div id="q2-g1-vs-zgc">
+  <h2>G1 vs ZGC: choosing a collector</h2>
+  <p>The short answer: <strong>G1 by default; ZGC when the latency budget is tighter than G1 can reliably meet, or the heap is very large, and there is CPU and memory headroom.</strong> Then show you understand the trade-offs.</p>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>G1</th><th>ZGC (generational)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Pause time</td><td>Target 200 ms by default; typically 10–100 ms; grows with live data in collected regions</td><td>&lt; 1 ms, independent of heap and live-set size</td></tr>
+      <tr><td>Throughput</td><td>Higher: cheaper barriers, less concurrent work</td><td>Somewhat lower: load and store barriers plus concurrent GC threads</td></tr>
+      <tr><td>Memory footprint</td><td>Lower; compressed oops for heaps under 32 GB</td><td>Higher: no compressed oops, and needs headroom to avoid allocation stalls</td></tr>
+      <tr><td>CPU needs</td><td>Works in 1–2 CPU containers</td><td>Needs spare cores for concurrent work; a poor fit for tiny, CPU-throttled pods</td></tr>
+      <tr><td>Heap size sweet spot</td><td>~1 GB to a few tens of GB</td><td>Several GB up to 16 TB</td></tr>
+      <tr><td>Behavior under pressure</td><td>Evacuation failure, then a long Full GC</td><td>Allocation stall: only allocating threads wait</td></tr>
+      <tr><td>Tuning</td><td>Pause target, IHOP, region size, reserve</td><td>Mostly just <code>-Xmx</code> (headroom) and optionally <code>SoftMaxHeapSize</code></td></tr>
+      <tr><td>Maturity</td><td>Default since Java 9</td><td>Production since 15; generational since 21 and the only mode since 24</td></tr>
+    </tbody>
+  </table>
+
+  <h3>When to choose G1</h3>
+  <ul>
+    <li>The latency SLO tolerates tens of milliseconds at p99 (most REST and CRUD services).</li>
+    <li>Containers are small (1–2 CPUs, a few GB) or cost per instance matters.</li>
+    <li>Throughput matters more than tail latency (batch-like consumers, async processing).</li>
+  </ul>
+
+  <h3>When to choose ZGC</h3>
+  <ul>
+    <li>p99 or p99.9 latency must be in single-digit milliseconds: trading, ad bidding, real-time APIs, game servers.</li>
+    <li>The heap is large (tens to hundreds of GB: in-memory caches, search, analytics), where even G1's region evacuation gets long.</li>
+    <li>G1 has been tuned and still shows pauses above the SLO, and there is CPU headroom.</li>
+  </ul>
+  <p>Also consider Parallel GC for pure batch jobs and Shenandoah for low latency with small or medium heaps (see <a href="#gc-algorithms">Garbage collectors compared</a>).</p>
+  <p><strong>How to decide in practice:</strong> run a production-like load test with each collector and compare p99/p99.9 latency, throughput, CPU use and RSS. Switching is a single flag, so the decision should be data-driven.</p>
+  <div class="tip-box"><b>Interview tip:</b> model answer: "G1 is my default: good throughput, modest footprint, pauses in the tens of milliseconds. I move to generational ZGC when tail latency must stay in single-digit milliseconds or the heap is tens of GB or more, because ZGC compacts concurrently, so pauses stay under a millisecond regardless of heap size. The price is some throughput, more memory since there are no compressed oops, and a need for spare CPU, otherwise you get allocation stalls. I validate the choice with a load test comparing p99, CPU and RSS."</div>
+</div>
+
+<hr>
+
+<div id="q3-memory-leak">
+  <h2>Finding a memory leak without a restart</h2>
+  <p>Go from cheapest and safest to most invasive: <strong>confirm it is a leak, identify heap vs native, gather cheap evidence (histograms, JFR), take a heap dump on one isolated instance, find the root cause</strong>. Every step below works on a running JVM.</p>
+
+  <h3>1. Confirm it is a leak</h3>
+  <ul>
+    <li>A leak shows as <strong>heap used after GC</strong> (old generation after mixed or Full GCs) rising steadily over hours or days, independent of traffic. A high but flat heap is just a big live set or cache.</li>
+    <li>If GC logging is not enabled, turn it on live with <code>jcmd VM.log</code> (see <a href="#gc-logs">Reading GC logs</a>). Check current usage with <code>jcmd &lt;pid&gt; GC.heap_info</code>.</li>
+  </ul>
+
+  <h3>2. Heap or native memory</h3>
+  <ul>
+    <li>Compare process <strong>RSS</strong> with heap used. RSS growing while the heap is flat means a native leak: threads, direct buffers, metaspace, JNI, malloc.</li>
+    <li>Without restarting: thread count (<code>grep Threads /proc/&lt;pid&gt;/status</code>), <code>jcmd &lt;pid&gt; VM.metaspace</code>, <code>BufferPoolMXBean</code> metrics for direct memory. NMT gives the full breakdown, but only if it was enabled at startup, which is a reason to enable it in advance.</li>
+  </ul>
+
+  <h3>3. Cheap evidence first</h3>
+<pre># Class histogram twice, some minutes apart: which classes keep growing?
+jcmd &lt;pid&gt; GC.class_histogram &gt; h1.txt
+sleep 600
+jcmd &lt;pid&gt; GC.class_histogram &gt; h2.txt
+diff &lt;(head -40 h1.txt) &lt;(head -40 h2.txt)</pre>
+  <ul>
+    <li><code>GC.class_histogram</code> counts only live objects, which triggers a full GC: brief on small heaps, but take the instance out of rotation if the heap is large.</li>
+    <li>Then record JFR Old Object Samples (allocation stack traces plus paths to GC roots) or an async-profiler <code>alloc --live</code> profile; the commands are in <a href="#jfr-async-profiler">JFR and async-profiler</a>.</li>
+  </ul>
+
+  <h3>4. Heap dump on one isolated instance</h3>
+  <ul>
+    <li>Pick one leaking instance and remove it from the load balancer (in Kubernetes, change its label so the Service no longer selects it). Relax its liveness probe so it is not killed during the dump.</li>
+    <li><code>jcmd &lt;pid&gt; GC.heap_dump /dumps/leak1.hprof</code>. Ideally take a second dump later and compare the two.</li>
+    <li>Analyze in MAT: Leak Suspects, dominator tree, path to GC roots excluding weak references, histogram diff (see <a href="#heap-dump-mat">Heap dumps and Eclipse MAT</a>).</li>
+  </ul>
+
+  <h3>5. Keep production healthy while you fix it</h3>
+  <ul>
+    <li>Rolling restarts on a schedule buy time (the leak takes hours to fill the heap), but they are a mitigation, not a fix.</li>
+    <li>Map the retaining path to code (<code>git log</code> on that class and the release that introduced it), fix it, then verify that heap-after-GC stays flat for a full traffic cycle.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> model answer: "I first confirm a leak from heap-after-GC trending up, not just high usage, and check RSS against heap to know whether it is heap or native. On the running JVM I diff two class histograms and start a JFR recording with Old Object Samples, which gives allocation stack traces and GC-root paths without a dump. To confirm, I take one instance out of rotation and capture a heap dump with jcmd, then use MAT's dominator tree and path to GC roots to find who retains the memory. Meanwhile rolling restarts keep the fleet healthy until the fix ships."</div>
+</div>
+
+<hr>
+
+<div id="oom-investigation">
+  <h2>End-to-end OOM investigation</h2>
+  <p>The interviewer wants a <strong>story with evidence at each step</strong>: detect, triage, stabilize, collect, analyze, root cause, fix, verify, prevent. This is a realistic incident to tell in the first person.</p>
+
+  <h3>Context</h3>
+  <p>A <code>pricing-service</code> on Kubernetes: Java 21, G1, 4 GB memory limit, <code>-XX:MaxRAMPercentage=75</code> (3 GB heap), with <code>HeapDumpOnOutOfMemoryError</code>, <code>ExitOnOutOfMemoryError</code>, GC logs and continuous JFR configured as in the <a href="#jvm-flags">baseline</a>.</p>
+
+  <h3>1. Detect</h3>
+  <ul>
+    <li>Alerts: p99 latency up from 80 ms to 900 ms, GC time above 20%, then pods restarting about every 6 hours. The first alert fired two days after release 4.12.</li>
+  </ul>
+
+  <h3>2. Triage: how did the process die</h3>
+<pre>kubectl describe pod pricing-7d9f-abcde
+#   Last State: Terminated   Reason: Error   Exit Code: 3      &lt;- ExitOnOutOfMemoryError, not 137 (OOMKilled)
+kubectl logs pricing-7d9f-abcde --previous | grep -B2 -A10 OutOfMemoryError
+#   java.lang.OutOfMemoryError: Java heap space
+#   Dumping heap to /dumps/java_pid1.hprof ...</pre>
+  <ul>
+    <li>Exit code 3 with "Java heap space" means a heap OOM inside the JVM. Had it been exit 137 / OOMKilled, I would have investigated native memory with NMT instead. The <a href="#oom-kinds">OOM table</a> decides the path.</li>
+  </ul>
+
+  <h3>3. Stabilize</h3>
+  <ul>
+    <li>Scaled out from 6 to 10 pods to spread the load and lengthen the time to OOM. Rollback was not possible because 4.12 contained a required schema change, so we scheduled rolling restarts every 4 hours as a stopgap.</li>
+    <li>Took one pod with high memory out of the Service (label change) to keep it for live analysis.</li>
+  </ul>
+
+  <h3>4. Collect evidence</h3>
+  <ul>
+    <li><strong>Metrics:</strong> heap-after-GC rose linearly from 0.9 GB to 2.9 GB over about 6 hours after each restart, a classic leak curve. RSS followed the heap, so it was not native.</li>
+    <li><strong>GC log:</strong> mixed GCs reclaiming less each cycle, then "To-space exhausted", then back-to-back <code>Pause Full</code> each freeing under 3%, then the OOM.</li>
+    <li><strong>Artifacts:</strong> the automatic heap dump from the dead pod (copied from the dumps volume), the JFR file dumped on exit, and two class histograms from the isolated pod taken 10 minutes apart.</li>
+  </ul>
+
+  <h3>5. Analyze</h3>
+  <ul>
+    <li>The <strong>histogram diff</strong> showed <code>com.acme.pricing.QuoteKey</code> and <code>Quote</code> growing by about 400,000 instances in 10 minutes, the same rate as incoming requests.</li>
+    <li>MAT <strong>Leak Suspects</strong>: one <code>ConcurrentHashMap</code> retaining 2.1 GB (72% of the heap).</li>
+    <li><strong>Dominator tree:</strong> <code>PricingCache</code>, then <code>ENTRIES</code>, holding 9.3 million entries.</li>
+    <li><strong>Path to GC roots:</strong> <code>static PricingCache.ENTRIES</code>, loaded by the application classloader. Nothing ever removed entries.</li>
+    <li><strong>Inspecting a few keys</strong> showed the reason: <code>QuoteKey</code> included <code>requestTimestamp</code>, so every request created a new key, there were never cache hits, and the map grew forever.</li>
+    <li>The JFR <code>OldObjectSample</code> stack traces pointed to <code>PricingCache.put</code> called from <code>QuoteService.quote</code>, confirming the path.</li>
+  </ul>
+
+  <h3>6. Root cause</h3>
+<pre>// Introduced in release 4.12
+record QuoteKey(String sku, String region, Instant requestTimestamp) {}   // timestamp makes every key unique
+
+public class PricingCache {
+    private static final Map&lt;QuoteKey, Quote&gt; ENTRIES = new ConcurrentHashMap&lt;&gt;();   // unbounded, no eviction
+    public Quote get(QuoteKey k, Supplier&lt;Quote&gt; loader) {
+        return ENTRIES.computeIfAbsent(k, x -&gt; loader.get());
+    }
+}</pre>
+  <p>Two bugs together: a key that made every entry unique (so the cache was useless), and an unbounded static map (so the useless entries were never evicted).</p>
+
+  <h3>7. Fix</h3>
+<pre>record QuoteKey(String sku, String region) {}                      // only fields that define the price
+
+private final Cache&lt;QuoteKey, Quote&gt; entries = Caffeine.newBuilder()
+        .maximumSize(500_000)                                       // hard memory bound
+        .expireAfterWrite(Duration.ofMinutes(5))                    // prices go stale
+        .recordStats()                                              // hit rate and size exported as metrics
+        .build();</pre>
+  <ul>
+    <li>Did <strong>not</strong> raise the heap: a bigger heap would only have delayed the OOM and made the GC pauses longer.</li>
+  </ul>
+
+  <h3>8. Verify</h3>
+  <ul>
+    <li>Canary for 24 hours: heap-after-GC flat at about 1.1 GB, cache hit rate 93%, GC time under 2%, p99 back to 80 ms. Then a full rollout, and the scheduled restarts were removed.</li>
+    <li>An 8-hour soak test in staging confirmed a flat old generation.</li>
+  </ul>
+
+  <h3>9. Prevent</h3>
+  <ul>
+    <li>Alerts on heap-after-GC above 80% for 15 minutes and on its growth slope, not just on restarts.</li>
+    <li>A soak test with a heap-growth assertion added to the release pipeline.</li>
+    <li>Code-review rule: no unbounded static collections; caches must be Caffeine with a size bound and export metrics.</li>
+    <li>Blameless postmortem; heap dump handling documented because dumps contain customer data.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> the two-minute version to say out loud: "Two days after a release, pricing-service pods started restarting every six hours with GC time above 20%. Exit code 3 and 'OutOfMemoryError: Java heap space' told me it was a heap OOM, not a container kill. I scaled out and scheduled rolling restarts to stabilize, and isolated one pod. Metrics showed heap-after-GC rising linearly from 0.9 to 2.9 GB, the GC log showed Full GCs freeing almost nothing, and RSS tracked the heap, so it was not native memory. A class-histogram diff showed QuoteKey growing at the request rate. In the automatic heap dump, MAT's leak suspect was a static ConcurrentHashMap retaining 72% of the heap, and inspecting the keys showed they contained the request timestamp, so every request added a new entry and nothing was evicted. We removed the timestamp from the key and replaced the map with a bounded, expiring Caffeine cache. The canary held a flat heap for 24 hours, and we added heap-after-GC alerts, a soak test and a review rule against unbounded static collections."</div>
+</div>
+
+<hr>
+
+<div id="version-history">
+  <h2>Memory and GC features by Java version</h2>
+  <table>
+    <thead>
+      <tr><th>Java</th><th>Memory / GC feature</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>8</td><td>Metaspace replaces PermGen (JEP 122); see <a href="#permgen-metaspace">PermGen vs Metaspace</a></td></tr>
+      <tr><td>9</td><td>G1 becomes the default (JEP 248); unified logging <code>-Xlog</code> replaces <code>-XX:+PrintGCDetails</code> (JEP 158, 271)</td></tr>
+      <tr><td>10</td><td>Container awareness (<code>UseContainerSupport</code>, <code>MaxRAMPercentage</code>; backported to 8u191); parallel Full GC for G1 (JEP 307)</td></tr>
+      <tr><td>11</td><td>ZGC experimental (JEP 333); Epsilon no-op GC (JEP 318); JFR open-sourced (JEP 328)</td></tr>
+      <tr><td>12</td><td>Shenandoah experimental (JEP 189); G1 abortable mixed collections (JEP 344); G1 returns unused committed memory to the OS (JEP 346)</td></tr>
+      <tr><td>13</td><td>ZGC uncommits unused memory (JEP 351); Shenandoah switches to load-reference barriers</td></tr>
+      <tr><td>14</td><td>CMS removed (JEP 363); NUMA-aware G1 (JEP 345); ZGC on macOS and Windows (JEP 364, 365)</td></tr>
+      <tr><td>15</td><td>ZGC and Shenandoah production-ready (JEP 377, 379); cgroup v2 support</td></tr>
+      <tr><td>16</td><td>ZGC concurrent thread-stack processing (JEP 376); elastic metaspace (JEP 387)</td></tr>
+      <tr><td>18</td><td><code>finalize()</code> deprecated for removal (JEP 421)</td></tr>
+      <tr><td>19</td><td>Container CPU count ignores CPU shares, uses only the quota</td></tr>
+      <tr><td>21 (LTS)</td><td>Generational ZGC (JEP 439); <code>jfr view</code>; virtual threads with heap-stored stacks (JEP 444)</td></tr>
+      <tr><td>23</td><td>Generational mode is the ZGC default (JEP 474)</td></tr>
+      <tr><td>24</td><td>Non-generational ZGC removed (JEP 490); compact object headers experimental (JEP 450); AOT class loading and linking cache (JEP 483)</td></tr>
+      <tr><td>25 (LTS)</td><td>Compact object headers product feature (JEP 519, <code>-XX:+UseCompactObjectHeaders</code>); generational Shenandoah product feature (JEP 521); JFR CPU-time profiling on Linux, experimental (JEP 509)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#jvm-memory-areas">What memory areas does a JVM process use, and why can RSS exceed <code>-Xmx</code>?</a></li>
+    <li><a href="#heap-generations">Walk me through the life of an object in a generational heap. What are minor, mixed and Full GCs?</a></li>
+    <li><a href="#permgen-metaspace">Why did Java 8 replace PermGen with Metaspace?</a></li>
+    <li><a href="#thread-stacks">What is stored on a thread stack, and when do you get <code>StackOverflowError</code> vs "unable to create native thread"?</a></li>
+    <li><a href="#tlab">Why is object allocation in Java so cheap?</a></li>
+    <li><a href="#escape-analysis">What is escape analysis? Does HotSpot allocate objects on the stack?</a></li>
+    <li><a href="#execution-engine">How does HotSpot decide what to JIT-compile, and why is CPU high right after a deploy?</a></li>
+    <li><a href="#reference-types">What is the difference between soft, weak and phantom references, and what replaces <code>finalize()</code>?</a></li>
+    <li><a href="#how-gc-works">How does the GC decide an object is garbage? Can you force a GC?</a></li>
+    <li><a href="#gc-algorithms">Compare Serial, Parallel, G1, ZGC and Shenandoah.</a></li>
+    <li><a href="#g1-deep-dive">How does G1 meet its pause target, and what is IHOP?</a></li>
+    <li><a href="#zgc-shenandoah">How does ZGC keep pauses under a millisecond?</a></li>
+    <li><a href="#jvm-flags">Which JVM flags do you always set in production?</a></li>
+    <li><a href="#container-awareness">How does the JVM size its heap and threads in a container?</a></li>
+    <li><a href="#gc-logs">How do you read a G1 GC log, and which lines mean trouble?</a></li>
+    <li><a href="#memory-leak-patterns">What are the common causes of memory leaks in Java?</a></li>
+    <li><a href="#oom-kinds">What kinds of <code>OutOfMemoryError</code> are there, and how do you handle each?</a></li>
+    <li><a href="#heap-dump-mat">How do you take and analyze a heap dump?</a></li>
+    <li><a href="#thread-dump">How do you take and read a thread dump?</a></li>
+    <li><a href="#jfr-async-profiler">When do you use JFR and when async-profiler?</a></li>
+    <li><a href="#cpu-spike">A Java service is at 100% CPU. How do you triage it?</a></li>
+    <li><a href="#q1-long-gc-pauses">Your service shows long GC pauses after a deploy. How do you investigate?</a></li>
+    <li><a href="#q2-g1-vs-zgc">G1 vs ZGC: when do you choose which?</a></li>
+    <li><a href="#q3-memory-leak">How do you find a memory leak in production without restarting?</a></li>
+    <li><a href="#oom-investigation">Narrate an OOM investigation end to end.</a></li>
+  </ol>
 </div>

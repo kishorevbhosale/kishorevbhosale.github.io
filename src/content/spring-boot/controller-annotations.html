@@ -1,136 +1,245 @@
 ---
-title: "Spring Boot Controller Annotations – @RestController, @RequestMapping & More"
-description: "Master Spring Boot controller annotations: @Controller, @RestController, @RequestMapping, @RequestParam, @PathVariable, @RequestBody, and ResponseEntity."
+title: "Spring Boot Controller Annotations – @RestController, @RequestMapping, ResponseEntity"
+description: "Spring Boot controller annotations interview guide: @Controller vs @RestController, @RequestMapping attributes, @RequestParam, @PathVariable, @RequestBody, @ModelAttribute, @RequestHeader, @RequestPart, ResponseEntity, 201 Created with Location, binding errors (400), DTOs vs JPA entities, Pageable binding, with a complete ProductController."
 heading: "Spring Boot Controller Layer Annotations"
 nav: "Controller Annotations"
 redirectFrom:
   - /design/pages/spring_boot/controller_layer_annotations.html
 ---
-<h2 id="controller">@Controller</h2>
-<ul>
-  <li>
-    <b>Definition:</b> Marks a class as a Spring MVC Controller. It returns a
-    <b>View</b> (like JSP, Thymeleaf) instead of JSON/XML by default.
-  </li>
-  <li>Used in MVC pattern for handling web requests.</li>
-  <li>
-    If you need REST APIs, you typically use <b>@RestController</b> instead.
-  </li>
-</ul>
-<pre>@Controller
-public class HomeController {
-    @RequestMapping("/home")
-    public String home() {
-        return "home"; // returns view name (home.jsp or home.html from templates)
-    }
-}
-</pre>
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong><code>@Controller</code>:</strong> a stereotype for Spring MVC handlers; a <code>String</code> return value is a <strong>view name</strong> resolved by a <code>ViewResolver</code>.</li>
+    <li><strong><code>@RestController</code>:</strong> <code>@Controller</code> + <code>@ResponseBody</code>; return values are written to the body by an <code>HttpMessageConverter</code> (Jackson for JSON).</li>
+    <li><strong><code>@RequestMapping</code>:</strong> maps by <code>path</code>, <code>method</code>, <code>consumes</code>, <code>produces</code>, <code>params</code> and <code>headers</code>; <code>@GetMapping</code>, <code>@PostMapping</code>, <code>@PutMapping</code>, <code>@PatchMapping</code>, <code>@DeleteMapping</code> are shortcuts.</li>
+    <li><strong><code>@RequestParam</code>:</strong> query or form parameter; required by default; <code>defaultValue</code> makes it optional; binds to <code>List&lt;String&gt;</code> and <code>Optional</code>.</li>
+    <li><strong><code>@PathVariable</code>:</strong> a segment of the URI template (<code>/orders/{id}</code>) that identifies a resource; supports regex like <code>{id:\d+}</code>.</li>
+    <li><strong><code>@RequestBody</code>:</strong> deserializes the body with an <code>HttpMessageConverter</code>; bad JSON gives <code>HttpMessageNotReadableException</code> (400).</li>
+    <li><strong><code>@ModelAttribute</code>:</strong> binds query/form parameters into an object through data binding (not a message converter).</li>
+    <li><strong><code>@RequestHeader</code> / <code>@CookieValue</code>:</strong> bind a header or a cookie to a parameter.</li>
+    <li><strong><code>@RequestPart</code> / <code>@AuthenticationPrincipal</code>:</strong> a multipart part (file or JSON) / the current Spring Security principal.</li>
+    <li><strong>Binding errors:</strong> happen before the method runs; Boot's default error body hides the message, so the reason is only in the WARN log until you return <code>ProblemDetail</code>.</li>
+    <li><strong><code>ResponseEntity</code>:</strong> a class (not an annotation) holding status, headers and body; builders <code>ok</code>, <code>created(uri)</code>, <code>noContent</code>, <code>notFound</code>.</li>
+    <li><strong>201 Created:</strong> return <code>ResponseEntity.created(location)</code> with a URI built by <code>ServletUriComponentsBuilder</code>.</li>
+    <li><strong><code>@ResponseStatus</code>:</strong> sets a fixed status on a handler method (e.g. 204 for delete) or on an exception class.</li>
+    <li><strong>DTOs:</strong> accept and return records, never JPA entities (lazy loading, recursion, leaked fields, over-posting).</li>
+    <li><strong><code>Pageable</code>:</strong> Spring Data binds <code>?page=0&amp;size=20&amp;sort=name,asc</code>; cap the size and do not serialize <code>PageImpl</code> directly.</li>
+    <li><strong>Parameter names:</strong> since Spring 6.1, code must be compiled with <code>-parameters</code> (Boot's Maven/Gradle setup does it) or names must be given explicitly.</li>
+  </ul>
+</div>
+
 <hr>
 
-<h2 id="restcontroller">@RestController</h2>
-<ul>
-  <li>
-    <b>Definition:</b> Shortcut annotation = <b>@Controller</b> +
-    <b>@ResponseBody</b>.
-  </li>
-  <li>
-    Automatically serializes returned objects to JSON/XML (using
-    <b>Jackson</b> by default).
-  </li>
-</ul>
-<pre>@RestController
+<div id="controller">
+  <h2>@Controller</h2>
+  <ul>
+    <li><strong>Definition:</strong> marks a class as a Spring MVC controller. It is a specialization of <code>@Component</code>, so it is picked up by component scanning (see <a href="/spring-boot/stereotype-annotations/">stereotype annotations</a>).</li>
+    <li>By default a <code>String</code> return value is a <strong>logical view name</strong> (Thymeleaf, JSP, FreeMarker), not the response body.</li>
+    <li>Used for server-side rendered web pages in the MVC pattern: the handler fills a <code>Model</code>, the view renders it.</li>
+    <li>For REST APIs you normally use <code>@RestController</code> instead.</li>
+  </ul>
+  <pre>@Controller
+public class HomeController {
+
+    @GetMapping("/home")
+    public String home(Model model) {
+        model.addAttribute("user", "Kishor");
+        return "home";                 // view name: templates/home.html (Thymeleaf) or home.jsp
+    }
+
+    @PostMapping("/orders")
+    public String placeOrder(@ModelAttribute OrderForm form) {
+        // ... save the order
+        return "redirect:/orders";     // "redirect:" prefix: Post/Redirect/Get, avoids double submit
+    }
+}</pre>
+</div>
+
+<hr>
+
+<div id="restcontroller">
+  <h2>@RestController</h2>
+  <ul>
+    <li><strong>Definition:</strong> a composed annotation = <code>@Controller</code> + <code>@ResponseBody</code> (since Spring 4.0).</li>
+    <li>Every handler's return value is written to the HTTP response body by an <strong><code>HttpMessageConverter</code></strong>. Objects become JSON through Jackson (<code>MappingJackson2HttpMessageConverter</code>), which Boot auto-configures with <code>spring-boot-starter-web</code>.</li>
+    <li>The output format follows <strong>content negotiation</strong>: the <code>Accept</code> header and the method's <code>produces</code>.</li>
+  </ul>
+  <pre>@RestController
 @RequestMapping("/api")
 public class UserController {
+
     @GetMapping("/hello")
     public String sayHello() {
-        return "Hello, World!"; // directly returns JSON response
+        return "Hello, World!";        // String: StringHttpMessageConverter, text/plain, NOT JSON
     }
-}
-</pre>
+
+    @GetMapping("/me")
+    public UserResponse me() {
+        return new UserResponse("Kishor", "Bhosale");   // object: Jackson, application/json
+    }
+}</pre>
+  <div class="note-box"><b>Note:</b> a returned <code>String</code> is written as-is by <code>StringHttpMessageConverter</code>, which comes before Jackson in the converter list. If a client expects a JSON string, return an object or a record instead.</div>
+</div>
+
 <hr>
 
-<h2 id="responsebody">@ResponseBody</h2>
-<ul>
-  <li>
-    <b>Definition:</b> Tells Spring to serialize method return value into the
-    HTTP response body.
-  </li>
-  <li>If not used, Spring assumes return value is a <b>view name</b>.</li>
-  <li>
-    <b>Advantages:</b> Converts Java objects → JSON/XML automatically using
-    HttpMessageConverters.
-  </li>
-</ul>
-<pre>@Controller
+<div id="responsebody">
+  <h2>@ResponseBody</h2>
+  <ul>
+    <li><strong>Definition:</strong> tells Spring to serialize the method return value into the HTTP response body instead of resolving a view.</li>
+    <li>Without it (in a plain <code>@Controller</code>), a <code>String</code> return value is treated as a <strong>view name</strong>.</li>
+    <li>Can be put on a method (one JSON endpoint inside an MVC controller) or on the class (which is what <code>@RestController</code> does).</li>
+    <li>Conversion is done by <code>HttpMessageConverter</code>s: Jackson for JSON, Jackson XML if <code>jackson-dataformat-xml</code> is on the classpath.</li>
+  </ul>
+  <pre>@Controller
 public class UserController {
-    @RequestMapping("/json")
+
+    @GetMapping("/json")
     @ResponseBody
-    public User getUser() {
-        return new User("Kishor", "Bhosale"); // returned as JSON
+    public UserResponse getUser() {
+        return new UserResponse("Kishor", "Bhosale");   // returned as JSON
     }
-}
-</pre>
+}</pre>
+</div>
+
 <hr>
 
-<h2 id="requestmapping">@RequestMapping and Derived Annotations</h2>
-<ul>
-  <li>
-    <b>@RequestMapping:</b> Maps HTTP requests to handler methods/classes.
-  </li>
-  <li>Can define: path, method, headers, consumes, produces.</li>
-  <li>
-    <b>Derived annotations:</b>
-    <ul>
-      <li><b>@GetMapping</b></li>
-      <li><b>@PostMapping</b></li>
-      <li><b>@PutMapping</b></li>
-      <li><b>@DeleteMapping</b></li>
-    </ul>
-  </li>
-</ul>
-<pre>@RestController
-@RequestMapping("/api/users")
+<div id="controller-vs-restcontroller">
+  <h2>@Controller vs @RestController: how the return value is handled</h2>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th><code>@Controller</code></th><th><code>@RestController</code></th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Meta-annotations</td><td><code>@Component</code></td><td><code>@Controller</code> + <code>@ResponseBody</code></td></tr>
+      <tr><td><code>String</code> return value</td><td>View name</td><td>Response body (text/plain)</td></tr>
+      <tr><td>Object return value</td><td>Model attribute, view name from the URL</td><td>Serialized by an <code>HttpMessageConverter</code></td></tr>
+      <tr><td>Resolved by</td><td><code>ViewNameMethodReturnValueHandler</code> then a <code>ViewResolver</code></td><td><code>RequestResponseBodyMethodProcessor</code></td></tr>
+      <tr><td>Typical use</td><td>Server-rendered HTML (Thymeleaf), redirects</td><td>JSON/XML REST APIs</td></tr>
+      <tr><td>Per-method JSON</td><td>Add <code>@ResponseBody</code> or return <code>ResponseEntity</code></td><td>Always</td></tr>
+    </tbody>
+  </table>
+  <p>After the handler method runs, the <code>RequestMappingHandlerAdapter</code> asks its list of <strong><code>HandlerMethodReturnValueHandler</code></strong>s which one supports the return value. The first match wins:</p>
+  <pre>handler returns value
+        |
+        +-- ResponseEntity / HttpEntity ----&gt; HttpEntityMethodProcessor
+        |                                     status + headers + body via HttpMessageConverter
+        +-- @ResponseBody (or @RestController) -&gt; RequestResponseBodyMethodProcessor
+        |                                     content negotiation (Accept vs produces)
+        |                                     -&gt; MappingJackson2HttpMessageConverter -&gt; JSON
+        +-- String in @Controller ----------&gt; ViewNameMethodReturnValueHandler
+                                              "home" -&gt; ViewResolver -&gt; templates/home.html
+                                              "redirect:/x" -&gt; RedirectView</pre>
+  <ul>
+    <li><code>ResponseEntity&lt;T&gt;</code> works in both kinds of controller, because <code>HttpEntityMethodProcessor</code> is checked before the view-name handler.</li>
+    <li>A <code>@Controller</code> can mix HTML pages and JSON endpoints by putting <code>@ResponseBody</code> on individual methods; for APIs, a separate <code>@RestController</code> is cleaner.</li>
+    <li>An object returned from a <code>@Controller</code> without <code>@ResponseBody</code> becomes a <strong>model attribute</strong>, and the view name is derived from the URL. That is almost never intended and ends in a missing-view error.</li>
+  </ul>
+  <p>The full request path through <code>DispatcherServlet</code>, handler mappings, interceptors and content negotiation is covered on <a href="/spring-boot/spring-mvc-internals/#request-flow">Spring MVC internals</a>.</p>
+  <div class="tip-box"><b>Interview tip:</b> do not stop at "<code>@RestController</code> returns JSON". Say that the difference is which return value handler runs: a <code>ViewResolver</code> for view names versus an <code>HttpMessageConverter</code> chosen by content negotiation.</div>
+</div>
+
+<hr>
+
+<div id="requestmapping">
+  <h2>@RequestMapping and derived annotations</h2>
+  <ul>
+    <li><strong><code>@RequestMapping</code>:</strong> maps HTTP requests to handler classes and methods. At class level it sets a common prefix and defaults; method-level mappings narrow them.</li>
+    <li><strong>Derived (composed) annotations:</strong> <code>@GetMapping</code>, <code>@PostMapping</code>, <code>@PutMapping</code>, <code>@PatchMapping</code>, <code>@DeleteMapping</code>. Each is <code>@RequestMapping(method = ...)</code>.</li>
+    <li>A plain <code>@RequestMapping</code> on a method without <code>method</code> matches <strong>every</strong> HTTP method, which is rarely what you want on an API.</li>
+  </ul>
+  <h3>Attributes</h3>
+  <table>
+    <thead>
+      <tr><th>Attribute</th><th>Matches on</th><th>Example</th><th>No match gives</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>path</code> / <code>value</code></td><td>URL pattern</td><td><code>"/orders/{id}"</code></td><td>404</td></tr>
+      <tr><td><code>method</code></td><td>HTTP method</td><td><code>RequestMethod.POST</code></td><td>405 + <code>Allow</code> header</td></tr>
+      <tr><td><code>consumes</code></td><td>Request <code>Content-Type</code></td><td><code>"application/json"</code></td><td>415</td></tr>
+      <tr><td><code>produces</code></td><td>Request <code>Accept</code></td><td><code>"application/json"</code></td><td>406</td></tr>
+      <tr><td><code>params</code></td><td>Query parameter present/absent/value</td><td><code>"type=pdf"</code>, <code>"!debug"</code></td><td>400</td></tr>
+      <tr><td><code>headers</code></td><td>Request header</td><td><code>"X-API-Version=2"</code></td><td>404</td></tr>
+    </tbody>
+  </table>
+  <p>How <code>consumes</code>/<code>produces</code> interact with message converters, and how to debug a 415 or 406 from the server log, is covered in <a href="/spring-boot/spring-mvc-internals/#content-negotiation">content negotiation</a>. A 404 for a mapping you believe exists is covered in <a href="/spring-boot/spring-mvc-internals/#q11-404-debugging">debugging a 404</a>.</p>
+  <pre>@RestController
+@RequestMapping(path = "/api/users", produces = MediaType.APPLICATION_JSON_VALUE)   // inherited by all methods
 public class UserController {
 
     @GetMapping("/{id}")
-    public String getUser(@PathVariable int id) {
-        return "User id: " + id;
+    public UserResponse getUser(@PathVariable long id) {
+        return userService.find(id);
     }
 
-    @PostMapping
-    public String createUser(@RequestBody User user) {
-        return "Created user: " + user.getFirstName();
-    }
-}
-</pre>
+    @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE)     // 415 if Content-Type is not JSON
+    public ResponseEntity&lt;UserResponse&gt; createUser(@Valid @RequestBody CreateUserRequest request) { ... }
+
+    @PatchMapping("/{id}")                                         // partial update
+    public UserResponse rename(@PathVariable long id, @Valid @RequestBody RenameRequest request) { ... }
+
+    @GetMapping(path = "/{id}/report", params = "format=pdf", produces = MediaType.APPLICATION_PDF_VALUE)
+    public byte[] pdfReport(@PathVariable long id) { ... }        // only when ?format=pdf
+
+    @DeleteMapping("/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void delete(@PathVariable long id) { ... }
+}</pre>
+  <h3>Patterns and matching</h3>
+  <ul>
+    <li>Spring Boot 3 uses <strong><code>PathPatternParser</code></strong> by default: <code>/files/{*path}</code> captures the rest of the path, <code>/api/**</code> is allowed only at the end of a pattern.</li>
+    <li><strong>Trailing slash matching is off</strong> since Spring 6: <code>/users/</code> no longer matches <code>/users</code>.</li>
+    <li>Suffix pattern matching (<code>/users.json</code>) is no longer supported. Use the <code>Accept</code> header instead.</li>
+    <li>When several mappings match, the most specific wins (fewer URI variables and wildcards, then the more specific <code>consumes</code>/<code>produces</code>/<code>params</code>). Two equally specific mappings fail at startup with "Ambiguous mapping".</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> URL versioning (<code>/api/v1</code>) versus header versioning (<code>headers = "X-API-Version=2"</code>) is a design choice discussed on <a href="/spring-boot/rest-api-design/">REST API design</a>.</div>
+</div>
+
 <hr>
 
-<h2 id="requestparam">@RequestParam</h2>
-<ul>
-  <li>Extracts query parameters from URL.</li>
-  <li>
-    Supports type conversion: primitive, wrapper, String, Enum, custom objects.
-  </li>
-  <li>
-    <b>Example URL:</b>
-    <b>http://localhost:8080/api/fetchUser?firstName=Kishor&amp;lastName=Bhosale</b>
-  </li>
-</ul>
-<pre>@RestController
+<div id="requestparam">
+  <h2>@RequestParam</h2>
+  <ul>
+    <li>Binds a <strong>query string parameter</strong> (<code>?status=PAID</code>) or a <strong>form field</strong> (<code>application/x-www-form-urlencoded</code>, multipart) to a method parameter.</li>
+    <li>Type conversion goes through the <code>ConversionService</code>: primitives, wrappers, <code>String</code>, enums, <code>LocalDate</code> (with <code>@DateTimeFormat</code>), and custom types with a <code>Converter</code>.</li>
+    <li><strong>Example URL:</strong> <code>http://localhost:8080/api/fetchUser?firstName=Kishor&amp;lastName=Bhosale</code></li>
+  </ul>
+  <pre>@RestController
 @RequestMapping("/api")
 public class UserController {
 
     @GetMapping("/fetchUser")
     public String getUserDetails(
-        @RequestParam(required = false) String firstName,
-        @RequestParam(required = false) String lastName) {
+            @RequestParam(required = false) String firstName,
+            @RequestParam(required = false) String lastName) {
         return "User: " + firstName + " " + lastName;
     }
-}
-</pre>
-
-<b>Custom Object Conversion using @InitBinder + PropertyEditor:</b>
-<pre>public class Address {
+}</pre>
+  <h3>required, defaultValue, Optional and multi-valued parameters</h3>
+  <ul>
+    <li><strong><code>required = true</code> is the default:</strong> a missing parameter throws <code>MissingServletRequestParameterException</code> (400).</li>
+    <li><strong><code>defaultValue</code></strong> implicitly sets <code>required = false</code> and is also used when the value is empty. It is a <code>String</code> converted to the target type.</li>
+    <li><strong><code>Optional&lt;T&gt;</code></strong> is treated as not required.</li>
+    <li><strong><code>required = false</code> on a primitive</strong> fails when the parameter is missing (it cannot be <code>null</code>). Use a wrapper, <code>Optional</code> or a default value.</li>
+    <li><strong>Multi-valued:</strong> <code>List&lt;String&gt;</code> binds repeated parameters (<code>?tag=a&amp;tag=b</code>) and also a comma-separated value (<code>?tag=a,b</code>).</li>
+    <li><strong><code>Map&lt;String, String&gt;</code></strong> without a name receives all parameters (<code>MultiValueMap</code> for repeated ones).</li>
+  </ul>
+  <pre>// GET /api/orders?status=PAID&amp;tag=gift&amp;tag=express&amp;from=2026-01-01&amp;limit=50
+@GetMapping("/orders")
+public List&lt;OrderResponse&gt; search(
+        @RequestParam OrderStatus status,                              // enum: "PAID" -&gt; OrderStatus.PAID
+        @RequestParam(defaultValue = "20") int limit,                  // optional, default 20
+        @RequestParam(required = false) List&lt;String&gt; tag,              // multi-valued, may be null
+        @RequestParam Optional&lt;String&gt; customerEmail,                  // optional, no null checks
+        @RequestParam(required = false)
+        @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate from) {
+    return orderService.search(status, tag, customerEmail.orElse(null), from, limit);
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> since Spring Framework 6.1, parameter names are no longer read from debug info. If the code is not compiled with <code>-parameters</code>, <code>@RequestParam String status</code> fails at runtime. Spring Boot's Maven parent and Gradle plugin add the flag; plain builds may not, so either keep the flag or write <code>@RequestParam("status")</code>.</div>
+  <h3>Custom type conversion: @InitBinder + PropertyEditor</h3>
+  <p>The classic approach registers a <code>PropertyEditor</code> for one controller inside an <code>@InitBinder</code> method. <code>@InitBinder</code> methods customize the <code>WebDataBinder</code> used for <code>@RequestParam</code>, <code>@PathVariable</code> and <code>@ModelAttribute</code> (not for <code>@RequestBody</code>, which uses Jackson).</p>
+  <pre>public class Address {
     private String city;
     private String state;
     // getters &amp; setters
@@ -158,36 +267,142 @@ public class AddressController {
     public Address getAddress(@RequestParam Address address) {
         return address; // e.g. ?address=Pune,MH
     }
-}
-</pre>
+}</pre>
+  <p>The modern, application-wide alternative is a stateless, thread-safe <code>Converter</code>. Spring Boot registers every <code>Converter</code>, <code>GenericConverter</code> and <code>Formatter</code> bean with the MVC conversion service automatically:</p>
+  <pre>@Component
+public class AddressConverter implements Converter&lt;String, Address&gt; {
+    @Override
+    public Address convert(String source) {                 // "Pune,MH"
+        String[] parts = source.split(",", 2);
+        if (parts.length != 2) throw new IllegalArgumentException("Expected city,state");
+        return new Address(parts[0].trim(), parts[1].trim());
+    }
+}</pre>
+  <div class="note-box"><b>Note:</b> a conversion failure surfaces as <code>MethodArgumentTypeMismatchException</code> (400). See <a href="/spring-boot/exception-handling/">exception handling</a> for turning it into a clean error response.</div>
+</div>
+
 <hr>
 
-<h2 id="pathvariable">@PathVariable</h2>
-<ul>
-  <li>Binds URI template variable to method parameter.</li>
-  <li>Example URL: <b>/api/users/101</b></li>
-</ul>
-<pre>@RestController
+<div id="pathvariable">
+  <h2>@PathVariable</h2>
+  <ul>
+    <li>Binds a <strong>URI template variable</strong> to a method parameter.</li>
+    <li>Example URL: <code>/api/users/101</code></li>
+    <li>Path variables are <strong>required</strong>: a URI without the segment simply does not match the mapping (404).</li>
+    <li>Use path variables to <strong>identify a resource</strong> (<code>/orders/42/items/7</code>); use query parameters to filter, sort or page a collection.</li>
+  </ul>
+  <pre>@RestController
 @RequestMapping("/api")
 public class UserController {
 
     @GetMapping("/users/{id}")
-    public String getUser(@PathVariable("id") int userId) {
+    public String getUser(@PathVariable("id") int userId) {   // explicit name because it differs from the parameter
         return "Fetched user id: " + userId;
     }
-}
-</pre>
+}</pre>
+  <h3>Regex constraints, multiple variables and Map binding</h3>
+  <pre>@GetMapping("/orders/{id:\\d+}")                 // only digits: /orders/abc is 404, not a 400 type error
+public OrderResponse byId(@PathVariable long id) { ... }
+
+@GetMapping("/orders/{orderNumber:[A-Z]{3}-\\d{6}}")   // ORD-000123 style business key
+public OrderResponse byNumber(@PathVariable String orderNumber) { ... }
+
+@GetMapping("/customers/{customerId}/orders/{orderId}")
+public OrderResponse customerOrder(@PathVariable long customerId, @PathVariable long orderId) { ... }
+
+@GetMapping("/files/{*path}")                    // captures the rest: /files/2026/01/invoice.pdf
+public Resource file(@PathVariable String path) { ... }</pre>
+  <ul>
+    <li>A regex lets two mappings coexist: <code>/orders/{id:\d+}</code> and <code>/orders/{orderNumber:[A-Z].*}</code>.</li>
+    <li>Without the regex, <code>/orders/abc</code> matches and fails conversion with <code>MethodArgumentTypeMismatchException</code> (400).</li>
+    <li>Values are URL-decoded. A dot in the last segment (<code>/users/john.doe</code>) is kept as part of the value with the default <code>PathPatternParser</code>.</li>
+  </ul>
+</div>
+
 <hr>
 
-<h2 id="requestbody">@RequestBody</h2>
-<ul>
-  <li>Binds HTTP request body → Java object.</li>
-  <li>Uses <b>Jackson</b> (default) or Gson for JSON ↔ Object conversion.</li>
-  <li>
-    Field mapping is done by <b>matching JSON keys with POJO field names</b>.
-  </li>
-</ul>
-<pre>public class User {
+<div id="headers-cookies">
+  <h2>@RequestHeader, @CookieValue and @MatrixVariable</h2>
+  <ul>
+    <li><strong><code>@RequestHeader</code>:</strong> binds a request header. Required by default; supports <code>defaultValue</code>, <code>Optional</code>, and <code>@RequestHeader HttpHeaders headers</code> for all headers.</li>
+    <li><strong><code>@CookieValue</code>:</strong> binds a cookie value by name.</li>
+    <li><strong><code>@MatrixVariable</code>:</strong> binds name-value pairs inside a path segment (<code>/cars;color=red;year=2024</code>). Matrix variables are disabled by default in Spring MVC (semicolon content is stripped) and are rarely used in APIs; know that they exist.</li>
+  </ul>
+  <pre>@PostMapping("/payments")
+public ResponseEntity&lt;PaymentResponse&gt; pay(
+        @RequestHeader("Idempotency-Key") String idempotencyKey,                 // missing -&gt; 400
+        @RequestHeader(value = "X-Request-Id", required = false) String requestId,
+        @RequestHeader(value = HttpHeaders.ACCEPT_LANGUAGE, defaultValue = "en") Locale locale,
+        @CookieValue(value = "session-region", required = false) String region,
+        @Valid @RequestBody PaymentRequest request) {
+    ...
+}</pre>
+  <div class="tip-box"><b>Interview tip:</b> do not read the <code>Authorization</code> header in controllers to authenticate users. Let Spring Security validate it and inject the principal with <code>@AuthenticationPrincipal</code> (see <a href="/spring-boot/spring-security/">Spring Security</a>).</div>
+</div>
+
+<hr>
+
+<div id="requestpart-principal">
+  <h2>@RequestPart, @AuthenticationPrincipal and other injectable arguments</h2>
+  <ul>
+    <li><strong><code>@RequestPart</code>:</strong> binds one part of a <code>multipart/form-data</code> request. A <code>MultipartFile</code> part is the file; a part with its own <code>Content-Type: application/json</code> is deserialized by a message converter like a <code>@RequestBody</code> (and can be <code>@Valid</code>). <code>@RequestParam MultipartFile</code> also works for files, but only <code>@RequestPart</code> converts JSON parts.</li>
+    <li><strong><code>@AuthenticationPrincipal</code>:</strong> (Spring Security) injects <code>Authentication.getPrincipal()</code>, e.g. a <code>Jwt</code> for a resource server or your <code>UserDetails</code>. Prefer it over reading <code>SecurityContextHolder</code> in controllers.</li>
+    <li><strong>No annotation needed:</strong> <code>Principal</code>, <code>Locale</code>, <code>HttpServletRequest</code>/<code>HttpServletResponse</code>, <code>HttpMethod</code>, <code>UriComponentsBuilder</code> (pre-filled with scheme, host, port and context path), <code>Pageable</code>/<code>Sort</code>, and <code>Errors</code>/<code>BindingResult</code> right after a <code>@Valid</code> <code>@ModelAttribute</code>.</li>
+  </ul>
+  <pre>@PostMapping(path = "/invoices", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+public ResponseEntity&lt;InvoiceResponse&gt; upload(
+        @RequestPart("file") MultipartFile file,                    // the PDF
+        @RequestPart("meta") @Valid InvoiceMeta meta,                // JSON part -&gt; record via Jackson
+        @AuthenticationPrincipal Jwt jwt,                            // validated by Spring Security
+        UriComponentsBuilder uriBuilder) {                           // for the Location header
+    InvoiceResponse saved = invoiceService.store(jwt.getSubject(), meta, file);
+    return ResponseEntity.created(uriBuilder.path("/invoices/{id}").buildAndExpand(saved.id()).toUri())
+            .body(saved);
+}</pre>
+  <p>Upload size limits, streaming to storage and large-file design are on <a href="/spring-boot/spring-mvc-internals/#file-upload-streaming">Spring MVC internals: file upload</a>. Writing your own argument type (for example <code>@CurrentUser UserContext</code>) is shown in <a href="/spring-boot/spring-mvc-internals/#argument-resolvers">custom argument resolvers</a>.</p>
+</div>
+
+<hr>
+
+<div id="modelattribute">
+  <h2>@ModelAttribute: binding query and form parameters into an object</h2>
+  <ul>
+    <li>On a parameter, <code>@ModelAttribute</code> creates an object and binds <strong>request parameters</strong> (query string or form fields) and URI variables to its properties by name, through the <code>WebDataBinder</code>.</li>
+    <li>It is the default for non-simple parameter types with no annotation: <code>search(OrderFilter filter)</code> behaves like <code>search(@ModelAttribute OrderFilter filter)</code>.</li>
+    <li>Records and classes without setters are bound through their <strong>constructor</strong> (constructor binding, including nested objects since Spring 6.1).</li>
+    <li>With <code>@Valid</code>, failures raise <code>MethodArgumentNotValidException</code> (400), the same as for <code>@RequestBody</code>.</li>
+    <li>On a method in a <code>@Controller</code>, <code>@ModelAttribute</code> adds attributes to the model before every handler (e.g. a list of countries for a form dropdown).</li>
+  </ul>
+  <pre>// GET /api/orders?status=PAID&amp;minTotal=100&amp;customerId=42
+public record OrderFilter(
+        OrderStatus status,
+        @PositiveOrZero BigDecimal minTotal,
+        Long customerId) { }
+
+@GetMapping("/orders")
+public List&lt;OrderResponse&gt; search(@Valid @ModelAttribute OrderFilter filter) {   // annotation optional
+    return orderService.search(filter);
+}</pre>
+  <h3>Protecting against over-posting</h3>
+  <p>Binding by name means a client can set any bindable property, including ones you never put on the form (<code>role=ADMIN</code>). The robust fix is a dedicated DTO that has only the allowed fields. With a legacy form object, restrict binding:</p>
+  <pre>@InitBinder("userForm")
+void restrictFields(WebDataBinder binder) {
+    binder.setAllowedFields("name", "email");   // role, id, enabled are ignored
+}</pre>
+</div>
+
+<hr>
+
+<div id="requestbody">
+  <h2>@RequestBody</h2>
+  <ul>
+    <li>Binds the <strong>HTTP request body</strong> to a Java object. The <code>HttpMessageConverter</code> is chosen from the request <code>Content-Type</code>.</li>
+    <li>Uses <strong>Jackson</strong> by default (Gson or JSON-B can be configured instead).</li>
+    <li>Field mapping is done by <strong>matching JSON property names</strong> with record components, constructor parameters, setters or fields (use <code>@JsonProperty</code> when names differ).</li>
+    <li>Only <strong>one</strong> <code>@RequestBody</code> per method: the body is a stream that can be read once.</li>
+    <li>Required by default: an empty body gives 400. <code>@RequestBody(required = false)</code> passes <code>null</code>.</li>
+  </ul>
+  <pre>public class User {
     private String firstName;
     private String lastName;
     // getters &amp; setters
@@ -199,21 +414,69 @@ public class UserController {
 
     @PostMapping("/create")
     public User createUser(@RequestBody User user) {
-        return user; // JSON → User object
+        return user; // JSON -&gt; User object -&gt; JSON
     }
-}
-</pre>
+}</pre>
+  <h3>@RequestBody with @Valid, and what fails with which exception</h3>
+  <pre>public record CreateOrderRequest(
+        @NotNull Long customerId,
+        @NotEmpty List&lt;@Valid OrderLine&gt; lines,
+        @Size(max = 500) String note) { }
+
+@PostMapping("/orders")
+public ResponseEntity&lt;OrderResponse&gt; create(@Valid @RequestBody CreateOrderRequest request) { ... }</pre>
+  <p>Which exception each binding failure raises, and why the client often sees a bare 400, is in <a href="#binding-errors">Binding errors</a>.</p>
+  <ul>
+    <li>Spring Boot configures Jackson with <strong><code>FAIL_ON_UNKNOWN_PROPERTIES</code> disabled</strong>, so unknown JSON fields are silently ignored. A typo like <code>"custmerId"</code> is not an error; it just leaves the field <code>null</code>, which <code>@NotNull</code> then catches.</li>
+    <li>Validation needs <code>spring-boot-starter-validation</code>. Details, groups and custom constraints are on <a href="/spring-boot/input-validation/">input validation</a>.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> importing <code>io.swagger.v3.oas.annotations.parameters.RequestBody</code> (OpenAPI documentation annotation) instead of <code>org.springframework.web.bind.annotation.RequestBody</code> compiles fine, but Spring then treats the parameter as a <code>@ModelAttribute</code> and every field stays <code>null</code>.</div>
+</div>
+
 <hr>
 
-<h2 id="responseentity">@ResponseEntity</h2>
-<ul>
-  <li>
-    Represents the complete HTTP response: <b>status</b>, <b>headers</b>,
-    <b>body</b>.
-  </li>
-  <li>Provides fine-grained control compared to just returning objects.</li>
-</ul>
-<pre>@RestController
+<div id="binding-errors">
+  <h2>Binding errors: why you get "400 Bad Request" with no useful message</h2>
+  <p>Argument binding runs <strong>before</strong> the controller method, so a bad request never reaches your code. Each failure has its own exception, and <code>DefaultHandlerExceptionResolver</code> maps it to 400 (or 415):</p>
+  <table>
+    <thead>
+      <tr><th>Problem</th><th>Exception and typical message</th><th>Status</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Malformed JSON</td><td><code>HttpMessageNotReadableException</code>: <code>JSON parse error: Unexpected character ('}' (code 125)): was expecting double-quote to start field name</code></td><td>400</td></tr>
+      <tr><td>Wrong type in the body (<code>"abc"</code> for a <code>Long</code>)</td><td><code>HttpMessageNotReadableException</code>: <code>JSON parse error: Cannot deserialize value of type `java.lang.Long` from String "abc": not a valid `java.lang.Long` value</code></td><td>400</td></tr>
+      <tr><td>Unknown enum value</td><td><code>HttpMessageNotReadableException</code>: <code>... from String "SHIPPD": not one of the values accepted for Enum class: [NEW, PAID, SHIPPED]</code></td><td>400</td></tr>
+      <tr><td>Empty body on a required <code>@RequestBody</code></td><td><code>HttpMessageNotReadableException</code>: <code>Required request body is missing: public ...OrderController.create(...)</code></td><td>400</td></tr>
+      <tr><td>Missing <code>@RequestParam</code></td><td><code>MissingServletRequestParameterException</code>: <code>Required request parameter 'status' for method parameter type OrderStatus is not present</code></td><td>400</td></tr>
+      <tr><td>Path or query value of the wrong type (<code>/orders/abc</code>)</td><td><code>MethodArgumentTypeMismatchException</code>: <code>Method parameter 'id': Failed to convert value of type 'java.lang.String' to required type 'long'; For input string: "abc"</code></td><td>400</td></tr>
+      <tr><td>Missing required header</td><td><code>MissingRequestHeaderException</code></td><td>400</td></tr>
+      <tr><td><code>@Valid</code> fails on the body or a <code>@ModelAttribute</code></td><td><code>MethodArgumentNotValidException</code> (field errors)</td><td>400</td></tr>
+      <tr><td><code>Content-Type</code> not supported</td><td><code>HttpMediaTypeNotSupportedException</code></td><td>415</td></tr>
+    </tbody>
+  </table>
+  <h3>Why the response body says nothing</h3>
+  <ul>
+    <li>Without your own handler, the error goes through Boot's <code>BasicErrorController</code>, which by default omits the message and binding errors (<code>server.error.include-message=never</code>, <code>server.error.include-binding-errors=never</code>). The client gets only <code>{"status":400,"error":"Bad Request","path":"/api/orders"}</code>.</li>
+    <li>The real reason is in the server log as a WARN line from <code>DefaultHandlerExceptionResolver</code>: <code>Resolved [org.springframework.http.converter.HttpMessageNotReadableException: JSON parse error: ...]</code>.</li>
+  </ul>
+  <h3>Fix</h3>
+  <ul>
+    <li>Return RFC 9457 <code>ProblemDetail</code> bodies: <code>spring.mvc.problemdetails.enabled=true</code> as a baseline, then a <code>@RestControllerAdvice</code> that turns <code>HttpMessageNotReadableException</code>, <code>MethodArgumentTypeMismatchException</code> and <code>MissingServletRequestParameterException</code> into a client-friendly <code>detail</code> (field name, expected type, allowed enum values) without echoing raw parser internals. Patterns are on <a href="/spring-boot/exception-handling/#problem-detail">ProblemDetail</a>; validation error formats on <a href="/spring-boot/input-validation/">input validation</a>.</li>
+    <li>Do not "fix" it by setting <code>server.error.include-message=always</code> in production: it can leak internal details from any exception.</li>
+    <li>While debugging locally, <code>logging.level.org.springframework.web=DEBUG</code> shows binding and conversion steps per request.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="responseentity">
+  <h2>ResponseEntity and @ResponseStatus</h2>
+  <ul>
+    <li><code>ResponseEntity&lt;T&gt;</code> is a <strong>class</strong>, not an annotation. It extends <code>HttpEntity&lt;T&gt;</code> and represents the complete HTTP response: <strong>status</strong>, <strong>headers</strong> and <strong>body</strong>.</li>
+    <li>Use it when status or headers depend on the outcome (201 + <code>Location</code>, 404 vs 200, <code>ETag</code>, <code>Cache-Control</code>).</li>
+    <li>It works in both <code>@Controller</code> and <code>@RestController</code>; no <code>@ResponseBody</code> needed.</li>
+  </ul>
+  <pre>@RestController
 @RequestMapping("/api")
 public class UserController {
 
@@ -224,5 +487,496 @@ public class UserController {
                 .header("Custom-Header", "SpringBoot")
                 .body("Everything is fine!");
     }
+}</pre>
+  <h3>Builder methods</h3>
+  <table>
+    <thead>
+      <tr><th>Builder</th><th>Status</th><th>Typical use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>ok(body)</code></td><td>200</td><td>GET, PUT/PATCH returning the updated resource</td></tr>
+      <tr><td><code>created(uri).body(dto)</code></td><td>201 + <code>Location</code></td><td>POST that creates a resource</td></tr>
+      <tr><td><code>accepted().body(status)</code></td><td>202</td><td>Asynchronous processing started</td></tr>
+      <tr><td><code>noContent().build()</code></td><td>204</td><td>DELETE, or update with no body</td></tr>
+      <tr><td><code>badRequest().body(..)</code></td><td>400</td><td>Rare in controllers: prefer exceptions + advice</td></tr>
+      <tr><td><code>notFound().build()</code></td><td>404</td><td>Resource does not exist</td></tr>
+      <tr><td><code>of(optional)</code></td><td>200 or 404</td><td>Wrap an <code>Optional</code> from a repository</td></tr>
+      <tr><td><code>status(HttpStatus.CONFLICT).body(..)</code></td><td>any</td><td>Anything without a shortcut</td></tr>
+    </tbody>
+  </table>
+  <h3>201 Created with a Location header</h3>
+  <pre>@PostMapping("/orders")
+public ResponseEntity&lt;OrderResponse&gt; create(@Valid @RequestBody CreateOrderRequest request) {
+    Order saved = orderService.place(request);
+    URI location = ServletUriComponentsBuilder.fromCurrentRequest()   // http://host/api/orders
+            .path("/{id}")
+            .buildAndExpand(saved.getId())
+            .toUri();                                                   // http://host/api/orders/42
+    return ResponseEntity.created(location).body(OrderResponse.from(saved));
 }
-</pre>
+
+@GetMapping("/orders/{id}")
+public ResponseEntity&lt;OrderResponse&gt; get(@PathVariable long id) {
+    return ResponseEntity.of(orderRepository.findById(id).map(OrderResponse::from));   // 200 or 404
+}</pre>
+  <h3>@ResponseStatus</h3>
+  <ul>
+    <li>On a handler method it sets a <strong>fixed</strong> success status: <code>@ResponseStatus(HttpStatus.CREATED)</code> or <code>NO_CONTENT</code> on a <code>void</code> delete.</li>
+    <li>On an exception class it maps the exception to a status (see <a href="/spring-boot/exception-handling/">exception handling</a>).</li>
+    <li>If the method returns a <code>ResponseEntity</code>, the entity's status wins.</li>
+  </ul>
+  <pre>@DeleteMapping("/orders/{id}")
+@ResponseStatus(HttpStatus.NO_CONTENT)
+public void cancel(@PathVariable long id) {
+    orderService.cancel(id);
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> <code>@ResponseStatus(code = ..., reason = "...")</code> with a <code>reason</code> makes Spring call <code>response.sendError</code>, which forwards to the <code>/error</code> page and discards your return value. Do not use <code>reason</code> on REST handlers.</div>
+</div>
+
+<hr>
+
+<div id="dtos">
+  <h2>DTOs: return records, never JPA entities</h2>
+  <p>A <strong>DTO</strong> (Data Transfer Object) is a class that defines the shape of the API, separate from the persistence model. Java records are ideal: immutable, concise, and supported by Jackson since 2.12 (see <a href="/java/java-17-25-features/">modern Java features</a>).</p>
+  <pre>public record OrderResponse(Long id, String status, BigDecimal total, List&lt;LineResponse&gt; lines) {
+    public static OrderResponse from(Order order) {
+        return new OrderResponse(order.getId(), order.getStatus().name(), order.getTotal(),
+                order.getLines().stream().map(LineResponse::from).toList());
+    }
+}</pre>
+  <h3>Why returning or accepting JPA entities is dangerous</h3>
+  <ul>
+    <li><strong>Lazy loading:</strong> serializing a lazy association outside a transaction throws <code>LazyInitializationException</code>, or, with Open Session in View (enabled by default in Boot, with a startup warning), silently fires extra queries during serialization (N+1).</li>
+    <li><strong>Hibernate proxies:</strong> Jackson may fail with "No serializer found for class ...ByteBuddyInterceptor" when serializing an uninitialized proxy.</li>
+    <li><strong>Infinite recursion:</strong> bidirectional relations (<code>Order.customer</code> and <code>Customer.orders</code>) cause a <code>StackOverflowError</code> or a "Document nesting depth" error unless you add Jackson annotations to your entity.</li>
+    <li><strong>Data leaks:</strong> every field is exposed: <code>passwordHash</code>, internal flags, audit columns.</li>
+    <li><strong>Over-posting (mass assignment):</strong> accepting an entity in <code>@RequestBody</code> lets clients set <code>id</code>, <code>role</code>, <code>version</code> or <code>balance</code>.</li>
+    <li><strong>Coupling:</strong> renaming a column or adding a relation changes the public API contract.</li>
+  </ul>
+  <h3>The errors you see in production</h3>
+  <p>All of these happen in the message converter <strong>after</strong> the controller returned, so the transaction is already closed and the stack trace points at Jackson, not at your code:</p>
+  <pre># lazy collection serialized after the transaction (spring.jpa.open-in-view=false)
+HttpMessageNotWritableException: Could not write JSON: failed to lazily initialize a collection
+  of role: com.shop.Customer.orders: could not initialize proxy - no Session
+
+# uninitialized @ManyToOne proxy
+HttpMessageNotWritableException: Could not write JSON: No serializer found for class
+  org.hibernate.proxy.pojo.bytebuddy.ByteBuddyInterceptor and no properties discovered to create BeanSerializer
+
+# Order.customer -&gt; Customer.orders -&gt; Order.customer ...
+HttpMessageNotWritableException: Could not write JSON: Infinite recursion (StackOverflowError)
+# (newer Jackson versions stop earlier with "Document nesting depth (1001) exceeds the maximum allowed")</pre>
+  <ul>
+    <li><strong>Cause:</strong> the controller returns a JPA entity, and Jackson walks every getter, including lazy associations and back-references.</li>
+    <li><strong>Fix:</strong> map to a response record <strong>inside</strong> the transactional service, fetching exactly what the DTO needs (fetch join, <code>@EntityGraph</code> or a projection). See <a href="/spring-boot/spring-data-jpa/#bug-lazy-init">LazyInitializationException</a>.</li>
+    <li><strong>Not a fix:</strong> turning Open Session in View back on (hides the exception, adds N+1 queries during serialization), <code>@JsonIgnore</code>/<code>@JsonManagedReference</code>/<code>@JsonBackReference</code> on entities (hides symptoms, keeps the coupling), or <code>jackson-datatype-hibernate</code> (serializes proxies as <code>null</code>).</li>
+  </ul>
+  <pre>// Wrong: entity in, entity out
+@PostMapping("/users")
+public User create(@RequestBody User user) {          // client can send "role":"ADMIN", "id":1
+    return userRepository.save(user);                  // response leaks passwordHash, lazy collections
+}
+
+// Right: request DTO in, response DTO out
+@PostMapping("/users")
+public ResponseEntity&lt;UserResponse&gt; create(@Valid @RequestBody CreateUserRequest request) {
+    User saved = userService.register(request);        // service decides role, hashes password
+    return ResponseEntity.created(uriOf(saved)).body(UserResponse.from(saved));
+}</pre>
+  <div class="tip-box"><b>Interview tip:</b> mention the tools: manual static factories or MapStruct for mapping, Spring Data interface or record projections to fetch only the needed columns, and <code>spring.jpa.open-in-view=false</code> so lazy loading problems show up in tests instead of production. See <a href="/spring-boot/spring-data-jpa/">Spring Data JPA</a>.</div>
+</div>
+
+<hr>
+
+<div id="pagination">
+  <h2>Pageable and Sort parameters</h2>
+  <ul>
+    <li>With Spring Data on the classpath, Boot enables Spring Data web support: a <code>Pageable</code> or <code>Sort</code> parameter is resolved from <code>?page=0&amp;size=20&amp;sort=name,asc&amp;sort=price,desc</code>.</li>
+    <li><code>page</code> is zero-based by default; <code>@PageableDefault</code> (or <code>@SortDefault</code>) sets defaults per endpoint, e.g. <code>@PageableDefault(size = 20, sort = "createdAt", direction = Sort.Direction.DESC)</code>.</li>
+    <li>Global settings: <code>spring.data.web.pageable.default-page-size</code> (20), <code>spring.data.web.pageable.max-page-size</code> (2000 by default; lower it, e.g. to 100: larger requests are silently capped, not rejected), <code>spring.data.web.pageable.one-indexed-parameters</code>.</li>
+  </ul>
+  <pre># application.yml
+spring:
+  data:
+    web:
+      pageable:
+        max-page-size: 100            # ?size=5000 becomes 100
+        serialization-mode: via-dto   # Boot 3.3+: stable JSON when a Page is returned
+
+@GetMapping("/products")
+public PagedModel&lt;ProductResponse&gt; list(
+        @RequestParam(required = false) String q,
+        @PageableDefault(size = 20, sort = "name") Pageable pageable) {
+    Page&lt;ProductResponse&gt; page = productService.search(q, pageable).map(ProductResponse::from);
+    return new PagedModel&lt;&gt;(page);       // stable JSON: content + page metadata
+}</pre>
+  <ul>
+    <li>Serializing <code>PageImpl</code> directly produces a JSON structure that is not guaranteed to be stable, and Spring Data 3.3+ logs a warning about it. Return <code>PagedModel</code>, your own page record (<code>content</code>, <code>page</code>, <code>size</code>, <code>totalElements</code>), or switch to DTO serialization with the property above or <code>@EnableSpringDataWebSupport(pageSerializationMode = VIA_DTO)</code>.</li>
+    <li>Arbitrary <code>sort</code> properties come from the client: whitelist sortable fields so clients cannot sort on unindexed or internal columns (an unknown property fails as <code>PropertyReferenceException</code> deep in the repository, a 500 unless you handle it).</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> this section covers only how <code>Pageable</code> is bound. Offset vs keyset (cursor) pagination, why deep <code>OFFSET</code>s are slow, <code>Slice</code> vs <code>Page</code> and total counts are design topics on <a href="/spring-boot/rest-api-design/#pagination">REST API design: pagination</a>.</div>
+</div>
+
+<hr>
+
+<div id="product-controller">
+  <h2>Complete example: ProductController</h2>
+  <p>A realistic controller: thin (no business logic), DTOs in and out, validation, correct status codes, and errors left to a global <code>@RestControllerAdvice</code> (see <a href="/spring-boot/exception-handling/">exception handling</a>).</p>
+  <pre>public record CreateProductRequest(
+        @NotBlank @Size(max = 120) String name,
+        @NotBlank @Pattern(regexp = "[A-Z0-9-]{4,20}") String sku,
+        @NotNull @Positive BigDecimal price,
+        @NotNull Category category) { }
+
+public record UpdatePriceRequest(@NotNull @Positive BigDecimal price) { }
+
+public record ProductResponse(Long id, String name, String sku, BigDecimal price, Category category) {
+    public static ProductResponse from(Product p) {
+        return new ProductResponse(p.getId(), p.getName(), p.getSku(), p.getPrice(), p.getCategory());
+    }
+}
+
+@RestController
+@RequestMapping(path = "/api/v1/products", produces = MediaType.APPLICATION_JSON_VALUE)
+public class ProductController {
+
+    private final ProductService productService;
+
+    public ProductController(ProductService productService) {    // constructor injection, no @Autowired
+        this.productService = productService;
+    }
+
+    // 200: filtered, paged list
+    @GetMapping
+    public PagedModel&lt;ProductResponse&gt; search(
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) Category category,
+            @PageableDefault(size = 20, sort = "name") Pageable pageable) {
+        return new PagedModel&lt;&gt;(productService.search(q, category, pageable).map(ProductResponse::from));
+    }
+
+    // 200, or 404 via ProductNotFoundException handled in the advice
+    @GetMapping("/{id:\\d+}")
+    public ProductResponse get(@PathVariable long id) {
+        return ProductResponse.from(productService.get(id));
+    }
+
+    // 201 + Location; 400 on validation; 409 on duplicate SKU (advice)
+    @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity&lt;ProductResponse&gt; create(@Valid @RequestBody CreateProductRequest request) {
+        Product saved = productService.create(request);
+        URI location = ServletUriComponentsBuilder.fromCurrentRequest()
+                .path("/{id}").buildAndExpand(saved.getId()).toUri();
+        return ResponseEntity.created(location).body(ProductResponse.from(saved));
+    }
+
+    // 200 with the updated representation: partial update of one attribute
+    @PatchMapping(path = "/{id:\\d+}/price", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ProductResponse changePrice(@PathVariable long id, @Valid @RequestBody UpdatePriceRequest request) {
+        return ProductResponse.from(productService.changePrice(id, request.price()));
+    }
+
+    // 204: idempotent delete, no body
+    @DeleteMapping("/{id:\\d+}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void delete(@PathVariable long id) {
+        productService.delete(id);
+    }
+}</pre>
+  <table>
+    <thead>
+      <tr><th>Request</th><th>Success</th><th>Typical errors</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>GET /api/v1/products?q=tea&amp;page=0</code></td><td>200</td><td>400 bad <code>category</code> value</td></tr>
+      <tr><td><code>GET /api/v1/products/42</code></td><td>200</td><td>404</td></tr>
+      <tr><td><code>POST /api/v1/products</code></td><td>201 + <code>Location</code></td><td>400, 409, 415</td></tr>
+      <tr><td><code>PATCH /api/v1/products/42/price</code></td><td>200</td><td>400, 404</td></tr>
+      <tr><td><code>DELETE /api/v1/products/42</code></td><td>204</td><td>404 (or 204 if you treat delete as idempotent)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet: which annotation binds what</h2>
+  <table>
+    <thead>
+      <tr><th>Annotation</th><th>Source</th><th>Converted by</th><th>Missing value</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>@PathVariable</code></td><td>URI segment</td><td><code>ConversionService</code></td><td>No match (404)</td></tr>
+      <tr><td><code>@RequestParam</code></td><td>Query string or form field</td><td><code>ConversionService</code></td><td>400 unless optional</td></tr>
+      <tr><td><code>@RequestHeader</code></td><td>Header</td><td><code>ConversionService</code></td><td>400 unless optional</td></tr>
+      <tr><td><code>@CookieValue</code></td><td>Cookie</td><td><code>ConversionService</code></td><td>400 unless optional</td></tr>
+      <tr><td><code>@ModelAttribute</code></td><td>All request parameters</td><td><code>WebDataBinder</code></td><td>Fields stay <code>null</code></td></tr>
+      <tr><td><code>@RequestBody</code></td><td>Body (one per method)</td><td><code>HttpMessageConverter</code> (Jackson)</td><td>400</td></tr>
+      <tr><td><code>@RequestPart</code></td><td>One multipart part (<code>MultipartFile</code> or JSON)</td><td>Multipart resolver / <code>HttpMessageConverter</code></td><td>400 unless optional</td></tr>
+      <tr><td><code>@AuthenticationPrincipal</code></td><td>Current user (Spring Security)</td><td><code>SecurityContext</code></td><td><code>null</code></td></tr>
+      <tr><td><code>Pageable</code> / <code>Sort</code></td><td><code>page</code>, <code>size</code>, <code>sort</code></td><td>Spring Data resolver</td><td>Defaults</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#q1-controller-vs-restcontroller">What is the difference between <code>@Controller</code> and <code>@RestController</code>?</a></li>
+    <li><a href="#controller-vs-restcontroller">Which component turns a return value into a view or into JSON?</a></li>
+    <li><a href="#restcontroller">Why does returning a <code>String</code> from a <code>@RestController</code> not produce JSON?</a></li>
+    <li><a href="#requestmapping">What attributes does <code>@RequestMapping</code> have, and what status do you get when each does not match?</a></li>
+    <li><a href="#q2-param-path-body">When do you use <code>@RequestParam</code>, <code>@PathVariable</code> or <code>@RequestBody</code>?</a></li>
+    <li><a href="#requestparam">What happens when a required <code>@RequestParam</code> is missing, and how do you make it optional?</a></li>
+    <li><a href="#requestparam">How do you bind <code>?tag=a&amp;tag=b</code>?</a></li>
+    <li><a href="#requestparam">Why did <code>@RequestParam String status</code> start failing after upgrading to Spring 6.1?</a></li>
+    <li><a href="#pathvariable">How do you restrict a path variable to digits?</a></li>
+    <li><a href="#headers-cookies">How do you read a header or a cookie in a controller?</a></li>
+    <li><a href="#q5-modelattribute-vs-requestbody">What is the difference between <code>@ModelAttribute</code> and <code>@RequestBody</code>?</a></li>
+    <li><a href="#requestbody">Which exception is thrown for malformed JSON?</a></li>
+    <li><a href="#binding-errors">A client gets 400 with no useful message. Where is the real reason, and how do you return a helpful error?</a></li>
+    <li><a href="#q6-two-request-bodies">Why can a method have only one <code>@RequestBody</code>, and how do you accept a file plus JSON metadata?</a></li>
+    <li><a href="#requestpart-principal">What do <code>@RequestPart</code> and <code>@AuthenticationPrincipal</code> bind?</a></li>
+    <li><a href="#responseentity">Is <code>ResponseEntity</code> an annotation? What does it represent?</a></li>
+    <li><a href="#q3-201-created">How do you return 201 Created with a <code>Location</code> header?</a></li>
+    <li><a href="#responseentity">When do you use <code>@ResponseStatus</code> instead of <code>ResponseEntity</code>?</a></li>
+    <li><a href="#q4-no-entities">Why should you not return JPA entities from controllers?</a></li>
+    <li><a href="#dtos">What does <code>HttpMessageNotWritableException: ... failed to lazily initialize a collection</code> mean, and what is the real fix?</a></li>
+    <li><a href="#pagination">How do you accept pagination and sorting parameters safely?</a></li>
+    <li><a href="#controller-vs-restcontroller">A <code>@Controller</code> method returns an object and the client gets 404 or 500. Why?</a></li>
+    <li><a href="#q7-null-body">Why are all fields of my <code>@RequestBody</code> object <code>null</code>?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="controller-annotations-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-controller-vs-restcontroller">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">What is the difference between @Controller and @RestController?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>@RestController</code> is a composed annotation: <code>@Controller</code> plus <code>@ResponseBody</code> on every method. In a plain <code>@Controller</code>, a <code>String</code> return value is a view name resolved by a <code>ViewResolver</code> into HTML. In a <code>@RestController</code>, the return value is written to the response body by an <code>HttpMessageConverter</code> chosen through content negotiation, typically Jackson producing JSON.</p>
+      <p>Both are <code>@Component</code>s found by component scanning and registered by <code>RequestMappingHandlerMapping</code>; the difference is only which return value handler runs afterwards (see the handler diagram in <a href="#controller-vs-restcontroller">@Controller vs @RestController</a>).</p>
+      <pre>@Controller
+public class PageController {
+    @GetMapping("/orders/view")
+    public String page(Model model) { return "orders"; }            // renders templates/orders.html
+
+    @GetMapping("/orders/count")
+    @ResponseBody
+    public Map&lt;String, Long&gt; count() { return Map.of("count", 42L); }   // JSON from an MVC controller
+}
+
+@RestController
+public class OrderApi {
+    @GetMapping("/api/orders/count")
+    public Map&lt;String, Long&gt; count() { return Map.of("count", 42L); }   // JSON, no extra annotation
+}</pre>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Returning <code>"orders"</code> from a <code>@RestController</code> sends the literal text <code>orders</code>, not a page.</li>
+        <li>Forgetting <code>@ResponseBody</code> in a <code>@Controller</code> makes Spring look for a view named after the returned string (or, for a returned object, after the URL). Without a template engine you get a 500 <code>Circular view path [orders]: would dispatch back to the current handler URL [/orders] again. Check your ViewResolver setup!</code>; with Thymeleaf, a template-not-found error; behind a forward, a 404.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The two annotations differ only in which return value handler runs. That is why I can still return a ResponseEntity from a @Controller, or add @ResponseBody to one method of a Thymeleaf controller. For APIs I use @RestController and keep HTML controllers separate."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-param-path-body">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">@RequestParam vs @PathVariable vs @RequestBody: when do you use each?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Use <code>@PathVariable</code> for values that <strong>identify a resource</strong> in the URI hierarchy (<code>/orders/42</code>). Use <code>@RequestParam</code> for <strong>optional modifiers</strong> of a request such as filters, sorting, paging or flags (<code>?status=PAID&amp;page=2</code>). Use <code>@RequestBody</code> for the <strong>representation being created or changed</strong>, usually JSON in POST, PUT and PATCH.</p>
+      <table>
+        <thead>
+          <tr><th>Aspect</th><th><code>@PathVariable</code></th><th><code>@RequestParam</code></th><th><code>@RequestBody</code></th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Source</td><td>URI path</td><td>Query string / form</td><td>Body</td></tr>
+          <tr><td>Purpose</td><td>Identity</td><td>Filter, sort, page, options</td><td>Resource state</td></tr>
+          <tr><td>Required</td><td>Always (part of the route)</td><td>Default yes, can be optional</td><td>Default yes</td></tr>
+          <tr><td>Conversion</td><td><code>ConversionService</code></td><td><code>ConversionService</code></td><td><code>HttpMessageConverter</code></td></tr>
+          <tr><td>Complex objects</td><td>No</td><td>Via <code>@ModelAttribute</code></td><td>Yes, nested JSON</td></tr>
+          <tr><td>Bad value</td><td>400 type mismatch (or 404 with regex)</td><td>400 type mismatch</td><td>400 not readable</td></tr>
+        </tbody>
+      </table>
+      <pre>// GET  /api/customers/7/orders?status=PAID&amp;page=0&amp;size=20
+@GetMapping("/customers/{customerId}/orders")
+public PagedModel&lt;OrderResponse&gt; orders(@PathVariable long customerId,
+                                        @RequestParam(required = false) OrderStatus status,
+                                        Pageable pageable) { ... }
+
+// POST /api/customers/7/orders   body: {"lines":[{"sku":"TEA-01","qty":2}]}
+@PostMapping("/customers/{customerId}/orders")
+public ResponseEntity&lt;OrderResponse&gt; place(@PathVariable long customerId,
+                                           @Valid @RequestBody CreateOrderRequest request) { ... }</pre>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Do not put sensitive data (tokens, card numbers, personal data) in path or query: URLs end up in access logs, proxies and browser history.</li>
+        <li>Do not send a body with GET: many proxies and clients drop it. Complex searches can use <code>POST /orders/search</code>.</li>
+        <li>Keep URLs reasonably short: servers and proxies limit URL length.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "My rule is: the path says which resource, the query says how to view it, and the body says what it should become. If removing the value would point to a different resource, it belongs in the path."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-201-created">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">How do you return 201 Created with a Location header?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Return <code>ResponseEntity.created(location).body(dto)</code>, where <code>location</code> is the URI of the new resource. Build it from the current request with <code>ServletUriComponentsBuilder.fromCurrentRequest().path("/{id}").buildAndExpand(id).toUri()</code> so scheme, host, port and context path are correct. <code>@ResponseStatus(HttpStatus.CREATED)</code> alone sets the status but cannot add the <code>Location</code> header.</p>
+      <pre>@PostMapping("/api/orders")
+public ResponseEntity&lt;OrderResponse&gt; create(@Valid @RequestBody CreateOrderRequest request) {
+    Order saved = orderService.place(request);
+
+    URI location = ServletUriComponentsBuilder.fromCurrentRequest()
+            .path("/{id}")
+            .buildAndExpand(saved.getId())
+            .toUri();
+
+    return ResponseEntity.created(location)          // 201 + Location: http://api.example.com/api/orders/42
+            .body(OrderResponse.from(saved));        // optional body: saves the client a GET
+}</pre>
+      <h4>Details that matter</h4>
+      <ul>
+        <li><strong>Behind a load balancer</strong>, the builder sees the internal host and <code>http</code> unless <code>server.forward-headers-strategy</code> is set; see <a href="/spring-boot/spring-mvc-internals/#forwarded-headers">forwarded headers</a>.</li>
+        <li>An injected <code>UriComponentsBuilder</code> parameter is an equivalent, easier-to-test alternative: <code>uriBuilder.path("/api/orders/{id}").buildAndExpand(id).toUri()</code>.</li>
+        <li><code>fromCurrentContextPath()</code> or <code>MvcUriComponentsBuilder.fromMethodOn(...)</code> are alternatives when the new resource lives under a different path than the POST URL.</li>
+        <li>For asynchronous creation return <strong>202 Accepted</strong> with a <code>Location</code> to a status resource instead.</li>
+        <li>For an idempotent create with a client-supplied ID, <code>PUT /orders/{id}</code> returns 201 the first time and 200 afterwards (see <a href="/spring-boot/rest-api-design/">REST API design</a>).</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I return 201 with a Location header built by ServletUriComponentsBuilder and the created representation in the body. In production I make sure forwarded headers are configured, otherwise the Location points at the pod's internal http address."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-no-entities">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">Why should you not return JPA entities from controllers?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Because the entity is a persistence model, not an API contract. Serializing it triggers lazy loading problems (<code>LazyInitializationException</code> or hidden N+1 queries with Open Session in View), proxy and recursion errors, and leaks internal fields. Accepting entities in <code>@RequestBody</code> enables over-posting, where clients set fields like <code>id</code>, <code>role</code> or <code>version</code>. Use request and response DTOs (records) and map explicitly.</p>
+      <h4>Failure modes</h4>
+      <table>
+        <thead>
+          <tr><th>Problem</th><th>Symptom</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Lazy association, OSIV off</td><td><code>LazyInitializationException</code> during JSON writing</td></tr>
+          <tr><td>Lazy association, OSIV on (Boot default)</td><td>Extra SELECTs per row while serializing: N+1</td></tr>
+          <tr><td>Uninitialized proxy</td><td>"No serializer found for class ...ByteBuddyInterceptor"</td></tr>
+          <tr><td>Bidirectional mapping</td><td>Infinite recursion, <code>StackOverflowError</code></td></tr>
+          <tr><td>Sensitive columns</td><td><code>passwordHash</code>, internal notes in the response</td></tr>
+          <tr><td>Entity as input</td><td>Client changes <code>role</code>, <code>id</code>, <code>@Version</code>, prices</td></tr>
+          <tr><td>Schema change</td><td>Breaking API change nobody intended</td></tr>
+        </tbody>
+      </table>
+      <pre>// Projection straight from the query: only needed columns, no entity, no lazy loading
+public record OrderSummary(Long id, OrderStatus status, BigDecimal total) { }
+
+public interface OrderRepository extends JpaRepository&lt;Order, Long&gt; {
+    @Query("select new com.shop.api.OrderSummary(o.id, o.status, o.total) " +
+           "from Order o where o.customer.id = :customerId")
+    List&lt;OrderSummary&gt; findSummaries(long customerId);
+}</pre>
+      <h4>Fixes</h4>
+      <ul>
+        <li>Separate <code>CreateXRequest</code>, <code>UpdateXRequest</code> and <code>XResponse</code> records; map with static factories or MapStruct.</li>
+        <li>Fetch what the response needs inside the service transaction (fetch join, <code>@EntityGraph</code>, projections).</li>
+        <li>Set <code>spring.jpa.open-in-view=false</code>.</li>
+        <li>Patching <code>@JsonIgnore</code>/<code>@JsonManagedReference</code> onto entities hides symptoms but keeps the coupling (exact error messages: <a href="#dtos">DTOs</a>).</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I treat the controller as an anti-corruption boundary: records in, records out, with the mapping done inside the transactional service. That fixes lazy loading, over-posting and leaks in one move, and it lets the database schema evolve without breaking clients."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-modelattribute-vs-requestbody">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">What is the difference between @ModelAttribute and @RequestBody?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>@RequestBody</code> reads the <strong>raw body</strong> and deserializes it with an <code>HttpMessageConverter</code> (Jackson for JSON). <code>@ModelAttribute</code> builds an object from <strong>request parameters</strong> (query string, form fields, multipart parts, URI variables) using the <code>WebDataBinder</code> and the <code>ConversionService</code>. Use <code>@RequestBody</code> for JSON APIs and <code>@ModelAttribute</code> for HTML forms and for grouping many query filters into one object.</p>
+      <table>
+        <thead>
+          <tr><th>Aspect</th><th><code>@ModelAttribute</code></th><th><code>@RequestBody</code></th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Input</td><td><code>?a=1&amp;b=2</code>, <code>x-www-form-urlencoded</code>, multipart</td><td>JSON/XML body</td></tr>
+          <tr><td>Mechanism</td><td><code>WebDataBinder</code> (setters or constructor)</td><td><code>HttpMessageConverter</code> (Jackson)</td></tr>
+          <tr><td>Customization</td><td><code>@InitBinder</code>, <code>Converter</code>, <code>Formatter</code></td><td>Jackson annotations, <code>ObjectMapper</code></td></tr>
+          <tr><td>Nested structures</td><td>Dotted names: <code>address.city=Pune</code></td><td>Natural JSON nesting</td></tr>
+          <tr><td>Bad type</td><td>Binding error collected; 400 with <code>@Valid</code></td><td><code>HttpMessageNotReadableException</code> (400)</td></tr>
+          <tr><td>Annotation optional?</td><td>Yes, default for non-simple types</td><td>No</td></tr>
+          <tr><td>Validation error</td><td><code>MethodArgumentNotValidException</code></td><td><code>MethodArgumentNotValidException</code></td></tr>
+        </tbody>
+      </table>
+      <pre>// Multipart: metadata as form fields + a file, bound with @ModelAttribute
+public record UploadInvoiceForm(@NotBlank String supplier, @NotNull MultipartFile file) { }
+
+@PostMapping(path = "/invoices", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+public ResponseEntity&lt;Void&gt; upload(@Valid @ModelAttribute UploadInvoiceForm form) { ... }
+
+// JSON API: same data as JSON needs @RequestBody
+@PostMapping(path = "/invoices/metadata", consumes = MediaType.APPLICATION_JSON_VALUE)
+public ResponseEntity&lt;Void&gt; metadata(@Valid @RequestBody InvoiceMetadata body) { ... }</pre>
+      <div class="warn-box"><b>Pitfall:</b> sending JSON to a parameter without <code>@RequestBody</code> silently gives an object with all fields <code>null</code>, because <code>@ModelAttribute</code> is applied by default and looks for request parameters.</div>
+      <div class="ans-insight">Interview differentiator: "The real difference is the binding mechanism: data binder versus message converter. That determines everything else: which customization hook applies, how type errors surface, and why an @InitBinder editor never affects JSON."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-two-request-bodies">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">Can a handler have two @RequestBody parameters? How do you receive JSON together with a file?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">No. The request body is a single <code>InputStream</code> that can be read once, and <code>@RequestBody</code> maps the <strong>whole</strong> body to one parameter; a second <code>@RequestBody</code> finds the stream already consumed and fails with <code>HttpMessageNotReadableException</code> (400). Wrap the data in one request record, or, for a file plus metadata, use <code>multipart/form-data</code> with one <code>@RequestPart</code> per part.</p>
+      <pre>// Wrong: second parameter sees an empty stream
+@PostMapping("/transfers")
+public TransferResponse transfer(@RequestBody Account from, @RequestBody Account to) { ... }
+
+// Right: one body, one record that describes the whole request
+public record TransferRequest(@NotNull Long fromAccountId, @NotNull Long toAccountId,
+                              @NotNull @Positive BigDecimal amount) { }
+
+@PostMapping("/transfers")
+public TransferResponse transfer(@Valid @RequestBody TransferRequest request) { ... }
+
+// File + JSON metadata: multipart, each part bound separately
+@PostMapping(path = "/invoices", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+public ResponseEntity&lt;InvoiceResponse&gt; upload(@RequestPart("file") MultipartFile file,
+                                              @RequestPart("meta") @Valid InvoiceMeta meta) { ... }</pre>
+      <pre># the client must give the JSON part its own Content-Type, or it is not converted
+curl -F 'file=@invoice.pdf;type=application/pdf' \
+     -F 'meta={"supplier":"ACME","amount":"120.00"};type=application/json' \
+     http://localhost:8080/invoices</pre>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>A JSON part sent without <code>Content-Type: application/json</code> arrives as <code>application/octet-stream</code> and fails with 415 for that part.</li>
+        <li>Base64-encoding files inside JSON works but inflates the payload by about a third and forces the whole file into memory; use multipart, or a pre-signed upload URL for large files (see <a href="/spring-boot/spring-mvc-internals/#file-upload-streaming">file upload</a>).</li>
+        <li>Mixing <code>@RequestBody</code> with <code>@RequestParam</code> or <code>@PathVariable</code> is fine: those do not read the body (except form fields on a form post).</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The body is a stream, so 'one @RequestBody' is a consequence, not an arbitrary rule. I design one request record per operation, which also gives me one place for validation and one schema in the OpenAPI spec, and I switch to multipart with @RequestPart when binary data is involved."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-null-body">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">Why are all fields of my @RequestBody object null, or some fields silently missing?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Usually the body was never read by Jackson (wrong or missing <code>@RequestBody</code> import), or Jackson read it but could not map property names. Spring Boot disables <code>FAIL_ON_UNKNOWN_PROPERTIES</code>, so mismatched names do not fail; the fields just stay <code>null</code>.</p>
+      <h4>Common causes</h4>
+      <ul>
+        <li><strong>Wrong annotation:</strong> <code>io.swagger.v3.oas.annotations.parameters.RequestBody</code> instead of Spring's. The parameter is then bound as a <code>@ModelAttribute</code>.</li>
+        <li><strong>Name mismatch:</strong> JSON uses <code>customer_id</code> but the field is <code>customerId</code>. Fix with <code>@JsonProperty</code> or <code>spring.jackson.property-naming-strategy=SNAKE_CASE</code>.</li>
+        <li><strong>No way to set the field:</strong> a class with private fields, no setters and no suitable constructor. Records and Lombok-generated constructors work; for a plain class, add setters or <code>@JsonCreator</code>.</li>
+        <li><strong>Boolean naming:</strong> a field <code>isActive</code> with a Lombok getter <code>isActive()</code> maps to JSON <code>active</code>.</li>
+        <li><strong>Body consumed earlier:</strong> a filter read <code>request.getInputStream()</code> for logging without caching it (see <a href="/spring-boot/spring-mvc-internals/#request-logging">request logging</a> on <code>ContentCachingRequestWrapper</code>).</li>
+      </ul>
+      <pre># Make typos visible during development and tests
+spring.jackson.deserialization.fail-on-unknown-properties=true</pre>
+      <div class="ans-insight">Interview differentiator: "First I check the import of @RequestBody, then the JSON names against the DTO, remembering that Boot ignores unknown properties by default. Making required fields @NotNull turns silent nulls into a clear 400."</div>
+    </div>
+  </details>
+</div>

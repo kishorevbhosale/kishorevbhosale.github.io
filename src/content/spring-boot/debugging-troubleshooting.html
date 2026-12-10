@@ -1,0 +1,761 @@
+---
+title: "Spring Boot Debugging & Troubleshooting Playbook – Production Incidents"
+description: "Spring Boot troubleshooting playbook for interviews and on-call: a repeatable debugging method and tool belt, startup failures, web and data issues, proxy pitfalls, high latency and high CPU, OOM and exit 137, cascading failures, SSL errors, Kubernetes and AWS deployment issues, reading thread dumps and writing postmortems."
+heading: "Debugging & Troubleshooting Playbook"
+nav: "Debugging Playbook"
+---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Method:</strong> define the symptom, ask what changed, locate the layer, gather evidence, test one hypothesis, mitigate first, then fix and prevent.</li>
+    <li><strong>Mitigate before root cause:</strong> rollback, scale, feature flag or circuit breaker first; investigate once users are safe.</li>
+    <li><strong>Bean or auto-config missing:</strong> <code>--debug</code> condition report, <code>/actuator/conditions</code>, <code>/actuator/beans</code>.</li>
+    <li><strong>Wrong property value:</strong> <code>/actuator/env/{name}</code> shows the value and which property source won.</li>
+    <li><strong>High latency, low CPU:</strong> threads are waiting; take 3 thread dumps 5-10s apart and look for the frame they share.</li>
+    <li><strong>High CPU:</strong> <code>top -H</code> to the hot thread, convert its ID to hex, match <code>nid=0x...</code> in a thread dump, or use an async-profiler flame graph.</li>
+    <li><strong>Heap OOM vs metaspace vs 137:</strong> heap dump and MAT; classloader or generated-class growth; RSS over the container limit with no Java error.</li>
+    <li><strong>Degrades over hours, fixed by restart:</strong> a leak of memory, connections, threads or file descriptors.</li>
+    <li><strong>Cascading failure:</strong> a slow downstream with no timeout and no bulkhead ties up every Tomcat thread.</li>
+    <li><strong>PKIX path building failed:</strong> the CA is missing from the truststore; fix with an SSL bundle, never by disabling verification.</li>
+    <li><strong>Thread states:</strong> <code>BLOCKED</code> = monitor contention; <code>WAITING/TIMED_WAITING (parking)</code> in <code>HikariPool.getConnection</code> = pool exhaustion; <code>RUNNABLE</code> in a socket read = waiting on the network.</li>
+    <li><strong>Dependency conflicts:</strong> <code>NoSuchMethodError</code> at startup means two versions of a library; let the Boot BOM manage versions.</li>
+    <li><strong>Postmortem:</strong> impact, timeline, root cause (5 whys), what went well/badly, owned action items; blameless.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="debugging-method">
+  <h2>The debugging method (say this in interviews)</h2>
+  <p>"Tell me about a production issue you debugged" is asked in almost every senior round. Interviewers grade the <strong>method</strong> more than the bug. Use the same seven steps every time:</p>
+  <ol>
+    <li><strong>Define the symptom precisely:</strong> what exactly (error rate or latency, which status codes, which message), since when, how many users and instances, which endpoints.</li>
+    <li><strong>Ask what changed:</strong> deploy, config, traffic, dependency, data volume, infrastructure, certificates. Most incidents follow a change.</li>
+    <li><strong>Locate the layer</strong> (diagram below) by elimination: does it fail on all instances or one, all endpoints or one, all downstreams or one?</li>
+    <li><strong>Gather evidence:</strong> logs filtered by trace ID, metrics (RED for requests, USE for resources), traces, thread dumps, heap dumps, <code>/actuator/*</code>.</li>
+    <li><strong>Form one hypothesis and test it</strong>; narrow down. Reproduce locally if possible (Testcontainers, same data shape, same load).</li>
+    <li><strong>Mitigate first</strong> (rollback, scale out, disable the feature flag, open a circuit breaker), then find the root cause.</li>
+    <li><strong>Fix and prevent:</strong> a test that reproduces it, an alert that would have caught it earlier, a runbook entry, a <a href="#postmortem">postmortem</a>.</li>
+  </ol>
+  <pre>Where can a Spring Boot request break?
+
+  startup / container   -&gt; config / profiles  -&gt; web: filters, security, MVC
+          |                                              |
+  JVM: heap, GC, threads &lt;- downstream HTTP / messaging &lt;- service layer: proxies, tx
+          |                                              |
+  container limits / K8s / cloud network  &lt;---------  data: pool, SQL, locks</pre>
+
+  <h3>Tool belt</h3>
+  <table>
+    <thead>
+      <tr><th>Need</th><th>Tool</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Why didn't a bean or auto-config load?</td><td><code>--debug</code>, <code>/actuator/conditions</code>, <code>/actuator/beans</code></td></tr>
+      <tr><td>Which value did a property get?</td><td><code>/actuator/env/{name}</code>, <code>/actuator/configprops</code></td></tr>
+      <tr><td>Which URL maps where?</td><td><code>/actuator/mappings</code></td></tr>
+      <tr><td>More logs now, no redeploy</td><td><code>POST /actuator/loggers/{logger}</code> with <code>{"configuredLevel":"DEBUG"}</code></td></tr>
+      <tr><td>Threads stuck?</td><td><code>/actuator/threaddump</code>, <code>jcmd &lt;pid&gt; Thread.print</code>, <code>jstack</code></td></tr>
+      <tr><td>Memory?</td><td><code>jcmd &lt;pid&gt; GC.heap_info</code>, <code>GC.class_histogram</code>, <code>GC.heap_dump</code>, Eclipse MAT</td></tr>
+      <tr><td>Native memory?</td><td><code>-XX:NativeMemoryTracking=summary</code> + <code>jcmd &lt;pid&gt; VM.native_memory summary</code></td></tr>
+      <tr><td>CPU hot spots, allocations, locks</td><td>async-profiler (<code>asprof -e cpu|alloc|lock|wall</code>), JFR (<code>jcmd &lt;pid&gt; JFR.start</code>), JDK Mission Control</td></tr>
+      <tr><td>JVM flags actually in effect</td><td><code>jcmd &lt;pid&gt; VM.flags</code>, <code>VM.system_properties</code></td></tr>
+      <tr><td>SQL issues</td><td><code>logging.level.org.hibernate.SQL=debug</code>, <code>org.hibernate.orm.jdbc.bind=trace</code>, Hibernate statistics, <code>EXPLAIN ANALYZE</code></td></tr>
+      <tr><td>Security 401/403</td><td><code>logging.level.org.springframework.security=TRACE</code></td></tr>
+      <tr><td>HTTP client issues</td><td><code>logging.level.org.springframework.web.client=debug</code>, <code>org.apache.hc.client5.http.wire=debug</code>, <code>curl -v</code></td></tr>
+      <tr><td>Transactions</td><td><code>logging.level.org.springframework.transaction=trace</code>, <code>org.springframework.orm.jpa=debug</code></td></tr>
+      <tr><td>Network and TLS</td><td><code>curl -v</code>, <code>openssl s_client -connect host:443 -showcerts</code>, <code>tcpdump</code>, <code>-Djavax.net.debug=ssl:handshake</code></td></tr>
+      <tr><td>Remote debug (non-prod only)</td><td><code>-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5005</code></td></tr>
+      <tr><td>Live inspection in prod (optional)</td><td>Arthas (<code>thread -b</code>, <code>watch</code>, <code>trace</code>), with care and approval</td></tr>
+    </tbody>
+  </table>
+  <p>Actuator endpoint exposure and securing it are on <a href="/spring-boot/actuator-observability/#actuator-endpoints">Actuator endpoints</a>; JVM tooling in depth (JFR, async-profiler, MAT) on <a href="/java/memory-management/#jfr-async-profiler">Java memory management</a>.</p>
+  <div class="tip-box"><b>Interview tip:</b> tell an incident story in the method's order and put numbers in it: "p99 went from 200 ms to 30 s at 14:05, 15 minutes after a deploy; CPU was low, so I took thread dumps..." The structure shows seniority more than the bug itself.</div>
+</div>
+
+<hr>
+
+<div id="startup-failures">
+  <h2>Startup failures</h2>
+  <p>Boot's <strong>FailureAnalyzers</strong> turn most startup exceptions into an <code>APPLICATION FAILED TO START</code> block with a <em>Description</em> and an <em>Action</em>. Read that block first, then the root <code>Caused by</code> at the bottom of the stack trace. Run with <code>--debug</code> to add the condition evaluation report.</p>
+
+  <h3>Owned elsewhere: symptom, cause and where to go</h3>
+  <table>
+    <thead>
+      <tr><th>Symptom / message</th><th>Likely cause and first move</th><th>Full treatment</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>Failed to configure a DataSource: 'url' attribute is not specified</code></td><td>JPA/JDBC starter present, no URL for the active profile, no embedded DB. Check the active profile; set <code>spring.datasource.url</code>, add H2 for tests, or exclude <code>DataSourceAutoConfiguration</code> if there is no DB.</td><td><a href="/spring-boot/auto-configuration/#debugging">Auto-config debugging</a>, <a href="/spring-boot/externalized-configuration/#profiles">profiles</a></td></tr>
+      <tr><td><code>NoSuchBeanDefinitionException: No qualifying bean of type 'X'</code></td><td>Class outside scanned packages, missing stereotype, excluded by <code>@Profile</code>/<code>@Conditional</code>, slice test not loading it. Check the condition report and the package vs main class.</td><td><a href="/spring-boot/autowiring/#exceptions">Autowiring exceptions</a></td></tr>
+      <tr><td><code>NoUniqueBeanDefinitionException: expected single matching bean but found 2</code></td><td>Your bean plus a library's (often <code>ObjectMapper</code>, <code>DataSource</code>). <code>@Primary</code>, <code>@Qualifier</code>, or inject a <code>List</code>/<code>Map</code>.</td><td><a href="/spring-boot/autowiring/#exceptions">Autowiring exceptions</a></td></tr>
+      <tr><td><code>The dependencies of some of the beans in the application context form a cycle</code></td><td>Constructor injection cycle (forbidden by default since Boot 2.6). Redesign (extract a third bean, events); <code>@Lazy</code> only as a stopgap.</td><td><a href="/spring-boot/spring-beans/#circular-dependencies">Circular dependencies</a></td></tr>
+      <tr><td><code>Could not resolve placeholder 'app.x' in value "${app.x}"</code></td><td>Property missing for the active profile, env var named wrongly, config import failed. Check <code>/actuator/env</code>; add a default <code>${app.x:default}</code> only if a default is truly valid.</td><td><a href="/spring-boot/externalized-configuration/#precedence">Precedence</a>, <a href="/spring-boot/externalized-configuration/#relaxed-binding">relaxed binding</a></td></tr>
+      <tr><td><code>Binding to target ... failed</code> / <code>@ConfigurationProperties</code> validation error</td><td>The FailureAnalyzer prints property, value and reason. That is fail-fast working: fix the config.</td><td><a href="/spring-boot/externalized-configuration/#value-vs-configprops">@ConfigurationProperties</a></td></tr>
+      <tr><td>Flyway <code>Validate failed: Migration checksum mismatch for migration version 3</code></td><td>Someone edited an applied migration. Revert it and add <code>V4</code>; <code>flyway repair</code> only in dev.</td><td><a href="/spring-boot/spring-data-jpa/#schema-migrations">Schema migrations</a></td></tr>
+      <tr><td>Hibernate <code>Schema-validation: missing column [status] in table [orders]</code></td><td><code>ddl-auto=validate</code> and the migration did not run, or entity and schema diverged. Add the migration; Boot runs Flyway before JPA when Flyway is on the classpath.</td><td><a href="/spring-boot/spring-data-jpa/#schema-migrations">Schema migrations</a></td></tr>
+    </tbody>
+  </table>
+
+  <h3>Port already in use</h3>
+  <ul>
+    <li><strong>Message:</strong> <code>Web server failed to start. Port 8080 was already in use.</code></li>
+    <li><strong>Likely causes:</strong> a previous instance still running (IDE run config, a zombie <code>mvn spring-boot:run</code>), another service on the port, two tests starting servers on a fixed port.</li>
+    <li><strong>First commands:</strong> <code>lsof -i :8080</code> (macOS/Linux) or <code>netstat -ano | findstr :8080</code> (Windows) to find the PID.</li>
+    <li><strong>Fix:</strong> stop the other process or change <code>server.port</code>; <code>server.port=0</code> picks a free port. In tests use <code>@SpringBootTest(webEnvironment = RANDOM_PORT)</code> and inject <code>@LocalServerPort</code>.</li>
+  </ul>
+
+  <h3>NoSuchMethodError, ClassNotFoundException, NoClassDefFoundError</h3>
+  <ul>
+    <li><strong>Symptom:</strong> startup (or the first call) fails with <code>java.lang.NoSuchMethodError: 'com.fasterxml.jackson.databind...'</code> or <code>ClassNotFoundException: javax.servlet.Filter</code>.</li>
+    <li><strong>Likely causes:</strong> a <strong>dependency version conflict</strong>: an explicitly pinned version overriding the one Boot manages, a transitive dependency pulling an older version, a Spring Cloud release train that does not match the Boot version, or a <code>javax.*</code> library on Boot 3 (which needs <code>jakarta.*</code>).</li>
+    <li><strong>First commands:</strong>
+      <pre>./mvnw dependency:tree -Dverbose -Dincludes=com.fasterxml.jackson.core   # who brings which version
+./mvnw dependency:analyze
+./gradlew dependencyInsight --dependency jackson-databind
+java -verbose:class -jar app.jar | grep JsonMapper                         # which jar a class came from</pre>
+    </li>
+    <li><strong>Fix:</strong> remove explicit versions and let the Boot BOM manage them; align Spring Cloud with the Boot compatibility table; use Jakarta-compatible library versions. Add the Maven Enforcer <code>dependencyConvergence</code> rule so conflicts fail the build. Maven dependency management is on <a href="/spring-boot/maven/">Maven</a>.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> <code>NoClassDefFoundError</code> (class was present at compile time, missing or failed static init at runtime) differs from <code>ClassNotFoundException</code> (explicit lookup by name failed). A <code>NoClassDefFoundError</code> preceded by an <code>ExceptionInInitializerError</code> means a static initializer threw: look for the first error in the log.</div>
+
+  <h3>Slow startup (60 seconds or more)</h3>
+  <ul>
+    <li><strong>First commands:</strong> <code>/actuator/startup</code> with <code>BufferingApplicationStartup</code> (bean-level timings), gaps between startup log timestamps, a thread dump during startup to see what <code>main</code> is waiting on.</li>
+    <li><strong>Usual causes:</strong> network calls during bean init (JWKS, config server, AWS metadata/credential lookups retrying with no role attached, DNS), huge component scan, Hibernate validating a big schema, Flyway on many migrations, a 1-CPU container limit.</li>
+    <li><strong>Fix:</strong> remove the blocking call or move it after startup, then CDS/AOT. Full treatment: <a href="/spring-boot/production-readiness/#startup-time">startup time</a>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="web-issues">
+  <h2>Web and API issues</h2>
+  <p>Each item has a full explanation on its owner page; this table is the triage view.</p>
+  <table>
+    <thead>
+      <tr><th>Symptom</th><th>Check in this order</th><th>Full treatment</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>404 for an endpoint that exists</td><td><code>/actuator/mappings</code>; controller package not scanned; <code>@Controller</code> instead of <code>@RestController</code> (view resolution); trailing slash (no longer matched since Boot 3: <code>/orders/</code> is not <code>/orders</code>); <code>server.servlet.context-path</code>; gateway <code>StripPrefix</code></td><td><a href="/spring-boot/spring-mvc-internals/#q11-404-debugging">MVC: debugging a 404</a></td></tr>
+      <tr><td>415 Unsupported Media Type / 406 Not Acceptable</td><td>415: missing or wrong <code>Content-Type</code>, no converter. 406: <code>Accept</code> asks for a type no converter produces, or Jackson cannot serialize the return type</td><td><a href="/spring-boot/spring-mvc-internals/#content-negotiation">Content negotiation</a></td></tr>
+      <tr><td>400 with no useful message</td><td>Malformed JSON, type mismatch (<code>"abc"</code> for a <code>Long</code>), unknown enum value, missing parameter; DEBUG logs show <code>HttpMessageNotReadableException</code>/<code>MethodArgumentTypeMismatchException</code>; return ProblemDetail with details</td><td><a href="/spring-boot/spring-mvc-internals/#message-converters">Message converters</a>, <a href="/spring-boot/exception-handling/">exception handling</a></td></tr>
+      <tr><td>Validation not triggered</td><td><code>spring-boot-starter-validation</code> missing; no <code>@Valid</code> on <code>@RequestBody</code>; nested objects without <code>@Valid</code>; path/param constraints without method validation</td><td><a href="/spring-boot/input-validation/#enabling">Enabling validation</a></td></tr>
+      <tr><td><code>HttpMessageNotWritableException: Could not write JSON: failed to lazily initialize a collection</code> / infinite recursion</td><td>Returning JPA entities. Return DTOs and fetch what you need inside the service</td><td><a href="/spring-boot/spring-mvc-internals/#message-converters">Message converters</a></td></tr>
+      <tr><td>CORS error in the browser, curl works</td><td>Preflight <code>OPTIONS</code> rejected by Security (enable <code>http.cors()</code>); origin must match scheme + host + port exactly; <code>allowCredentials=true</code> with <code>*</code> is invalid</td><td><a href="/spring-boot/spring-mvc-internals/#cors">CORS</a></td></tr>
+      <tr><td>Unexpected 401/403</td><td>Security TRACE logs; <code>hasRole</code> vs <code>hasAuthority</code> prefix; CSRF on POST; JWT <code>iss</code>/<code>aud</code> mismatch; clock skew on <code>exp</code>; wrong chain matched (<code>securityMatcher</code>)</td><td><a href="/spring-boot/spring-security/#q9-unexpected-401">Unexpected 401 in Spring Security</a></td></tr>
+      <tr><td>Redirects go to <code>http://</code> or the wrong host behind an ALB</td><td><code>X-Forwarded-Proto/Host</code> ignored. Set <code>server.forward-headers-strategy=framework</code> (or <code>native</code>) and trust only the proxy</td><td><a href="/spring-boot/spring-mvc-internals/">Spring MVC internals</a></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="data-issues">
+  <h2>Data layer issues</h2>
+  <p>Data-layer stack traces are diagnosed in full on <a href="/spring-boot/spring-data-jpa/#production-bugs">Spring Data JPA production bugs</a> and <a href="/spring-boot/transactions/">transactions</a>. Turn on the right logs first:</p>
+  <pre>logging.level.org.hibernate.SQL=debug                    # every statement
+logging.level.org.hibernate.orm.jdbc.bind=trace          # bound parameters (never in prod for PII)
+logging.level.org.springframework.transaction=trace      # "Creating new transaction" / "Participating"
+spring.datasource.hikari.leak-detection-threshold=20000  # logs the stack of a connection held &gt; 20s</pre>
+  <table>
+    <thead>
+      <tr><th>Symptom / message</th><th>Likely causes and first move</th><th>Full treatment</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>HikariPool-1 - Connection is not available, request timed out after 30000ms</code></td><td>Slow queries, remote calls inside <code>@Transactional</code>, connection leaks, OSIV, pool too small for concurrency (especially with virtual threads). Thread dump: many threads in <code>HikariPool.getConnection</code>, the holders in socket reads; <code>pg_stat_activity</code> showing <code>idle in transaction</code></td><td><a href="/spring-boot/spring-data-jpa/#bug-hikari-timeout">Hikari timeout</a></td></tr>
+      <tr><td><code>LazyInitializationException: could not initialize proxy - no Session</code></td><td>Lazy association touched outside the transaction. Fetch join, entity graph or DTO projection in the service; keep OSIV off; never "fix" with EAGER</td><td><a href="/spring-boot/spring-data-jpa/#bug-lazy-init">LazyInitializationException</a></td></tr>
+      <tr><td>Slow endpoint issuing hundreds of SQL statements</td><td>N+1. Count statements per request; fetch joins, <code>default_batch_fetch_size</code>, query-count tests</td><td><a href="/spring-boot/spring-data-jpa/#bug-n-plus-one">N+1</a></td></tr>
+      <tr><td>Data not saved, changes lost</td><td>No transaction actually started (self-invocation, private method, object created with <code>new</code>), exception swallowed, class-level <code>readOnly=true</code>, detached entity. Transaction TRACE log shows "Creating new transaction" or nothing</td><td><a href="/spring-boot/transactions/#proxy-pitfalls">Transaction proxy pitfalls</a></td></tr>
+      <tr><td><code>UnexpectedRollbackException: Transaction silently rolled back because it has been marked as rollback-only</code></td><td>Inner <code>REQUIRED</code> method threw a runtime exception (marking the shared transaction), outer caught it and tried to commit. Let it propagate, <code>REQUIRES_NEW</code>, or don't throw for expected outcomes</td><td><a href="/spring-boot/spring-data-jpa/#bug-unexpected-rollback">UnexpectedRollbackException</a></td></tr>
+      <tr><td><code>ObjectOptimisticLockingFailureException</code> spikes</td><td>Concurrent updates on hot rows. Retry with backoff for idempotent operations, return 409, reduce contention with atomic SQL updates</td><td><a href="/spring-boot/spring-data-jpa/#bug-optimistic-lock">Optimistic lock failures</a></td></tr>
+      <tr><td><code>deadlock detected</code> / <code>Deadlock found when trying to get lock</code></td><td>Two transactions lock rows in different order. Consistent lock ordering, shorter transactions, proper indexes, retry on deadlock</td><td><a href="/spring-boot/spring-data-jpa/#locking">Locking</a></td></tr>
+      <tr><td>Duplicate rows on retry or double submit</td><td>No unique constraint, no idempotency key; "check then insert" without a constraint always races</td><td><a href="/spring-boot/spring-data-jpa/#bug-data-integrity">Data integrity violations</a></td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview tip:</b> the classic hard scenario is pool exhaustion during a sale: 180 Tomcat threads waiting in <code>HikariPool.getConnection</code>, 10 threads holding connections while blocked in a <code>RestClient</code> call inside <code>@Transactional</code>, low CPU everywhere. The answer is "who holds the connections and what are they doing?", not "make the pool bigger". Walkthrough on <a href="/spring-boot/spring-data-jpa/#bug-hikari-timeout">Hikari timeout</a>.</div>
+</div>
+
+<hr>
+
+<div id="proxy-issues">
+  <h2>Proxy-based feature issues</h2>
+  <p><code>@Transactional</code>, <code>@Cacheable</code>, <code>@Async</code>, <code>@PreAuthorize</code> and <code>@Retryable</code> all work through a Spring AOP proxy. When one of them "does nothing", the call almost always <strong>did not go through the proxy</strong>. The mechanics and every fix option are on <a href="/spring-boot/aspect-oriented-programming/#proxy-limitations">proxy-based limits</a>.</p>
+  <table>
+    <thead>
+      <tr><th>Symptom</th><th>Likely cause</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Annotation "does nothing"</td><td>Self-invocation (<code>this.method()</code>); <code>private</code> or <code>final</code> method; object created with <code>new</code>; missing <code>@Enable*</code>; final class (Kotlin without the <code>allopen</code>/<code>spring</code> plugin)</td></tr>
+      <tr><td><code>BeanNotOfRequiredTypeException: ... expected to be of type X but was actually of type jdk.proxy...</code></td><td>JDK interface proxy injected by concrete class; inject the interface or use CGLIB proxies</td></tr>
+      <tr><td><code>@Async</code> runs synchronously</td><td>Missing <code>@EnableAsync</code> or self-invocation</td></tr>
+      <tr><td>Scheduled task never runs</td><td>Missing <code>@EnableScheduling</code>; the single scheduler thread is blocked by another job; it throws every run</td></tr>
+      <tr><td>Scheduled task runs N times</td><td>N instances; use <a href="/spring-boot/async-scheduling-events/#shedlock">ShedLock</a></td></tr>
+      <tr><td>Cache always misses</td><td>Self-invocation; key types without <code>equals/hashCode</code>; different key expressions; serialization failure logged at DEBUG (see <a href="/spring-boot/caching/#key-generation">cache keys</a>)</td></tr>
+    </tbody>
+  </table>
+  <p>First move: set a breakpoint or log <code>getClass()</code> of the injected bean (a proxy shows <code>$$SpringCGLIB$$</code> or <code>jdk.proxy</code>), and enable TRACE for the relevant package (<code>org.springframework.transaction</code>, <code>org.springframework.cache</code>).</p>
+</div>
+
+<hr>
+
+<div id="performance-jvm">
+  <h2>Performance and JVM issues</h2>
+
+  <h3>High latency, low CPU</h3>
+  <ul>
+    <li><strong>Symptom:</strong> p99 rises sharply, CPU on app and DB stays low, maybe followed by timeouts and 500s.</li>
+    <li><strong>Likely causes:</strong> threads are <strong>waiting</strong>, not working: connection pool exhaustion, slow downstream HTTP, lock contention, GC pauses, DNS, CPU throttling by the container limit.</li>
+    <li><strong>First commands:</strong>
+      <pre>for i in 1 2 3; do jcmd $(pgrep -f app.jar) Thread.print &gt; td-$i.txt; sleep 7; done
+grep -h -A 12 '"http-nio' td-*.txt | grep 'at ' | sort | uniq -c | sort -rn | head
+asprof -e wall -d 30 -f wall.html &lt;pid&gt;     # wall-clock profile includes waiting time</pre>
+      Check <code>hikaricp.connections.pending</code>, HTTP client pool metrics and the slowest span in a trace.</li>
+    <li><strong>Fix:</strong> the frame shared by most threads in all three dumps is the bottleneck. Typical fixes: move remote calls out of transactions, add timeouts and bulkheads, fix the slow query, remove the lock held during I/O.</li>
+  </ul>
+
+  <h3>High CPU</h3>
+  <ul>
+    <li><strong>First commands:</strong>
+      <pre>top -H -p &lt;pid&gt;                     # per-thread CPU; note the hot thread id, e.g. 23456
+printf '%x\n' 23456                 # 5ba0
+jcmd &lt;pid&gt; Thread.print | grep -A 20 'nid=0x5ba0'
+asprof -e cpu -d 30 -f cpu.html &lt;pid&gt;   # flame graph: the widest frames burn the CPU</pre>
+    </li>
+    <li><strong>Usual causes:</strong> tight loops, regex catastrophic backtracking, JSON serialization of huge objects, excessive logging, inefficient algorithms on large collections, and <strong>GC thrashing</strong> (heap nearly full, the JVM spends its time collecting: check <code>jvm.gc.pause</code> and heap after GC).</li>
+    <li><strong>Fix:</strong> depends on the frame; if the hot threads are GC threads, it is a memory problem, not a CPU problem.</li>
+  </ul>
+
+  <h3>OutOfMemoryError: Java heap space</h3>
+  <ul>
+    <li><strong>First commands:</strong> the dump from <code>-XX:+HeapDumpOnOutOfMemoryError</code> (or <code>jcmd &lt;pid&gt; GC.heap_dump</code>), opened in Eclipse MAT: Leak Suspects, dominator tree, path to GC roots.</li>
+    <li><strong>Usual suspects:</strong> unbounded caches and maps, <code>findAll()</code> on big tables, persistence context in batch loops, huge request bodies or exports built in memory, ThreadLocal leaks.</li>
+    <li><strong>Fix:</strong> see <a href="/spring-boot/production-readiness/#memory-leaks">memory leak suspects</a>. Use <code>-XX:+ExitOnOutOfMemoryError</code> so the instance restarts instead of limping.</li>
+  </ul>
+
+  <h3>Metaspace, native threads and container exit 137</h3>
+  <table>
+    <thead>
+      <tr><th>Signal</th><th>Meaning</th><th>First move</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>OutOfMemoryError: Metaspace</code></td><td>Too many classes: classloader leaks (redeploys, DevTools), runaway dynamic proxies or generated classes</td><td><code>jcmd &lt;pid&gt; VM.classloader_stats</code>, class histogram; heap dump shows classloaders</td></tr>
+      <tr><td><code>OutOfMemoryError: unable to create native thread</code></td><td>Thread explosion (unbounded executors, a new thread per request) or OS/container process limits</td><td>Count threads in a thread dump grouped by name prefix</td></tr>
+      <tr><td><code>OutOfMemoryError: Direct buffer memory</code></td><td>NIO/Netty buffers exceed <code>MaxDirectMemorySize</code></td><td>Check buffer release, Netty leak detection</td></tr>
+      <tr><td>Exit 137, <code>OOMKilled</code>, no Java error</td><td>Container RSS exceeded the limit: heap too big for the limit, or native memory grew</td><td>Lower <code>MaxRAMPercentage</code>; NMT summary; thread counts; direct memory</td></tr>
+      <tr><td>Exit 137 without <code>OOMKilled</code></td><td>SIGKILL after the termination grace period (shutdown too slow or signal not delivered)</td><td>Grace period vs preStop + drain; exec-form entrypoint</td></tr>
+    </tbody>
+  </table>
+  <p>JVM container sizing is on <a href="/spring-boot/production-readiness/#jvm-containers">JVM in containers</a>; OOM kinds in depth on <a href="/java/memory-management/#oom-kinds">Java memory management</a>.</p>
+
+  <h3>GC pauses causing latency spikes</h3>
+  <ul>
+    <li><strong>First commands:</strong> <code>jvm.gc.pause</code> max and count, GC logs (<code>-Xlog:gc*:file=/tmp/gc.log</code>), heap after GC.</li>
+    <li><strong>Fix:</strong> right-size the heap (too small: constant collections; nearly full: long mixed/full GCs), reduce allocation rate (profile with <code>asprof -e alloc</code>), switch to ZGC for low-latency needs, avoid humongous objects in G1 (large arrays over half a region).</li>
+  </ul>
+
+  <h3>Latency degrades over hours, fixed by restart</h3>
+  <ul>
+    <li><strong>Meaning:</strong> something accumulates. A restart "fixing" it is the clue, not the cure.</li>
+    <li><strong>Check, in order:</strong> heap after GC rising (memory leak, more GC time), Hikari active connections never returning to baseline (connection leak), thread count rising (thread leak), cache sizes, file descriptors (<code>lsof -p &lt;pid&gt; | wc -l</code>), metric meter count (high-cardinality tags).</li>
+    <li><strong>Fix:</strong> find and bound the thing that grows; alert on its trend. Workflow on <a href="/spring-boot/production-readiness/#memory-leaks">memory leaks</a>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="integration-issues">
+  <h2>Integration issues</h2>
+
+  <h3>Downstream slow, our service goes down (cascading failure)</h3>
+  <ul>
+    <li><strong>Symptom:</strong> a dependency's latency jumps from 100 ms to 10 s; minutes later our health checks fail and every endpoint times out, even ones that never call that dependency.</li>
+    <li><strong>Likely cause:</strong> no timeout and no bulkhead. Every Tomcat thread ends up blocked on the slow call; requests for healthy endpoints queue behind them. Retries without backoff make the dependency slower still.</li>
+    <li><strong>First commands:</strong> thread dump (most <code>http-nio</code> threads in a socket read under the same client class), client pool metrics, the downstream span in traces.</li>
+    <li><strong>Fix:</strong> connect and read timeouts, a bulkhead (separate pool or semaphore per downstream), a circuit breaker with a fallback, retries only with backoff and jitter. See <a href="/spring-boot/production-readiness/#resilience-basics">resilience basics</a> and <a href="/spring-boot/spring-cloud-microservices/#resilience4j">Resilience4j</a>.</li>
+  </ul>
+
+  <h3>Connection reset / Connection prematurely closed BEFORE response</h3>
+  <ul>
+    <li><strong>Likely cause:</strong> the client pool reuses an idle connection that the server, load balancer or NAT gateway already closed (ALB idle timeout is 60s by default; NAT gateways drop idle flows too).</li>
+    <li><strong>First commands:</strong> correlate failures with idle time (errors after quiet periods); client wire logs; <code>tcpdump</code> shows an RST from the peer.</li>
+    <li><strong>Fix:</strong> evict idle connections on the client before the server/LB idle timeout (Reactor Netty <code>maxIdleTime</code>, Apache HttpClient idle eviction and connection time-to-live); retry idempotent requests once; on the server side, keep-alive timeout longer than the LB's.</li>
+  </ul>
+
+  <h3>SSLHandshakeException: PKIX path building failed</h3>
+  <ul>
+    <li><strong>Message:</strong> <code>javax.net.ssl.SSLHandshakeException: PKIX path building failed: unable to find valid certification path to requested target</code> (the <code>javax.net.ssl</code> package is part of the JDK, not Jakarta EE).</li>
+    <li><strong>Likely causes:</strong> the server's CA is not in the JVM truststore: a private/internal CA, a corporate TLS-inspecting proxy, a server not sending its intermediate certificate, or a slim base image with an outdated CA bundle.</li>
+    <li><strong>First commands:</strong>
+      <pre>openssl s_client -connect partner.example.com:443 -showcerts   # which chain is served?
+java -Djavax.net.debug=ssl:handshake -jar app.jar              # what the JVM trusts and rejects</pre>
+    </li>
+    <li><strong>Fix:</strong> trust the right CA with a Boot <strong>SSL bundle</strong> (Boot 3.1+) and apply it to that client only:
+      <pre>spring:
+  ssl:
+    bundle:
+      pem:
+        partner:
+          truststore:
+            certificate: classpath:certs/partner-ca.pem</pre>
+      <pre>@Bean
+RestClient partnerClient(RestClient.Builder builder, RestClientSsl ssl) {
+    return builder.baseUrl("https://partner.example.com")
+                  .apply(ssl.fromBundle("partner"))     // trust only this CA for this client
+                  .build();
+}</pre>
+      If the server omits its intermediate certificate, the server must fix its chain.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> a "trust all certificates" <code>TrustManager</code> or <code>NoopHostnameVerifier</code> makes the error disappear and the connection open to man-in-the-middle attacks. It also tends to leak from a test config into production.</div>
+
+  <h3>Owned elsewhere</h3>
+  <table>
+    <thead>
+      <tr><th>Symptom</th><th>Likely cause</th><th>Full treatment</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Trace IDs missing in downstream logs</td><td>Client built with <code>RestClient.create()</code> instead of the Boot-configured builder; async boundary without context propagation; missing tracing bridge dependency</td><td><a href="/spring-boot/actuator-observability/#tracing">Tracing</a></td></tr>
+      <tr><td>Messages processed twice or lost</td><td>At-least-once delivery with a non-idempotent consumer; offsets/acks committed before processing; SQS visibility timeout shorter than processing time</td><td><a href="/spring-boot/spring-cloud-microservices/#messaging">Messaging</a>, <a href="/spring-boot/aws-integration/#sqs-sns">SQS/SNS</a></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="deployment-issues">
+  <h2>Deployment and cloud issues</h2>
+  <pre>kubectl get pods -o wide                         # restarts, node, status
+kubectl describe pod order-service-7f9c          # Last State, Reason (OOMKilled), Exit Code, probe failures
+kubectl logs order-service-7f9c --previous       # logs of the crashed container, not the new one
+kubectl get events --sort-by=.lastTimestamp      # probe failures, scheduling, image pulls
+kubectl top pod order-service-7f9c               # memory/CPU vs limits
+kubectl debug -it order-service-7f9c --image=busybox --target=app   # shell next to a distroless app</pre>
+  <table>
+    <thead>
+      <tr><th>Symptom</th><th>Likely cause</th><th>Fix</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>CrashLoopBackOff</code></td><td>Config error at startup (read <code>--previous</code> logs); liveness probe kills the JVM before startup finishes; OOMKilled</td><td>Add a <strong>startupProbe</strong>; fix config; size memory</td></tr>
+      <tr><td>502/503 during deployments</td><td>No preStop, graceful drain or readiness; grace period or deregistration mismatch</td><td><a href="/spring-boot/production-readiness/#graceful-shutdown">Graceful shutdown</a></td></tr>
+      <tr><td>Pods restart when the DB is down</td><td>DB health included in liveness</td><td>DB in readiness only (<a href="/spring-boot/actuator-observability/#health-probes">health probes</a>)</td></tr>
+      <tr><td>ALB marks targets unhealthy</td><td>Health check path/port wrong (management on 8081?), readiness depends on a slow dependency, Security blocking <code>/actuator/health</code></td><td>Align path and port; permit health endpoints</td></tr>
+      <tr><td><code>Unable to load credentials from any of the providers in the chain</code></td><td>No IAM role attached (ECS task role, IRSA or EKS Pod Identity), or region not set</td><td><a href="/spring-boot/aws-integration/#credentials">AWS credentials</a></td></tr>
+      <tr><td><code>AccessDenied</code> from S3/SQS</td><td>Policy missing the action or resource ARN; KMS key policy for encrypted resources; bucket policy deny</td><td>Read the denied action in CloudTrail; least-privilege fix</td></tr>
+      <tr><td>Works locally, fails in the container</td><td>Timezone/locale, file paths, case-sensitive filesystem, missing env vars, memory limit, non-root user cannot write</td><td>Run the same image locally with the same env and limits</td></tr>
+      <tr><td>Only some pods fail</td><td>One node/AZ bad, a pod with stale config, uneven load</td><td>Compare by pod and node in metrics; cordon the node</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="thread-dumps">
+  <h2>Reading a thread dump</h2>
+  <h3>Taking one</h3>
+  <pre>jcmd &lt;pid&gt; Thread.print &gt; td.txt               # preferred; also prints lock info
+jstack -l &lt;pid&gt; &gt; td.txt                        # older tool, same content
+kill -3 &lt;pid&gt;                                    # dump goes to the JVM's stdout (container logs)
+curl -s localhost:8080/actuator/threaddump -H 'Accept: text/plain'
+jcmd &lt;pid&gt; Thread.dump_to_file -format=json /tmp/threads.json   # includes virtual threads (JDK 21)</pre>
+  <p>Always take <strong>three dumps 5-10 seconds apart</strong>: a single dump is a snapshot; a frame that appears in all three is where time is actually spent.</p>
+
+  <h3>Sample excerpt</h3>
+  <pre>"http-nio-8080-exec-42" #87 daemon prio=5 os_prio=0 cpu=812.44ms elapsed=3605.12s nid=0x5b waiting on condition
+   java.lang.Thread.State: TIMED_WAITING (parking)
+        at jdk.internal.misc.Unsafe.park(java.base@21/Native Method)
+        at java.util.concurrent.locks.LockSupport.parkNanos(java.base@21/LockSupport.java:269)
+        ...
+        at com.zaxxer.hikari.util.ConcurrentBag.borrow(ConcurrentBag.java:151)     // waiting for a DB connection
+        at com.zaxxer.hikari.pool.HikariPool.getConnection(HikariPool.java:181)
+        ...
+        at com.shop.orders.OrderService.place(OrderService.java:57)
+
+"http-nio-8080-exec-7" #52 daemon prio=5 os_prio=0 cpu=95.10ms elapsed=3605.10s nid=0x3a waiting for monitor entry
+   java.lang.Thread.State: BLOCKED (on object monitor)
+        at com.shop.pricing.PriceCache.get(PriceCache.java:41)
+        - waiting to lock &lt;0x00000000c3d4e5f0&gt; (a com.shop.pricing.PriceCache)   // contention
+        at com.shop.pricing.PricingService.price(PricingService.java:88)
+
+"pricing-refresh-1" #61 prio=5 os_prio=0 cpu=40.02ms elapsed=3600.00s nid=0x44 runnable
+   java.lang.Thread.State: RUNNABLE
+        at sun.nio.ch.Net.poll(java.base@21/Native Method)
+        at sun.nio.ch.NioSocketImpl.read(java.base@21/NioSocketImpl.java:...)   // waiting on the network
+        ...
+        at com.shop.pricing.PriceCache.reload(PriceCache.java:63)
+        - locked &lt;0x00000000c3d4e5f0&gt; (a com.shop.pricing.PriceCache)          // holds the lock during I/O
+
+"http-nio-8080-exec-12" #57 daemon prio=5 os_prio=0 cpu=60.31ms elapsed=3605.11s nid=0x3f waiting on condition
+   java.lang.Thread.State: WAITING (parking)
+        at jdk.internal.misc.Unsafe.park(java.base@21/Native Method)
+        at java.util.concurrent.locks.LockSupport.park(java.base@21/LockSupport.java:371)
+        ...
+        at java.util.concurrent.LinkedBlockingQueue.take(java.base@21/LinkedBlockingQueue.java:...)
+        at org.apache.tomcat.util.threads.TaskQueue.take(TaskQueue.java:...)      // idle worker: normal</pre>
+  <p>Reading it: <code>exec-7</code> (and probably many like it) is blocked on the <code>PriceCache</code> monitor, held by <code>pricing-refresh-1</code>, which is doing a slow network read inside a <code>synchronized</code> block. <code>exec-42</code> is waiting for a Hikari connection. <code>exec-12</code> is an idle worker waiting for work, which is healthy.</p>
+
+  <h3>States and what they usually mean</h3>
+  <table>
+    <thead>
+      <tr><th>State and frame</th><th>Meaning</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>RUNNABLE</code> in your code</td><td>Actually using CPU (if it is the same frame across dumps, a hot spot)</td></tr>
+      <tr><td><code>RUNNABLE</code> in <code>NioSocketImpl.read</code> / <code>SocketDispatcher.read</code> / <code>Net.poll</code></td><td>Waiting for a DB or HTTP response (the JVM reports native I/O waits as RUNNABLE)</td></tr>
+      <tr><td><code>BLOCKED (on object monitor)</code></td><td>Contention on <code>synchronized</code>; search for the thread with <code>- locked &lt;same address&gt;</code></td></tr>
+      <tr><td><code>TIMED_WAITING (parking)</code> in <code>ConcurrentBag.borrow</code> / <code>HikariPool.getConnection</code></td><td>Pool exhaustion: waiting up to <code>connection-timeout</code> for a connection</td></tr>
+      <tr><td><code>WAITING (parking)</code> in <code>ReentrantLock</code> / <code>Semaphore</code> / <code>CompletableFuture.get</code></td><td>Lock or permit contention, or waiting on another task (no timeout: can hang forever)</td></tr>
+      <tr><td><code>WAITING (parking)</code> in a queue <code>take()</code> under a pool</td><td>Idle pool thread: normal</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Many threads with identical stacks</strong> = the bottleneck. Group with the <code>uniq -c</code> one-liner above or a tool such as fastThread.</li>
+    <li><strong>Deadlocks:</strong> <code>jcmd Thread.print</code> and <code>jstack</code> detect classic monitor/lock deadlocks and print "Found one Java-level deadlock" with the cycle; Arthas <code>thread -b</code> finds the thread blocking others.</li>
+    <li><strong>Thread count by name prefix</strong> shows leaks: 4,000 <code>pool-37-thread-*</code> threads mean an executor created per request.</li>
+    <li><strong>Virtual threads</strong> do not appear in <code>jstack</code> output; use the JSON <code>Thread.dump_to_file</code> format.</li>
+  </ul>
+  <p>Thread dumps from the JVM angle (all states, tools): <a href="/java/memory-management/#thread-dump">Java memory management: thread dumps</a>.</p>
+</div>
+
+<hr>
+
+<div id="postmortem">
+  <h2>Postmortem template</h2>
+  <p>A <strong>blameless postmortem</strong> asks how the system allowed the failure, not who caused it. Write one per real incident, and one per incident you study for interviews: it doubles as your story bank.</p>
+  <pre>Title:        Checkout 500s during flash sale
+Date / duration / severity:   2026-03-14, 14:05-14:47 (42 min), SEV-2
+Impact:       31% of checkout requests failed; ~2,300 orders lost; 40% of monthly SLO budget
+Detection:    alert on checkout error rate &gt; 5% at 14:09 (4 min after onset)
+
+Timeline:     14:05 p99 200 ms -&gt; 30 s     14:09 alert fires, on-call paged
+              14:18 thread dumps: threads waiting on Hikari, holders in payment HTTP call
+              14:25 mitigation: payment read timeout 2 s, circuit breaker on
+              14:47 error rate normal
+
+Root cause (5 whys):
+  Why 500s?             Hikari connection timeout after 30 s
+  Why no connections?   all 10 held by requests waiting on the payment service
+  Why held so long?     payment call inside @Transactional, no read timeout
+  Why slow payment?     provider degraded under sale load
+  Why not caught?       no timeout standard, no load test against a slow dependency
+
+Went well:    fast detection, thread dumps pointed at the cause
+Went badly:   no runbook for pool exhaustion, rollback impossible (not a deploy)
+
+Action items (owner, due):
+  Move payment call out of the transaction (A. Rao, 03-21)
+  Timeouts and circuit breakers on all outbound clients (platform team, 03-28)
+  Alert on hikaricp pending &gt; 0 for 1 min (on-call, 03-17)
+  Chaos test: slow payment provider in staging (QA, 04-04)
+  Runbook entry: pool exhaustion (A. Rao, 03-18)</pre>
+  <ul>
+    <li>Action items need an owner and a date, and should cover <strong>fix, test, alert, runbook, design change</strong>.</li>
+    <li>Measure detection time and mitigation time separately; mitigation speed is usually the cheaper improvement.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet: first moves</h2>
+  <table>
+    <thead>
+      <tr><th>Symptom</th><th>First move</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Bean missing or wrong bean</td><td><code>--debug</code>, <code>/actuator/conditions</code>, <code>/actuator/beans</code></td></tr>
+      <tr><td>Wrong config value</td><td><code>/actuator/env/{prop}</code></td></tr>
+      <tr><td>404</td><td><code>/actuator/mappings</code>, package scan, context path, trailing slash</td></tr>
+      <tr><td>401/403</td><td>Security TRACE logs</td></tr>
+      <tr><td><code>NoSuchMethodError</code></td><td><code>dependency:tree -Dverbose</code>, remove pinned versions</td></tr>
+      <tr><td>Slow and low CPU</td><td>3 thread dumps; Hikari pending; trace spans</td></tr>
+      <tr><td>High CPU</td><td><code>top -H</code> + thread dump, or async-profiler</td></tr>
+      <tr><td>Memory growth</td><td>Heap-after-GC metric, class histogram, heap dump, MAT</td></tr>
+      <tr><td>Exit 137</td><td><code>kubectl describe pod</code>: OOMKilled? Container memory vs <code>MaxRAMPercentage</code>, NMT</td></tr>
+      <tr><td>502 on deploy</td><td>Graceful shutdown, preStop, readiness, keep-alive vs ALB idle timeout</td></tr>
+      <tr><td>PKIX / SSL error</td><td><code>openssl s_client -showcerts</code>, SSL bundle</td></tr>
+      <tr><td>AWS AccessDenied / no credentials</td><td>Task role / Pod Identity / IRSA, policy ARNs, region</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#q1-debugging-method">Recite the 7-step debugging method.</a></li>
+    <li><a href="#debugging-method">Which Actuator endpoints and JDK tools would you use for beans, properties, threads, memory and CPU?</a></li>
+    <li><a href="#startup-failures">How do you diagnose <code>NoSuchMethodError</code> at startup?</a></li>
+    <li><a href="#startup-failures">The app takes 60 seconds to start. Where do you look?</a></li>
+    <li><a href="#web-issues">An endpoint that exists returns 404. What do you check?</a></li>
+    <li><a href="#data-issues">You see <code>HikariPool ... Connection is not available</code>. List 6 causes and how you would confirm each.</a></li>
+    <li><a href="#data-issues"><code>@Transactional</code> changes are not persisted. Give 5 possible causes.</a></li>
+    <li><a href="#proxy-issues">Why does an annotation like <code>@Cacheable</code> sometimes do nothing?</a></li>
+    <li><a href="#q2-latency-low-cpu">How do you find the cause of high latency with low CPU?</a></li>
+    <li><a href="#q3-high-cpu">How do you find which code is burning CPU?</a></li>
+    <li><a href="#q4-oom-kinds">Container exits with 137 and no <code>OutOfMemoryError</code>. What now?</a></li>
+    <li><a href="#q5-degrades-over-hours">Latency degrades over hours and a restart fixes it. What do you suspect?</a></li>
+    <li><a href="#q6-cascading-failure">How does a slow downstream take down your service, and how do you prevent it?</a></li>
+    <li><a href="#integration-issues">What causes <code>Connection reset</code> on pooled HTTP connections?</a></li>
+    <li><a href="#q7-pkix">How do you fix <code>PKIX path building failed</code> properly?</a></li>
+    <li><a href="#deployment-issues">502s during each deploy on EKS behind an ALB: where do you look?</a></li>
+    <li><a href="#deployment-issues">Pods are in <code>CrashLoopBackOff</code>. What are your first commands?</a></li>
+    <li><a href="#q8-thread-dump">How do you read a thread dump, and what do BLOCKED, WAITING and RUNNABLE tell you?</a></li>
+    <li><a href="#postmortem">What goes into a blameless postmortem?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="debugging-troubleshooting-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-debugging-method">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">Walk me through your debugging method for a production incident.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">I define the symptom precisely, ask what changed, locate the failing layer by elimination, gather evidence (logs by trace ID, metrics, traces, thread or heap dumps), and test one hypothesis at a time. As soon as I understand enough to act, I <strong>mitigate first</strong> (rollback, scale, feature flag, circuit breaker) and only then chase the root cause. I close with a fix, a test that reproduces it, an alert that would have caught it earlier, and a blameless postmortem.</p>
+      <h4>The seven steps applied to one incident</h4>
+      <ol>
+        <li><strong>Symptom:</strong> checkout p99 from 200 ms to 30 s at 14:05, then 500s; all pods; only endpoints that touch the database.</li>
+        <li><strong>What changed:</strong> no deploy; traffic 3x (flash sale); payment provider status page shows degradation.</li>
+        <li><strong>Layer:</strong> app CPU low, DB CPU low, so threads are waiting: data/pool or downstream.</li>
+        <li><strong>Evidence:</strong> <code>hikaricp.connections.pending</code> high; thread dumps show 180 threads in <code>HikariPool.getConnection</code> and 10 in a socket read under the payment client inside <code>@Transactional</code>.</li>
+        <li><strong>Hypothesis:</strong> connections are held during the slow payment call. Confirmed by trace spans (payment span 25 s inside the transaction span).</li>
+        <li><strong>Mitigate:</strong> drop the payment read timeout to 2 s via config, open the circuit breaker, queue payments for retry.</li>
+        <li><strong>Fix and prevent:</strong> move the payment call out of the transaction, timeouts standard for all clients, alert on pool pending, chaos test, postmortem.</li>
+      </ol>
+      <h4>Habits that matter</h4>
+      <ul>
+        <li>Write down the timeline as you go; it becomes the postmortem.</li>
+        <li>Change one thing at a time; otherwise you cannot tell which change helped.</li>
+        <li>Capture evidence (dumps, logs) <strong>before</strong> restarting: a restart destroys it.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "My first goal is to stop the bleeding, my second is to understand it, and my third is to make sure we would catch it in minutes next time. And I always grab thread dumps before anyone restarts the pods."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-latency-low-cpu">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">Latency is high but CPU is low. How do you find the cause?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Low CPU with high latency means threads are <strong>waiting</strong>, not computing. I take three thread dumps 5-10 seconds apart and group the request threads by stack: the frame most of them share in all three dumps is the bottleneck, typically <code>HikariPool.getConnection</code> (pool exhaustion), a socket read under an HTTP client (slow downstream), a <code>BLOCKED</code> monitor (lock contention) or GC. I confirm with pool metrics and trace spans.</p>
+      <h4>What each finding means</h4>
+      <table>
+        <thead>
+          <tr><th>Most threads in</th><th>Diagnosis</th><th>Confirm with</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>HikariPool.getConnection</code></td><td>Pool exhausted; look at what the connection holders do</td><td><code>hikaricp.connections.pending</code>, <code>pg_stat_activity</code></td></tr>
+          <tr><td>Socket read under <code>RestClient</code>/<code>WebClient</code>/JDBC driver</td><td>Slow downstream or slow query</td><td>Trace spans, slow query log</td></tr>
+          <tr><td><code>BLOCKED</code> on one monitor</td><td>Lock contention, often a lock held during I/O</td><td>Thread holding <code>- locked &lt;addr&gt;</code></td></tr>
+          <tr><td>HTTP client pool lease</td><td>Client pool too small (Apache HC5 default 5 per route)</td><td>Client pool pending metrics</td></tr>
+          <tr><td>Nothing obvious, all idle</td><td>The wait is outside the app: GC pauses, CPU throttling, LB, DNS</td><td><code>jvm.gc.pause</code>, container throttling metrics, client-side timings</td></tr>
+        </tbody>
+      </table>
+      <h4>Tools</h4>
+      <ul>
+        <li>Wall-clock profiling (<code>asprof -e wall</code>) shows where time goes including waiting, unlike a CPU profile.</li>
+        <li>Traces show which span grew; compare a slow and a fast trace for the same endpoint.</li>
+      </ul>
+      <div class="warn-box"><b>Pitfall:</b> scaling out or adding threads in response. If the shared resource is the database, more pods and threads add more waiters and can tip the DB over.</div>
+      <div class="ans-insight">Interview differentiator: "A CPU profile is useless for this symptom because waiting threads do not burn CPU. Thread dumps or a wall-clock profile show where the time is actually spent, and the shared frame across three dumps is almost always the answer."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-high-cpu">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">CPU is at 100% on all pods. How do you find out why?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">I find which threads burn the CPU and what they are executing. Either <code>top -H</code> to get the hot native thread IDs, convert them to hex and match <code>nid=0x...</code> in a thread dump, or, better, a 30-second async-profiler CPU flame graph, which shows the hot code paths directly. If the hot threads are GC threads, it is actually a memory problem: the heap is nearly full and the JVM is collecting constantly.</p>
+      <h4>Commands</h4>
+      <pre>top -H -p &lt;pid&gt;                          # per-thread CPU
+printf '%x\n' 23456                      # 5ba0
+jcmd &lt;pid&gt; Thread.print | grep -A 25 'nid=0x5ba0'
+asprof -e cpu -d 30 -f /tmp/cpu.html &lt;pid&gt;
+jcmd &lt;pid&gt; GC.heap_info                  # heap nearly full? then it is GC thrashing</pre>
+      <h4>Usual causes</h4>
+      <ul>
+        <li><strong>GC thrashing:</strong> heap after GC near max; <code>jvm.gc.pause</code> total climbing. Fix the leak or the allocation rate, or size the heap.</li>
+        <li><strong>Regex catastrophic backtracking</strong> on user input (nested quantifiers such as <code>(a+)+</code>).</li>
+        <li><strong>Serialization</strong> of huge object graphs (returning entities with big collections, logging whole objects).</li>
+        <li><strong>Excessive logging</strong> (DEBUG left on, string building in hot paths).</li>
+        <li><strong>Algorithmic:</strong> O(n^2) over growing collections, tight retry or polling loops without sleep.</li>
+      </ul>
+      <h4>Mitigation while investigating</h4>
+      <ul>
+        <li>Scale out if the cause is load; roll back if it started with a deploy; disable the feature flag behind the hot path.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "First question: is it my code or the garbage collector? GC thread names in top or a near-full heap send me down the memory path; otherwise a flame graph usually points to one wide frame within minutes."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-oom-kinds">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">OutOfMemoryError: heap space vs Metaspace vs a container exit 137. How do you tell them apart and handle each?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A <strong>heap OOM</strong> is a Java error with a heap dump available: too many live objects, analyzed in MAT. A <strong>Metaspace OOM</strong> is also a Java error, but about too many classes (classloader leaks, runaway generated proxies). <strong>Exit 137 with OOMKilled</strong> is not a Java error at all: the kernel killed the process because total RSS (heap plus native memory) exceeded the container limit, so nothing is logged and the fix is in sizing or native memory, not the heap.</p>
+      <h4>Side by side</h4>
+      <table>
+        <thead>
+          <tr><th>Signal</th><th>Evidence</th><th>Investigation</th><th>Typical fix</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>Java heap space</code></td><td>Stack trace in logs, <code>.hprof</code> written</td><td>MAT dominator tree, GC roots</td><td>Bound caches, paginate, chunk batch jobs</td></tr>
+          <tr><td><code>GC overhead limit exceeded</code></td><td>Same family: GC recovers almost nothing</td><td>Same as heap</td><td>Same as heap</td></tr>
+          <tr><td><code>Metaspace</code></td><td>Java error; class count rising</td><td><code>VM.classloader_stats</code>, class histogram</td><td>Fix classloader leak or generated-class source; cap <code>MaxMetaspaceSize</code></td></tr>
+          <tr><td><code>unable to create native thread</code></td><td>Thread count in thousands</td><td>Thread dump grouped by name</td><td>Bounded executors</td></tr>
+          <tr><td>Exit 137, <code>OOMKilled</code></td><td>No Java log; <code>kubectl describe pod</code></td><td>NMT summary, thread count, direct memory</td><td>Lower <code>MaxRAMPercentage</code> or raise the limit</td></tr>
+          <tr><td>Exit 137, not OOMKilled</td><td>Killed at end of grace period</td><td>Shutdown logs</td><td>Grace period, exec-form entrypoint</td></tr>
+        </tbody>
+      </table>
+      <h4>Make the next one diagnosable</h4>
+      <pre>-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/dumps    # a mounted volume, not the container FS
+-XX:+ExitOnOutOfMemoryError
+-XX:NativeMemoryTracking=summary                           # small overhead; enables VM.native_memory</pre>
+      <div class="ans-insight">Interview differentiator: "The first question for any memory incident is who killed the process: the JVM or the kernel. A Java OOM gives me a heap dump; a kernel OOMKill gives me nothing, so I compare RSS against heap and use Native Memory Tracking to find the rest."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-degrades-over-hours">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">Latency degrades over hours and a restart fixes it. What do you suspect and how do you prove it?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Something accumulates over time, so I suspect a leak: memory (heap after GC rising, more GC time), connections (pool active count never returns to baseline), threads, file descriptors, cache size or metric meters. I prove it by plotting each of those against uptime, comparing a fresh pod with an old one side by side, and then drilling in with a class histogram diff or heap dump for memory, leak detection for connections, or a thread dump for threads.</p>
+      <h4>Checks in order</h4>
+      <table>
+        <thead>
+          <tr><th>Resource</th><th>Signal</th><th>Drill-down</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Heap</td><td>Heap-after-GC floor rising, GC time rising</td><td><code>GC.class_histogram</code> diff, heap dump in MAT</td></tr>
+          <tr><td>DB connections</td><td>Hikari active creeping up when idle</td><td><code>leak-detection-threshold</code> logs the stack of the borrower</td></tr>
+          <tr><td>Threads</td><td><code>jvm.threads.live</code> rising</td><td>Thread dump grouped by name prefix</td></tr>
+          <tr><td>File descriptors</td><td><code>process.files.open</code> rising</td><td><code>lsof -p &lt;pid&gt;</code></td></tr>
+          <tr><td>Caches / sessions</td><td>Cache size, active sessions</td><td>Cache metrics, session config</td></tr>
+          <tr><td>Metrics</td><td>Meter count growing</td><td><code>/actuator/metrics</code> names and tag values</td></tr>
+        </tbody>
+      </table>
+      <ul>
+        <li>Mitigation while you investigate: scheduled rolling restarts buy time but are not a fix; keep one old pod out of rotation for evidence.</li>
+        <li>Common Spring culprits: hand-rolled <code>ConcurrentHashMap</code> caches, ThreadLocals not cleared, long persistence contexts in scheduled jobs, high-cardinality tags. See <a href="/spring-boot/production-readiness/#memory-leaks">memory leaks</a>.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "'A restart fixes it' tells me the problem is state that grows with uptime. I compare an old pod with a new one on every resource metric; whatever differs most is my lead, and the drill-down tool follows from the resource."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-cascading-failure">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">A downstream service became slow and it brought our service down. Explain the cascading failure and how to prevent it.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">With thread-per-request, every call to the slow dependency holds a Tomcat thread for the full wait. With no timeout, threads accumulate until all 200 are blocked; then requests for <strong>unrelated</strong> endpoints queue, health checks time out, the pod is marked unready or restarted, and the load shifts to the remaining pods, which fail the same way. Retries make it worse by multiplying load on the dependency. Prevention is layered: timeouts, bulkheads, circuit breakers with fallbacks, and retries only with backoff and jitter.</p>
+      <h4>Timeline of the failure</h4>
+      <pre>t0   inventory p99: 100 ms -&gt; 10 s
+t+1m 150 of 200 Tomcat threads blocked in inventory calls (no read timeout)
+t+2m all 200 blocked; /orders/{id} (no inventory call) now queues too
+t+3m readiness probe times out -&gt; pods pulled -&gt; remaining pods get more load
+t+5m client retries triple the request rate -&gt; inventory slower still</pre>
+      <h4>Defences, in order of importance</h4>
+      <ol>
+        <li><strong>Timeouts</strong> on connect, read and pool acquire, derived from the dependency's p99 and your own SLO.</li>
+        <li><strong>Bulkhead:</strong> cap concurrent calls to inventory (semaphore or separate pool) so it can hold at most, say, 30 threads.</li>
+        <li><strong>Circuit breaker:</strong> after a failure/slow-call threshold, fail fast and probe for recovery; <a href="/spring-boot/spring-cloud-microservices/#resilience4j">Resilience4j</a> also offers a slow-call rate threshold.</li>
+        <li><strong>Fallback:</strong> cached stock level, "availability unknown", or accept the order and reserve asynchronously.</li>
+        <li><strong>Retries</strong> with exponential backoff and jitter, limited attempts, only for idempotent calls; respect a retry budget.</li>
+        <li><strong>Health checks</strong> must not depend on the downstream (liveness especially).</li>
+      </ol>
+      <div class="ans-insight">Interview differentiator: "A dead dependency is easy, because connections fail fast. A slow one is what kills you, because it converts its latency into your thread exhaustion. Timeouts and bulkheads make sure a dependency can only take its own share of my capacity down with it."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-pkix">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">Calls to a partner API fail with SSLHandshakeException: PKIX path building failed. What do you do?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The JVM could not build a chain from the server's certificate to a CA in its truststore. I check which chain the server actually presents with <code>openssl s_client -showcerts</code>, and what the JVM rejects with <code>-Djavax.net.debug=ssl:handshake</code>. The usual causes are a private or corporate CA, a TLS-inspecting proxy, or a server that does not send its intermediate certificate. The fix is to trust that specific CA for that client with a Spring Boot SSL bundle (or fix the server's chain), never to disable verification.</p>
+      <h4>Diagnosis</h4>
+      <ul>
+        <li>Works with <code>curl</code> on the host but not in the container: the image's CA bundle differs, or curl uses the OS store while Java uses its own <code>cacerts</code>.</li>
+        <li>Only in the corporate network: a TLS-inspecting proxy re-signs traffic with the company CA.</li>
+        <li>Chain shown by <code>openssl</code> stops at the leaf: missing intermediate, a server-side fix.</li>
+        <li>Started on a specific date: the partner rotated to a new CA, or a certificate expired (that gives a different message: <code>CertificateExpiredException</code>).</li>
+      </ul>
+      <h4>Fix with an SSL bundle</h4>
+      <pre>spring:
+  ssl:
+    bundle:
+      pem:
+        partner:
+          truststore:
+            certificate: file:/etc/certs/partner-ca.pem    # mounted from a secret</pre>
+      <pre>@Bean
+RestClient partnerClient(RestClient.Builder builder, RestClientSsl ssl) {
+    return builder.baseUrl("https://partner.example.com")
+                  .apply(ssl.fromBundle("partner"))
+                  .build();
+}</pre>
+      <ul>
+        <li>Scoped trust: only this client trusts the partner CA, unlike importing it into the global <code>cacerts</code>.</li>
+        <li>Mutual TLS uses the same bundle with a <code>keystore</code> section; <code>WebClientSsl</code> is the reactive equivalent.</li>
+        <li>Alert on certificate expiry (Actuator exposes SSL bundle validity in Boot 3.4+ health/info, or use external monitoring).</li>
+      </ul>
+      <div class="warn-box"><b>Pitfall:</b> "trust all" <code>TrustManager</code> code copied from the internet. It silently disables server authentication, so anyone on the path can impersonate the partner and read the traffic.</div>
+      <div class="ans-insight">Interview differentiator: "PKIX means a trust problem, not a network problem. I find out which CA is missing and why, then trust exactly that CA for exactly that client with an SSL bundle, so the fix is visible in configuration and does not weaken every other connection."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-thread-dump">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">How do you read a thread dump?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">I take three dumps a few seconds apart, ignore idle pool threads, and group the request threads (<code>http-nio-*</code>) by state and top frames. Many threads with the same stack in every dump are the bottleneck. Then I interpret the state: <code>BLOCKED</code> means monitor contention, so I find the thread that holds the lock; <code>WAITING/TIMED_WAITING (parking)</code> in a pool means waiting for a resource such as a Hikari connection; <code>RUNNABLE</code> in a socket read means waiting on the network, not using CPU.</p>
+      <h4>Step by step</h4>
+      <ol>
+        <li><strong>Take three:</strong> <code>jcmd &lt;pid&gt; Thread.print</code> every 5-10 s (JSON <code>Thread.dump_to_file</code> for virtual threads).</li>
+        <li><strong>Count by name prefix:</strong> 200 <code>http-nio</code> threads all busy? 4,000 <code>pool-N-thread</code> threads? (a thread leak).</li>
+        <li><strong>Group by stack:</strong> <code>sort | uniq -c</code> over the top frames; read from the top (what it is doing now) down to your package (why).</li>
+        <li><strong>Follow locks:</strong> for <code>waiting to lock &lt;0x...c3d4e5f0&gt;</code>, search for <code>locked &lt;0x...c3d4e5f0&gt;</code> to find the holder and what it is doing.</li>
+        <li><strong>Check for deadlocks:</strong> the dump prints "Found one Java-level deadlock" with the cycle.</li>
+        <li><strong>Compare across dumps:</strong> a thread stuck on the same frame in all three is stuck; one that moves is just busy.</li>
+      </ol>
+      <h4>Recognizing the classics</h4>
+      <pre>TIMED_WAITING (parking) ... ConcurrentBag.borrow / HikariPool.getConnection   -&gt; pool exhausted
+BLOCKED (on object monitor) - waiting to lock &lt;X&gt;                           -&gt; contention on X
+RUNNABLE ... NioSocketImpl.read under a JDBC driver or HTTP client           -&gt; slow DB / downstream
+WAITING (parking) ... CompletableFuture.get (no timeout)                     -&gt; possible hang
+WAITING (parking) ... TaskQueue.take / LinkedBlockingQueue.take              -&gt; idle worker, fine</pre>
+      <ul>
+        <li>In the pool exhaustion case, the important threads are the few <em>holding</em> connections: their stacks show what they do while holding them (often an HTTP call inside <code>@Transactional</code>).</li>
+        <li>A <code>RUNNABLE</code> thread in your own code across all dumps is a CPU hot spot; correlate with <code>top -H</code> via the <code>nid</code>.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I read thread dumps statistically, not line by line: count, group, compare across three dumps. The crowd tells me where requests are stuck, and the few threads holding the contended resource tell me why."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q9-incident-story">
+    <summary><span class="qa-q-num">Q9</span><span class="qa-q-text">Tell me about a production issue you debugged.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Pick a real incident and tell it with the structure of a postmortem: context and impact in numbers, how it was detected, how you narrowed it down (the method), the mitigation, the root cause, and what you changed so it cannot recur. Interviewers listen for ownership, a systematic method, evidence-driven decisions and lasting prevention, more than for the bug itself.</p>
+      <h4>Structure (about 3 minutes)</h4>
+      <ol>
+        <li><strong>Context (20 s):</strong> service, scale, your role. "Order service, 2k req/s, I was on call."</li>
+        <li><strong>Symptom and impact (20 s):</strong> "502s on every deploy, about 1% of requests for 30 seconds, customers saw failed checkouts."</li>
+        <li><strong>Investigation (60 s):</strong> what changed, which layer, what evidence ruled things out. "ALB logs showed target_status_code '-', so the connection closed before a response; it lined up with pod termination."</li>
+        <li><strong>Mitigation and fix (40 s):</strong> "preStop sleep, grace period 60s, keep-alive timeout above the ALB idle timeout, readiness gates."</li>
+        <li><strong>Prevention and learning (30 s):</strong> "a rolling-restart load test in CI, a deploy error-rate alert, and the settings in our service template."</li>
+      </ol>
+      <h4>Good incident types to prepare</h4>
+      <ul>
+        <li>Pool exhaustion from a remote call inside a transaction (<a href="#data-issues">data issues</a>).</li>
+        <li>502s during deploys (<a href="/spring-boot/production-readiness/#graceful-shutdown">graceful shutdown</a>).</li>
+        <li>Memory creep from an unbounded cache (<a href="/spring-boot/production-readiness/#memory-leaks">memory leaks</a>).</li>
+        <li>Cascading failure from a slow downstream (<a href="#q6-cascading-failure">Q6</a>).</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I always end with what changed in the system, not just in the code: the alert, the test, the template. That's the difference between fixing a bug and fixing the class of bug."</div>
+    </div>
+  </details>
+</div>

@@ -1,0 +1,1204 @@
+---
+title: "Spring Boot @Async, @Scheduled, Events, ShedLock & Retry – Interview Guide"
+description: "Spring Boot interview guide to @Async and thread pool configuration, exception handling and context propagation, @Scheduled with fixedRate, fixedDelay and cron, running jobs safely across instances with ShedLock, Quartz and SKIP LOCKED, application events and @TransactionalEventListener, retries with exponential backoff, and method validation."
+heading: "@Async, @Scheduled, Events & Retry in Spring Boot"
+nav: "Async, Scheduling & Events"
+---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong><code>@Async</code>:</strong> with <code>@EnableAsync</code>, a proxy submits the call to an executor and returns immediately; return <code>void</code> or <code>CompletableFuture&lt;T&gt;</code>.</li>
+    <li><strong>Proxy rules:</strong> self-invocation, <code>private</code> and <code>final</code> methods run synchronously on the caller's thread.</li>
+    <li><strong>Default Boot executor:</strong> <code>applicationTaskExecutor</code>, a <code>ThreadPoolTaskExecutor</code> with 8 core threads and an unbounded queue, so it never grows beyond 8 threads.</li>
+    <li><strong>Pool growth:</strong> core threads first, then the queue, then extra threads up to max, then rejection.</li>
+    <li><strong>Async exceptions:</strong> <code>void</code> methods go to <code>AsyncUncaughtExceptionHandler</code>; <code>CompletableFuture</code> completes exceptionally for the caller.</li>
+    <li><strong>Context:</strong> transactions, <code>SecurityContext</code>, MDC and request scope do not follow the task to the new thread; copy them with a <code>TaskDecorator</code>.</li>
+    <li><strong><code>@Scheduled</code>:</strong> <code>fixedRate</code> (start to start), <code>fixedDelay</code> (end to start), <code>cron</code> (6 fields, seconds first). Default scheduler pool size is 1.</li>
+    <li><strong>No self-overlap:</strong> with the default <code>ThreadPoolTaskScheduler</code>, the same scheduled method never runs concurrently with itself; late fixed-rate runs start late, not in parallel.</li>
+    <li><strong>N instances:</strong> every instance runs every job; use ShedLock, leader election, Quartz clustering or an external scheduler, and make the job idempotent.</li>
+    <li><strong>ShedLock:</strong> an atomic <code>UPDATE ... WHERE lock_until &lt;= now</code> in a shared table; <code>lockAtMostFor</code> covers crashed nodes, <code>lockAtLeastFor</code> covers clock skew and short jobs.</li>
+    <li><strong><code>@EventListener</code>:</strong> synchronous, same thread and same transaction by default; exceptions reach the publisher.</li>
+    <li><strong><code>@TransactionalEventListener</code>:</strong> runs at a transaction phase, <code>AFTER_COMMIT</code> by default; events are in-memory and lost on a crash, so use an outbox for durability.</li>
+    <li><strong>Retry:</strong> only idempotent operations and transient failures, with exponential backoff and jitter, outside the transaction boundary.</li>
+    <li><strong>Method validation:</strong> <code>@Validated</code> on a bean plus constraints on parameters throws <code>ConstraintViolationException</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="async-basics">
+  <h2>@Async: how it works</h2>
+  <p><code>@EnableAsync</code> registers an <code>AsyncAnnotationBeanPostProcessor</code>, which wraps beans having <code>@Async</code> methods in a <strong>proxy</strong>. When a caller invokes the method through the proxy, an <code>AsyncExecutionInterceptor</code> wraps the call in a task, submits it to a <code>TaskExecutor</code> and returns to the caller immediately.</p>
+  <pre>  caller thread                     proxy                           executor thread
+  -------------                     -----                           ---------------
+  notifier.sendWelcome(user) ---&gt;  AsyncExecutionInterceptor
+                                    submit(task) -----------------&gt; target.sendWelcome(user)
+  &lt;--- returns immediately (void or CompletableFuture)</pre>
+  <pre>@Configuration
+@EnableAsync
+public class AsyncConfig { }
+
+@Service
+public class NotificationService {
+
+    @Async                                                   // fire and forget
+    public void sendWelcomeEmail(User user) { mailClient.send(user.email(), "Welcome"); }
+
+    @Async("reportExecutor")                                 // explicit executor bean name
+    public CompletableFuture&lt;Report&gt; buildReport(long accountId) {
+        Report report = reportGenerator.generate(accountId);
+        return CompletableFuture.completedFuture(report);    // Spring completes the proxy's future with this value
+    }
+}</pre>
+  <h3>Return types</h3>
+  <table>
+    <thead>
+      <tr><th>Return type</th><th>Behavior</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>void</code></td><td>Fire and forget; exceptions go to <code>AsyncUncaughtExceptionHandler</code></td></tr>
+      <tr><td><code>CompletableFuture&lt;T&gt;</code></td><td>Preferred; caller composes, waits, handles errors</td></tr>
+      <tr><td><code>Future&lt;T&gt;</code></td><td>Works, but only blocking <code>get()</code></td></tr>
+      <tr><td><code>ListenableFuture&lt;T&gt;</code></td><td>Deprecated since Spring Framework 6.0; use <code>CompletableFuture</code></td></tr>
+      <tr><td>Any other type (<code>Report</code>)</td><td>The caller receives <code>null</code>: the real value is lost</td></tr>
+    </tbody>
+  </table>
+  <h3>Proxy rules (same as <code>@Transactional</code> and <code>@Cacheable</code>)</h3>
+  <p>The async-specific consequence of bypassing the proxy: the method <strong>runs synchronously on the caller's thread</strong>, silently. That happens with self-invocation (<code>this.sendWelcomeEmail(...)</code>), <code>private</code>/<code>final</code>/<code>static</code> methods, objects created with <code>new</code>, or a missing <code>@EnableAsync</code>. The short fix is to put the async method in another bean; the general mechanics and every fix option are in <a href="/spring-boot/aspect-oriented-programming/#proxy-limitations">Proxy-based limits</a>.</p>
+  <pre>// Wrong: self-invocation, runs on the caller's thread
+@Service
+public class SignupService {
+    public void register(User user) {
+        repository.save(user);
+        sendWelcomeEmail(user);                 // this.sendWelcomeEmail(): no proxy, no async
+    }
+    @Async
+    public void sendWelcomeEmail(User user) { ... }
+}
+
+// Right: async work lives in another bean
+@Service
+public class SignupService {
+    private final NotificationService notifications;
+    public SignupService(NotificationService notifications) { this.notifications = notifications; }
+
+    public void register(User user) {
+        repository.save(user);
+        notifications.sendWelcomeEmail(user);   // through the proxy: runs on the executor
+    }
+}</pre>
+  <div class="tip-box"><b>Interview tip:</b> a quick runtime check: log <code>Thread.currentThread().getName()</code> inside the method; if it prints <code>http-nio-8080-exec-3</code> instead of <code>task-1</code>, the call did not go through the proxy.</div>
+</div>
+
+<hr>
+
+<div id="async-executor">
+  <h2>The @Async executor: defaults and custom pools</h2>
+  <h3>What Spring Boot gives you</h3>
+  <p>Spring Boot auto-configures a <code>ThreadPoolTaskExecutor</code> named <code>applicationTaskExecutor</code> (alias <code>taskExecutor</code>) and <code>@Async</code> uses it by default:</p>
+  <table>
+    <thead>
+      <tr><th>Property</th><th>Default</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>spring.task.execution.pool.core-size</code></td><td>8</td></tr>
+      <tr><td><code>spring.task.execution.pool.max-size</code></td><td><code>Integer.MAX_VALUE</code></td></tr>
+      <tr><td><code>spring.task.execution.pool.queue-capacity</code></td><td><code>Integer.MAX_VALUE</code> (unbounded)</td></tr>
+      <tr><td><code>spring.task.execution.pool.keep-alive</code></td><td>60s</td></tr>
+      <tr><td><code>spring.task.execution.pool.allow-core-thread-timeout</code></td><td>true</td></tr>
+      <tr><td><code>spring.task.execution.thread-name-prefix</code></td><td><code>task-</code></td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Pitfall:</b> with the unbounded default queue the pool <strong>never grows beyond 8 threads</strong>, whatever <code>max-size</code> says, and nothing is ever rejected (why: <a href="#thread-pool-growth">how ThreadPoolExecutor grows</a>). Under load, tasks pile up in memory until latency explodes or the heap runs out. Always set a bounded <code>queue-capacity</code>.</div>
+  <pre>spring.task.execution.pool.core-size=8
+spring.task.execution.pool.max-size=32
+spring.task.execution.pool.queue-capacity=500           # bounded: max-size can finally take effect
+spring.task.execution.thread-name-prefix=async-
+spring.task.execution.shutdown.await-termination=true
+spring.task.execution.shutdown.await-termination-period=30s</pre>
+  <p><strong>Virtual threads:</strong> with <code>spring.threads.virtual.enabled=true</code>, <code>applicationTaskExecutor</code> becomes a <code>SimpleAsyncTaskExecutor</code> (one virtual thread per task, no pool, no queue), so cap concurrency to scarce resources with <code>spring.task.execution.simple.concurrency-limit</code>; see <a href="/spring-boot/reactive-and-virtual-threads/#virtual-threads">Virtual threads</a>.</p>
+  <h3>Custom executors per workload</h3>
+  <pre>@Configuration
+@EnableAsync
+public class AsyncConfig implements AsyncConfigurer {
+
+    private static final Logger log = LoggerFactory.getLogger(AsyncConfig.class);
+
+    @Bean(name = "reportExecutor")
+    public ThreadPoolTaskExecutor reportExecutor() {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(4);
+        executor.setMaxPoolSize(16);
+        executor.setQueueCapacity(200);                          // bounded: lets the pool grow and push back
+        executor.setKeepAliveSeconds(60);
+        executor.setThreadNamePrefix("report-");                 // readable thread dumps and logs
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy()); // back-pressure
+        executor.setTaskDecorator(contextCopyingDecorator());    // MDC + SecurityContext, see below
+        executor.setWaitForTasksToCompleteOnShutdown(true);      // graceful shutdown
+        executor.setAwaitTerminationSeconds(30);
+        return executor;                                         // initialize() is called by the container
+    }
+
+    @Override
+    public Executor getAsyncExecutor() {                         // used by @Async without a qualifier
+        return reportExecutor();
+    }
+
+    @Override
+    public AsyncUncaughtExceptionHandler getAsyncUncaughtExceptionHandler() {
+        return (ex, method, params) -&gt; log.error("Async method {} failed", method.getName(), ex);
+    }
+}</pre>
+  <p>Shorter alternative for additional pools: inject the auto-configured <code>ThreadPoolTaskExecutorBuilder</code> (Boot 3.2+, replaces the deprecated <code>TaskExecutorBuilder</code>). It starts from the <code>spring.task.execution.*</code> settings, and you override what differs:</p>
+  <pre>@Bean("notificationExecutor")
+ThreadPoolTaskExecutor notificationExecutor(ThreadPoolTaskExecutorBuilder builder) {
+    return builder.corePoolSize(4).maxPoolSize(16).queueCapacity(200)
+            .threadNamePrefix("notify-")
+            .taskDecorator(new ContextPropagatingTaskDecorator())   // Micrometer context propagation
+            .build();
+}</pre>
+  <div class="note-box"><b>Note:</b> calling <code>reportExecutor()</code> and <code>contextCopyingDecorator()</code> (a <code>@Bean</code> method in the same class, shown in <a href="#async-context">the context section</a>) returns the singleton beans, not new objects, because <code>@Configuration</code> classes are CGLIB-proxied. Keep separate pools for separate workloads (bulkheads), so slow report generation cannot starve e-mail sending.</div>
+  <h3>Which executor does <code>@Async</code> pick?</h3>
+  <ol>
+    <li>The qualifier in <code>@Async("reportExecutor")</code>, if given.</li>
+    <li><code>AsyncConfigurer.getAsyncExecutor()</code>, if a configurer exists.</li>
+    <li>A unique <code>TaskExecutor</code> bean, otherwise a bean named <code>taskExecutor</code>.</li>
+    <li>Otherwise a <code>SimpleAsyncTaskExecutor</code>, which creates a <strong>new platform thread for every call</strong>.</li>
+  </ol>
+  <div class="warn-box"><b>Pitfall:</b> in Spring Boot 3.x, defining your own <code>Executor</code> bean makes the auto-configured <code>applicationTaskExecutor</code> back off. If you then define two executors and neither is named <code>taskExecutor</code> nor returned by an <code>AsyncConfigurer</code>, unqualified <code>@Async</code> methods fall back to <code>SimpleAsyncTaskExecutor</code>: unbounded thread creation under load. Boot 3.5 adds <code>spring.task.execution.mode=force</code> to keep the auto-configured executor even when you define your own.</div>
+</div>
+
+<hr>
+
+<div id="thread-pool-growth">
+  <h2>How ThreadPoolExecutor grows and rejects</h2>
+  <p>This is the most misunderstood part of thread pools (see <a href="/java/multithreading/">Multithreading</a>):</p>
+  <pre>  new task arrives
+      |
+      v
+  running threads &lt; core?  --yes--&gt; start a new core thread
+      | no
+      v
+  queue has space?         --yes--&gt; enqueue the task
+      | no
+      v
+  running threads &lt; max?   --yes--&gt; start a new non-core thread
+      | no
+      v
+  RejectedExecutionHandler (Abort / CallerRuns / Discard / DiscardOldest)</pre>
+  <p>One-line version: <strong>core, then queue, then max, then reject</strong>. Extra threads appear only when the queue is full, so with an unbounded queue the pool never exceeds the core size:</p>
+  <pre>core = 8, queue = unbounded, max = MAX_VALUE (Boot default)
+  tasks 1-8      -&gt; 8 threads start
+  tasks 9..1M    -&gt; queued (queue never full) -&gt; max never used: OOM or unbounded latency
+
+core = 8, queue = 500, max = 32
+  tasks 1-8      -&gt; 8 threads
+  tasks 9-508    -&gt; queued
+  tasks 509-532  -&gt; threads 9..32 start
+  task 533+      -&gt; RejectedExecutionHandler</pre>
+  <table>
+    <thead>
+      <tr><th>Rejection policy</th><th>Behavior</th><th>Use when</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>AbortPolicy</code> (default)</td><td>Throws <code>TaskRejectedException</code> to the caller</td><td>Caller can return 503 or retry</td></tr>
+      <tr><td><code>CallerRunsPolicy</code></td><td>The caller's thread runs the task</td><td>Natural back-pressure, nothing lost</td></tr>
+      <tr><td><code>DiscardPolicy</code></td><td>Silently drops the task</td><td>Best-effort metrics only</td></tr>
+      <tr><td><code>DiscardOldestPolicy</code></td><td>Drops the oldest queued task</td><td>Only the latest value matters</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Why <code>CallerRunsPolicy</code> is back-pressure:</strong> when the pool and queue are full, the submitting thread runs the task itself. While it is busy doing that, it cannot submit more work, so the producer is slowed to the rate the system can absorb and nothing is lost. The price: the task now runs synchronously on the caller (an HTTP thread, with its latency budget and its <code>ThreadLocal</code> context), and the producer's own work stalls. If the work must not be lost but the caller must not slow down, reject and persist it to a durable queue instead.</p>
+  <h3>Sizing</h3>
+  <ul>
+    <li><strong>CPU-bound:</strong> about the number of cores.</li>
+    <li><strong>I/O-bound:</strong> cores x (1 + wait time / compute time), capped by the downstream limit (DB pool size, partner rate limit).</li>
+    <li><strong>Queue:</strong> the backlog you accept, which is bounded by the latency you accept: queue size / throughput = maximum wait.</li>
+    <li>Monitor with Micrometer: <code>executor.active</code>, <code>executor.queued</code>, <code>executor.pool.size</code>, <code>executor.completed</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="async-exceptions">
+  <h2>Exception handling in @Async methods</h2>
+  <p>The exception is thrown on the executor thread, after the caller has already returned, so a <code>try/catch</code> around the call never sees it.</p>
+  <h3><code>void</code> methods</h3>
+  <p>The exception goes to the <code>AsyncUncaughtExceptionHandler</code>. The default, <code>SimpleAsyncUncaughtExceptionHandler</code>, only logs it at error level. Register your own through <code>AsyncConfigurer</code> (shown above) to add metrics, alerts or a dead-letter record.</p>
+  <h3><code>CompletableFuture</code> methods</h3>
+  <p>If the method throws, the returned future completes exceptionally. Handle it on the caller side:</p>
+  <pre>CompletableFuture&lt;Report&gt; future = reportService.buildReport(accountId);
+
+future
+    .orTimeout(30, TimeUnit.SECONDS)                              // never wait forever
+    .exceptionally(ex -&gt; {                                        // ex is usually a CompletionException
+        log.warn("Report failed for {}", accountId, ex);
+        return Report.empty(accountId);
+    })
+    .thenAccept(report -&gt; storage.save(report));
+
+// Or, blocking: get() wraps the cause in ExecutionException, join() in CompletionException
+try {
+    Report r = future.get(30, TimeUnit.SECONDS);
+} catch (ExecutionException e) {
+    throw new ReportFailedException(e.getCause());
+}</pre>
+  <h3>Waiting for several async results</h3>
+  <pre>public ProductPage page(long productId) {
+    CompletableFuture&lt;Price&gt;   price   = pricingClient.priceAsync(productId);     // @Async methods on other beans
+    CompletableFuture&lt;Stock&gt;   stock   = inventoryClient.stockAsync(productId);
+    CompletableFuture&lt;Reviews&gt; reviews = reviewClient.reviewsAsync(productId);
+
+    CompletableFuture.allOf(price, stock, reviews)
+            .orTimeout(2, TimeUnit.SECONDS)
+            .join();                                       // throws CompletionException if any failed or timed out
+
+    return new ProductPage(price.join(), stock.join(), reviews.join());           // already completed
+}</pre>
+</div>
+
+<hr>
+
+<div id="async-context">
+  <h2>What does not propagate to async threads</h2>
+  <p>Many Spring features store state in <code>ThreadLocal</code>s bound to the calling thread. A task on another thread sees none of it.</p>
+  <table>
+    <thead>
+      <tr><th>Context</th><th>What happens in the <code>@Async</code> method</th><th>Fix</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Transaction</td><td>Not joined; a <code>@Transactional</code> async method starts its own transaction</td><td>Commit first, then start async work (or use <code>@TransactionalEventListener</code>)</td></tr>
+      <tr><td><code>SecurityContext</code></td><td>Empty: <code>getAuthentication()</code> returns <code>null</code></td><td><code>DelegatingSecurityContextAsyncTaskExecutor</code> or a <code>TaskDecorator</code></td></tr>
+      <tr><td>MDC (trace id, user id in logs)</td><td>Missing in log lines</td><td><code>TaskDecorator</code> copying the MDC, or <code>ContextPropagatingTaskDecorator</code> (Spring 6.1+, Micrometer context propagation)</td></tr>
+      <tr><td>Request / session-scoped beans</td><td><code>IllegalStateException</code>: no thread-bound request</td><td>Copy the needed values into method parameters</td></tr>
+      <tr><td>JPA lazy loading</td><td><code>LazyInitializationException</code>: the entity belongs to the caller's persistence context</td><td>Pass ids or DTOs, reload in the async method</td></tr>
+    </tbody>
+  </table>
+  <pre>@Bean
+public TaskDecorator contextCopyingDecorator() {
+    return task -&gt; {
+        Map&lt;String, String&gt; mdc = MDC.getCopyOfContextMap();          // captured on the caller's thread
+        SecurityContext security = SecurityContextHolder.getContext();
+        return () -&gt; {                                                  // runs on the worker thread
+            try {
+                if (mdc != null) MDC.setContextMap(mdc);
+                SecurityContextHolder.setContext(security);
+                task.run();
+            } finally {
+                MDC.clear();                                            // pooled threads are reused: always clean up
+                SecurityContextHolder.clearContext();
+            }
+        };
+    };
+}</pre>
+  <div class="note-box"><b>Note:</b> Spring Boot applies a single <code>TaskDecorator</code> bean to the auto-configured executor automatically; custom executors need <code>setTaskDecorator</code>. <code>ContextPropagatingTaskDecorator</code> (Spring 6.1+) is the generic alternative: it captures and restores every <code>ThreadLocal</code> registered with Micrometer context propagation, such as the tracing context and MDC trace ids. For the security context options (and why <code>MODE_INHERITABLETHREADLOCAL</code> is wrong with pools), see <a href="/spring-boot/spring-security/#security-context">SecurityContext and threads</a>.</div>
+</div>
+
+<hr>
+
+<div id="scheduled">
+  <h2>@Scheduled: fixedRate, fixedDelay and cron</h2>
+  <p><code>@EnableScheduling</code> registers a post-processor that finds <code>@Scheduled</code> methods (no arguments; the return value is ignored) and registers them with a <code>TaskScheduler</code>. Spring Boot auto-configures a <code>ThreadPoolTaskScheduler</code> with <strong>one thread</strong> by default.</p>
+  <pre>@Configuration
+@EnableScheduling
+public class SchedulingConfig { }
+
+@Component
+public class MaintenanceJobs {
+
+    @Scheduled(fixedRate = 5_000)                                   // start every 5 s (start to start)
+    public void publishHeartbeat() { ... }
+
+    @Scheduled(fixedDelayString = "PT5M", initialDelayString = "PT30S") // 5 min after the previous run ENDS
+    public void syncInventory() { ... }
+
+    @Scheduled(cron = "0 0 2 * * *", zone = "Asia/Kolkata")         // 02:00:00 every day, explicit zone
+    public void purgeExpiredCarts() { ... }
+
+    @Scheduled(cron = "${jobs.cleanup.cron:0 */15 * * * *}")        // externalized, with a default
+    public void cleanup() { ... }
+
+    @Scheduled(fixedDelay = 1, timeUnit = TimeUnit.MINUTES)         // timeUnit attribute (Spring 5.3.10+)
+    public void retryFailedWebhooks() { ... }
+}</pre>
+  <h3>Cron format in Spring</h3>
+  <pre>  second  minute  hour  day-of-month  month  day-of-week
+    0       0      2         *          *        *         every day at 02:00:00
+    0     */15     *         *          *        *         every 15 minutes
+    0       0      9         *          *     MON-FRI      09:00 on weekdays
+    0       0      0         L          *        *         midnight on the last day of the month
+  @hourly  @daily  @weekly  @monthly                       macros
+  "-"                                                       disables the trigger (useful per profile)</pre>
+  <ul>
+    <li>Spring cron has <strong>6 fields</strong> (seconds first), unlike Unix cron (5 fields) and Quartz (6 or 7, with <code>?</code>). Pasting a 5-field Unix expression fails at startup.</li>
+    <li>Without <code>zone</code>, the server's default time zone is used; containers often run in UTC. Daylight-saving transitions can skip or repeat local times: schedule critical jobs in UTC.</li>
+    <li><code>fixedDelayString</code> / <code>fixedRateString</code> accept milliseconds, ISO-8601 durations (<code>PT5M</code>) and <code>${...}</code> placeholders.</li>
+  </ul>
+  <h3>One thread by default</h3>
+  <pre>spring.task.scheduling.pool.size=4              # default 1: one slow job delays every other job
+spring.task.scheduling.thread-name-prefix=sched-
+spring.task.scheduling.shutdown.await-termination=true</pre>
+  <p>With a single thread, a 10-minute report blocks the 5-second heartbeat for 10 minutes. Either increase the pool, or keep scheduled methods short and hand heavy work to an <code>@Async</code> executor (then you lose the no-overlap guarantee, see below).</p>
+  <p><strong>Virtual threads:</strong> with <code>spring.threads.virtual.enabled=true</code>, Boot uses a <code>SimpleAsyncTaskScheduler</code> (each execution on a new virtual thread), and a schedule-only application needs <code>spring.main.keep-alive=true</code> because virtual threads are daemon threads; see <a href="/spring-boot/reactive-and-virtual-threads/#virtual-threads">Virtual threads</a>.</p>
+  <h3>Errors</h3>
+  <p>An exception thrown from a repeating <code>@Scheduled</code> method is <strong>logged and suppressed</strong> by the default <code>ErrorHandler</code>; the schedule continues with the next run. Set a custom <code>ErrorHandler</code> on the <code>ThreadPoolTaskScheduler</code>, or catch inside the job, to add metrics and alerts: a job that fails every run is otherwise visible only in logs.</p>
+</div>
+
+<hr>
+
+<div id="scheduled-overlap">
+  <h2>When a run takes longer than the interval</h2>
+  <table>
+    <thead>
+      <tr><th>Trigger</th><th>Next run is computed from</th><th>If a run takes longer than the interval</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>fixedDelay</code></td><td>End of the previous run + delay</td><td>Cannot overlap by definition; the interval just stretches</td></tr>
+      <tr><td><code>fixedRate</code></td><td>Start of the previous scheduled run + rate</td><td>The next run starts late, right after the long one finishes; missed runs then fire back-to-back to catch up. Never in parallel with itself</td></tr>
+      <tr><td><code>cron</code></td><td>Next matching time after the run completes</td><td>Fire times that passed during the run are skipped</td></tr>
+    </tbody>
+  </table>
+  <pre>fixedRate = 10 s, run takes 25 s (ThreadPoolTaskScheduler)
+  t=0   run #1 starts ........................ t=25 ends
+  t=25  run #2 starts immediately (it was due at t=10) ... ends quickly
+  t=25+ run #3 starts immediately (due at t=20)            // catch-up, sequential
+  t=30  run #4 on schedule
+
+fixedDelay = 10 s, same run
+  t=0   run #1 ...... t=25 ends;  t=35 run #2;  ...
+
+cron = "0 * * * * *" (every minute), run takes 90 s
+  00:00 run ...... 01:30 ends;  01:00 skipped;  next run 02:00</pre>
+  <ul>
+    <li>This no-overlap guarantee comes from the JDK <code>ScheduledThreadPoolExecutor</code> behind <code>ThreadPoolTaskScheduler</code>: a periodic task is rescheduled only after its current execution finishes. A bigger pool lets <em>different</em> jobs run in parallel, not the same job twice.</li>
+    <li>If the scheduled method only hands work to <code>@Async</code>, it returns instantly, and runs <strong>can overlap</strong>. Guard with an in-JVM flag (<code>AtomicBoolean</code>) or a lock.</li>
+    <li>Do not assume the guarantee carries over unchanged to a different scheduler (such as <code>SimpleAsyncTaskScheduler</code> with virtual threads, which hands every execution to a new thread): if an overlap would be harmful, use <code>fixedDelay</code> or guard the job explicitly.</li>
+    <li>None of this prevents <strong>two instances</strong> from running the job at the same time. That needs a distributed mechanism.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="distributed-scheduling">
+  <h2>Running @Scheduled safely across N instances</h2>
+  <p><code>@Scheduled</code> is <strong>per JVM</strong>. With 5 replicas behind a load balancer, the nightly invoice job runs 5 times: duplicate e-mails, double charges, lock contention.</p>
+  <table>
+    <thead>
+      <tr><th>Option</th><th>How it works</th><th>Pros</th><th>Cons</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>ShedLock</strong></td><td>Shared lock row per job (DB, Redis, Mongo...); losers skip the run</td><td>Tiny, keeps <code>@Scheduled</code>, uses existing DB</td><td>Not a scheduler: no missed-run recovery, no queueing, relies on time</td></tr>
+      <tr><td><strong>Leader election</strong></td><td>One instance becomes leader (Spring Integration <code>LockRegistryLeaderInitiator</code>, Kubernetes leader election); only it runs jobs</td><td>All jobs on one node, clear ownership</td><td>Leader does all the work; failover delay</td></tr>
+      <tr><td><strong>Quartz clustered JobStore</strong></td><td>Jobs and triggers persisted in DB tables; nodes acquire triggers with row locks</td><td>Persistent schedules, misfire handling, load spread across nodes</td><td>More tables and config, heavier</td></tr>
+      <tr><td><strong>External trigger</strong></td><td>Kubernetes <code>CronJob</code> or a cloud scheduler (for example Amazon EventBridge Scheduler) fires once and calls an endpoint, publishes a message or runs a task</td><td>Scheduling separated from web pods, one trigger per schedule</td><td>Extra infrastructure; still need concurrency policy and idempotency</td></tr>
+      <tr><td><strong>Single worker deployment</strong></td><td>One replica with scheduling enabled; web pods have it disabled</td><td>Simple, no locks</td><td>Single point of failure; a rolling deploy can briefly run two replicas</td></tr>
+      <tr><td><strong>Spring Batch</strong></td><td>Job repository tables track every job and step execution, triggered by any of the above</td><td>Large, chunked, <strong>restartable</strong> jobs; a completed job instance is not rerun with the same parameters</td><td>Heavier model; needs a trigger mechanism</td></tr>
+      <tr><td><strong>DB work queue with <code>SKIP LOCKED</code></strong></td><td>Every instance claims different rows with <code>SELECT ... FOR UPDATE SKIP LOCKED</code></td><td>Work is <em>shared</em>, not just deduplicated; scales out</td><td>Needs a table modeling the work items</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview tip:</b> whichever option you choose, make the job <strong>idempotent</strong>. Every lock has edge cases (expired lease while the job still runs, GC pauses, clock skew), so the second run must be harmless: process rows by status, use unique constraints and idempotency keys.</div>
+</div>
+
+<hr>
+
+<div id="shedlock">
+  <h2>ShedLock in detail</h2>
+  <h3>Dependencies</h3>
+  <pre>&lt;dependency&gt;
+    &lt;groupId&gt;net.javacrumbs.shedlock&lt;/groupId&gt;
+    &lt;artifactId&gt;shedlock-spring&lt;/artifactId&gt;
+    &lt;version&gt;${shedlock.version}&lt;/version&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;net.javacrumbs.shedlock&lt;/groupId&gt;
+    &lt;artifactId&gt;shedlock-provider-jdbc-template&lt;/artifactId&gt;
+    &lt;version&gt;${shedlock.version}&lt;/version&gt;
+&lt;/dependency&gt;</pre>
+  <h3>Lock table</h3>
+  <pre>CREATE TABLE shedlock (
+    name       VARCHAR(64)  NOT NULL,
+    lock_until TIMESTAMP    NOT NULL,
+    locked_at  TIMESTAMP    NOT NULL,
+    locked_by  VARCHAR(255) NOT NULL,
+    PRIMARY KEY (name)
+);</pre>
+  <h3>Configuration</h3>
+  <pre>@Configuration
+@EnableScheduling
+@EnableSchedulerLock(defaultLockAtMostFor = "PT10M")
+public class SchedulerLockConfig {
+
+    @Bean
+    public LockProvider lockProvider(DataSource dataSource) {
+        return new JdbcTemplateLockProvider(
+                JdbcTemplateLockProvider.Configuration.builder()
+                        .withJdbcTemplate(new JdbcTemplate(dataSource))
+                        .usingDbTime()                    // compare against DB time, not each pod's clock
+                        .build());
+    }
+}</pre>
+  <h3>The job</h3>
+  <pre>@Component
+public class InvoiceJobs {
+
+    @Scheduled(cron = "0 0 2 * * *", zone = "UTC")
+    @SchedulerLock(name = "generateMonthlyInvoices",
+                   lockAtMostFor = "PT50M",               // longer than the slowest normal run
+                   lockAtLeastFor = "PT5M")               // keep the lock even if the run takes 2 s
+    public void generateMonthlyInvoices() {
+        LockAssert.assertLocked();                        // fails fast if the lock was not applied (e.g. proxy bypass)
+        invoiceService.generatePending();                 // idempotent: only rows with status PENDING
+    }
+}</pre>
+  <h3>How it works</h3>
+  <pre>-- First time: insert the row (primary key prevents two inserts)
+INSERT INTO shedlock (name, lock_until, locked_at, locked_by)
+VALUES ('generateMonthlyInvoices', :now + 50m, :now, 'pod-3');
+
+-- Afterwards: atomic conditional update. Exactly one node sees "1 row updated".
+UPDATE shedlock
+   SET lock_until = :now + 50m, locked_at = :now, locked_by = 'pod-3'
+ WHERE name = 'generateMonthlyInvoices' AND lock_until &lt;= :now;
+
+-- When the job finishes: release, but not earlier than lockAtLeastFor
+UPDATE shedlock SET lock_until = GREATEST(:now, locked_at + 5m)
+ WHERE name = 'generateMonthlyInvoices';</pre>
+  <ul>
+    <li><strong>All instances still trigger the job.</strong> Each one tries to acquire the lock; the losers <strong>skip</strong> that execution. Nothing is queued.</li>
+    <li><strong><code>lockAtMostFor</code>:</strong> the lock expires even if the holder crashes or hangs, so the job is not blocked forever. If a run lasts longer than this, another node may start the job concurrently: set it well above the slowest run.</li>
+    <li><strong><code>lockAtLeastFor</code>:</strong> keeps the lock for a minimum time. With a 2-second job and a few hundred milliseconds of clock skew, a node whose clock is behind could fire after the lock is released and run the job a second time.</li>
+    <li><strong>Time-based:</strong> correctness depends on synchronized clocks (NTP); <code>usingDbTime()</code> removes app-server skew for JDBC.</li>
+    <li><strong>Not a scheduler:</strong> if all nodes are down at 02:00, the run is simply missed; there is no misfire recovery.</li>
+    <li><strong>Proxy-based by default:</strong> self-invocation and <code>private</code> methods bypass it, hence <code>LockAssert</code>.</li>
+    <li>Other providers: <code>RedisLockProvider</code> (<code>SET NX PX</code>), <code>MongoLockProvider</code>, ZooKeeper, Hazelcast and more.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="scheduling-alternatives">
+  <h2>Alternatives: Quartz, leader election, external schedulers, SKIP LOCKED</h2>
+  <h3>Quartz clustered</h3>
+  <pre>spring.quartz.job-store-type=jdbc
+spring.quartz.jdbc.initialize-schema=never                     # manage QRTZ_ tables with Flyway/Liquibase
+spring.quartz.properties.org.quartz.jobStore.isClustered=true
+spring.quartz.properties.org.quartz.scheduler.instanceId=AUTO</pre>
+  <ul>
+    <li>Triggers are persisted; one node acquires each firing through DB row locks.</li>
+    <li><strong>Misfire instructions</strong> define what happens when a firing was missed (fire now, skip to next).</li>
+    <li><code>@DisallowConcurrentExecution</code> prevents a job instance from running concurrently with itself across the cluster.</li>
+    <li>Choose it when schedules are dynamic (created by users at runtime) or misfires must be recovered.</li>
+  </ul>
+  <h3>Kubernetes CronJob or a worker deployment</h3>
+  <ul>
+    <li>Run the job as a separate process with <code>concurrencyPolicy: Forbid</code>; Kubernetes can still, rarely, start a job twice, so idempotency stays mandatory.</li>
+    <li>Or a dedicated worker deployment with one replica that has <code>@EnableScheduling</code>, while web pods do not (enable via a profile or property).</li>
+    <li>On AWS, EventBridge Scheduler can trigger an ECS task, a Lambda or an SQS message; see <a href="/spring-boot/aws-integration/#deployment-targets">AWS deployment targets</a>.</li>
+  </ul>
+  <h3>Share the work instead of electing one runner</h3>
+  <pre>-- Every instance runs this every few seconds; each claims different rows (PostgreSQL, MySQL 8+, Oracle)
+SELECT id FROM email_outbox
+ WHERE status = 'PENDING'
+ ORDER BY id
+ LIMIT 100
+ FOR UPDATE SKIP LOCKED;            -- rows locked by another instance are skipped, not waited on
+-- process, set status = 'SENT', commit</pre>
+  <p>This turns "only one instance may run" into "all instances help, no row is processed twice", which also scales throughput.</p>
+</div>
+
+<hr>
+
+<div id="application-events">
+  <h2>Application events and @EventListener</h2>
+  <p>Spring's <code>ApplicationEventPublisher</code> implements in-process <strong>publish/subscribe</strong>: the publisher does not know its listeners, which decouples, for example, order placement from e-mail, audit and loyalty points. Any object can be an event (records are ideal).</p>
+  <pre>public record OrderPlaced(long orderId, String customerEmail, BigDecimal total) {
+    public boolean highValue() { return total.compareTo(new BigDecimal("10000")) &gt; 0; }
+}
+
+@Service
+public class OrderService {
+    private final OrderRepository repository;
+    private final ApplicationEventPublisher events;
+
+    public OrderService(OrderRepository repository, ApplicationEventPublisher events) {
+        this.repository = repository;
+        this.events = events;
+    }
+
+    @Transactional
+    public Order place(PlaceOrder cmd) {
+        Order order = repository.save(Order.from(cmd));
+        events.publishEvent(new OrderPlaced(order.getId(), cmd.email(), order.total()));
+        return order;
+    }
+}
+
+@Component
+public class OrderListeners {
+
+    @EventListener
+    @Order(1)                                                   // ordering among synchronous listeners
+    public void audit(OrderPlaced event) { auditLog.record(event); }  // same thread, same transaction
+
+    @EventListener(condition = "#event.highValue()")            // SpEL condition
+    public FraudCheckRequested requestFraudCheck(OrderPlaced event) {
+        return new FraudCheckRequested(event.orderId());        // non-null return value is published as a new event
+    }
+
+    @Async
+    @EventListener
+    public void warmRecommendations(OrderPlaced event) { ... } // other thread; return values are NOT published
+}</pre>
+  <h3>Default semantics</h3>
+  <ul>
+    <li><strong>Synchronous:</strong> <code>publishEvent</code> returns only after all listeners finish, on the same thread.</li>
+    <li><strong>Same transaction:</strong> listeners participate in the publisher's transaction; their DB writes commit or roll back with it.</li>
+    <li><strong>Exceptions propagate:</strong> a failing listener throws into the publisher and, inside <code>@Transactional</code>, rolls back the order. Remaining listeners are not called.</li>
+    <li><strong><code>@Async</code> listeners:</strong> run on the executor, outside the transaction; exceptions go to the async exception handler.</li>
+    <li><strong>Ordering:</strong> <code>@Order</code> for synchronous listeners; no ordering guarantee across async listeners.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> sending an e-mail in a plain <code>@EventListener</code> means the e-mail is sent <em>before</em> the transaction commits. If the commit then fails, the customer gets a confirmation for an order that does not exist. Use <code>@TransactionalEventListener</code>.</div>
+</div>
+
+<hr>
+
+<div id="transactional-events">
+  <h2>@TransactionalEventListener</h2>
+  <p>A <strong>transactional event listener</strong> is registered as a <code>TransactionSynchronization</code> on the current transaction and invoked at a chosen phase:</p>
+  <table>
+    <thead>
+      <tr><th>Phase</th><th>Runs</th><th>Typical use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>BEFORE_COMMIT</code></td><td>Just before commit, inside the transaction</td><td>Last-moment validation or writes that must commit atomically</td></tr>
+      <tr><td><code>AFTER_COMMIT</code> (default)</td><td>After a successful commit</td><td>E-mails, cache eviction, messages to other systems</td></tr>
+      <tr><td><code>AFTER_ROLLBACK</code></td><td>After a rollback</td><td>Compensation, alerting</td></tr>
+      <tr><td><code>AFTER_COMPLETION</code></td><td>After commit or rollback</td><td>Cleanup of resources</td></tr>
+    </tbody>
+  </table>
+  <pre>@Component
+public class OrderNotifications {
+
+    @TransactionalEventListener                                   // AFTER_COMMIT: the order really exists now
+    public void sendConfirmation(OrderPlaced event) {
+        mailClient.sendOrderConfirmation(event.customerEmail(), event.orderId());
+    }
+
+    @TransactionalEventListener(fallbackExecution = true)         // also run when published outside a transaction
+    public void evictCaches(OrderPlaced event) { ... }
+
+    @Async                                                        // do not block the HTTP thread after commit
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    public void notifyWarehouse(OrderPlaced event) { warehouseClient.reserve(event.orderId()); }
+}</pre>
+  <h3>Pitfalls</h3>
+  <ul>
+    <li><strong>No transaction, no call:</strong> if the event is published outside a transaction, the listener is silently skipped unless <code>fallbackExecution = true</code>.</li>
+    <li><strong>DB writes after commit:</strong> the original transaction has committed, but its resources are still bound to the thread. Repository calls with the default <code>REQUIRED</code> propagation "join" a transaction that will never commit again, so the writes are silently lost. Use <code>REQUIRES_NEW</code>.</li>
+    <li><strong>Spring Framework 6.1+</strong> enforces this: a <code>@TransactionalEventListener</code> method annotated with <code>@Transactional</code> must use <code>REQUIRES_NEW</code> or <code>NOT_SUPPORTED</code>, otherwise startup fails.</li>
+    <li><strong>Exceptions cannot roll back:</strong> the commit already happened. Handle errors inside the listener (retry, record a failure).</li>
+    <li><strong>Not durable:</strong> pending listeners live in memory. If the JVM crashes after the commit but before (or during) the listener, the event is lost. For "must happen" side effects, use the <strong>transactional outbox</strong>: write an outbox row in the same transaction, and relay it to Kafka or process it asynchronously.</li>
+  </ul>
+  <pre>// Wrong: write silently not committed
+@TransactionalEventListener
+public void awardPoints(OrderPlaced e) { loyaltyRepository.save(new Points(e.orderId(), 10)); }
+
+// Right: own transaction
+@TransactionalEventListener
+@Transactional(propagation = Propagation.REQUIRES_NEW)
+public void awardPoints(OrderPlaced e) { loyaltyRepository.save(new Points(e.orderId(), 10)); }</pre>
+  <div class="note-box"><b>Note:</b> <strong>Spring Modulith</strong> adds an <em>event publication registry</em>: transactional listener invocations are persisted in the same transaction as the business data and marked complete when the listener succeeds, so incomplete ones can be resubmitted after a crash. Its <code>@ApplicationModuleListener</code> combines <code>@Async</code>, <code>@Transactional(propagation = REQUIRES_NEW)</code> and <code>@TransactionalEventListener</code>.</div>
+</div>
+
+<hr>
+
+<div id="events-comparison">
+  <h2>Events vs transactional events vs a message broker</h2>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th><code>@EventListener</code></th><th><code>@TransactionalEventListener</code></th><th>Message broker (Kafka)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Scope</td><td>One JVM</td><td>One JVM</td><td>Across services and instances</td></tr>
+      <tr><td>Timing</td><td>Immediately, synchronous</td><td>At a transaction phase</td><td>Asynchronous</td></tr>
+      <tr><td>Transaction</td><td>Joins the publisher's</td><td>After commit: none (needs <code>REQUIRES_NEW</code>)</td><td>Separate; needs outbox for atomicity</td></tr>
+      <tr><td>Durability</td><td>None</td><td>None (lost on crash)</td><td>Persisted, replicated, replayable</td></tr>
+      <tr><td>Failure effect</td><td>Rolls back the publisher</td><td>Logged/propagated, no rollback</td><td>Consumer retries, dead-letter topic</td></tr>
+      <tr><td>Use for</td><td>In-process decoupling with atomic side effects</td><td>Side effects that need committed data</td><td>Integration, at-least-once delivery</td></tr>
+    </tbody>
+  </table>
+  <p>Saving to the database and then sending to a broker in the same method is a <strong>dual write</strong>: it can lose events or publish events for rolled-back data. The outbox fix is in <a href="#q9-lost-email">Q9</a>; Kafka, Spring Cloud Stream, CDC relays and duplicate or lost message handling are covered in <a href="/spring-boot/spring-cloud-microservices/#messaging">Messaging</a>.</p>
+</div>
+
+<hr>
+
+<div id="retry">
+  <h2>Retry with exponential backoff</h2>
+  <h3>What to retry, and what never to retry</h3>
+  <ul>
+    <li><strong>Retry:</strong> transient failures: connection resets, timeouts, HTTP 503 / 502 / 429 (honor <code>Retry-After</code>), deadlocks, lock timeouts, <code>OptimisticLockingFailureException</code> (re-read and re-apply).</li>
+    <li><strong>Never retry:</strong> 4xx client errors (400, 401, 403, 404, 422), validation errors, business rule violations, and non-idempotent operations without an idempotency key (a timed-out payment may have succeeded).</li>
+    <li><strong>Backoff:</strong> exponential (200 ms, 400 ms, 800 ms...) with a cap and <strong>jitter</strong> so many clients do not retry in lock-step.</li>
+    <li><strong>Retry storms:</strong> 3 attempts at each of 4 layers is up to 3<sup>4</sup> = 81 calls to the bottom service per user request. Retry at one layer, cap total attempts, and use retry budgets plus a circuit breaker.</li>
+  </ul>
+  <h3>Spring Retry</h3>
+  <pre>&lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.retry&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-retry&lt;/artifactId&gt;               &lt;!-- version managed by Spring Boot --&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-aop&lt;/artifactId&gt;    &lt;!-- @Retryable is applied by an aspect --&gt;
+&lt;/dependency&gt;</pre>
+  <pre>@Configuration
+@EnableRetry
+public class RetryConfig { }
+
+@Service
+public class PaymentGatewayClient {
+
+    @Retryable(retryFor = { ResourceAccessException.class,
+                            HttpServerErrorException.ServiceUnavailable.class },
+               noRetryFor = HttpClientErrorException.class,
+               maxAttempts = 4,                                        // total attempts, including the first
+               backoff = @Backoff(delay = 200, multiplier = 2, maxDelay = 2_000, random = true))
+    public ChargeResponse charge(ChargeRequest request) {
+        return restClient.post().uri("/charges")
+                .header("Idempotency-Key", request.idempotencyKey())   // makes the retry safe
+                .body(request)
+                .retrieve()
+                .body(ChargeResponse.class);
+    }
+
+    @Recover                                                           // called when all attempts failed
+    public ChargeResponse chargeFallback(ResourceAccessException ex, ChargeRequest request) {
+        return ChargeResponse.pending(request.idempotencyKey());       // reconcile later
+    }
+}</pre>
+  <p><strong><code>@Recover</code> rules:</strong> same class, same return type, first parameter the exception type (optional), followed by the original arguments in the same order. If no recover method matches the thrown exception, Spring Retry throws an <code>ExhaustedRetryException</code>.</p>
+  <p><strong>Jitter in Spring Retry:</strong> <code>@Backoff(random = true)</code> with a <code>multiplier</code> switches to a randomized exponential policy, so each wait is picked at random within the growing window instead of exactly 200, 400, 800 ms.</p>
+  <pre>// Programmatic: RetryTemplate (useful when the retry boundary is a block, not a method)
+RetryTemplate retryTemplate = RetryTemplate.builder()
+        .maxAttempts(4)
+        .exponentialBackoff(200, 2, 2_000, true)               // initial ms, multiplier, max ms, random (jitter)
+        .retryOn(TransientDataAccessException.class)
+        .build();
+
+StockLevel stock = retryTemplate.execute(ctx -&gt; inventoryClient.stock(sku));</pre>
+  <h3>Spring Retry vs Resilience4j</h3>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>Spring Retry</th><th>Resilience4j</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Scope</td><td>Retry only (plus a simple stateful circuit breaker)</td><td>Retry, circuit breaker, bulkhead, rate limiter, time limiter</td></tr>
+      <tr><td>Configuration</td><td>Annotation attributes or <code>RetryTemplate</code></td><td>Named instances in <code>application.yml</code>, annotations or functional decorators</td></tr>
+      <tr><td>Metrics</td><td>Minimal</td><td>Micrometer metrics per instance</td></tr>
+      <tr><td>Best for</td><td>Method-level retry inside one service (DB deadlocks, optimistic locks)</td><td>Remote calls that also need a circuit breaker and timeouts</td></tr>
+    </tbody>
+  </table>
+  <p>Resilience4j configuration, decorator order and circuit-breaker tuning: <a href="/spring-boot/spring-cloud-microservices/#resilience4j">Resilience4j</a>.</p>
+  <div class="note-box"><b>Note:</b> Spring Framework 7 (Spring Boot 4) adds core retry support (<code>org.springframework.core.retry.RetryTemplate</code>), a <code>@Retryable</code> annotation and <code>@ConcurrencyLimit</code> in <code>org.springframework.resilience.annotation</code>, enabled with <code>@EnableResilientMethods</code>. On Boot 3.x, use Spring Retry or Resilience4j.</div>
+  <h3>Retry and transactions: retry outside</h3>
+  <p>Each attempt must run in a <strong>new transaction</strong>: after a deadlock or optimistic-lock failure the transaction is marked rollback-only and the persistence context holds stale entities. And optimistic lock failures often surface at <strong>commit</strong> (flush), which happens in the transaction interceptor; a retry inside the transaction boundary never sees them.</p>
+  <pre>// Wrong: retry and transaction on the same method; their order depends on advisor ordering,
+// and a commit-time OptimisticLockException may happen outside the retry
+@Retryable(retryFor = ObjectOptimisticLockingFailureException.class)
+@Transactional
+public void reserve(long productId, int qty) { ... }
+
+// Right: retry on an outer bean, transaction on the inner one (each attempt = fresh tx and fresh reads)
+@Service
+public class ReservationFacade {
+    private final ReservationService service;
+    public ReservationFacade(ReservationService service) { this.service = service; }
+
+    @Retryable(retryFor = ObjectOptimisticLockingFailureException.class,
+               maxAttempts = 3, backoff = @Backoff(delay = 50, multiplier = 2, random = true))
+    public void reserve(long productId, int qty) { service.reserve(productId, qty); }
+}
+
+@Service
+public class ReservationService {
+    @Transactional
+    public void reserve(long productId, int qty) {
+        Product p = repository.findById(productId).orElseThrow();   // re-read in every attempt
+        p.reserve(qty);
+    }
+}</pre>
+  <p>See <a href="/spring-boot/aspect-oriented-programming/#aspect-ordering">advisor ordering</a> and <a href="/spring-boot/transactions/">Transactions</a> for rollback-only semantics.</p>
+</div>
+
+<hr>
+
+<div id="method-validation">
+  <h2>Method validation on services</h2>
+  <p>Annotating a bean with <code>@Validated</code> makes the auto-configured <code>MethodValidationPostProcessor</code> proxy it, so Bean Validation constraints on its method parameters and return values (<code>@NotBlank String iban</code>, <code>@Valid CreateCustomer cmd</code>) are checked on every call and violations throw <code>ConstraintViolationException</code>. Like <code>@Async</code>, it is proxy-based, so self-invocation is not validated. Groups, interface rules, controller-level validation and error mapping are covered in <a href="/spring-boot/input-validation/#service-validation">Input validation: service-layer validation</a>.</p>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet</h2>
+  <table>
+    <thead>
+      <tr><th>Annotation / setting</th><th>Behavior</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>@EnableAsync</code> + <code>@Async</code></td><td>Run on an executor via a proxy; <code>void</code> or <code>CompletableFuture</code></td></tr>
+      <tr><td><code>@Async("reportExecutor")</code></td><td>Use a specific executor bean</td></tr>
+      <tr><td><code>AsyncConfigurer</code></td><td>Default executor and <code>AsyncUncaughtExceptionHandler</code></td></tr>
+      <tr><td><code>spring.task.execution.pool.queue-capacity</code></td><td>Bound the queue so the pool can grow and reject</td></tr>
+      <tr><td><code>TaskDecorator</code></td><td>Copy MDC / security context to worker threads</td></tr>
+      <tr><td><code>@EnableScheduling</code> + <code>@Scheduled</code></td><td>Periodic jobs; one scheduler thread by default</td></tr>
+      <tr><td><code>fixedRate</code> / <code>fixedDelay</code> / <code>cron</code></td><td>Start-to-start / end-to-start / calendar (6 fields)</td></tr>
+      <tr><td><code>spring.task.scheduling.pool.size</code></td><td>Parallelism across different jobs</td></tr>
+      <tr><td><code>@SchedulerLock</code></td><td>Only one instance runs the job (ShedLock)</td></tr>
+      <tr><td><code>@EventListener</code></td><td>Sync, same thread and transaction</td></tr>
+      <tr><td><code>@TransactionalEventListener</code></td><td>Runs at a tx phase, <code>AFTER_COMMIT</code> by default</td></tr>
+      <tr><td><code>@Retryable</code> / <code>@Recover</code></td><td>Retry with backoff / fallback after exhaustion</td></tr>
+      <tr><td><code>@Validated</code> on a bean</td><td>Method parameter / return-value validation</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#async-basics">How does <code>@Async</code> work internally?</a></li>
+    <li><a href="#q2-async-sync">Why is my <code>@Async</code> method running synchronously?</a></li>
+    <li><a href="#async-basics">Which return types can an <code>@Async</code> method have?</a></li>
+    <li><a href="#q4-async-pool">How should you configure the <code>@Async</code> thread pool, and what is wrong with the default?</a></li>
+    <li><a href="#thread-pool-growth">In what order does a <code>ThreadPoolExecutor</code> use core threads, the queue and max threads?</a></li>
+    <li><a href="#thread-pool-growth">Why does <code>CallerRunsPolicy</code> give back-pressure, and what does it cost?</a></li>
+    <li><a href="#q4-async-pool"><code>@Async</code> e-mail sending runs out of memory under load although <code>max-size</code> is 50. Why?</a></li>
+    <li><a href="#async-executor">Which executor does <code>@Async</code> use when several exist?</a></li>
+    <li><a href="#q3-async-exceptions">How do you handle exceptions thrown from <code>@Async</code> methods?</a></li>
+    <li><a href="#async-context">Why are the MDC and <code>SecurityContext</code> empty in an async method?</a></li>
+    <li><a href="#q10-async-transactional">Does a transaction propagate into an <code>@Async</code> method?</a></li>
+    <li><a href="#q7-scheduling-triggers"><code>fixedRate</code> vs <code>fixedDelay</code> vs <code>cron</code>, and what happens if a run takes longer than the interval?</a></li>
+    <li><a href="#scheduled">Why can one slow scheduled job delay all the others?</a></li>
+    <li><a href="#q1-scheduled-instances">How do you run <code>@Scheduled</code> safely across 5 instances?</a></li>
+    <li><a href="#shedlock">What do <code>lockAtMostFor</code> and <code>lockAtLeastFor</code> protect against?</a></li>
+    <li><a href="#scheduling-alternatives">When would you choose Quartz over ShedLock?</a></li>
+    <li><a href="#scheduling-alternatives">How does <code>SKIP LOCKED</code> help distribute work?</a></li>
+    <li><a href="#application-events">What are the default semantics of <code>@EventListener</code>?</a></li>
+    <li><a href="#q5-event-listeners"><code>@EventListener</code> vs <code>@TransactionalEventListener</code>: when do you need <code>AFTER_COMMIT</code>?</a></li>
+    <li><a href="#transactional-events">Why are DB writes in an <code>AFTER_COMMIT</code> listener lost?</a></li>
+    <li><a href="#q9-lost-email">What is the dual-write problem, and how does a transactional outbox fix it?</a></li>
+    <li><a href="#q6-retry">How do you implement retries with exponential backoff, and what should never be retried?</a></li>
+    <li><a href="#retry">Why must retry sit outside <code>@Transactional</code>?</a></li>
+    <li><a href="#retry">Spring Retry or Resilience4j: which would you pick, and when?</a></li>
+    <li><a href="#method-validation">How do you validate service method parameters?</a></li>
+    <li><a href="#q8-jobs-stopped">Production: scheduled jobs run late or stop. What do you check?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="async-scheduling-events-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-scheduled-instances">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">How do you run @Scheduled safely across 5 instances?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>@Scheduled</code> is per JVM, so with 5 instances every job runs 5 times. The usual fix is <strong>ShedLock</strong>: every instance triggers the job, but only the one that wins an atomic conditional update on a shared lock row runs it, and the others skip. For dynamic schedules or misfire recovery I use <strong>Quartz in clustered mode</strong>; for big workloads I let all instances share the work with <code>SELECT ... FOR UPDATE SKIP LOCKED</code>; or I move jobs out to a Kubernetes CronJob or a single worker. In every case the job itself must be <strong>idempotent</strong>, because every lock has edge cases. Classic symptom: a nightly invoice job that was fine on one pod sends every customer 3 invoices after scaling to 3 pods.</p>
+      <h4>ShedLock setup</h4>
+      <pre>@Configuration
+@EnableScheduling
+@EnableSchedulerLock(defaultLockAtMostFor = "PT10M")
+public class SchedulerLockConfig {
+    @Bean
+    public LockProvider lockProvider(DataSource dataSource) {
+        return new JdbcTemplateLockProvider(JdbcTemplateLockProvider.Configuration.builder()
+                .withJdbcTemplate(new JdbcTemplate(dataSource))
+                .usingDbTime()
+                .build());
+    }
+}
+
+@Component
+public class SettlementJob {
+    @Scheduled(cron = "0 */15 * * * *")
+    @SchedulerLock(name = "settlementJob", lockAtMostFor = "PT14M", lockAtLeastFor = "PT1M")
+    public void settle() {
+        LockAssert.assertLocked();
+        settlementService.settlePending();          // idempotent: picks PENDING rows, marks them SETTLED
+    }
+}</pre>
+      <p>Plus the <code>shedlock</code> table (name as primary key, <code>lock_until</code>, <code>locked_at</code>, <code>locked_by</code>) and the two dependencies; full DDL in <a href="#shedlock">ShedLock in detail</a>.</p>
+      <h4>ShedLock internals</h4>
+      <pre>  pod-1  pod-2  pod-3  pod-4  pod-5     all fire at 10:15:00
+    |      |      |      |      |
+    +------+------+------+------+---&gt;  UPDATE shedlock SET lock_until = now + 14m, locked_by = ?
+                                         WHERE name = 'settlementJob' AND lock_until &lt;= now
+  pod-3: 1 row updated  -&gt; runs the job
+  others: 0 rows        -&gt; skip this execution (nothing queued)
+  pod-3 finishes        -&gt; lock_until = max(now, locked_at + lockAtLeastFor)</pre>
+      <ul>
+        <li><strong>Atomicity</strong> comes from the database: a primary-key insert the first time, then a conditional update that only one transaction can win.</li>
+        <li><strong><code>lockAtMostFor</code></strong>: if pod-3 crashes mid-run, the lock expires and the next trigger runs again. It must exceed the longest real run, otherwise a slow run and a new one overlap.</li>
+        <li><strong><code>lockAtLeastFor</code></strong>: a fast job (2 s) releases its lock early; a pod whose clock is 3 s behind could fire "10:15:00" after release and run it again. Holding the lock for at least 1 minute prevents that.</li>
+        <li><strong>Clocks</strong>: correctness depends on time; keep NTP on and use <code>usingDbTime()</code>.</li>
+        <li><strong>Limits</strong>: it is not a scheduler (missed runs are not recovered), it is proxy-based (self-invocation bypasses it), and a GC pause longer than <code>lockAtMostFor</code> can still produce two runners.</li>
+      </ul>
+      <h4>Alternatives</h4>
+      <table>
+        <thead>
+          <tr><th>Option</th><th>Choose when</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Leader election (Spring Integration <code>LockRegistryLeaderInitiator</code>, Kubernetes leader election)</td><td>Many jobs, and one owner node is acceptable</td></tr>
+          <tr><td>Quartz clustered JobStore</td><td>Schedules created at runtime, misfire handling, persistent job history, <code>@DisallowConcurrentExecution</code></td></tr>
+          <tr><td>Kubernetes CronJob, EventBridge Scheduler, or a separate worker with 1 replica</td><td>Heavy batch work that should not share resources with web pods; one external trigger per schedule</td></tr>
+          <tr><td>Spring Batch (triggered by any of the above)</td><td>Large jobs that must be chunked and restartable after a failure</td></tr>
+          <tr><td><code>FOR UPDATE SKIP LOCKED</code> work queue</td><td>Large volume: all instances process different rows in parallel</td></tr>
+        </tbody>
+      </table>
+      <h4>Idempotency anyway</h4>
+      <ul>
+        <li>Drive the job by state: select <code>status = 'PENDING'</code>, update to <code>DONE</code> in the same transaction as the work.</li>
+        <li>Unique constraints (for example one invoice per customer per month) turn a duplicate run into a harmless constraint violation.</li>
+        <li>Idempotency keys on external calls (payments, e-mails).</li>
+        <li>Process in small batches, each committed, so a rerun resumes rather than redoes everything.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "ShedLock is my default for 'run this once per schedule across the cluster' because it is a table and two annotations. But I treat it as an optimization, not a correctness guarantee: a lock lease can expire under a long GC pause or a slow run, so the job is idempotent by design. If the requirement is 'never miss a run' I use Quartz clustering, and if it is throughput I stop electing a single runner and let every instance claim rows with SKIP LOCKED."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-async-sync">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">Why is my @Async method running synchronously?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Because the call did not go through the Spring proxy, or async processing is not enabled. The most common causes are <strong>self-invocation</strong> (calling the method from the same class), a missing <strong><code>@EnableAsync</code></strong>, a <strong><code>private</code>/<code>final</code></strong> method, or an object that is not a Spring bean. A less obvious cause is an executor that runs tasks on the caller's thread, such as <code>CallerRunsPolicy</code> kicking in when the pool is saturated, or a <code>SyncTaskExecutor</code> configured in tests.</p>
+      <h4>Checklist</h4>
+      <table>
+        <thead>
+          <tr><th>Cause</th><th>Fix</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>No <code>@EnableAsync</code></td><td>Add it to a configuration class</td></tr>
+          <tr><td>Self-invocation <code>this.send()</code></td><td>Move the method to another bean</td></tr>
+          <tr><td><code>private</code>, <code>final</code>, <code>static</code> method</td><td>Public, non-final instance method</td></tr>
+          <tr><td>JDK proxy, method not on the interface</td><td>Declare on the interface or use class proxies</td></tr>
+          <tr><td>Created with <code>new</code></td><td>Inject the bean</td></tr>
+          <tr><td>Called during startup from <code>@PostConstruct</code> on the same bean</td><td>The target is not proxied yet; trigger on <code>ApplicationReadyEvent</code></td></tr>
+          <tr><td><code>CallerRunsPolicy</code> under saturation</td><td>Expected back-pressure; check pool metrics and sizing</td></tr>
+          <tr><td>Test config uses <code>SyncTaskExecutor</code></td><td>Intended for deterministic tests</td></tr>
+        </tbody>
+      </table>
+      <pre>// Wrong
+@Service
+public class ExportService {
+    public void exportAll() { accounts.forEach(a -&gt; exportOne(a)); }   // this.exportOne: synchronous
+    @Async public void exportOne(Account a) { ... }
+}
+
+// Right
+@Service
+public class ExportService {
+    private final AccountExporter exporter;                            // separate bean with @Async exportOne
+    public ExportService(AccountExporter exporter) { this.exporter = exporter; }
+    public void exportAll() { accounts.forEach(exporter::exportOne); }
+}</pre>
+      <h4>How to verify</h4>
+      <ul>
+        <li>Log the thread name inside the method: <code>task-1</code> or your prefix means async; <code>http-nio-...</code> means synchronous.</li>
+        <li><code>AopUtils.isAopProxy(bean)</code> should be <code>true</code> for the injected bean.</li>
+      </ul>
+      <p>Other self-invocation workarounds and their trade-offs: <a href="/spring-boot/aspect-oriented-programming/#proxy-limitations">Proxy-based limits</a>.</p>
+      <div class="ans-insight">Interview differentiator: "@Async, @Transactional and @Cacheable fail in the same way because they are the same mechanism: an AOP proxy. Self-invocation is the cause nine times out of ten, and the fix I prefer is structural: put the async boundary in its own bean, which also makes it obvious in the code where the thread hop happens."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-async-exceptions">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">How do you handle exceptions thrown from @Async methods?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">It depends on the return type. For <strong><code>void</code></strong> methods there is no caller to receive the exception, so Spring passes it to an <strong><code>AsyncUncaughtExceptionHandler</code></strong> (the default only logs); register your own through <code>AsyncConfigurer</code>. For <strong><code>CompletableFuture</code></strong> methods the future completes exceptionally and the caller handles it with <code>exceptionally</code>, <code>handle</code> or <code>whenComplete</code>, or gets an <code>ExecutionException</code> / <code>CompletionException</code> when it blocks.</p>
+      <h4>void methods</h4>
+      <pre>@Configuration
+@EnableAsync
+public class AsyncConfig implements AsyncConfigurer {
+
+    private final MeterRegistry meterRegistry;
+    public AsyncConfig(MeterRegistry meterRegistry) { this.meterRegistry = meterRegistry; }
+
+    @Override
+    public AsyncUncaughtExceptionHandler getAsyncUncaughtExceptionHandler() {
+        return (ex, method, params) -&gt; {
+            log.error("Async {}.{} failed", method.getDeclaringClass().getSimpleName(), method.getName(), ex);
+            meterRegistry.counter("async.failures", "method", method.getName()).increment();
+        };
+    }
+}</pre>
+      <h4>CompletableFuture methods</h4>
+      <pre>@Async
+public CompletableFuture&lt;Invoice&gt; generate(long orderId) {
+    return CompletableFuture.completedFuture(invoiceGenerator.generate(orderId));   // a throw here fails the future
+}
+
+// caller
+invoiceService.generate(orderId)
+        .orTimeout(10, TimeUnit.SECONDS)
+        .handle((invoice, ex) -&gt; {
+            if (ex != null) {
+                Throwable cause = ex instanceof CompletionException ? ex.getCause() : ex;
+                failedInvoices.record(orderId, cause);
+                return null;
+            }
+            return invoice;
+        });</pre>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>A <code>try/catch</code> around the call site of a <code>void</code> async method catches nothing.</li>
+        <li>A future nobody observes hides the failure entirely: always attach a handler or join it.</li>
+        <li>The handler runs on the worker thread: MDC is missing unless a <code>TaskDecorator</code> copied it.</li>
+        <li>Retrying inside the handler is usually wrong; persist the failure and retry from a durable mechanism (outbox, job).</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I avoid fire-and-forget void methods for anything important: if it matters, it returns a CompletableFuture that someone observes, or it is not @Async at all but a durable job. For the void methods that remain, a custom AsyncUncaughtExceptionHandler emits a metric, because a log line alone is a failure nobody sees."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-async-pool">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">How should you configure the @Async thread pool, and what is wrong with the default?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Spring Boot's default <code>applicationTaskExecutor</code> has 8 core threads, <code>max-size</code> and <code>queue-capacity</code> both <code>Integer.MAX_VALUE</code>. Because a <code>ThreadPoolExecutor</code> adds threads beyond core only when the queue is full, and an unbounded queue is never full, the pool <strong>never exceeds 8 threads</strong>; tasks queue in memory without limit and are never rejected. Configure a <strong>bounded queue</strong>, a deliberate max size, a <strong>rejection policy</strong>, thread names, context propagation, graceful shutdown, and separate pools per workload.</p>
+      <h4>Classic scenario</h4>
+      <p>"<code>@Async</code> e-mail sending works in dev, but under load the application runs out of memory. The executor uses Boot's defaults except <code>max-size: 50</code>." Raising <code>max-size</code> changed nothing: the queue is still unbounded, so the pool stays at 8 threads and every pending e-mail sits on the heap (walkthrough in <a href="#thread-pool-growth">How ThreadPoolExecutor grows</a>). Fix: bounded <code>queue-capacity</code> (for example 500), a sensible max, <code>CallerRunsPolicy</code> for back-pressure or rejection plus a durable queue (SQS, an outbox table) when e-mails must not be lost, and an alert on <code>executor.queued</code>.</p>
+      <h4>A production configuration</h4>
+      <pre>@Bean("emailExecutor")
+public ThreadPoolTaskExecutor emailExecutor(TaskDecorator contextCopyingDecorator) {
+    ThreadPoolTaskExecutor ex = new ThreadPoolTaskExecutor();
+    ex.setCorePoolSize(10);                       // I/O bound: sized to the SMTP provider's concurrency limit
+    ex.setMaxPoolSize(20);
+    ex.setQueueCapacity(1_000);                   // backlog bound = acceptable delay x throughput
+    ex.setThreadNamePrefix("email-");
+    ex.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+    ex.setTaskDecorator(contextCopyingDecorator);
+    ex.setWaitForTasksToCompleteOnShutdown(true);
+    ex.setAwaitTerminationSeconds(30);            // align with the pod's termination grace period
+    return ex;
+}</pre>
+      <h4>Decisions to explain</h4>
+      <ul>
+        <li><strong>Size from the bottleneck</strong> (Little's law, capped by the downstream limit) and pick the rejection policy on purpose; both are covered in <a href="#thread-pool-growth">How ThreadPoolExecutor grows</a>.</li>
+        <li><strong>Bulkheads:</strong> one pool per workload so a slow integration cannot starve others.</li>
+        <li><strong>Shutdown:</strong> queued tasks are in memory; on shutdown they are lost unless you wait. Anything that must not be lost belongs in a durable queue.</li>
+        <li><strong>Observability:</strong> executor metrics (active, queued, completed) and thread names in logs.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The default looks like 8 to unlimited threads but is really 8 threads with an infinite queue, which means unbounded memory and latency and zero back-pressure. I always bound the queue, size the pool from the downstream bottleneck, pick a rejection policy on purpose, and give every workload its own named pool so a thread dump tells me immediately which integration is stuck."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-event-listeners">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">@EventListener vs @TransactionalEventListener: when do you need AFTER_COMMIT?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">An <code>@EventListener</code> runs <strong>immediately and synchronously</strong> inside <code>publishEvent</code>, on the same thread and within the publisher's transaction, so its writes are atomic with the business change and its exceptions roll it back. A <code>@TransactionalEventListener</code> is deferred to a transaction phase, by default <strong><code>AFTER_COMMIT</code></strong>. You need <code>AFTER_COMMIT</code> whenever the side effect must only happen if the data is really committed and is visible to others: e-mails, messages to other services, cache eviction, webhooks.</p>
+      <h4>The bug it prevents</h4>
+      <pre>@Transactional
+public Order place(PlaceOrder cmd) {
+    Order order = repository.save(Order.from(cmd));
+    events.publishEvent(new OrderPlaced(order.getId(), cmd.email(), order.total()));
+    inventory.reserve(cmd);              // throws -&gt; rollback
+    return order;
+}
+
+@EventListener                           // already ran: e-mail sent for an order that was rolled back
+public void email(OrderPlaced e) { mail.sendConfirmation(e); }
+
+@TransactionalEventListener              // runs only after a successful commit: correct
+public void email(OrderPlaced e) { mail.sendConfirmation(e); }</pre>
+      <p>A second reason: a different thread or service reacting to the event (for example via a message) may query the database. Before commit, it cannot see the new order.</p>
+      <h4>Choosing</h4>
+      <table>
+        <thead>
+          <tr><th>Need</th><th>Use</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Side effect must be atomic with the change (audit row in the same DB)</td><td><code>@EventListener</code> or <code>BEFORE_COMMIT</code></td></tr>
+          <tr><td>Side effect must happen only if committed</td><td><code>AFTER_COMMIT</code></td></tr>
+          <tr><td>Compensation or alert on failure</td><td><code>AFTER_ROLLBACK</code></td></tr>
+          <tr><td>Must survive crashes, cross-service</td><td>Transactional outbox + broker (or Spring Modulith's publication registry)</td></tr>
+        </tbody>
+      </table>
+      <h4>AFTER_COMMIT pitfalls</h4>
+      <ul>
+        <li>Database writes in the listener need <code>@Transactional(propagation = REQUIRES_NEW)</code>; otherwise they join the finished transaction and are silently not committed. Spring 6.1+ rejects other propagations on such listeners.</li>
+        <li>It still runs on the request thread unless you add <code>@Async</code>, adding latency to the response.</li>
+        <li>No transaction active means no invocation unless <code>fallbackExecution = true</code>.</li>
+        <li>It is in-memory: a crash between commit and listener loses the event.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "My rule: anything that leaves the database (an e-mail, an HTTP call, a Kafka message) happens after commit, never inside the transaction. AFTER_COMMIT gets the ordering right, but it is not durable, so for side effects that must not be lost I write an outbox row in the same transaction and let a relay deliver it at least once."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-retry">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">How do you implement retries with exponential backoff, and what should never be retried?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">In Spring Boot 3.x, use <strong>Spring Retry</strong> (<code>@EnableRetry</code>, <code>@Retryable</code> with <code>@Backoff(delay, multiplier, maxDelay, random)</code>, <code>@Recover</code>) or <strong>Resilience4j Retry</strong>, ideally combined with a circuit breaker. Retry only <strong>transient</strong> failures (timeouts, connection errors, 503/429, deadlocks, optimistic-lock conflicts) of <strong>idempotent</strong> operations, with capped exponential backoff and jitter, at one layer only, and outside the transaction. Never retry client errors (4xx), validation or business errors, or non-idempotent calls without an idempotency key.</p>
+      <h4>Spring Retry</h4>
+      <pre>@Retryable(retryFor = { ResourceAccessException.class, HttpServerErrorException.ServiceUnavailable.class },
+           noRetryFor = HttpClientErrorException.class,
+           maxAttempts = 4,
+           backoff = @Backoff(delay = 200, multiplier = 2, maxDelay = 2_000, random = true))
+public ShipmentQuote quote(QuoteRequest request) { return carrierClient.quote(request); }
+
+@Recover
+public ShipmentQuote quoteFallback(ResourceAccessException ex, QuoteRequest request) {
+    return ShipmentQuote.standardRate(request);
+}</pre>
+      <h4>Why jitter</h4>
+      <pre>Without jitter: 1,000 clients fail at t=0 and all retry at 200 ms, 400 ms, 800 ms -&gt; synchronized spikes
+With jitter:    each retries at a random point in its window -&gt; load spreads out, the service recovers</pre>
+      <h4>Never retry</h4>
+      <ul>
+        <li><strong>4xx</strong>: 400, 401, 403, 404, 409 (unless your conflict is a retryable lock), 422: the same request will fail again.</li>
+        <li><strong>Non-idempotent operations</strong> without an idempotency key: a timeout does not mean failure; the payment or order may have been created.</li>
+        <li><strong>Validation and business exceptions</strong> (<code>InsufficientFundsException</code>).</li>
+        <li><strong>Inside a transaction</strong>: retry the whole transaction from outside, each attempt with fresh reads.</li>
+        <li><strong>When the downstream is down</strong>: a circuit breaker should stop the attempts (see <a href="/spring-boot/spring-cloud-microservices/#resilience4j">Resilience4j</a>).</li>
+      </ul>
+      <h4>Retry storms and budgets</h4>
+      <ul>
+        <li>Retries at every layer multiply: 3 attempts across 4 layers is up to 81 calls to the bottom service.</li>
+        <li>Retry at the edge closest to the failure, and propagate deadlines so retries stop when the caller has already timed out.</li>
+        <li>A <strong>retry budget</strong> (for example retries may add at most 10% extra traffic) prevents amplification during outages.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I ask three questions before adding a retry: is the failure transient, is the operation idempotent, and which layer owns the retry? Then it is capped exponential backoff with jitter, a circuit breaker so we stop hammering a dead dependency, and the retry placed outside the transaction so every attempt starts clean. An idempotency key is what makes retrying a payment safe."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-scheduling-triggers">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">fixedRate vs fixedDelay vs cron: what happens if a run takes longer than the interval?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>fixedRate</code> schedules runs from <strong>start to start</strong>, <code>fixedDelay</code> from the <strong>end of one run to the start of the next</strong>, and <code>cron</code> on <strong>calendar times</strong> (Spring's 6-field format with seconds). With the default <code>ThreadPoolTaskScheduler</code>, the same method never runs in parallel with itself: a late <code>fixedRate</code> run starts right after the long one finishes and missed runs catch up back-to-back, <code>fixedDelay</code> just stretches, and <code>cron</code> skips fire times that passed during the run.</p>
+      <table>
+        <thead>
+          <tr><th></th><th><code>fixedRate = 10s</code></th><th><code>fixedDelay = 10s</code></th><th><code>cron = "0 * * * * *"</code></th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Measured from</td><td>Start of previous run</td><td>End of previous run</td><td>Wall clock</td></tr>
+          <tr><td>Run takes 25 s</td><td>Next starts at 25 s, catch-up runs follow immediately</td><td>Next starts at 35 s</td><td>Missed minute skipped</td></tr>
+          <tr><td>Overlap with itself</td><td>No</td><td>No</td><td>No</td></tr>
+          <tr><td>Good for</td><td>Heartbeats, metrics sampling</td><td>Polling, batch draining</td><td>Business times (02:00 daily)</td></tr>
+        </tbody>
+      </table>
+      <pre>@Scheduled(fixedRate = 10_000)                         // start every 10 s
+@Scheduled(fixedDelayString = "${jobs.poll.delay:PT10S}", initialDelayString = "PT30S")
+@Scheduled(cron = "0 0 2 * * MON-FRI", zone = "UTC")   // sec min hour dom month dow</pre>
+      <h4>Edge cases interviewers probe</h4>
+      <ul>
+        <li><strong>Single scheduler thread</strong> (default <code>spring.task.scheduling.pool.size=1</code>): one long job delays all other jobs; increase the pool for parallelism between different jobs.</li>
+        <li><strong>Delegating to <code>@Async</code></strong>: the scheduled method returns at once, so runs can overlap; guard explicitly.</li>
+        <li><strong>Exceptions</strong> are logged and the schedule continues; a job failing every run is invisible without metrics.</li>
+        <li><strong>Multiple instances</strong>: none of this coordinates across JVMs; see <a href="#q1-scheduled-instances">Q1</a>.</li>
+        <li><strong>Time zones and DST</strong>: specify <code>zone</code>; a local-time 02:30 job can be skipped or run twice on DST changes.</li>
+        <li><strong>Cron syntax</strong>: 6 fields in Spring, 5 in Unix, Quartz uses <code>?</code>; <code>"-"</code> disables a trigger.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "For polling and batch work I default to fixedDelay, because it gives the system a guaranteed rest between runs and cannot pile up. fixedRate is for sampling where regular timing matters more than spacing, and cron is for business-calendar times, always with an explicit zone. And I remember that 'no overlap' is a single-JVM guarantee only."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-jobs-stopped">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">Production: scheduled jobs run late or seem to have stopped. What do you check?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Most often the <strong>single scheduler thread is blocked</strong> by one long or hung job (a remote call without a timeout, a lock wait), so every other job waits behind it. Take a thread dump and look at the <code>scheduling-1</code> thread. Then check for jobs failing on every run (exceptions are only logged), ShedLock rows with <code>lock_until</code> far in the future, time zone or cron mistakes, and whether the instance that should run the job is even alive.</p>
+      <h4>Checklist</h4>
+      <ul>
+        <li><strong>Thread dump</strong> (<code>jcmd &lt;pid&gt; Thread.print</code>): what is <code>scheduling-1</code> doing? Blocked in a socket read means a missing timeout.</li>
+        <li><strong>Pool size</strong>: <code>spring.task.scheduling.pool.size</code> still 1 with many jobs.</li>
+        <li><strong>Logs</strong>: an exception every run from <code>TaskUtils$LoggingErrorHandler</code>.</li>
+        <li><strong>ShedLock table</strong>: a node that crashed holds the lock until <code>lock_until</code>; an oversized <code>lockAtMostFor</code> (for example 1 day) blocks all nodes that long.</li>
+        <li><strong>Cron and zone</strong>: a 5-field expression, a UTC container with a local-time expectation, DST.</li>
+        <li><strong>Profiles and properties</strong>: a cron placeholder resolved to <code>"-"</code>, or scheduling disabled on worker pods.</li>
+        <li><strong>Virtual-thread apps</strong>: an application with only scheduled work exiting because <code>spring.main.keep-alive</code> is not set.</li>
+      </ul>
+      <h4>Prevention</h4>
+      <ul>
+        <li>Timeouts on every remote call inside jobs.</li>
+        <li>A dedicated pool size, and heavy jobs on their own executor or a separate worker.</li>
+        <li>Metrics per job: last success timestamp, duration, failures; alert when "last success" is older than expected.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I alert on 'time since last successful run' per job, not on errors, because a hung job produces no errors at all. The usual root cause is the default single scheduler thread stuck in a remote call without a timeout, which a single thread dump reveals."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q9-lost-email">
+    <summary><span class="qa-q-num">Q9</span><span class="qa-q-text">Orders are saved but the confirmation e-mail or OrderPlaced event is sometimes missing, and sometimes an event exists for a rolled-back order. Why, and how do you fix it?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">This is the <strong>dual-write problem</strong>: the database commit and the side effect (an e-mail, a message to SNS or Kafka) are two separate operations that cannot be atomic. Sending inside the transaction publishes events for orders that later roll back; sending after commit (an <code>@TransactionalEventListener</code> or an <code>@Async</code> task) lives only in memory, so a deploy, crash or OOM between commit and send, a rejected async task or a listener exception loses it. The fix is to make the intent <strong>durable in the same transaction</strong>: a transactional outbox row, delivered at least once by a relay, or Spring Modulith's event publication registry.</p>
+      <h4>Where each variant fails</h4>
+      <table>
+        <thead>
+          <tr><th>Approach</th><th>Failure</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Send inside <code>@Transactional</code></td><td>Event published, then the transaction rolls back: phantom event</td></tr>
+          <tr><td><code>@TransactionalEventListener(AFTER_COMMIT)</code></td><td>Crash after commit: event lost</td></tr>
+          <tr><td><code>@Async</code> after commit</td><td>Same, plus rejection or shutdown drops queued tasks</td></tr>
+          <tr><td>Outbox row in the same transaction</td><td>Both or neither are committed; delivery is retried until it succeeds</td></tr>
+        </tbody>
+      </table>
+      <h4>Transactional outbox</h4>
+      <pre>@Transactional
+public Order place(PlaceOrder cmd) {
+    Order order = repository.save(Order.from(cmd));
+    outbox.save(OutboxEvent.of(order.getId(), "OrderPlaced", json(order)));   // same transaction
+    return order;
+}
+// outbox_event(id, aggregate_id, type, payload, created_at, published_at NULL)
+
+// Relay on every instance: rows claimed by one instance are skipped by the others
+@Scheduled(fixedDelay = 1_000)
+@Transactional
+public void relay() {
+    List&lt;OutboxEvent&gt; batch = outbox.claimUnpublished(100);   // ... FOR UPDATE SKIP LOCKED
+    batch.forEach(e -&gt; { publisher.send(e); e.markPublished(); });
+}</pre>
+      <ul>
+        <li><strong>Relay options:</strong> a scheduled poller with <code>SKIP LOCKED</code> (parallel relays) or with ShedLock (one relay), or CDC (Debezium reading the outbox table).</li>
+        <li><strong>At-least-once:</strong> a crash after send but before <code>markPublished</code> resends the event, so consumers (or the e-mail call) must be idempotent: dedupe on the event id.</li>
+        <li><strong>Operations:</strong> delete or archive published rows, and alert on outbox lag (age of the oldest unpublished row).</li>
+        <li><strong>Ready-made:</strong> Spring Modulith's event publication registry persists listener invocations and can externalize events to a broker.</li>
+      </ul>
+      <p>Broker-side details (Kafka producers, CDC pipelines, consumer deduplication, messages processed twice or lost) are covered in <a href="/spring-boot/spring-cloud-microservices/#messaging">Messaging</a>.</p>
+      <div class="ans-insight">Interview differentiator: "AFTER_COMMIT solves ordering, not durability. Whenever a side effect must eventually happen, I record it as data in the same transaction as the business change, and deliver it at least once with idempotent consumers."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q10-async-transactional">
+    <summary><span class="qa-q-num">Q10</span><span class="qa-q-text">Does a transaction propagate into an @Async method? What about @Async and @Transactional together?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">No. Spring binds transactions to the current thread, and the async method runs on another thread, so it never joins the caller's transaction. If the async method is itself <code>@Transactional</code>, it starts a <strong>new, independent transaction</strong> on the worker thread (the async interceptor runs first, then the transaction interceptor). The caller's data may not even be committed yet when the async task reads it.</p>
+      <pre>@Transactional
+public void register(SignupRequest req) {
+    User user = users.save(new User(req));
+    welcomeService.sendWelcome(user.getId());    // @Async: may run BEFORE this transaction commits
+}                                                 // -&gt; the async findById(...) may not see the user yet
+
+// Fix: start the async work after commit
+@Async
+@TransactionalEventListener
+public void onUserRegistered(UserRegistered e) { welcomeService.sendWelcome(e.userId()); }</pre>
+      <ul>
+        <li>Pass ids, not managed entities: the entity belongs to the caller's persistence context, and lazy loading in the async thread throws <code>LazyInitializationException</code>.</li>
+        <li>A failure in the async transaction does not roll back the caller, and vice versa.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "A thread hop is a transaction boundary. I never hand work to another thread from inside a transaction that the work depends on; I publish an event and react AFTER_COMMIT, passing only identifiers."</div>
+    </div>
+  </details>
+</div>

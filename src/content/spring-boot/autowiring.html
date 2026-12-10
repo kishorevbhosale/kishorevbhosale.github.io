@@ -1,67 +1,804 @@
 ---
-title: "Spring Autowiring – @Autowired, Constructor & Setter Injection"
-description: "Master Spring Bean autowiring with @Autowired annotation. Learn constructor injection, setter injection, field injection, and various wiring strategies in Spring."
+title: "Spring Autowiring – Constructor Injection, @Qualifier, @Primary"
+description: "Spring autowiring interview guide: how @Autowired resolves beans, constructor vs setter vs field injection, why constructor injection is preferred, @Primary vs @Qualifier, Optional and ObjectProvider, injecting List and Map of beans, @Resource vs @Inject, and NoUniqueBeanDefinitionException fixes."
 heading: "Spring Bean Autowiring"
 nav: "Bean Autowiring"
 redirectFrom:
   - /design/pages/spring_boot/spring_bean_autowiring.html
 ---
-<h2>Spring bean autowiring</h2>
-            <p><b>Autowiring</b> in Spring is a feature that enables the framework to automatically find and inject dependent beans into a target bean's properties, 
-                without needing manual configuration. This simplifies development, especially in large applications with many dependencies between objects. 
-                When autowiring is used, Spring searches the container for beans of the required type and injects them into the dependent object automatically.
-            </p>
-            <img src="/images/wiring1.PNG" class="img-narrow" alt="Wiring 1 diagram">
-            
-            <p>
-                We use the <b>`@Autowired`</b> annotation to tell the Spring container to automatically inject dependent beans into a target bean's properties. 
-                It enables autowiring for specific properties, allowing Spring to resolve dependencies and create the required objects without manual configuration.
-            </p>
-            <h2>Where can we use @Autowired Annotation?</h2>
-            <p>
-                We can use the <b>@Autowired</b> annotation at constructor level, field level, setter method level, and normal method level.
-            </p>
-            
-            <h2>No wiring inside spring</h2>
-            <img src="/images/wiring2.PNG" alt="Wiring 2 diagram">
-            
-            
-            <h2>Various Ways of wiring beans in Spring</h2>
-            <h2>1. Using Method Call</h2>
-                <img src="/images/wiring3.PNG" alt="Wiring 3 diagram">
-            
-            <hr>
-            <h2>2. Using Method Parameters</h2>
-                <img src="/images/wiring4.PNG" alt="Wiring 4 diagram">
-            
-            <hr>
-            <h2>3. Using @Autowired on class fields</h2>
-                <img src="/images/wiring5.PNG" alt="Wiring 5 diagram">
-            
-            <hr>
-            <h2>4. Using @Autowired on setter method</h2>
-                <img src="/images/wiring6.PNG" alt="Wiring 6 diagram">
-            
-            <hr>
-            <h2>5. Using @Autowired with constructor</h2>
-                <img src="/images/wiring7.PNG" alt="Wiring 7 diagram">
-            
-            <h2>What is the Ambiguity Problem with @Autowired?</h2>
-            <p>
-                When using <b>@Autowired</b>, ambiguity can arise if multiple beans of the same type are present in the Spring container. 
-                Spring won’t know which bean to inject, leading to errors such as <b>NoUniqueBeanDefinitionException</b>. 
-                This happens because <b>@Autowired</b> by default tries to inject by type, and having multiple beans of the same type creates confusion for the framework.
-                <img src="/images/wiring8.PNG" class="img-narrow" alt="Wiring 8 diagram">
-            </p>
-            
-            <hr>
-            <h2>Solution 1 : matching method name (Its no longer supported)</h2>
-                <img src="/images/wiring9.PNG" alt="Wiring 9 diagram">
-             
-             <hr>
-             <h2>Solution 2 : @Primary</h2>
-                <img src="/images/wiring10.PNG" alt="Wiring 10 diagram">
-             
-             <hr>
-             <h2>Solution 3 : @Qualifier</h2>
-                <img src="/images/wiring11.PNG" alt="Wiring 11 diagram">
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Autowiring:</strong> the container finds a matching bean for each dependency and injects it, without explicit wiring code.</li>
+    <li><strong>Resolution order:</strong> by type, then <code>@Qualifier</code>, then <code>@Primary</code>, then <code>@Priority</code>, then field/parameter name matching a bean name.</li>
+    <li><strong>Constructor injection:</strong> preferred; dependencies are <code>final</code>, mandatory and visible, objects are fully initialized, and tests need no Spring.</li>
+    <li><strong>Single constructor:</strong> no <code>@Autowired</code> needed since Spring 4.3.</li>
+    <li><strong>Setter injection:</strong> fine for optional or re-configurable dependencies.</li>
+    <li><strong>Field injection:</strong> discouraged: hidden dependencies, no <code>final</code>, needs reflection or Spring to test.</li>
+    <li><strong>Optional dependencies:</strong> <code>@Autowired(required = false)</code>, <code>Optional&lt;T&gt;</code> or <code>ObjectProvider&lt;T&gt;</code>.</li>
+    <li><strong><code>ObjectProvider&lt;T&gt;</code>:</strong> lazy, optional and multi-bean lookup: <code>getIfAvailable()</code>, <code>getIfUnique()</code>, <code>stream()</code>.</li>
+    <li><strong>Collections:</strong> <code>List&lt;T&gt;</code> gets all beans of type T (ordered by <code>@Order</code>); <code>Map&lt;String, T&gt;</code> is keyed by bean name.</li>
+    <li><strong><code>@Primary</code> vs <code>@Qualifier</code>:</strong> <code>@Primary</code> is the default for a type; <code>@Qualifier</code> at the injection point narrows the candidates first, so it wins.</li>
+    <li><strong>Errors:</strong> <code>NoSuchBeanDefinitionException</code> = zero candidates; <code>NoUniqueBeanDefinitionException</code> = several and none chosen.</li>
+    <li><strong><code>@Resource</code> / <code>@Inject</code>:</strong> Jakarta alternatives; <code>@Resource</code> resolves by name first, <code>@Inject</code> behaves like <code>@Autowired</code> without <code>required</code>.</li>
+    <li><strong>Parameter names:</strong> since Spring 6.1, name-based matching for constructor/method parameters requires compiling with <code>-parameters</code> (Boot's build plugins do it).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="what-is-autowiring">
+  <h2>What autowiring is</h2>
+  <ul>
+    <li><strong>Autowiring</strong> lets the container find and inject the beans a class depends on, instead of you wiring them manually in configuration.</li>
+    <li><strong>It is processed by</strong> <code>AutowiredAnnotationBeanPostProcessor</code> for <code>@Autowired</code>, <code>@Value</code> and <code>@Inject</code>, and by <code>CommonAnnotationBeanPostProcessor</code> for <code>@Resource</code>. Constructor arguments are resolved by the bean factory when it instantiates the bean.</li>
+    <li><strong>Matching is by type first:</strong> Spring looks for beans assignable to the declared type (interface or class, generics included).</li>
+    <li><strong>It works only on beans:</strong> an object created with <code>new</code> is not processed, so its <code>@Autowired</code> fields stay <code>null</code>.</li>
+  </ul>
+  <img src="/images/wiring1.PNG" class="img-narrow" alt="Wiring 1 diagram">
+  <h3>Where <code>@Autowired</code> can be used</h3>
+  <ul>
+    <li><strong>Constructor</strong> (preferred; optional when there is only one constructor).</li>
+    <li><strong>Setter method</strong>, or any method with parameters (a "config method").</li>
+    <li><strong>Field</strong>, including <code>private</code> fields (set via reflection).</li>
+    <li><strong>Test method/constructor parameters</strong> with the Spring JUnit Jupiter extension.</li>
+  </ul>
+  <h3>Without wiring</h3>
+  <p>If two beans exist in the context but nothing connects them, each is created independently and the <code>Person</code> bean's <code>vehicle</code> stays <code>null</code>.</p>
+  <img src="/images/wiring2.PNG" alt="Wiring 2 diagram">
+</div>
+
+<hr>
+
+<div id="wiring-ways">
+  <h2>Ways of wiring beans</h2>
+
+  <h3>1. Calling another <code>@Bean</code> method</h3>
+  <p>Inside a <code>@Configuration</code> class (full mode), calling <code>vehicle()</code> from <code>person()</code> returns the existing singleton because the CGLIB proxy intercepts the call. In lite mode this would create a second instance. See <a href="/spring-boot/spring-beans/#configuration-proxying">@Configuration full vs lite mode</a>.</p>
+  <img src="/images/wiring3.PNG" alt="Wiring 3 diagram">
+
+  <h3>2. <code>@Bean</code> method parameters</h3>
+  <p>Declaring the dependency as a parameter lets Spring resolve it like a constructor argument. This works in both full and lite mode and is the recommended style.</p>
+  <img src="/images/wiring4.PNG" alt="Wiring 4 diagram">
+
+  <h3>3. <code>@Autowired</code> on fields</h3>
+  <img src="/images/wiring5.PNG" alt="Wiring 5 diagram">
+
+  <h3>4. <code>@Autowired</code> on a setter</h3>
+  <img src="/images/wiring6.PNG" alt="Wiring 6 diagram">
+
+  <h3>5. Constructor injection</h3>
+  <img src="/images/wiring7.PNG" alt="Wiring 7 diagram">
+</div>
+
+<hr>
+
+<div id="injection-types">
+  <h2>Constructor vs setter vs field injection</h2>
+  <pre>// Constructor injection (preferred)
+@Service
+public class CheckoutService {
+    private final PaymentGateway gateway;
+    private final InventoryClient inventory;
+
+    public CheckoutService(PaymentGateway gateway, InventoryClient inventory) {   // no @Autowired needed
+        this.gateway = gateway;
+        this.inventory = inventory;
+    }
+}
+
+// Setter injection (optional / re-configurable dependency)
+@Service
+public class NotificationService {
+    private SmsSender smsSender = SmsSender.NO_OP;      // sensible default
+
+    @Autowired(required = false)
+    public void setSmsSender(SmsSender smsSender) {
+        this.smsSender = smsSender;
+    }
+}
+
+// Field injection (discouraged)
+@Service
+public class ReportService {
+    @Autowired
+    private OrderRepository orders;                     // cannot be final, invisible to callers
+}</pre>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>Constructor</th><th>Setter</th><th>Field</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>final</code> fields / immutability</td><td>Yes</td><td>No</td><td>No</td></tr>
+      <tr><td>Mandatory dependencies enforced</td><td>Yes, at creation</td><td>No</td><td>No (only by the container)</td></tr>
+      <tr><td>Object always fully initialized</td><td>Yes</td><td>No, can be used half-wired</td><td>No</td></tr>
+      <tr><td>Unit test without Spring</td><td>Plain <code>new</code></td><td>Call setters</td><td>Reflection or Spring needed</td></tr>
+      <tr><td>Dependencies visible in API</td><td>Yes</td><td>Partly</td><td>No, hidden</td></tr>
+      <tr><td>Circular dependency</td><td>Fails fast</td><td>Possible (if allowed)</td><td>Possible (if allowed)</td></tr>
+      <tr><td>Optional dependencies</td><td>Via <code>Optional</code> / <code>ObjectProvider</code></td><td>Natural fit</td><td><code>required = false</code></td></tr>
+      <tr><td>Typical use</td><td>Default for all mandatory deps</td><td>Optional, re-configurable</td><td>Tests (<code>@Autowired</code> in test classes)</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Why constructor injection is preferred</h3>
+  <ul>
+    <li><strong>Immutability:</strong> dependencies can be <code>final</code>, so they can't be swapped or nulled later, and the object is safely published across threads.</li>
+    <li><strong>Mandatory dependencies are explicit:</strong> you cannot construct the object without them.</li>
+    <li><strong>No half-initialized objects:</strong> no <code>NullPointerException</code> because a field was not injected yet.</li>
+    <li><strong>Easy unit testing:</strong> <code>new CheckoutService(mockGateway, fakeInventory)</code>; no Spring context, no reflection.</li>
+    <li><strong>Design feedback:</strong> a constructor with eight parameters is an obvious Single Responsibility smell that field injection hides.</li>
+    <li><strong>Fail-fast circular dependencies:</strong> a constructor cycle cannot be resolved and fails at startup with <code>BeanCurrentlyInCreationException</code>.</li>
+    <li><strong>No annotation needed:</strong> with a single constructor, Spring 4.3+ uses it automatically, so the class has no Spring import at all.</li>
+    <li><strong>Lombok:</strong> <code>@RequiredArgsConstructor</code> generates the constructor for all <code>final</code> fields.</li>
+  </ul>
+  <pre>@Service
+@RequiredArgsConstructor                     // Lombok: constructor for all final fields
+public class CheckoutService {
+    private final PaymentGateway gateway;
+    private final InventoryClient inventory;
+}</pre>
+
+  <h3>When setter injection is fine</h3>
+  <ul>
+    <li><strong>Optional dependencies</strong> with a sensible default (a no-op notifier, a default timeout).</li>
+    <li><strong>Re-configuration</strong> after creation, e.g. beans exposed over JMX.</li>
+    <li><strong>Breaking a legacy cycle</strong> temporarily while you refactor.</li>
+  </ul>
+
+  <h3>Why field injection is discouraged</h3>
+  <ul>
+    <li>Dependencies are hidden: callers and tests can't see what the class needs.</li>
+    <li>Fields can't be <code>final</code>, and the object is usable before injection.</li>
+    <li>Unit tests need a Spring context or reflection (<code>ReflectionTestUtils</code>, <code>@InjectMocks</code>).</li>
+    <li>It makes adding the tenth dependency effortless, which hides design problems.</li>
+    <li>IntelliJ flags it ("Field injection is not recommended"). It remains acceptable in test classes and throwaway code.</li>
+  </ul>
+  <pre>// Wrong: test needs reflection; forgetting a mock gives an NPE at runtime
+class ReportServiceTest {
+    @InjectMocks ReportService service;
+    @Mock OrderRepository orders;
+}
+
+// Right: the compiler tells you what the service needs
+var service = new ReportService(new InMemoryOrderRepository());</pre>
+  <div class="note-box"><b>Note:</b> with several constructors, Spring picks the one annotated with <code>@Autowired</code>; with none annotated, it uses the no-arg constructor if present, otherwise startup fails. Keep one constructor per bean.</div>
+</div>
+
+<hr>
+
+<div id="resolution-algorithm">
+  <h2>How Spring resolves a dependency</h2>
+  <pre>Injection point: PaymentGateway gateway
+ |
+ |- 1. Find all beans assignable to PaymentGateway (generics considered)
+ |      0 found  -&gt; required? NoSuchBeanDefinitionException : inject null / Optional.empty()
+ |      1 found  -&gt; inject it
+ |      &gt;1 found -&gt; continue
+ |- 2. @Qualifier on the injection point? keep only matching candidates
+ |- 3. Exactly one @Primary among them?      -&gt; inject it
+ |- 4. @Priority values? highest priority (lowest number) wins
+ |- 5. Field / parameter name equals a bean name or alias? -&gt; inject it
+ |- 6. Still ambiguous -&gt; NoUniqueBeanDefinitionException</pre>
+  <ul>
+    <li><strong>By type:</strong> the declared type is the main key; generic types narrow it (<code>Repository&lt;Order&gt;</code> vs <code>Repository&lt;User&gt;</code>).</li>
+    <li><strong><code>@Qualifier</code></strong> filters the candidates before anything else, so it is never overridden by <code>@Primary</code>.</li>
+    <li><strong><code>@Primary</code></strong> marks the default bean of a type; two primaries for the same type are an error.</li>
+    <li><strong><code>@Priority</code></strong> (<code>jakarta.annotation.Priority</code>) on the class gives a numeric preference.</li>
+    <li><strong>Name fallback</strong> is the last resort and depends on compiled parameter names (next section).</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> Spring Framework 6.2 added <code>@Fallback</code>, the opposite of <code>@Primary</code>: a fallback bean is used only if no other candidate remains. Useful for default implementations in shared libraries.</div>
+</div>
+
+<hr>
+
+<div id="ambiguity">
+  <h2>The ambiguity problem</h2>
+  <p>When several beans of the same type exist and nothing tells Spring which one to inject, startup fails with <code>NoUniqueBeanDefinitionException</code> (exact messages and causes in <a href="#exceptions">the exceptions section</a>). Below, three <code>Vehicle</code> beans compete for one injection point; the three classic solutions follow.</p>
+  <img src="/images/wiring8.PNG" class="img-narrow" alt="Wiring 8 diagram">
+</div>
+
+<hr>
+
+<div id="name-matching">
+  <h2>Solution 1: matching the parameter or field name</h2>
+  <ul>
+    <li>If several candidates remain, Spring compares the <strong>field name or parameter name</strong> with the bean names. A parameter named <code>vehicle1</code> gets the bean named <code>vehicle1</code>.</li>
+    <li><strong>This is still supported.</strong> The old heading "no longer supported" was wrong; what changed is how Spring learns parameter names.</li>
+    <li><strong>Fields:</strong> field names are always available through reflection, so name matching always works.</li>
+    <li><strong>Constructor and method parameters:</strong> Java only keeps parameter names in bytecode when compiled with <code>javac -parameters</code>. Spring 6.1 removed <code>LocalVariableTableParameterNameDiscoverer</code> (which read debug info), so without <code>-parameters</code> the names are unknown and name matching silently stops working.</li>
+    <li><strong>Spring Boot</strong> configures <code>-parameters</code> automatically: <code>spring-boot-starter-parent</code> sets it on the Maven compiler plugin, and the Boot Gradle plugin sets it on <code>JavaCompile</code>. Builds with a custom parent, or IDE compilers not delegating to the build, may miss it.</li>
+  </ul>
+  <img src="/images/wiring9.PNG" alt="Wiring 9 diagram">
+  <pre>&lt;!-- needed only if you don't use spring-boot-starter-parent --&gt;
+&lt;plugin&gt;
+  &lt;groupId&gt;org.apache.maven.plugins&lt;/groupId&gt;
+  &lt;artifactId&gt;maven-compiler-plugin&lt;/artifactId&gt;
+  &lt;configuration&gt;
+    &lt;parameters&gt;true&lt;/parameters&gt;
+  &lt;/configuration&gt;
+&lt;/plugin&gt;</pre>
+  <div class="warn-box"><b>Pitfall:</b> name matching is fragile: renaming a parameter changes which bean is injected, and the code reads as if any <code>Vehicle</code> would do. Use <code>@Qualifier</code> or <code>@Primary</code> to make the choice explicit. The same <code>-parameters</code> requirement applies to <code>@PathVariable</code>, <code>@RequestParam</code> and SpEL <code>#param</code> references without explicit names.</div>
+</div>
+
+<hr>
+
+<div id="primary">
+  <h2>Solution 2: <code>@Primary</code></h2>
+  <ul>
+    <li>Marks one bean as the <strong>default</strong> candidate for its type. Every unqualified injection point gets it.</li>
+    <li>Declared on the class (<code>@Component @Primary</code>) or on a <code>@Bean</code> method.</li>
+    <li>Best when one implementation is used almost everywhere and others are special cases.</li>
+    <li>A <code>@Qualifier</code> at an injection point still wins over it.</li>
+  </ul>
+  <img src="/images/wiring10.PNG" alt="Wiring 10 diagram">
+  <img src="/images/bean6.PNG" alt="Bean 6 diagram">
+</div>
+
+<hr>
+
+<div id="qualifier">
+  <h2>Solution 3: <code>@Qualifier</code></h2>
+  <ul>
+    <li>Placed on the <strong>injection point</strong> (constructor parameter, field, setter) to say which bean you want.</li>
+    <li>Matches the qualifier value declared on the bean (<code>@Qualifier("fast")</code> on the class or <code>@Bean</code> method), or falls back to the bean name.</li>
+    <li><strong>Wins over <code>@Primary</code>:</strong> it filters the candidates before primary is considered.</li>
+  </ul>
+  <img src="/images/wiring11.PNG" alt="Wiring 11 diagram">
+  <h3>Custom qualifier annotations</h3>
+  <p>String qualifiers are typo-prone. A custom annotation meta-annotated with <code>@Qualifier</code> is type-safe and searchable.</p>
+  <pre>@Target({ElementType.TYPE, ElementType.METHOD, ElementType.FIELD, ElementType.PARAMETER})
+@Retention(RetentionPolicy.RUNTIME)
+@Qualifier
+public @interface Reporting { }
+
+@Configuration
+class DataSourceConfig {
+    @Bean @Primary
+    DataSource ordersDataSource() { ... }
+
+    @Bean @Reporting
+    DataSource reportingDataSource() { ... }
+}
+
+@Repository
+class SalesReportDao {
+    SalesReportDao(@Reporting DataSource ds) { ... }   // gets the reporting DB, not the primary
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> with Lombok <code>@RequiredArgsConstructor</code>, a <code>@Qualifier</code> on the field is not copied to the generated constructor parameter by default, so the qualifier is ignored. Add <code>lombok.copyableAnnotations += org.springframework.beans.factory.annotation.Qualifier</code> to <code>lombok.config</code>, or write the constructor by hand.</div>
+</div>
+
+<hr>
+
+<div id="optional-dependencies">
+  <h2>Optional and lazy dependencies</h2>
+  <pre>@Service
+public class OrderNotifier {
+
+    private final Optional&lt;SmsSender&gt; sms;               // empty if no bean exists
+    private final ObjectProvider&lt;FraudCheck&gt; fraudCheck;   // resolved on demand
+
+    public OrderNotifier(Optional&lt;SmsSender&gt; sms, ObjectProvider&lt;FraudCheck&gt; fraudCheck) {
+        this.sms = sms;
+        this.fraudCheck = fraudCheck;
+    }
+
+    public void onOrderPlaced(Order order) {
+        sms.ifPresent(s -&gt; s.send(order.phone(), "Order " + order.id() + " placed"));
+
+        FraudCheck check = fraudCheck.getIfAvailable(() -&gt; FraudCheck.ALLOW_ALL);   // default if absent
+        check.verify(order);
+
+        fraudCheck.orderedStream().forEach(c -&gt; c.verify(order));                // all of them, ordered
+    }
+}</pre>
+  <table>
+    <thead>
+      <tr><th>Option</th><th>Behavior</th><th>Use when</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>@Autowired(required = false)</code></td><td>Setter/field not called or left <code>null</code></td><td>Optional setter dependency</td></tr>
+      <tr><td><code>Optional&lt;T&gt;</code></td><td><code>Optional.empty()</code> if no bean</td><td>Optional constructor dependency</td></tr>
+      <tr><td><code>@Nullable T</code></td><td><code>null</code> if no bean</td><td>Same, null-style APIs</td></tr>
+      <tr><td><code>ObjectProvider&lt;T&gt;</code></td><td>Lazy lookup: <code>getObject()</code>, <code>getIfAvailable()</code>, <code>getIfUnique()</code>, <code>stream()</code>, <code>orderedStream()</code></td><td>Optional, lazy, prototype-per-call, or tolerant of multiple beans</td></tr>
+      <tr><td><code>@Lazy</code> on the injection point</td><td>Injects a proxy; the real bean is resolved on first method call</td><td>Expensive bean rarely used; breaking a cycle</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview tip:</b> <code>ObjectProvider</code> is also the clean way to get a <strong>new prototype instance per call</strong> from a singleton (<code>provider.getObject()</code>), instead of injecting <code>ApplicationContext</code>. Scope details are on the <a href="/spring-boot/bean-scopes/">bean scopes page</a>.</div>
+</div>
+
+<hr>
+
+<div id="collection-injection">
+  <h2>Injecting all implementations: List and Map</h2>
+  <ul>
+    <li><strong><code>List&lt;T&gt;</code> / <code>Set&lt;T&gt;</code> / <code>T[]</code>:</strong> every bean assignable to <code>T</code>.</li>
+    <li><strong>Order:</strong> <code>List</code> elements are sorted by <code>@Order</code>, <code>Ordered</code> or <code>@Priority</code> (lower value first), on the class or the <code>@Bean</code> method.</li>
+    <li><strong><code>Map&lt;String, T&gt;</code>:</strong> key = bean name, value = bean. Ideal for strategy lookup by key.</li>
+    <li>This is the Spring way to implement the <strong>strategy pattern</strong> and plugin-style chains without <code>if/else</code> or <code>switch</code>.</li>
+  </ul>
+  <pre>public interface PaymentGateway {
+    PaymentMethod method();                        // each strategy declares its key
+    PaymentResult charge(Order order);
+}
+
+@Component("card") @Order(1) class CardGateway implements PaymentGateway { ... }
+@Component("upi")  @Order(2) class UpiGateway  implements PaymentGateway { ... }
+@Component("cod")  @Order(3) class CashOnDeliveryGateway implements PaymentGateway { ... }
+
+@Service
+public class PaymentRouter {
+
+    private final Map&lt;PaymentMethod, PaymentGateway&gt; byMethod;
+
+    public PaymentRouter(List&lt;PaymentGateway&gt; gateways) {          // all three, in @Order order
+        this.byMethod = gateways.stream()
+                .collect(Collectors.toUnmodifiableMap(PaymentGateway::method, g -&gt; g));  // fails on duplicate keys
+    }
+
+    public PaymentResult pay(Order order) {
+        PaymentGateway gateway = byMethod.get(order.paymentMethod());
+        if (gateway == null) throw new UnsupportedPaymentMethodException(order.paymentMethod());
+        return gateway.charge(order);
+    }
+}
+
+// Alternative: key by bean name
+public PaymentRouter(Map&lt;String, PaymentGateway&gt; gateways) { ... }   // {"card"=..., "upi"=..., "cod"=...}</pre>
+  <div class="warn-box"><b>Pitfall:</b> <code>@Order</code> controls the order of elements in an injected collection; it does <strong>not</strong> control the order in which singletons are created. Use constructor dependencies (or, rarely, <code>@DependsOn</code>) for creation order. Also, keying a <code>Map</code> by bean name couples business keys to bean names; a key method on the interface (as above) is more robust.</div>
+</div>
+
+<hr>
+
+<div id="exceptions">
+  <h2>NoSuchBeanDefinitionException vs NoUniqueBeanDefinitionException</h2>
+  <table>
+    <thead>
+      <tr><th></th><th><code>NoSuchBeanDefinitionException</code></th><th><code>NoUniqueBeanDefinitionException</code></th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Meaning</td><td>Zero candidates for a required dependency</td><td>More than one candidate and no way to choose</td></tr>
+      <tr><td>Failure analyzer says</td><td>"required a bean of type ... that could not be found"</td><td>"required a single bean, but 2 were found"</td></tr>
+    </tbody>
+  </table>
+  <p><code>NoUniqueBeanDefinitionException</code> is a subclass of <code>NoSuchBeanDefinitionException</code>; at startup both usually appear wrapped in <code>UnsatisfiedDependencyException</code>, and Boot's failure analyzer prints a readable summary instead of the raw stack trace.</p>
+
+  <h3>NoSuchBeanDefinitionException: no qualifying bean</h3>
+  <pre>org.springframework.beans.factory.NoSuchBeanDefinitionException:
+No qualifying bean of type 'com.shop.payment.PaymentGateway' available:
+expected at least 1 bean which qualifies as autowire candidate. Dependency annotations: {}
+
+***************************
+APPLICATION FAILED TO START
+***************************
+Description:
+Parameter 0 of constructor in com.shop.order.CheckoutService required a bean of type
+'com.shop.payment.PaymentGateway' that could not be found.
+
+Action:
+Consider defining a bean of type 'com.shop.payment.PaymentGateway' in your configuration.</pre>
+  <ul>
+    <li><strong>Causes:</strong> the class is outside the scanned packages (main class not in the root package); the stereotype is missing or placed on the interface instead of the implementation; a <code>@Profile</code> or <code>@Conditional*</code> excluded it; a test slice (<code>@WebMvcTest</code>, <code>@DataJpaTest</code>) does not load that layer; the starter whose auto-configuration would create the bean is not on the classpath; a scan filter or <code>exclude</code> removed it.</li>
+    <li><strong>Confirm:</strong> run with <code>--debug</code> and read the conditions report (was the auto-configuration or condition matched?), check <code>/actuator/beans</code>, and compare the bean's package with the main class's package.</li>
+    <li><strong>Fix:</strong> move the class under the root package, or add <code>scanBasePackages</code> / <code>@Import</code> for a shared module; add the missing stereotype or <code>@Bean</code>; activate the profile or set the property; in slice tests provide it with <code>@MockitoBean</code> (Boot 3.4+, replacing the deprecated <code>@MockBean</code>) or <code>@Import</code>.</li>
+    <li>How scanning finds classes is on <a href="/spring-boot/stereotype-annotations/#component-scanning">component scanning</a>.</li>
+  </ul>
+
+  <h3>NoUniqueBeanDefinitionException: expected single matching bean but found 2</h3>
+  <p>Thrown when the context has several beans of the requested type and Spring must inject or return one by type, with no qualifier, no single primary and no matching name.</p>
+  <pre>org.springframework.beans.factory.NoUniqueBeanDefinitionException:
+No qualifying bean of type 'com.shop.payment.PaymentGateway' available:
+expected single matching bean but found 2: stripeGateway,razorpayGateway
+
+***************************
+APPLICATION FAILED TO START
+***************************
+Description:
+Parameter 0 of constructor in com.shop.order.CheckoutService required a single bean, but 2 were found:
+	- stripeGateway: defined in file [.../StripeGateway.class]
+	- razorpayGateway: defined in file [.../RazorpayGateway.class]
+
+Action:
+Consider marking one of the beans as @Primary, updating the consumer to accept multiple beans,
+or using @Qualifier to identify the bean that should be consumed</pre>
+  <img src="/images/bean5.PNG" alt="Bean 5 diagram">
+  <ul>
+    <li><strong>Causes:</strong> a second implementation of an interface was added; two <code>@Bean</code> methods return the same type (two <code>DataSource</code>s); or you defined your own bean of a common type (<code>ObjectMapper</code>, <code>DataSource</code>, <code>RestClient.Builder</code>) <em>and</em> a library you imported defines another one.</li>
+    <li><strong>Fix:</strong> <a href="#primary"><code>@Primary</code></a> on the default bean, <a href="#qualifier"><code>@Qualifier</code></a> at the injection point, or inject all of them as <a href="#collection-injection"><code>List</code>/<code>Map</code></a>. Matching the parameter name is a fragile last resort.</li>
+    <li>The same exception from <code>context.getBean(Type.class)</code> means "use the name-based overload".</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "With two beans of a type, I ask whether one is the obvious default. If yes, <code>@Primary</code>, because Boot auto-configurations with <code>@ConditionalOnSingleCandidate</code> need it too; if callers genuinely choose, <code>@Qualifier</code> or a <code>Map</code> of strategies."</div>
+</div>
+
+<hr>
+
+<div id="resource-inject">
+  <h2><code>@Autowired</code> vs <code>@Resource</code> vs <code>@Inject</code></h2>
+  <table>
+    <thead>
+      <tr><th></th><th><code>@Autowired</code></th><th><code>@Inject</code></th><th><code>@Resource</code></th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Origin</td><td>Spring</td><td>Jakarta Dependency Injection (JSR-330), <code>jakarta.inject</code></td><td>Jakarta Annotations (JSR-250), <code>jakarta.annotation</code></td></tr>
+      <tr><td>Resolution</td><td>By type, then qualifier/primary/name</td><td>Same as <code>@Autowired</code></td><td>By name first (<code>name</code> attribute, or field/property name), falls back to type</td></tr>
+      <tr><td>Qualifying</td><td><code>@Qualifier</code></td><td><code>@Named</code> or <code>@Qualifier</code></td><td><code>name = "..."</code></td></tr>
+      <tr><td>Optional</td><td><code>required = false</code></td><td>No attribute; use <code>Optional</code> / <code>Provider</code></td><td>No</td></tr>
+      <tr><td>Targets</td><td>Constructor, method, field</td><td>Constructor, method, field</td><td>Field, setter (not constructors)</td></tr>
+      <tr><td>Processed by</td><td><code>AutowiredAnnotationBeanPostProcessor</code></td><td><code>AutowiredAnnotationBeanPostProcessor</code></td><td><code>CommonAnnotationBeanPostProcessor</code></td></tr>
+      <tr><td>Extra dependency</td><td>None</td><td><code>jakarta.inject-api</code></td><td><code>jakarta.annotation-api</code> (included in Boot)</td></tr>
+    </tbody>
+  </table>
+  <pre>@Resource(name = "reportingDataSource")      // by name
+private DataSource ds;
+
+@Inject @Named("reportingDataSource")        // by type + name qualifier
+private DataSource ds2;</pre>
+  <div class="note-box"><b>Note:</b> in Boot 3, use the <code>jakarta.*</code> variants; <code>javax.inject.Inject</code> and <code>javax.annotation.Resource</code> are not recognized by Spring 6.</div>
+</div>
+
+<hr>
+
+<div id="circular-dependencies">
+  <h2>Circular dependencies (brief)</h2>
+  <p>With constructor injection, a cycle (A needs B, B needs A) cannot be satisfied and startup fails with "The dependencies of some of the beans in the application context form a cycle"; since Boot 2.6 field and setter cycles fail too. That fail-fast behavior is a feature of constructor injection. The fixes (redesign, events, <code>@Lazy</code> or <code>ObjectProvider</code> at one injection point) and the three-level cache are explained on <a href="/spring-boot/spring-beans/#circular-dependencies">Spring beans: circular dependencies</a>.</p>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet</h2>
+  <table>
+    <thead>
+      <tr><th>Situation</th><th>Use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Mandatory dependency</td><td>Constructor injection, <code>final</code> field</td></tr>
+      <tr><td>Optional dependency</td><td><code>Optional&lt;T&gt;</code>, <code>ObjectProvider&lt;T&gt;</code>, setter with <code>required = false</code></td></tr>
+      <tr><td>One default implementation</td><td><code>@Primary</code></td></tr>
+      <tr><td>Specific implementation at one place</td><td><code>@Qualifier</code> / custom qualifier annotation</td></tr>
+      <tr><td>Default only if nothing else exists</td><td><code>@Fallback</code> (6.2) or <code>@ConditionalOnMissingBean</code></td></tr>
+      <tr><td>All implementations</td><td><code>List&lt;T&gt;</code> with <code>@Order</code>, or <code>Map&lt;String, T&gt;</code></td></tr>
+      <tr><td>New prototype per call</td><td><code>ObjectProvider&lt;T&gt;.getObject()</code></td></tr>
+      <tr><td>Expensive or cyclic dependency</td><td><code>@Lazy</code> injection point (and refactor cycles)</td></tr>
+      <tr><td>By name, Jakarta style</td><td><code>@Resource(name = ...)</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#what-is-autowiring">What is autowiring, and which component performs it?</a></li>
+    <li><a href="#what-is-autowiring">Where can <code>@Autowired</code> be placed?</a></li>
+    <li><a href="#resolution-algorithm">How does Spring choose a bean when several match the type?</a></li>
+    <li><a href="#q1-constructor-injection">Why is constructor injection preferred? Rewrite a class with two <code>@Autowired</code> fields to the recommended style.</a></li>
+    <li><a href="#injection-types">When is setter injection a good choice?</a></li>
+    <li><a href="#injection-types">Why is field injection discouraged?</a></li>
+    <li><a href="#injection-types">Do you need <code>@Autowired</code> on a constructor?</a></li>
+    <li><a href="#name-matching">Does Spring still match beans by parameter name? What changed in Spring 6.1?</a></li>
+    <li><a href="#q2-primary-vs-qualifier">@Primary vs @Qualifier: which wins and when do you use each?</a></li>
+    <li><a href="#qualifier">How do you create a custom qualifier annotation?</a></li>
+    <li><a href="#optional-dependencies">How do you inject an optional dependency?</a></li>
+    <li><a href="#optional-dependencies">What does <code>ObjectProvider</code> give you over direct injection?</a></li>
+    <li><a href="#q3-all-implementations">How do you inject all implementations of an interface and pick one at runtime?</a></li>
+    <li><a href="#collection-injection">Does <code>@Order</code> control bean creation order?</a></li>
+    <li><a href="#exceptions">What is the difference between NoSuchBeanDefinitionException and NoUniqueBeanDefinitionException?</a></li>
+    <li><a href="#exceptions">Startup fails with "required a bean of type ... that could not be found". How do you confirm the cause?</a></li>
+    <li><a href="#exceptions">You defined your own <code>ObjectMapper</code> and now get "expected single matching bean but found 2". Why?</a></li>
+    <li><a href="#q4-autowired-resource-inject">@Autowired vs @Resource vs @Inject?</a></li>
+    <li><a href="#q5-two-datasources">Two DataSource beans cause NoUniqueBeanDefinitionException. How do you fix it?</a></li>
+    <li><a href="#circular-dependencies">How do you deal with a circular dependency?</a></li>
+    <li><a href="#q6-null-autowired">Why is an <code>@Autowired</code> field null at runtime, and a <code>@Value</code> field null in the constructor?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="autowiring-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-constructor-injection">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">Why is constructor injection preferred?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Because it produces correct objects by construction: dependencies are <code>final</code> and mandatory, so an instance can never exist half-wired; the class can be unit-tested with plain <code>new</code> and no Spring or reflection; its dependencies are part of its public contract; too many parameters expose a design smell; and circular dependencies fail fast at startup. Since Spring 4.3 a single constructor needs no <code>@Autowired</code>, so the class can be completely free of Spring annotations.</p>
+      <h4>The classic rewrite</h4>
+      <pre>// Before: field injection
+@Service
+public class PaymentService {
+    @Autowired private PaymentRepository repo;
+    @Autowired private FraudClient fraud;
+}
+
+// After: constructor injection
+@Service
+public class PaymentService {
+    private final PaymentRepository repo;
+    private final FraudClient fraud;
+
+    public PaymentService(PaymentRepository repo, FraudClient fraud) {   // single constructor: no @Autowired
+        this.repo = repo;
+        this.fraud = fraud;
+    }
+}</pre>
+      <h4>1. Immutability and thread safety</h4>
+      <pre>@Service
+public class CheckoutService {
+    private final PaymentGateway gateway;          // final: assigned once, never null after construction
+    private final InventoryClient inventory;
+
+    public CheckoutService(PaymentGateway gateway, InventoryClient inventory) {
+        this.gateway = Objects.requireNonNull(gateway);
+        this.inventory = Objects.requireNonNull(inventory);
+    }
+}</pre>
+      <p><code>final</code> fields get the Java Memory Model's safe-publication guarantee, which matters because singletons are shared by all request threads.</p>
+      <h4>2. Mandatory dependencies are explicit, no NPE</h4>
+      <p>With field injection, <code>new ReportService()</code> compiles and then throws <code>NullPointerException</code> on first use. With constructor injection, the compiler refuses to build the object without its dependencies.</p>
+      <h4>3. Testing without Spring</h4>
+      <pre>// Constructor injection: fast, plain unit test
+@Test
+void rejectsOrderWhenOutOfStock() {
+    var inventory = mock(InventoryClient.class);
+    when(inventory.available("SKU-1")).thenReturn(0);
+    var service = new CheckoutService(mock(PaymentGateway.class), inventory);
+
+    assertThatThrownBy(() -&gt; service.checkout(order("SKU-1")))
+        .isInstanceOf(OutOfStockException.class);
+}
+
+// Field injection: needs @InjectMocks (reflection) or a Spring context; a forgotten mock = NPE</pre>
+      <h4>4. Design feedback (SRP)</h4>
+      <p>A constructor with 7 to 10 parameters is impossible to ignore, which pushes you to split the class. With field injection, adding the tenth <code>@Autowired</code> line feels free.</p>
+      <h4>5. Fail-fast circular dependencies</h4>
+      <p>A constructor cycle (A needs B, B needs A) cannot be satisfied, so startup fails with <code>BeanCurrentlyInCreationException</code> and you fix the design. Field and setter injection could silently tolerate cycles (Boot 2.6+ prohibits them by default anyway).</p>
+      <h4>6. Less Spring coupling</h4>
+      <ul>
+        <li>Single constructor: no <code>@Autowired</code> needed (Spring 4.3+).</li>
+        <li>Lombok <code>@RequiredArgsConstructor</code> generates it for <code>final</code> fields; remember the <code>lombok.config</code> setting for <code>@Qualifier</code>.</li>
+        <li>Works the same with records: <code>record PriceService(TaxClient tax, Clock clock) {}</code> annotated with <code>@Service</code> is a valid bean.</li>
+      </ul>
+      <h4>When not to use it</h4>
+      <ul>
+        <li>Truly optional dependencies: a setter, or <code>Optional&lt;T&gt;</code> / <code>ObjectProvider&lt;T&gt;</code> in the constructor.</li>
+        <li>Test classes: <code>@Autowired</code> fields are fine there.</li>
+      </ul>
+      <div class="warn-box"><b>Pitfall:</b> don't call overridable methods or other beans' heavy logic from the constructor; the bean isn't proxied or post-processed yet. Initialization that needs the bean to be fully ready belongs in <code>@PostConstruct</code> or an <code>ApplicationReadyEvent</code> listener.</div>
+      <div class="ans-insight">Interview differentiator: "Constructor injection isn't a Spring preference, it's just good object-oriented design: an object should be valid from the moment it exists. Spring's own team recommends it, and it's what makes my services unit-testable in milliseconds without a context. If a constructor gets too long, that's the class telling me it does too much."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-primary-vs-qualifier">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">@Primary vs @Qualifier: which wins, and when do you use each?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>@Primary</code> is declared on a bean and makes it the default for its type at every unqualified injection point. <code>@Qualifier</code> is declared at an injection point and selects a specific bean. <code>@Qualifier</code> wins because Spring filters candidates by qualifier first and only then looks for a primary among what's left. Use <code>@Primary</code> when one implementation is the normal choice, and <code>@Qualifier</code> for the few places that need a different one.</p>
+      <pre>@Configuration
+class DataSourceConfig {
+    @Bean @Primary
+    DataSource ordersDataSource() { ... }         // default everywhere
+
+    @Bean
+    DataSource reportingDataSource() { ... }
+}
+
+@Service
+class OrderService {
+    OrderService(DataSource ds) { ... }           // gets ordersDataSource (primary)
+}
+
+@Service
+class ReportService {
+    ReportService(@Qualifier("reportingDataSource") DataSource ds) { ... }   // qualifier beats primary
+}</pre>
+      <table>
+        <thead>
+          <tr><th></th><th><code>@Primary</code></th><th><code>@Qualifier</code></th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Declared on</td><td>Bean (class or <code>@Bean</code> method)</td><td>Injection point (and optionally the bean)</td></tr>
+          <tr><td>Decision made by</td><td>The bean provider</td><td>The consumer</td></tr>
+          <tr><td>Scope of effect</td><td>Global default for the type</td><td>One injection point</td></tr>
+          <tr><td>Multiple allowed?</td><td>One per type, or ambiguity again</td><td>Any number</td></tr>
+          <tr><td>Auto-configuration</td><td>Satisfies <code>@ConditionalOnSingleCandidate</code></td><td>No effect on conditions</td></tr>
+        </tbody>
+      </table>
+      <ul>
+        <li>Prefer custom qualifier annotations (<code>@Reporting</code>) over string names.</li>
+        <li><code>@Qualifier("x")</code> falls back to the bean name if no bean declares qualifier <code>x</code>.</li>
+        <li>For library defaults that apps should override, use <code>@Fallback</code> (6.2) or <code>@ConditionalOnMissingBean</code> rather than <code>@Primary</code>, so you don't end up with two primaries.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "@Primary is the provider saying 'use me unless told otherwise', @Qualifier is the consumer saying 'I need that one'. Consumer intent is more specific, so it wins. In practice I mark the main DataSource @Primary so Boot's auto-configuration still works, and qualify the secondary one."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-all-implementations">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">How do you inject all implementations of an interface and pick one at runtime?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Inject a <code>List&lt;PaymentGateway&gt;</code> (or <code>Map&lt;String, PaymentGateway&gt;</code> keyed by bean name) and Spring passes every bean of that type. Build a lookup map from a key each implementation exposes, and select by that key per request. This is the strategy pattern with the container doing the registration: adding a new payment method is just adding a new <code>@Component</code>, with no change to the router (open/closed principle).</p>
+      <pre>public enum PaymentMethod { CARD, UPI, WALLET }
+
+public interface PaymentGateway {
+    PaymentMethod method();
+    PaymentResult charge(Order order);
+}
+
+@Component class CardGateway   implements PaymentGateway { public PaymentMethod method() { return PaymentMethod.CARD; } ... }
+@Component class UpiGateway    implements PaymentGateway { public PaymentMethod method() { return PaymentMethod.UPI; } ... }
+@Component class WalletGateway implements PaymentGateway { public PaymentMethod method() { return PaymentMethod.WALLET; } ... }
+
+@Service
+public class PaymentRouter {
+    private final Map&lt;PaymentMethod, PaymentGateway&gt; gateways;
+
+    public PaymentRouter(List&lt;PaymentGateway&gt; all) {
+        this.gateways = new EnumMap&lt;&gt;(PaymentMethod.class);
+        for (PaymentGateway g : all) {
+            if (gateways.putIfAbsent(g.method(), g) != null) {
+                throw new IllegalStateException("Duplicate gateway for " + g.method());   // fail at startup
+            }
+        }
+    }
+
+    public PaymentResult pay(Order order) {
+        return Optional.ofNullable(gateways.get(order.paymentMethod()))
+                .orElseThrow(() -&gt; new UnsupportedPaymentMethodException(order.paymentMethod()))
+                .charge(order);
+    }
+}</pre>
+      <h4>Variants</h4>
+      <ul>
+        <li><strong>Chain of responsibility / pipeline:</strong> inject <code>List&lt;OrderValidator&gt;</code> ordered by <code>@Order</code> and run them all.</li>
+        <li><strong>Map by bean name:</strong> <code>Map&lt;String, PaymentGateway&gt;</code> with <code>@Component("card")</code>; quick, but couples request values to bean names.</li>
+        <li><strong>Lazy or optional:</strong> <code>ObjectProvider&lt;PaymentGateway&gt;.orderedStream()</code>, which also tolerates zero implementations.</li>
+        <li><strong>Feature flags:</strong> combine with <code>@ConditionalOnProperty</code> so disabled gateways aren't beans at all.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I key strategies by a method on the interface rather than by bean name, validate duplicates in the constructor so a misconfiguration fails at startup, and use an EnumMap for the lookup. The router then never changes when a new provider is added."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-autowired-resource-inject">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">@Autowired vs @Resource vs @Inject: what is the difference?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>@Autowired</code> (Spring) and <code>@Inject</code> (Jakarta DI) both resolve by type, then narrow with qualifiers, primary and name; <code>@Autowired</code> additionally has <code>required = false</code>. <code>@Resource</code> (Jakarta Annotations) resolves by name first, using its <code>name</code> attribute or the field/property name, and falls back to type only when no explicit name was given and no bean has that name. <code>@Resource</code> cannot be used on constructors.</p>
+      <table>
+        <thead>
+          <tr><th></th><th><code>@Autowired</code></th><th><code>@Inject</code></th><th><code>@Resource</code></th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Primary key</td><td>Type</td><td>Type</td><td>Name</td></tr>
+          <tr><td>Selecting one</td><td><code>@Qualifier</code></td><td><code>@Named</code></td><td><code>name</code></td></tr>
+          <tr><td>Optional</td><td><code>required=false</code></td><td><code>Optional</code>/<code>Provider</code></td><td>No</td></tr>
+          <tr><td>Constructor</td><td>Yes</td><td>Yes</td><td>No</td></tr>
+          <tr><td>Package (Boot 3)</td><td><code>org.springframework...</code></td><td><code>jakarta.inject</code></td><td><code>jakarta.annotation</code></td></tr>
+        </tbody>
+      </table>
+      <pre>@Resource                               // looks for a bean named "reportingDataSource" first
+private DataSource reportingDataSource;
+
+@Autowired                              // looks for DataSource beans first; the name is only the last tie-breaker
+private DataSource reportingDataSource2;</pre>
+      <ul>
+        <li><code>@Resource</code> on a name that exists but has the wrong type fails with <code>BeanNotOfRequiredTypeException</code> rather than picking another bean.</li>
+        <li><code>@Inject</code> makes code portable to other DI containers (Jakarta EE CDI, Dagger, Guice), which rarely matters in a Boot app.</li>
+        <li>For constructor injection with a single constructor, none of them is needed.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The meaningful difference is type-first versus name-first resolution. In Spring code I use constructor injection with no annotation, qualifiers when needed, and reserve @Resource for the rare case where I really mean 'the bean with this name'."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-two-datasources">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">Scenario: you add a second DataSource bean and the app fails to start with NoUniqueBeanDefinitionException. Fix it.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Defining your own <code>DataSource</code> beans turns off Boot's <code>DataSource</code> auto-configuration, and every place that injects a plain <code>DataSource</code> (your code, and auto-configurations such as JdbcTemplate, transaction manager, JPA, Flyway) now sees two candidates. Mark the main one <code>@Primary</code> so all unqualified injection points and <code>@ConditionalOnSingleCandidate</code> auto-configs use it, and inject the second one explicitly with a qualifier. If both use JPA, give the secondary its own <code>EntityManagerFactory</code>, transaction manager and repository package.</p>
+      <h4>Configuration</h4>
+      <pre>app:
+  datasource:
+    orders:
+      url: jdbc:postgresql://orders-db:5432/orders
+      username: orders
+    reporting:
+      url: jdbc:postgresql://replica:5432/orders
+      username: reporter</pre>
+      <pre>@Configuration
+public class DataSourceConfig {
+
+    @Bean
+    @Primary
+    @ConfigurationProperties("app.datasource.orders")
+    public DataSourceProperties ordersDataSourceProperties() {
+        return new DataSourceProperties();
+    }
+
+    @Bean
+    @Primary
+    public HikariDataSource ordersDataSource(DataSourceProperties ordersDataSourceProperties) {
+        return ordersDataSourceProperties.initializeDataSourceBuilder()
+                .type(HikariDataSource.class).build();
+    }
+
+    @Bean
+    @ConfigurationProperties("app.datasource.reporting")
+    public DataSourceProperties reportingDataSourceProperties() {
+        return new DataSourceProperties();
+    }
+
+    @Bean
+    public HikariDataSource reportingDataSource(
+            @Qualifier("reportingDataSourceProperties") DataSourceProperties props) {
+        return props.initializeDataSourceBuilder().type(HikariDataSource.class).build();
+    }
+
+    @Bean
+    public JdbcTemplate reportingJdbcTemplate(@Qualifier("reportingDataSource") DataSource ds) {
+        return new JdbcTemplate(ds);
+    }
+}
+
+@Repository
+class SalesReportDao {
+    SalesReportDao(@Qualifier("reportingJdbcTemplate") JdbcTemplate jdbc) { ... }
+}</pre>
+      <h4>Checklist</h4>
+      <ul>
+        <li>Exactly one <code>@Primary</code> per type (for the <code>DataSourceProperties</code> too, or both properties beans become ambiguous).</li>
+        <li>Secondary JPA: <code>@EnableJpaRepositories(basePackages = "com.shop.reporting", entityManagerFactoryRef = "reportingEmf", transactionManagerRef = "reportingTx")</code>, and use <code>@Transactional("reportingTx")</code> where needed.</li>
+        <li>Remember the transaction manager is per DataSource: a <code>@Transactional</code> method using the primary manager does not cover writes to the reporting DB.</li>
+        <li>Actuator health and metrics pick up both pools automatically.</li>
+      </ul>
+      <div class="warn-box"><b>Pitfall:</b> using only <code>@Qualifier</code> everywhere without a <code>@Primary</code> often still fails, because Boot auto-configurations inject an unqualified <code>DataSource</code> or are guarded by <code>@ConditionalOnSingleCandidate(DataSource.class)</code> and silently back off (then you get "no JdbcTemplate / transaction manager bean").</div>
+      <div class="ans-insight">Interview differentiator: "The error is about my code, but the real trap is auto-configuration: with two DataSources and no primary, JPA and transaction-manager auto-config either fail or back off. So I make the main database @Primary, wire the secondary fully by hand with its own properties prefix, JdbcTemplate or EMF and transaction manager, and keep its repositories in a separate package."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-null-autowired">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">Scenario: an @Autowired or @Value field is null (in the constructor, or at runtime). What are the causes?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A missing bean would fail at startup, so a <code>null</code> field almost always means the object was not created or processed by Spring, or the field was read too early. The usual causes: the field is used inside the constructor (field injection happens in the populate phase, after construction); the instance was created with <code>new</code>; the field is <code>static</code>; the object is created by another framework (a JPA entity listener, a Jackson-deserialized object, a Quartz job) that doesn't know about Spring; or <code>required = false</code> was used and no bean exists.</p>
+      <h4>The @Value variant</h4>
+      <pre>@Component
+class Mailer {
+    @Value("${mail.from}") private String from;
+    private final String signature;
+    Mailer() { this.signature = "Regards, " + from; }        // "Regards, null": not injected yet
+}
+
+// RIGHT: constructor parameter, the value exists before the body runs
+@Component
+class Mailer {
+    private final String signature;
+    Mailer(@Value("${mail.from}") String from) { this.signature = "Regards, " + from; }
+}</pre>
+      <pre>// Wrong: not a bean, nothing is injected
+public void handle() {
+    var svc = new InvoiceService();       // @Autowired fields stay null
+    svc.generate(order);
+}
+
+// Right: let Spring create it and inject through the constructor
+@Service
+class InvoiceService {
+    private final TaxClient tax;
+    InvoiceService(TaxClient tax) { this.tax = tax; }
+}</pre>
+      <ul>
+        <li><code>static</code> fields are ignored by <code>@Autowired</code> (Spring only logs that static fields are not supported).</li>
+        <li>Class outside the component-scan base package, and the instance you use came from <code>new</code> rather than the container.</li>
+        <li>Bean created too early because a <code>BeanPostProcessor</code> or <code>BeanFactoryPostProcessor</code> depends on it, before <code>AutowiredAnnotationBeanPostProcessor</code> was registered (<a href="/spring-boot/spring-beans/#post-processors">why post-processors are static</a>).</li>
+        <li>Why the constructor runs before field injection: see the printed order in the <a href="/spring-boot/spring-beans/#bean-lifecycle">bean lifecycle demo</a>.</li>
+        <li>For objects Spring doesn't create, pass the dependency in explicitly, use framework integration (e.g. Hibernate's Spring bean container for entity listeners), or redesign so the object doesn't need beans.</li>
+        <li>Constructor injection makes most of these impossible: the dependency is either there at construction or the object can't be built.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Spring fails at startup for missing beans, so a runtime null means 'this object isn't a bean'. I look for new, static or framework-created instances, and the long-term fix is constructor injection, which turns this whole class of bug into a compile error."</div>
+    </div>
+  </details>
+</div>

@@ -1,278 +1,1199 @@
 ---
-title: "Spring AOP – Aspect-Oriented Programming Explained"
-description: "Learn Aspect Oriented Programming in Spring Boot. Covers AOP concepts, key terminology, pointcuts, advice types, and practical examples for cross-cutting concerns."
+title: "Spring AOP – Aspects, Advice, Pointcuts, Proxies & Self-Invocation Explained"
+description: "Spring AOP interview guide: aspects, advice, pointcuts and join points, advice execution order, pointcut designators and binding, custom annotation aspects, JDK dynamic proxy vs CGLIB, self-invocation and other proxy limits, ordering aspects such as retry vs transaction, Spring AOP vs AspectJ, and real-world examples."
 heading: "Aspect Oriented Programming"
 nav: "Aspect-Oriented Programming"
 redirectFrom:
   - /design/pages/spring_boot/aop.html
 ---
-<h2>Aspec Oriented Programming</h2>
-            <p>
-                In enterprise applications, certain tasks like logging, transaction management, and data validation are needed across various objects and modules. 
-                These tasks, known as crosscutting concerns, affect many parts of the application. In Object-Oriented Programming (OOP), we organize code using classes. 
-                In Aspect-Oriented Programming (AOP), we use aspects to handle these crosscutting tasks, and they apply to multiple classes.
-                Spring AOP helps remove the need for classes to directly handle crosscutting tasks, something that regular OOP can’t do.
-                Spring and Spring Boot offer strong AOP support, enabling you to manage concerns like logging, security, and transactions separately from your main application logic.      
-            </p>
-            <h2>What is AOP?</h2>
-            <p>
 
-                </p><ol>
-                    <li><b>AOP allows you to dynamically integrate cross-cutting concerns</b> like logging, security, or transactions into your code before, after, or around your core logic using simple, pluggable configurations. 
-                        This means you can add or change functionality without touching the main business logic.</li>
-                    <li><b>AOP helps separate non-business logic concerns</b> such as logging, auditing, security, and transaction management from the core code. 
-                        This keeps your business logic clean and easier to maintain by centralizing these repetitive tasks into reusable components.</li>
-                    <li><b>AOP is a programming approach designed to improve modularity</b> by separating cross-cutting concerns. 
-                        It works by adding extra behaviors (e.g., logging or security checks) to your code without actually modifying the core code itself, making the system more modular and maintainable.</li>
-                </ol>
-            
-            
-            <h2>Key Terminology in AOP (AOP Jargons)</h2>
-            <p>
-                When defining an aspect or setting up configurations, we need to follow the "WWW" approach.
-                </p><ul>
-                    <li><b>WHAT -&gt; Aspect</b></li>
-                    <li><b>WHEN -&gt; Advice</b></li>
-                    <li><b>WHICH -&gt; Pointcut</b></li>
-                </ul>
-                <hr>
-                <ol>
-                    <li><b>WHAT</b> code or logic we want the spring to execute when you call a specific metho. This is called as <b>Aspect.</b></li>
-                    <li><b>WHEN</b> the spring need to execute the given Aspect. For example is it before or after method call. This is called as <b>Advice.</b></li>
-                    <li><b>WHICH</b> method inside app that framework needs to intercept and execute the given Aspect. This is called as a <b>Pointcut.</b></li>
-                    <li><b>Join Point</b> is a specific point in the execution of a program, such as a method call, constructor invocation, or field access.</li>
-                </ol>
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Cross-cutting concern:</strong> logic needed in many places (logging, security, transactions, metrics) that does not belong to any single business class.</li>
+    <li><strong>Aspect:</strong> a class (<code>@Aspect</code>) that modularizes one cross-cutting concern: WHAT to run.</li>
+    <li><strong>Advice:</strong> the action and its timing: <code>@Before</code>, <code>@AfterReturning</code>, <code>@AfterThrowing</code>, <code>@After</code>, <code>@Around</code>: WHEN to run.</li>
+    <li><strong>Pointcut:</strong> an expression selecting join points, e.g. <code>execution(* com.shop.service.*.*(..))</code>: WHICH methods.</li>
+    <li><strong>Join point:</strong> a point in program execution; in Spring AOP it is always a <strong>method execution</strong> on a Spring bean.</li>
+    <li><strong>Weaving:</strong> linking aspects with target code; Spring AOP weaves at <strong>runtime with proxies</strong>, AspectJ at compile time or load time.</li>
+    <li><strong><code>@Around</code>:</strong> must call <code>proceed()</code>, return its result and rethrow exceptions, or it silently changes the method's behavior.</li>
+    <li><strong>Advice order in one aspect:</strong> <code>@Around</code> (before part), <code>@Before</code>, method, <code>@AfterReturning</code>/<code>@AfterThrowing</code>, <code>@After</code>, <code>@Around</code> (after part).</li>
+    <li><strong>Proxies:</strong> JDK dynamic proxy (interface-based) or CGLIB (subclass); Spring Boot uses <strong>CGLIB by default</strong>.</li>
+    <li><strong>Self-invocation:</strong> <code>this.method()</code> inside the same bean bypasses the proxy, so <code>@Transactional</code>, <code>@Cacheable</code>, <code>@Async</code> and custom aspects do not run.</li>
+    <li><strong>Never advised:</strong> private methods, final methods (CGLIB), objects created with <code>new</code> instead of by Spring.</li>
+    <li><strong>Proxy checklist:</strong> <code>@Enable*</code> present, called from another bean, public and non-final, Spring-managed, not called from the constructor or <code>@PostConstruct</code>, injected by interface if JDK proxies.</li>
+    <li><strong>Ordering aspects:</strong> <code>@Order</code>; lower value = higher precedence = outermost (first in, last out).</li>
+    <li><strong>Retry vs transaction:</strong> retry must be the outer advice so every attempt runs in a fresh transaction.</li>
+    <li><strong>Spring AOP vs AspectJ:</strong> Spring AOP is simpler and enough for public bean methods; AspectJ is needed for fields, constructors, self-calls and non-Spring objects.</li>
+  </ul>
+</div>
 
-                <hr>
-                <h2>Advice</h2>
-                    <p>
-                        This is the action taken by an aspect at a particular join point. There are five types of advice:
-                        </p><ul>
-                            <li><b>Before : </b>Executed before the method call.</li>
-                            <li><b>After : </b>Executed after the method call, regardless of its outcome.</li>
-                            <li><b>AfterReturning : </b>Executed after the method returns a result, but not if an exception occurs.</li>
-                            <li><b>Around : </b>Surrounds the method execution, allowing you to control the method execution and its result.</li>
-                            <li><b>AfterThrowing : </b>Executed if the method throws an exception.</li>
-                        </ul>    
-                    
-                    <hr>
-                    <img src="/images/aop.PNG" alt="Spring">
-            
-            
-            <h2>Writing Expressions in AOP</h2>
-                <p>In Spring AOP, expressions are used to define pointcuts, which specify where advice should be applied. 
-                    These expressions are typically written using AspectJ expression language. </p>
-                <h2>1. Basic Structure of Pointcut Expressions</h2>
-                <ul>
-                    <li>Execution: This specifies a method execution join point.</li>
-                    <li>Modifiers: You can specify the access level (e.g., public, protected).</li>
-                    <li>Return Type: Define what the method returns.</li>
-                    <li>Method Name: Specify the method to match.</li>
-                    <li>Parameters: Define what parameters the method can accept.</li>
-                    <li>Package Name: Specify the package where the method resides.</li>
-                </ul>
-                <hr>
-                <h2>2. Common Expression Patterns</h2>
-                <ol>
-                    <li><strong>Match All Methods in a Package</strong>
-                        <pre>@Pointcut("execution(* com.example.service.*.*(..))")</pre>
-                        <p>This expression matches all methods in any class within the <b>com.example.service</b> package.</p>
-                    </li>
-                    
-                    <li><strong>Match Specific Method</strong>
-                        <pre>@Pointcut("execution(void com.example.service.MyService.performTask())")</pre>
-                        <p>This matches the <b>performTask</b> method in the <b>MyService</b> class.</p>
-                    </li>
-                    
-                    <li><strong>Match All Methods with Specific Return Type</strong>
-                        <pre>@Pointcut("execution(String com.example.service.*.get*(..))")</pre>
-                        <p>This matches all methods in any class in the package that start with "get" and return a <b>String</b>.</p>
-                    </li>
-                    
-                    <li><strong>Match Methods with Specific Parameters</strong>
-                        <pre>@Pointcut("execution(* com.example.service.*.addUser(String, ..))")</pre>
-                        <p>This matches the <b>addUser</b> method that takes a <b>String</b> as the first parameter, regardless of the second parameter type.</p>
-                    </li>
-                    
-                    <li><strong>Match Methods with Annotations</strong>
-                        <pre>@Pointcut("@annotation(org.springframework.web.bind.annotation.GetMapping)")</pre>
-                        <p>This matches any method annotated with <b>@GetMapping</b>.</p>
-                    </li>
-                    
-                    <li><strong>Combining Pointcuts</strong>
-                        <pre>@Pointcut("execution(* com.example.service.*.*(..)) || execution(* com.example.repository.*.*(..))")</pre>
-                        <p>This expression matches all methods in both the <b>service</b> and <b>repository</b> packages.</p>
-                    </li>
-                </ol>
-                <hr>
-                <h2>3. Using Annotatio Example</h2>
-                <img src="/images/aop2.PNG" alt="Spring">
+<hr>
 
-                
-                <h2>Example: Using Pointcut Expressions in Advice</h2>
-                <pre>                    import org.aspectj.lang.annotation.Aspect;
-                    import org.aspectj.lang.annotation.Before;
-                    import org.springframework.stereotype.Component;
-                    
-                    @Aspect
-                    @Component
-                    public class LoggingAspect {
-                        
-                        // Pointcut expression to match all methods in the service package
-                        @Pointcut("execution(* com.example.service.*.*(..))")
-                        public void serviceMethods() {}
-                    
-                        // Advice that runs before the matched methods
-                        @Before("serviceMethods()")
-                        public void logBefore() {
-                            System.out.println("Log: A service method is about to be executed.");
-                        }
-                    }
-                    </pre>
-                    
-                    <h2>AOP Proxies in Spring</h2>
-                    <h2>What is Proxy?</h2>
-                    A proxy is an object that represents another object. In Spring AOP, proxies are used to apply aspects to target objects 
-                    without modifying the actual code of those objects. Proxies act as intermediaries that handle method calls to the target 
-                    objects and enable the application of cross-cutting concerns like logging, security, or transactions..
-                    <br>
-                    <hr>
-                    <h2>Types of Proxies</h2>
-                    Spring AOP can create two types of proxies:
-                    <ul>
-                        <li><b>JDK Dynamic Proxy:</b> This proxy is created when the target object implements at least one interface. 
-                            The proxy will implement the same interfaces and delegate calls to the actual object.</li>
-                        <li><b>CGLIB Proxy:</b> This proxy is used when the target object does not implement any interfaces. 
-                            It creates a subclass of the target class and overrides its methods to add the AOP functionality.</li>
-                    </ul>
-                    <hr>
-                    <img src="/images/aop1.PNG" alt="Spring">
-                    <hr>
-                    <h2>When to Use Which Proxy</h2>
-                    <ul>
-                        <li><b>JDK Dynamic Proxy:</b> Use this when the target object implements one or more interfaces.</li>
-                        <li><b>CGLIB Proxy:</b> Your target class does not implement any interfaces.
-                            You specifically need to proxy the class methods directly (e.g., when using final classes or methods).</li>
-                    </ul>
-                    
+<div id="what-is-aop">
+  <h2>Aspect Oriented Programming and cross-cutting concerns</h2>
+  <p>In enterprise applications, certain tasks like logging, transaction management, security checks and data validation are needed across many objects and modules. These tasks are called <strong>cross-cutting concerns</strong> because they cut across the normal layering of the application. In Object-Oriented Programming (OOP), the unit of modularity is the <strong>class</strong>; in Aspect-Oriented Programming (AOP), the unit of modularity is the <strong>aspect</strong>, which applies to many classes at once.</p>
+  <p>Without AOP, the same logging, timing and checking code is copied into every method (<strong>code scattering</strong>), and each method mixes business logic with infrastructure logic (<strong>code tangling</strong>). AOP moves that code into one place and applies it declaratively.</p>
+  <ol>
+    <li><strong>AOP lets you add cross-cutting behavior</strong> such as logging, security or transactions before, after or around your core logic using pluggable configuration, without touching the business method itself.</li>
+    <li><strong>AOP separates non-business concerns</strong> (logging, auditing, security, transaction management) from the core code, which keeps business logic clean and the infrastructure logic reusable and centralized.</li>
+    <li><strong>AOP improves modularity:</strong> a change to how auditing works happens in one aspect instead of in fifty services.</li>
+  </ol>
+  <img src="/images/aop.PNG" alt="Spring">
+  <p>You already use AOP every day in Spring: <code>@Transactional</code>, <code>@Cacheable</code>, <code>@Async</code>, <code>@PreAuthorize</code>, <code>@Retryable</code> and Micrometer's <code>@Timed</code> are all implemented with proxies and advice. Understanding AOP is what lets you explain why they sometimes "don't work".</p>
+  <pre>&lt;!-- Spring Boot 3.x: AspectJ annotations + auto-proxying (no @EnableAspectJAutoProxy needed) --&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-aop&lt;/artifactId&gt;
+&lt;/dependency&gt;</pre>
+</div>
 
-                    <h2>Combining It All with Example</h2>
-                    <h2>1. Logging</h2>
-                    <div class="example">
-                        <pre>    @Aspect
-    @Component
-    public class LoggingAspect {
-    
-        @Before("execution(* com.example.service.*.*(..))")
-        public void logBeforeMethodExecution(JoinPoint joinPoint) {
-            System.out.println("Entering method: " + joinPoint.getSignature().getName());
-        }
-    
-        @AfterReturning("execution(* com.example.service.*.*(..))")
-        public void logAfterMethodExecution(JoinPoint joinPoint) {
-            System.out.println("Exiting method: " + joinPoint.getSignature().getName());
-        }
-    
-        @AfterThrowing(pointcut = "execution(* com.example.service.*.*(..))", throwing = "error")
-        public void logAfterException(JoinPoint joinPoint, Throwable error) {
-            System.out.println("Exception in method: " + joinPoint.getSignature().getName() + " with error: " + error.getMessage());
+<hr>
+
+<div id="aop-terminology">
+  <h2>Key terminology in AOP</h2>
+  <p>When defining an aspect, follow the <strong>"WWW" approach</strong>:</p>
+  <ul>
+    <li><strong>WHAT -&gt; Aspect:</strong> the code or logic Spring should execute when a specific method is called (for example, log the execution time).</li>
+    <li><strong>WHEN -&gt; Advice:</strong> when Spring should execute that logic: before the method, after it returns, after it throws, always after, or around it.</li>
+    <li><strong>WHICH -&gt; Pointcut:</strong> which methods in the application the framework should intercept to apply the aspect.</li>
+  </ul>
+  <table>
+    <thead>
+      <tr><th>Term</th><th>Meaning</th><th>In Spring</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Aspect</strong></td><td>Module for one cross-cutting concern</td><td>A bean class with <code>@Aspect</code> + <code>@Component</code></td></tr>
+      <tr><td><strong>Join point</strong></td><td>A point during execution where an aspect can plug in (method call, method execution, constructor, field access)</td><td><strong>Only method execution</strong> of Spring beans</td></tr>
+      <tr><td><strong>Advice</strong></td><td>Action taken at a join point, with its timing</td><td><code>@Before</code>, <code>@AfterReturning</code>, <code>@AfterThrowing</code>, <code>@After</code>, <code>@Around</code></td></tr>
+      <tr><td><strong>Pointcut</strong></td><td>Predicate that selects join points</td><td>AspectJ expression in <code>@Pointcut</code> or inline in the advice</td></tr>
+      <tr><td><strong>Target object</strong></td><td>The object whose method is advised</td><td>Your original bean (<code>OrderService</code>)</td></tr>
+      <tr><td><strong>AOP proxy</strong></td><td>Object created by the framework that wraps the target and runs advice</td><td>JDK dynamic proxy or CGLIB subclass</td></tr>
+      <tr><td><strong>Weaving</strong></td><td>Linking aspects with target code</td><td>At runtime, by creating proxies</td></tr>
+      <tr><td><strong>Introduction</strong></td><td>Adding new interfaces (and their implementation) to an existing type</td><td><code>@DeclareParents</code></td></tr>
+      <tr><td><strong>Advisor</strong></td><td>Spring-specific pair of one pointcut and one advice</td><td>How <code>@Transactional</code> and <code>@Cacheable</code> are registered internally</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Weaving options</h3>
+  <ul>
+    <li><strong>Compile-time weaving:</strong> the AspectJ compiler (<code>ajc</code>, via the AspectJ Maven/Gradle plugin) writes advice into the bytecode of your classes.</li>
+    <li><strong>Post-compile (binary) weaving:</strong> same, applied to existing class files or jars.</li>
+    <li><strong>Load-time weaving (LTW):</strong> a Java agent (<code>aspectjweaver</code>) modifies classes as the JVM loads them; Spring supports it with <code>@EnableLoadTimeWeaving</code>.</li>
+    <li><strong>Runtime weaving with proxies:</strong> what Spring AOP does. No bytecode of your class changes; callers receive a proxy instead of the real object.</li>
+  </ul>
+
+  <h3>Introductions</h3>
+  <p>An <strong>introduction</strong> makes advised beans implement an extra interface. It is rare in application code but a classic interview definition.</p>
+  <pre>@Aspect
+@Component
+public class UsageTrackingIntroduction {
+
+    @DeclareParents(value = "com.shop.service.*+", defaultImpl = DefaultUsageTracked.class)
+    public static UsageTracked mixin;                  // every service bean now also implements UsageTracked
+
+    @Before("execution(* com.shop.service.*.*(..)) &amp;&amp; this(usageTracked)")
+    public void recordUsage(UsageTracked usageTracked) {
+        usageTracked.incrementUseCount();
+    }
+}</pre>
+</div>
+
+<hr>
+
+<div id="advice-types">
+  <h2>Advice types</h2>
+  <p>An <strong>advice</strong> is the action taken by an aspect at a particular join point. There are five types:</p>
+  <ul>
+    <li><strong><code>@Before</code>:</strong> runs before the method. It cannot stop the call except by throwing an exception.</li>
+    <li><strong><code>@AfterReturning</code>:</strong> runs after the method returns normally; can read (bind) the return value; not run if an exception occurs.</li>
+    <li><strong><code>@AfterThrowing</code>:</strong> runs if the method throws; can bind the exception; cannot swallow it, the exception still propagates.</li>
+    <li><strong><code>@After</code> (finally):</strong> runs after the method regardless of outcome, like a <code>finally</code> block.</li>
+    <li><strong><code>@Around</code>:</strong> surrounds the method; decides whether, when and with which arguments to call it, and can change the return value or exception.</li>
+  </ul>
+  <pre>@Aspect
+@Component
+public class OrderServiceAdvice {
+
+    private static final Logger log = LoggerFactory.getLogger(OrderServiceAdvice.class);
+
+    @Before("execution(* com.shop.order.OrderService.place(..))")
+    public void before(JoinPoint jp) {
+        log.info("Placing order with args {}", Arrays.toString(jp.getArgs()));
+    }
+
+    @AfterReturning(pointcut = "execution(* com.shop.order.OrderService.place(..))", returning = "order")
+    public void afterReturning(JoinPoint jp, Order order) {   // only matches if the return type is assignable to Order
+        log.info("Order {} placed", order.id());
+    }
+
+    @AfterThrowing(pointcut = "execution(* com.shop.order.OrderService.*(..))", throwing = "ex")
+    public void afterThrowing(JoinPoint jp, PaymentDeclinedException ex) {   // only for this exception type
+        log.warn("{} failed: payment declined for order {}", jp.getSignature().toShortString(), ex.orderId());
+    }
+
+    @After("execution(* com.shop.order.OrderService.place(..))")
+    public void after(JoinPoint jp) {                  // runs on success and on failure
+        log.debug("Leaving {}", jp.getSignature().toShortString());
+    }
+
+    @Around("execution(* com.shop.order.OrderService.place(..))")
+    public Object around(ProceedingJoinPoint pjp) throws Throwable {   // must return Object
+        long start = System.nanoTime();
+        try {
+            return pjp.proceed();                      // call the target (or the next advice) and return its result
+        } finally {
+            log.info("{} took {} ms", pjp.getSignature().toShortString(),
+                     (System.nanoTime() - start) / 1_000_000);
         }
     }
-                        </pre>
-                    </div>
+}</pre>
+  <h3><code>@Around</code> rules</h3>
+  <ul>
+    <li>The first parameter must be <code>ProceedingJoinPoint</code>, and the method should return <code>Object</code> and declare <code>throws Throwable</code>.</li>
+    <li><strong>Call <code>proceed()</code></strong>: if you forget, the target method never runs and the caller gets <code>null</code> (or an <code>AopInvocationException</code> if the method returns a primitive).</li>
+    <li><strong>Return the result:</strong> a <code>void</code> around advice makes every advised method return <code>null</code>.</li>
+    <li><strong>Rethrow:</strong> catching and not rethrowing hides failures from callers and from an outer <code>@Transactional</code>, which then commits.</li>
+    <li><strong>Change arguments:</strong> <code>pjp.proceed(newArgs)</code> with an <code>Object[]</code> of the same length and types.</li>
+    <li><strong>Call it more than once</strong> to retry (each call goes through the rest of the advice chain).</li>
+  </ul>
+  <pre>// Normalizing arguments and translating exceptions with @Around
+@Around("execution(* com.shop.customer.CustomerService.findByEmail(String)) &amp;&amp; args(email)")
+public Object normalizeEmail(ProceedingJoinPoint pjp, String email) throws Throwable {
+    try {
+        return pjp.proceed(new Object[] { email.trim().toLowerCase() });
+    } catch (DataAccessException ex) {
+        throw new CustomerLookupException("Lookup failed for " + email, ex);   // translate, never swallow
+    }
+}</pre>
+  <h3>Useful <code>JoinPoint</code> methods</h3>
+  <ul>
+    <li><code>getSignature()</code>: method signature; cast to <code>MethodSignature</code> to get the <code>Method</code> and its annotations.</li>
+    <li><code>getArgs()</code>: argument values (a new array each call).</li>
+    <li><code>getTarget()</code>: the target object; <code>getThis()</code>: the proxy.</li>
+  </ul>
+</div>
 
-                    <h2>2. Transaction Management</h2>
-                    <div class="example">
-                        <pre>    @Aspect
-    @Component
-    public class TransactionAspect {
-    
-        @Autowired
-        private PlatformTransactionManager transactionManager;
-    
-        @Around("execution(* com.example.service.*.*(..))")
-        public Object manageTransaction(ProceedingJoinPoint joinPoint) throws Throwable {
-            TransactionStatus status = transactionManager.getTransaction(new DefaultTransactionDefinition());
-            Object result;
-            try {
-                result = joinPoint.proceed();
-                transactionManager.commit(status);
-            } catch (Throwable ex) {
-                transactionManager.rollback(status);
-                throw ex;
+<hr>
+
+<div id="advice-order">
+  <h2>Execution order of advice inside one aspect</h2>
+  <p>Since Spring Framework 5.2.7, advice methods in the <strong>same</strong> <code>@Aspect</code> class that apply to the same join point get precedence by advice type: <code>@Around</code>, <code>@Before</code>, <code>@After</code>, <code>@AfterReturning</code>, <code>@AfterThrowing</code>. Because <code>@After</code> behaves like <code>finally</code>, it effectively runs after <code>@AfterReturning</code> / <code>@AfterThrowing</code>.</p>
+  <pre>Normal flow                                 Exceptional flow
+-----------                                 ----------------
+@Around    (code before proceed())          @Around    (code before proceed())
+@Before                                     @Before
+  target method returns                       target method throws
+@AfterReturning                             @AfterThrowing
+@After                                      @After
+@Around    (code after proceed())           @Around    (catch / finally block)</pre>
+  <ul>
+    <li>Two advice methods of the <strong>same type</strong> in one aspect for the same join point have <strong>undefined order</strong> (reflection does not guarantee method order). Merge them into one, or split them into two aspects with <code>@Order</code>.</li>
+    <li>Before 5.2.7, <code>@After</code> ran before <code>@AfterReturning</code>; old blog posts may show the old order.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "Inside one aspect the order is fixed by advice type. Across aspects it is controlled by <code>@Order</code>. If I need a precise order between two pieces of logic, I put them in one <code>@Around</code> or in two aspects with explicit orders."</div>
+</div>
+
+<hr>
+
+<div id="pointcut-expressions">
+  <h2>Writing pointcut expressions</h2>
+  <p>In Spring AOP, pointcuts are written in the <strong>AspectJ pointcut expression language</strong>. Spring uses AspectJ's parser and matcher, but only supports method-execution join points.</p>
+  <h3>1. Basic structure of an <code>execution</code> expression</h3>
+  <pre>execution( modifiers?  return-type  declaring-type?  method-name(params)  throws? )
+execution( public      *            com.shop.service.*.place*(..)                )
+
+*      any return type / any name part / one package level
+..     in params: zero or more parameters of any type; in packages: any sub-package depth
++      the type and all its subtypes (com.shop.Repo+)</pre>
+  <ul>
+    <li><strong>Modifiers:</strong> access level (<code>public</code>); optional. Spring AOP proxies never see private methods.</li>
+    <li><strong>Return type:</strong> what the method returns; required (<code>*</code> for any).</li>
+    <li><strong>Declaring type (package and class):</strong> optional; <code>com.shop..*</code> means any class in <code>com.shop</code> or its sub-packages.</li>
+    <li><strong>Method name:</strong> exact or with wildcards (<code>get*</code>).</li>
+    <li><strong>Parameters:</strong> <code>()</code> none, <code>(..)</code> any, <code>(*)</code> exactly one of any type, <code>(String, ..)</code> a <code>String</code> followed by anything.</li>
+  </ul>
+  <h3>2. Common expression patterns</h3>
+  <ol>
+    <li><strong>Match all methods in a package</strong>
+      <pre>@Pointcut("execution(* com.example.service.*.*(..))")</pre>
+      <p>Matches all methods of any class directly in the <code>com.example.service</code> package (not sub-packages; use <code>com.example.service..*.*(..)</code> for those).</p>
+    </li>
+    <li><strong>Match a specific method</strong>
+      <pre>@Pointcut("execution(void com.example.service.MyService.performTask())")</pre>
+      <p>Matches the no-argument <code>performTask</code> method returning <code>void</code> in <code>MyService</code>.</p>
+    </li>
+    <li><strong>Match all methods with a specific return type</strong>
+      <pre>@Pointcut("execution(String com.example.service.*.get*(..))")</pre>
+      <p>Matches methods of classes in the package whose names start with <code>get</code> and return <code>String</code>.</p>
+    </li>
+    <li><strong>Match methods with specific parameters</strong>
+      <pre>@Pointcut("execution(* com.example.service.*.addUser(String, ..))")</pre>
+      <p>Matches <code>addUser</code> methods whose first parameter is a <code>String</code>, followed by zero or more parameters of any type.</p>
+    </li>
+    <li><strong>Match methods with an annotation</strong>
+      <pre>@Pointcut("@annotation(org.springframework.web.bind.annotation.GetMapping)")</pre>
+      <p>Matches any method annotated with <code>@GetMapping</code>. Annotation types must be <strong>fully qualified</strong> (unless bound to a parameter, see below).</p>
+    </li>
+    <li><strong>Combining pointcuts</strong>
+      <pre>@Pointcut("execution(* com.example.service.*.*(..)) || execution(* com.example.repository.*.*(..))")</pre>
+      <p>Matches all methods in both the <code>service</code> and <code>repository</code> packages.</p>
+    </li>
+    <li><strong>Scope by package and stereotype</strong>
+      <pre>@Pointcut("within(com.example.orders..*) &amp;&amp; @within(org.springframework.stereotype.Service)")</pre>
+      <p>Matches every method declared in a <code>@Service</code> class anywhere under <code>com.example.orders</code>. Narrowing by package first keeps proxy creation cheap and avoids touching infrastructure beans.</p>
+    </li>
+  </ol>
+  <h3>3. Pointcut designators supported by Spring AOP</h3>
+  <table>
+    <thead>
+      <tr><th>Designator</th><th>Matches</th><th>Example</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>execution</code></td><td>Method execution by signature (the main one)</td><td><code>execution(* com.shop..*Service.*(..))</code></td></tr>
+      <tr><td><code>within</code></td><td>All methods of types in a package or class</td><td><code>within(com.shop.order..*)</code></td></tr>
+      <tr><td><code>this</code></td><td>The <strong>proxy</strong> is an instance of the type</td><td><code>this(com.shop.order.OrderService)</code></td></tr>
+      <tr><td><code>target</code></td><td>The <strong>target object</strong> is an instance of the type</td><td><code>target(com.shop.order.OrderService)</code></td></tr>
+      <tr><td><code>args</code></td><td>Runtime argument types (also used for binding)</td><td><code>args(java.util.UUID, ..)</code></td></tr>
+      <tr><td><code>@annotation</code></td><td>The executed method has the annotation</td><td><code>@annotation(com.shop.audit.Auditable)</code></td></tr>
+      <tr><td><code>@within</code></td><td>The declaring type has the annotation</td><td><code>@within(org.springframework.stereotype.Service)</code></td></tr>
+      <tr><td><code>@target</code></td><td>The runtime class of the target has the annotation</td><td><code>@target(com.shop.Monitored)</code></td></tr>
+      <tr><td><code>@args</code></td><td>Runtime type of an argument has the annotation</td><td><code>@args(com.shop.Sensitive)</code></td></tr>
+      <tr><td><code>bean</code></td><td>Spring-only: bean name pattern</td><td><code>bean(*Service)</code></td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong><code>this</code> vs <code>target</code>:</strong> with a JDK proxy, the proxy implements only the interfaces, so <code>this(OrderServiceImpl)</code> does not match while <code>target(OrderServiceImpl)</code> does. With CGLIB (the Boot default), the proxy is a subclass and both match.</li>
+    <li><strong><code>@within</code> vs <code>@target</code>:</strong> <code>@within</code> is static (where the method is declared); <code>@target</code> is checked against the runtime class.</li>
+    <li>Combine with <code>&amp;&amp;</code>, <code>||</code> and <code>!</code> (in XML config: <code>and</code>, <code>or</code>, <code>not</code>). Inside HTML or XML attribute values, <code>&amp;&amp;</code> must be escaped, but in Java annotations you write it normally.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> <code>@target</code>, <code>@args</code>, <code>this</code> and <code>args</code> need runtime checks, so Spring may create proxies for many beans to evaluate them. An unscoped <code>@target(...)</code> can even try to proxy final infrastructure classes and fail at startup. Always narrow it, e.g. <code>within(com.shop..*) &amp;&amp; @target(com.shop.Monitored)</code>.</div>
+
+  <h3>4. Named, reusable pointcuts</h3>
+  <p>Define pointcuts once in a dedicated class and reference them by fully qualified method name. A <code>@Pointcut</code> method has an empty body; its name becomes the pointcut's name.</p>
+  <pre>package com.shop.aop;
+
+import org.aspectj.lang.annotation.Pointcut;
+
+public final class CommonPointcuts {
+
+    @Pointcut("within(com.shop..web..*)")
+    public void webLayer() {}
+
+    @Pointcut("within(com.shop..service..*)")
+    public void serviceLayer() {}
+
+    @Pointcut("within(com.shop..repository..*)")
+    public void dataAccessLayer() {}
+
+    @Pointcut("execution(public * *(..))")
+    public void publicMethod() {}
+
+    @Pointcut("serviceLayer() &amp;&amp; publicMethod()")
+    public void publicServiceMethod() {}
+}
+
+@Aspect
+@Component
+public class ServiceLoggingAspect {
+    @Before("com.shop.aop.CommonPointcuts.publicServiceMethod()")
+    public void log(JoinPoint jp) { ... }
+}</pre>
+
+  <h3>5. Binding annotations and arguments into advice parameters</h3>
+  <p>Instead of a type name, put a <strong>parameter name</strong> in the designator. Spring then matches on that parameter's type and passes the value in. This avoids reflection inside the advice and avoids fully qualifying the type in the string.</p>
+  <pre>// Annotation binding: the type comes from the parameter (com.shop.audit.Auditable)
+@AfterReturning(pointcut = "@annotation(auditable)", returning = "result")
+public void audit(JoinPoint jp, Auditable auditable, Object result) {
+    auditService.record(auditable.action(), jp.getSignature().toShortString(), result);
+}
+
+// Argument binding: matches methods whose first argument is an Order, and passes it in
+@Before("com.shop.aop.CommonPointcuts.serviceLayer() &amp;&amp; args(order, ..)")
+public void validate(Order order) {
+    if (order.lines().isEmpty()) throw new InvalidOrderException(order.id());
+}
+
+// Class-level annotation binding
+@Around("@within(monitored)")
+public Object monitor(ProceedingJoinPoint pjp, Monitored monitored) throws Throwable { ... }</pre>
+  <div class="note-box"><b>Note:</b> binding by name relies on parameter names being available at runtime. Spring Framework 6.1 removed the old debug-info fallback, so compile with <code>-parameters</code> (the Spring Boot Maven and Gradle plugins configure it), or use the <code>argNames</code> attribute.</div>
+</div>
+
+<hr>
+
+<div id="custom-annotation">
+  <h2>Custom annotation driven aspect, end to end</h2>
+  <p>The cleanest way to apply an aspect is the <strong>annotations approach</strong>: create an annotation, put it on the methods you want to intercept, and point the advice at the annotation.</p>
+  <img src="/images/aop2.PNG" alt="Spring">
+  <div class="warn-box"><b>Pitfall:</b> the diagram's step 3 declares the <code>@Around</code> advice as <code>void</code>. That compiles, but every intercepted method would then return <code>null</code> to its caller. An around advice must return <code>Object</code> and return the result of <code>proceed()</code>, as in the code below.</div>
+  <h3>Step 1: the annotation</h3>
+  <pre>package com.shop.aop;
+
+@Retention(RetentionPolicy.RUNTIME)                    // must be RUNTIME, or the proxy cannot see it
+@Target(ElementType.METHOD)
+public @interface LogExecutionTime {
+    long warnAboveMs() default 500;
+}</pre>
+  <h3>Step 2: annotate the business method</h3>
+  <pre>@Service
+public class InventoryService {
+
+    @LogExecutionTime(warnAboveMs = 200)
+    public Stock reserve(String sku, int quantity) {
+        // business logic only
+    }
+}</pre>
+  <h3>Step 3: the aspect</h3>
+  <pre>package com.shop.aop;
+
+import org.aspectj.lang.ProceedingJoinPoint;
+import org.aspectj.lang.annotation.Around;
+import org.aspectj.lang.annotation.Aspect;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+@Aspect
+@Component
+public class ExecutionTimeAspect {
+
+    private static final Logger log = LoggerFactory.getLogger(ExecutionTimeAspect.class);
+
+    @Around("@annotation(logExecutionTime)")           // binding form: type taken from the parameter
+    public Object time(ProceedingJoinPoint pjp, LogExecutionTime logExecutionTime) throws Throwable {
+        long start = System.nanoTime();
+        try {
+            return pjp.proceed();
+        } finally {
+            long ms = (System.nanoTime() - start) / 1_000_000;
+            if (ms &gt; logExecutionTime.warnAboveMs()) {
+                log.warn("SLOW {} took {} ms", pjp.getSignature().toShortString(), ms);
+            } else {
+                log.debug("{} took {} ms", pjp.getSignature().toShortString(), ms);
             }
+        }
+    }
+}</pre>
+  <h3>Step 4: verify it is applied</h3>
+  <pre>@SpringBootTest
+class ExecutionTimeAspectTest {
+    @Autowired InventoryService inventory;
+
+    @Test
+    void beanIsProxied() {
+        assertThat(AopUtils.isAopProxy(inventory)).isTrue();
+    }
+}</pre>
+  <ul>
+    <li>The equivalent non-binding form is <code>@Around("@annotation(com.shop.aop.LogExecutionTime)")</code>; the simple name <code>LogExecutionTime</code> only resolves if the annotation is in the same package as the aspect, so always fully qualify it.</li>
+    <li>The annotation on an <strong>interface method</strong> is not seen by <code>@annotation</code> on the implementation's execution join point; put it on the class method.</li>
+    <li>Call the method from <strong>another bean</strong>; a call from inside <code>InventoryService</code> is a <a href="#proxy-limitations">self-invocation</a> and is not timed.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="spring-aop-vs-aspectj">
+  <h2>Spring AOP vs AspectJ</h2>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>Spring AOP</th><th>AspectJ</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Weaving</td><td>Runtime, proxy-based</td><td>Compile-time, post-compile or load-time bytecode weaving</td></tr>
+      <tr><td>Join points</td><td>Method execution only</td><td>Method call and execution, constructors, field get/set, static initializers, exception handlers</td></tr>
+      <tr><td>Applies to</td><td>Spring beans only</td><td>Any object, including those created with <code>new</code> and JPA entities</td></tr>
+      <tr><td>Self-invocation</td><td>Not intercepted</td><td>Intercepted (the code itself is woven)</td></tr>
+      <tr><td>Private / final methods</td><td>Not intercepted</td><td>Can be intercepted</td></tr>
+      <tr><td>Performance</td><td>Proxy and interceptor chain per call; small but measurable</td><td>Close to hand-written code; no proxy</td></tr>
+      <tr><td>Setup</td><td>Starter dependency, nothing else</td><td>AspectJ compiler plugin or <code>-javaagent</code> for LTW</td></tr>
+      <tr><td>Syntax</td><td>AspectJ annotations (<code>@Aspect</code>) on beans</td><td>Same annotations or the native <code>.aj</code> language</td></tr>
+      <tr><td>Debugging</td><td>Proxies visible in stack traces</td><td>Modified bytecode; needs AspectJ-aware tooling</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>Spring AOP uses AspectJ's <strong>annotations and pointcut language</strong>, but not its weaver. That is why the imports are <code>org.aspectj.lang.annotation.*</code>.</li>
+    <li>Spring can switch some infrastructure to AspectJ mode, e.g. <code>@EnableTransactionManagement(mode = AdviceMode.ASPECTJ)</code> with the <code>spring-aspects</code> module, which also fixes self-invocation for <code>@Transactional</code>.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "Spring AOP covers 95% of real needs: public methods of Spring beans. I reach for AspectJ only when I need to advise something a proxy cannot reach: self-calls, private methods, objects not managed by Spring, or field access, and I accept the build complexity that comes with it."</div>
+</div>
+
+<hr>
+
+<div id="proxies">
+  <h2>AOP proxies in Spring</h2>
+  <h3>What is a proxy?</h3>
+  <p>A <strong>proxy</strong> is an object that stands in for another object. In Spring AOP, when you inject a bean that has matching advice, you do not get the bean itself; you get a proxy that intercepts each call, runs the advice chain, and then delegates to the real (target) object. Your class's code is never modified.</p>
+  <img src="/images/aop1.PNG" alt="Spring">
+  <pre>caller ---&gt; [ proxy: advice chain ] ---&gt; target.method()
+                @Around before                 business logic
+                @Before
+                ...                  &lt;--- result / exception
+                @AfterReturning / @AfterThrowing, @After, @Around after</pre>
+  <h3>Types of proxies</h3>
+  <ul>
+    <li><strong>JDK dynamic proxy:</strong> created with <code>java.lang.reflect.Proxy</code> when the target implements at least one interface (and class proxying is not forced). The proxy implements the same interfaces and delegates to the target. It is <strong>not</strong> a subclass of your class.</li>
+    <li><strong>CGLIB proxy:</strong> generates a <strong>subclass</strong> of the target class at runtime and overrides its methods to add the AOP behavior. Works with or without interfaces. Spring ships a repackaged CGLIB in <code>spring-core</code> and uses Objenesis, so your constructor is not called a second time for the proxy instance.</li>
+  </ul>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>JDK dynamic proxy</th><th>CGLIB proxy</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Mechanism</td><td>Implements the target's interfaces</td><td>Subclasses the target class</td></tr>
+      <tr><td>Requires</td><td>At least one interface</td><td>Non-final class</td></tr>
+      <tr><td>Methods advised</td><td>Interface methods only</td><td>Public methods (protected and package-private possible); not final, not private</td></tr>
+      <tr><td>Inject by class type</td><td>Fails: proxy is not an <code>OrderServiceImpl</code></td><td>Works</td></tr>
+      <tr><td>Default</td><td>Plain Spring Framework when interfaces exist</td><td><strong>Spring Boot (all beans)</strong></td></tr>
+    </tbody>
+  </table>
+  <h3>When to use which proxy</h3>
+  <ul>
+    <li><strong>JDK dynamic proxy:</strong> plain Spring with interface-based design, when you only ever inject by interface and want no subclassing.</li>
+    <li><strong>CGLIB proxy:</strong> the target class does not implement interfaces, or code injects the concrete class. Note that CGLIB <strong>cannot</strong> proxy final classes or override final methods; a final class fails at startup and a final method is silently not advised.</li>
+    <li><strong>Spring Boot</strong> sets <code>spring.aop.proxy-target-class=true</code> by default (since Boot 2.0), so you get CGLIB proxies even for beans with interfaces. Set it to <code>false</code> to get JDK proxies for interface-based beans.</li>
+  </ul>
+  <h3>When proxies are created</h3>
+  <ol>
+    <li>Boot's <code>AopAutoConfiguration</code> enables auto-proxying (equivalent to <code>@EnableAspectJAutoProxy</code>), which registers <code>AnnotationAwareAspectJAutoProxyCreator</code>, a <code>BeanPostProcessor</code>.</li>
+    <li>It collects all advisors: your <code>@Aspect</code> beans plus Spring's own (transactions, caching, method security...).</li>
+    <li>For every bean, in <code>postProcessAfterInitialization</code> (after <code>@PostConstruct</code>), it checks whether any advisor's pointcut can match a method of the bean's class.</li>
+    <li>If so, it wraps the bean in a proxy, and the <strong>proxy</strong> is what gets stored in the container and injected everywhere. (For circular references it may create the proxy earlier, via <code>getEarlyBeanReference</code>.)</li>
+  </ol>
+  <p>This is why calls made from <code>@PostConstruct</code> on <code>this</code> are not advised, and why aspects only apply to Spring beans. See the bean lifecycle in <a href="/spring-boot/spring-beans/">Spring Beans</a>.</p>
+</div>
+
+<hr>
+
+<div id="proxy-limitations">
+  <h2>Proxy-based limits: why your aspect does not run</h2>
+  <p>This section is the reference for <strong>every</strong> proxy-based feature in Spring: <code>@Transactional</code>, <code>@Cacheable</code>, <code>@Async</code>, <code>@PreAuthorize</code>, <code>@Retryable</code>, <code>@Validated</code> method validation, Micrometer <code>@Timed</code>/<code>@Observed</code> and your own aspects. They all share the same failure modes, so one checklist answers every "my annotation does nothing" question.</p>
+  <h3>1. Self-invocation</h3>
+  <p>The proxy only sees calls that come through it. A call from one method of the bean to another method of the <strong>same</strong> bean goes through <code>this</code>, the target object, so no advice runs.</p>
+  <pre>controller --&gt; [ProductImportService proxy] --&gt; target.importFile()
+                                                    |
+                                                    +--&gt; this.saveAll()   (target, not proxy)</pre>
+  <pre>// Wrong: the @Transactional on saveAll is ignored when called from importFile
+@Service
+public class ProductImportService {
+
+    public void importFile(Path file) {
+        List&lt;Product&gt; products = parse(file);
+        saveAll(products);                             // this.saveAll(): bypasses the proxy, no transaction
+    }
+
+    @Transactional
+    public void saveAll(List&lt;Product&gt; products) { ... }
+}</pre>
+  <h4>Fixes</h4>
+  <pre>// Right 1 (preferred): move the advised method to a separate bean
+@Service
+public class ProductImportService {
+    private final ProductWriter writer;
+    public ProductImportService(ProductWriter writer) { this.writer = writer; }
+
+    public void importFile(Path file) {
+        writer.saveAll(parse(file));                   // call through the ProductWriter proxy
+    }
+}
+
+@Service
+class ProductWriter {
+    @Transactional
+    public void saveAll(List&lt;Product&gt; products) { ... }
+}
+
+// Right 2: inject the proxy of yourself (lazily, to avoid a circular reference at startup)
+@Service
+public class ProductImportService {
+    @Autowired @Lazy private ProductImportService self;
+
+    public void importFile(Path file) { self.saveAll(parse(file)); }
+
+    @Transactional
+    public void saveAll(List&lt;Product&gt; products) { ... }
+}
+
+// Right 3: AopContext (couples code to Spring AOP; last resort)
+@Configuration
+@EnableAspectJAutoProxy(exposeProxy = true)
+class AopConfig { }
+
+((ProductImportService) AopContext.currentProxy()).saveAll(products);
+
+// Right 4: AspectJ weaving, e.g. @EnableTransactionManagement(mode = AdviceMode.ASPECTJ)</pre>
+  <table>
+    <thead>
+      <tr><th>Fix</th><th>Pros</th><th>Cons</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Separate bean</td><td>Clear design, no Spring coupling</td><td>One more class</td></tr>
+      <tr><td><code>@Lazy</code> self-injection</td><td>Small change</td><td>Odd-looking; hides a design smell</td></tr>
+      <tr><td><code>AopContext.currentProxy()</code></td><td>No new bean</td><td>Couples code to Spring AOP; needs <code>exposeProxy = true</code></td></tr>
+      <tr><td><code>TransactionTemplate</code> (transactions only)</td><td>Explicit boundaries</td><td>Programmatic code</td></tr>
+      <tr><td>AspectJ weaving</td><td>Self-calls, private methods work</td><td>Build or agent setup</td></tr>
+    </tbody>
+  </table>
+  <div class="note-box"><b>Note:</b> CGLIB does not fix self-invocation. Even though the proxy is a subclass, Spring's CGLIB proxy delegates to a separate target instance, so <code>this</code> inside the target is still the target. Feature-specific consequences (for example, a <code>REQUIRES_NEW</code> method called on <code>this</code> joins the outer transaction) are on <a href="/spring-boot/transactions/">Transactions</a>.</div>
+  <h3>2. Private methods are never advised</h3>
+  <p>A JDK proxy only implements interface methods, and a CGLIB subclass cannot override private methods. <code>@Transactional private void save()</code> compiles and does nothing. Protected and package-private methods can be intercepted with CGLIB (Spring Framework 6 applies <code>@Transactional</code> to them with class-based proxies), but keep advised methods public to be safe and explicit.</p>
+  <h3>3. Final classes and final methods</h3>
+  <pre>@Service
+public final class PricingService { ... }   // CGLIB cannot subclass it: startup fails if it needs a proxy
+
+@Service
+public class PricingService {
+    @Transactional
+    public final BigDecimal price(Order o) { ... }   // proxy cannot override it: silently NOT transactional
+}</pre>
+  <p>Kotlin classes are final by default; the <code>kotlin-spring</code> (all-open) compiler plugin opens classes annotated with Spring stereotypes for this reason.</p>
+  <h3>4. Only Spring beans are advised</h3>
+  <pre>OrderService service = new OrderService(repo, payments);   // no proxy: no aspects, no @Transactional
+service.place(cmd);</pre>
+  <p>JPA entities, objects from <code>new</code>, and objects created by other libraries are not proxied. Use AspectJ weaving (for example with <code>@Configurable</code>) if you really need advice there.</p>
+  <h3>5. Casting to the implementation class fails with JDK proxies</h3>
+  <pre>// With spring.aop.proxy-target-class=false and OrderServiceImpl implements OrderService:
+@Autowired OrderServiceImpl service;   // BeanNotOfRequiredTypeException: bean is a jdk.proxy..$Proxy, not OrderServiceImpl
+OrderServiceImpl impl = (OrderServiceImpl) orderService;   // ClassCastException</pre>
+  <p>Inject by interface, or keep Boot's CGLIB default.</p>
+  <h3>6. Calls during initialization</h3>
+  <p>The proxy is created after initialization, so work in a constructor or <code>@PostConstruct</code> that calls the bean's own advised methods runs without advice. Use an <code>ApplicationReadyEvent</code> listener in another bean instead.</p>
+  <h3>7. Bean created too early to be proxied</h3>
+  <p>The auto-proxy creator is itself a <code>BeanPostProcessor</code>. A bean that is instantiated while post-processors are still being registered (for example, because a <code>BeanPostProcessor</code>, or the configuration class declaring a non-static <code>@Bean</code> post-processor method, depends on it) never gets proxied. Spring logs it at startup: <code>Bean 'orderService' of type [...] is not eligible for getting processed by all BeanPostProcessors (for example: not eligible for auto-proxying)</code>. Fix: declare BPP <code>@Bean</code> methods <code>static</code> and inject their dependencies lazily (<code>ObjectProvider</code>).</p>
+  <h3>8. The feature is not enabled</h3>
+  <p>A proxy is only created if the feature's advisor is registered. Some features are switched on by Boot auto-configuration, others need an explicit <code>@Enable*</code> annotation.</p>
+  <table>
+    <thead>
+      <tr><th>Feature</th><th>What must be enabled in Boot 3.x</th><th>Feature-specific trap (details on owner page)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>@Transactional</code></td><td>Nothing: auto-configured when a <code>TransactionManager</code> bean exists (JDBC/JPA starters)</td><td>Checked exceptions commit; caught exceptions commit (<a href="/spring-boot/transactions/">Transactions</a>)</td></tr>
+      <tr><td><code>@Cacheable</code></td><td><code>@EnableCaching</code></td><td>Key params without <code>equals</code>/<code>hashCode</code>; <code>unless</code>/<code>condition</code> excludes; wrong <code>CacheManager</code> (<a href="/spring-boot/caching/">Caching</a>)</td></tr>
+      <tr><td><code>@Async</code></td><td><code>@EnableAsync</code></td><td>Runs on the caller thread when not proxied; <code>void</code> exceptions go to <code>AsyncUncaughtExceptionHandler</code> (<a href="/spring-boot/async-scheduling-events/">Async</a>)</td></tr>
+      <tr><td><code>@PreAuthorize</code></td><td><code>@EnableMethodSecurity</code></td><td>Rules on a controller called internally are skipped too (<a href="/spring-boot/spring-security/">Spring Security</a>)</td></tr>
+      <tr><td><code>@Retryable</code> (Spring Retry)</td><td><code>spring-retry</code> + AOP on the classpath + <code>@EnableRetry</code></td><td>Retry must wrap the transaction (<a href="#aspect-ordering">ordering</a>)</td></tr>
+      <tr><td><code>@Validated</code> method validation</td><td>Nothing: <code>MethodValidationPostProcessor</code> is auto-configured with a Bean Validation provider</td><td><code>@Validated</code> must be on the class (<a href="/spring-boot/input-validation/">Input Validation</a>)</td></tr>
+      <tr><td>Your <code>@Aspect</code></td><td>Nothing: <code>spring-boot-starter-aop</code> enables auto-proxying</td><td>The aspect must itself be a bean (<code>@Component</code> inside the component scan)</td></tr>
+    </tbody>
+  </table>
+  <p><code>@Scheduled</code> is not proxy-based (a post-processor registers the task), but follows the same rule: without <code>@EnableScheduling</code> nothing runs. Spring Framework 7 (Boot 4) adds its own <code>@Retryable</code> and <code>@ConcurrencyLimit</code>, enabled with <code>@EnableResilientMethods</code>.</p>
+
+  <div id="proxy-checklist">
+    <h3>Checklist: a proxy-based feature "does nothing"</h3>
+    <p>Work through it in this order; the first "no" is almost always the cause.</p>
+    <ol>
+      <li><strong>Enabled?</strong> The <code>@Enable*</code> annotation (table above) or the starter is present.</li>
+      <li><strong>Called from another bean?</strong> Not <code>this.method()</code>, not a lambda or method reference inside the same class (self-invocation).</li>
+      <li><strong>Method shape:</strong> public (or at least non-private), not <code>final</code>; class not <code>final</code> (Kotlin needs the <code>kotlin-spring</code> plugin).</li>
+      <li><strong>Spring-managed?</strong> Obtained by injection, not with <code>new</code>; not a JPA entity or library object.</li>
+      <li><strong>Called after initialization?</strong> Not from the constructor or <code>@PostConstruct</code> of the same bean.</li>
+      <li><strong>Injected with the right type?</strong> With JDK proxies, inject the interface; a concrete-class injection fails (see 5 above).</li>
+      <li><strong>Actually proxied?</strong> <code>AopUtils.isAopProxy(bean)</code> in a test; class name contains <code>$$SpringCGLIB$$</code> in the debugger; look for "not eligible for auto-proxying" in the startup log.</li>
+      <li><strong>For your own aspects:</strong> <code>spring-boot-starter-aop</code> on the classpath, the aspect is a <code>@Component</code> in the scan, the pointcut really matches (<code>.</code> vs <code>..</code>, fully qualified annotation names, <code>RUNTIME</code> retention), and no outer <code>@Around</code> short-circuits without calling <code>proceed()</code>.</li>
+    </ol>
+    <table>
+      <thead>
+        <tr><th>Symptom</th><th>Likely cause</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>@Transactional</code>/<code>@Cacheable</code>/<code>@Async</code>/<code>@PreAuthorize</code>/<code>@Retryable</code> silently ignored</td><td>Self-invocation, private or final method, <code>new</code>, missing <code>@Enable*</code>, final class</td></tr>
+        <tr><td><code>BeanNotOfRequiredTypeException ... but was actually of type jdk.proxy...</code></td><td>JDK proxy injected by concrete class: inject the interface or keep CGLIB</td></tr>
+        <tr><td><code>@Async</code> method runs on the caller thread</td><td>Missing <code>@EnableAsync</code>, or self-invocation</td></tr>
+        <tr><td><code>@Cacheable</code> always misses</td><td>Key parameters lack <code>equals</code>/<code>hashCode</code>, different key expression, or self-invocation</td></tr>
+        <tr><td>Aspect runs but the advised method never executes</td><td><code>@Around</code> did not call <code>proceed()</code> (<a href="#q6-around">Q6</a>)</td></tr>
+        <tr><td>Works in tests, not in production (or the reverse)</td><td>Test calls the method on an object created with <code>new</code>, or production calls it internally</td></tr>
+      </tbody>
+    </table>
+    <p>The production-debugging workflow around this checklist (logs, thread dumps, actuator) is on <a href="/spring-boot/debugging-troubleshooting/#proxy-issues">Debugging and troubleshooting</a>.</p>
+  </div>
+  <div class="tip-box"><b>Interview tip:</b> list the limits as one sentence: "Spring AOP only intercepts external calls to non-private, non-final methods of Spring-managed beans, after the bean is initialized." Every "my annotation doesn't work" question is one of those words.</div>
+</div>
+
+<hr>
+
+<div id="aspect-ordering">
+  <h2>Ordering multiple aspects</h2>
+  <p>When several aspects advise the same method, they form a chain of nested wrappers. Use <code>@Order</code> on the aspect class (or implement <code>Ordered</code>). <strong>Lower value = higher precedence = outermost</strong>: its "before" logic runs first on the way in and its "after" logic runs last on the way out. Without an order, the order between aspects is <strong>undefined</strong>.</p>
+  <pre>@Aspect @Component @Order(1)  class CorrelationIdAspect { ... }   // outermost
+@Aspect @Component @Order(2)  class SecurityCheckAspect { ... }
+@Aspect @Component @Order(3)  class ExecutionTimeAspect { ... }   // innermost of the three
+
+call  -&gt; CorrelationId -&gt; SecurityCheck -&gt; ExecutionTime -&gt; target
+return&lt;- CorrelationId &lt;- SecurityCheck &lt;- ExecutionTime &lt;-</pre>
+  <p><code>@Order</code> belongs on the <code>@Aspect</code> class; putting it on an advice method has no effect on ordering between aspects.</p>
+  <h3>Spring's own infrastructure advisors</h3>
+  <table>
+    <thead>
+      <tr><th>Feature</th><th>How to set the order</th><th>Default</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>@Transactional</code></td><td><code>@EnableTransactionManagement(order = ...)</code></td><td><code>Ordered.LOWEST_PRECEDENCE</code> (innermost)</td></tr>
+      <tr><td><code>@Cacheable</code></td><td><code>@EnableCaching(order = ...)</code></td><td><code>Ordered.LOWEST_PRECEDENCE</code></td></tr>
+      <tr><td><code>@Async</code></td><td><code>@EnableAsync(order = ...)</code></td><td>Added before existing advisors, so it is effectively outermost</td></tr>
+      <tr><td><code>@Retryable</code> (Spring Retry)</td><td><code>@EnableRetry(order = ...)</code></td><td><code>Ordered.LOWEST_PRECEDENCE - 1</code>, so it wraps a default transaction</td></tr>
+      <tr><td>Your aspects</td><td><code>@Order</code> / <code>Ordered</code></td><td><code>Ordered.LOWEST_PRECEDENCE</code> (undefined relative to others with the same value)</td></tr>
+    </tbody>
+  </table>
+  <h3>Practical example: retry must wrap the transaction</h3>
+  <p>An optimistic locking failure (<code>ObjectOptimisticLockingFailureException</code>) or a deadlock marks the current transaction rollback-only and leaves stale entities in the persistence context. Retrying <strong>inside</strong> that transaction cannot succeed. The retry must be <strong>outside</strong>, so each attempt opens a fresh transaction and re-reads the data.</p>
+  <pre>Wrong (transaction outer):  Tx begin -&gt; Retry -&gt; attempt 1 fails -&gt; attempt 2 in SAME tx -&gt; fails
+Right (retry outer):        Retry -&gt; Tx begin -&gt; attempt 1 fails -&gt; rollback
+                                  -&gt; Tx begin -&gt; attempt 2 -&gt; commit</pre>
+  <pre>@Configuration
+@EnableTransactionManagement(order = Ordered.LOWEST_PRECEDENCE)        // inner
+@EnableRetry(order = Ordered.LOWEST_PRECEDENCE - 1)                    // outer: each attempt gets a new tx
+class ResilienceConfig { }
+
+@Service
+public class StockService {
+    @Retryable(retryFor = ObjectOptimisticLockingFailureException.class,
+               maxAttempts = 3, backoff = @Backoff(delay = 50))
+    @Transactional
+    public void decrement(String sku, int qty) {
+        Stock stock = stocks.findBySku(sku).orElseThrow();       // fresh read on every attempt
+        stock.decrement(qty);                                    // @Version check at flush/commit
+    }
+}
+
+// Same idea with a custom retry aspect
+@Aspect @Component @Order(Ordered.LOWEST_PRECEDENCE - 1)
+class OptimisticRetryAspect { ... }</pre>
+  <ul>
+    <li>Make the ordering explicit even when defaults happen to be right; a later change (for example a custom aspect at <code>@Order(1)</code> that opens transactions) can silently break it.</li>
+    <li>Same reasoning for caching: if <code>@Cacheable</code> is inside the transaction, a value may be cached before the transaction commits or rolls back.</li>
+    <li>Logging and correlation-id aspects usually go outermost so they also cover retries and security failures.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> putting <code>@Retryable</code> and <code>@Transactional</code> on the same method and calling it from the same class: <a href="#proxy-limitations">self-invocation</a> bypasses both advisors, so there is neither retry nor transaction.</div>
+</div>
+
+<hr>
+
+<div id="real-world-examples">
+  <h2>Real-world use cases</h2>
+  <p>The following aspects show common uses. Each one is corrected for issues that interviewers look for: missing imports, unqualified annotation names, swallowed exceptions, and <code>System.out</code> instead of a logger.</p>
+
+  <h3>1. Logging</h3>
+  <pre>import org.aspectj.lang.JoinPoint;
+import org.aspectj.lang.annotation.AfterReturning;
+import org.aspectj.lang.annotation.AfterThrowing;
+import org.aspectj.lang.annotation.Aspect;
+import org.aspectj.lang.annotation.Before;
+import org.aspectj.lang.annotation.Pointcut;          // was missing in many examples
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+@Aspect
+@Component
+public class LoggingAspect {
+
+    private static final Logger log = LoggerFactory.getLogger(LoggingAspect.class);
+
+    @Pointcut("execution(* com.example.service.*.*(..))")
+    public void serviceMethods() {}
+
+    @Before("serviceMethods()")
+    public void logBeforeMethodExecution(JoinPoint joinPoint) {
+        log.debug("Entering {}", joinPoint.getSignature().toShortString());
+    }
+
+    @AfterReturning(pointcut = "serviceMethods()", returning = "result")
+    public void logAfterMethodExecution(JoinPoint joinPoint, Object result) {
+        log.debug("Exiting {} with {}", joinPoint.getSignature().toShortString(), result);
+    }
+
+    @AfterThrowing(pointcut = "serviceMethods()", throwing = "error")
+    public void logAfterException(JoinPoint joinPoint, Throwable error) {
+        log.error("Exception in {}: {}", joinPoint.getSignature().toShortString(), error.getMessage());
+    }
+}</pre>
+  <p>Do not log full arguments or results in production if they can contain personal data, card numbers or tokens.</p>
+
+  <h3>2. Transaction management</h3>
+  <p>This is how <code>@Transactional</code> works conceptually. In real code use <code>@Transactional</code> (or <code>TransactionTemplate</code>); this hand-written version is for understanding.</p>
+  <pre>@Aspect
+@Component
+public class TransactionAspect {
+
+    private final PlatformTransactionManager transactionManager;
+
+    public TransactionAspect(PlatformTransactionManager transactionManager) {
+        this.transactionManager = transactionManager;
+    }
+
+    @Around("execution(* com.example.service.*.*(..))")
+    public Object manageTransaction(ProceedingJoinPoint joinPoint) throws Throwable {
+        TransactionStatus status = transactionManager.getTransaction(new DefaultTransactionDefinition());
+        Object result;
+        try {
+            result = joinPoint.proceed();
+        } catch (Throwable ex) {
+            transactionManager.rollback(status);       // note: rolls back on checked exceptions too, unlike @Transactional
+            throw ex;                                  // always rethrow
+        }
+        transactionManager.commit(status);             // commit outside the try: a commit failure is not "rolled back" twice
+        return result;
+    }
+}</pre>
+
+  <h3>3. Security</h3>
+  <pre>package com.example.security;
+
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.METHOD)
+public @interface RequiresRole {
+    String value();
+}
+
+@Aspect
+@Component
+public class SecurityAspect {
+
+    // Binding form: the annotation type comes from the parameter, so no unqualified "Secured" name
+    @Before("execution(* com.example.service.*.*(..)) &amp;&amp; @annotation(requiresRole)")
+    public void checkSecurity(JoinPoint joinPoint, RequiresRole requiresRole) {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        boolean allowed = auth != null &amp;&amp; auth.getAuthorities().stream()
+                .anyMatch(a -&gt; a.getAuthority().equals("ROLE_" + requiresRole.value()));
+        if (!allowed) {
+            throw new AccessDeniedException("Missing role " + requiresRole.value()
+                    + " for " + joinPoint.getSignature().toShortString());
+        }
+    }
+}</pre>
+  <p>In a real application use Spring Security's <code>@PreAuthorize("hasRole('ADMIN')")</code> with <code>@EnableMethodSecurity</code>, which is the same idea implemented with an AOP interceptor. See <a href="/spring-boot/spring-security/">Spring Security</a>.</p>
+
+  <h3>4. Performance monitoring</h3>
+  <pre>@Aspect
+@Component
+public class PerformanceMonitoringAspect {
+
+    private static final Logger log = LoggerFactory.getLogger(PerformanceMonitoringAspect.class);
+
+    @Around("execution(* com.example.service.*.*(..))")
+    public Object monitorPerformance(ProceedingJoinPoint joinPoint) throws Throwable {
+        long start = System.nanoTime();                // monotonic, unlike currentTimeMillis
+        try {
+            return joinPoint.proceed();
+        } finally {                                    // also measured when the method throws
+            log.info("Execution time of {}: {} ms", joinPoint.getSignature().toShortString(),
+                     (System.nanoTime() - start) / 1_000_000);
+        }
+    }
+}</pre>
+  <p>For production metrics, prefer Micrometer: <code>@Timed</code> (needs a <code>TimedAspect</code> bean) or <code>@Observed</code> (needs an <code>ObservedAspect</code> bean), which record timers you can graph and alert on. Spring Boot 3.2+ registers these aspects when <code>management.observations.annotations.enabled=true</code> and AOP is on the classpath.</p>
+
+  <h3>5. Exception handling</h3>
+  <pre>@Aspect
+@Component
+public class ExceptionHandlingAspect {
+
+    private static final Logger log = LoggerFactory.getLogger(ExceptionHandlingAspect.class);
+
+    // @AfterThrowing observes; the exception still propagates to the caller
+    @AfterThrowing(pointcut = "execution(* com.example.service.*.*(..))", throwing = "ex")
+    public void handleException(JoinPoint joinPoint, Throwable ex) {
+        log.error("Exception in {}: {}", joinPoint.getSignature().toShortString(), ex.getMessage(), ex);
+    }
+
+    // To translate an exception you need @Around
+    @Around("execution(* com.example.repository.*.*(..))")
+    public Object translate(ProceedingJoinPoint pjp) throws Throwable {
+        try {
+            return pjp.proceed();
+        } catch (DataIntegrityViolationException ex) {
+            throw new DuplicateResourceException("Resource already exists", ex);
+        }
+    }
+}</pre>
+  <p>HTTP error mapping belongs in <code>@RestControllerAdvice</code>, not in an aspect; see <a href="/spring-boot/exception-handling/">Exception Handling</a>. Logging the exception in an aspect and again in the controller advice produces duplicate stack traces.</p>
+
+  <h3>6. Audit logging</h3>
+  <pre>package com.example.audit;
+
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.METHOD)
+public @interface Auditable {
+    String action();
+}
+
+@Aspect
+@Component
+public class AuditLoggingAspect {
+
+    private final AuditRepository auditRepository;
+
+    public AuditLoggingAspect(AuditRepository auditRepository) {
+        this.auditRepository = auditRepository;
+    }
+
+    // @AfterReturning: audit only successful operations (use @After to audit attempts too)
+    @AfterReturning("execution(* com.example.service.*.*(..)) &amp;&amp; @annotation(auditable)")
+    public void logAudit(JoinPoint joinPoint, Auditable auditable) {
+        String user = Optional.ofNullable(SecurityContextHolder.getContext().getAuthentication())
+                              .map(Authentication::getName).orElse("system");
+        auditRepository.save(new AuditEntry(user, auditable.action(),
+                joinPoint.getSignature().toShortString(), Instant.now()));
+    }
+}
+
+// Usage
+@Auditable(action = "ORDER_CANCELLED")
+public void cancel(Long orderId) { ... }</pre>
+  <p>The equivalent non-binding pointcut is <code>@annotation(com.example.audit.Auditable)</code>, fully qualified.</p>
+  <h4>Variant: audit success and failure with timing in one <code>@Around</code></h4>
+  <p>When the audit record must also cover failed attempts and carry the duration, one around advice does both. The same aspect can hold a layer-wide error logger.</p>
+  <pre>@Target(ElementType.METHOD) @Retention(RetentionPolicy.RUNTIME)
+public @interface Audited { String action(); }
+
+@Aspect
+@Component
+class AuditAspect {
+
+    private static final Logger log = LoggerFactory.getLogger(AuditAspect.class);
+
+    @Around("@annotation(audited)")
+    Object audit(ProceedingJoinPoint pjp, Audited audited) throws Throwable {
+        long start = System.nanoTime();
+        try {
+            Object result = pjp.proceed();             // MUST call proceed() or the method never runs
+            log.info("action={} method={} ok in {}ms", audited.action(),
+                     pjp.getSignature().toShortString(), (System.nanoTime() - start) / 1_000_000);
             return result;
+        } catch (Throwable t) {
+            log.warn("action={} failed: {}", audited.action(), t.toString());
+            throw t;                                   // don't swallow: callers and @Transactional must see it
         }
     }
-                        </pre>
-                    </div>
 
-                    <h2>3. Security</h2>
-                    <div class="example">
-                        <pre>    @Aspect
-    @Component
-    public class SecurityAspect {
-    
-        @Before("execution(* com.example.service.*.*(..)) &amp;&amp; @annotation(Secured)")
-        public void checkSecurity(JoinPoint joinPoint) {
-            // Security logic here
-            if (!isUserAuthorized()) {
-                throw new SecurityException("User is not authorized to perform this operation.");
-            }
-        }
-    
-        private boolean isUserAuthorized() {
-            // Implement your security check logic
-            return true; // Dummy implementation
+    @Pointcut("within(com.example.orders..*) &amp;&amp; @within(org.springframework.stereotype.Service)")
+    void serviceLayer() {}
+
+    @AfterThrowing(pointcut = "serviceLayer()", throwing = "ex")
+    void logServiceErrors(JoinPoint jp, Exception ex) {   // matches only Exception subtypes, not Errors
+        log.error("{} failed", jp.getSignature().toShortString(), ex);
+    }
+}</pre>
+  <p>Advice methods do not have to be public in Spring AOP; package-private works because Spring invokes them reflectively.</p>
+
+  <h3>7. Correlation id for scheduled jobs</h3>
+  <p>For HTTP requests, a servlet filter or Micrometer Tracing (which puts <code>traceId</code> into the MDC) is the right place. Background jobs have no request, so an aspect can give each run its own id:</p>
+  <pre>@Aspect
+@Component
+@Order(Ordered.HIGHEST_PRECEDENCE)                     // outermost: every log line of the run gets the id
+public class JobCorrelationAspect {
+
+    @Around("@annotation(org.springframework.scheduling.annotation.Scheduled)")
+    public Object withCorrelationId(ProceedingJoinPoint pjp) throws Throwable {
+        MDC.put("correlationId", UUID.randomUUID().toString());
+        try {
+            return pjp.proceed();
+        } finally {
+            MDC.remove("correlationId");               // pooled scheduler threads: always clean up
         }
     }
-                        </pre>
-                    </div>
+}</pre>
+</div>
 
-                    <h2>4. Performance Monitoring</h2>
-                    <div class="example">
-                        <pre>    @Aspect
-    @Component
-    public class PerformanceMonitoringAspect {
+<hr>
 
-        @Around("execution(* com.example.service.*.*(..))")
-        public Object monitorPerformance(ProceedingJoinPoint joinPoint) throws Throwable {
-            long startTime = System.currentTimeMillis();
-            Object result = joinPoint.proceed();
-            long endTime = System.currentTimeMillis();
-            System.out.println("Execution time of " + joinPoint.getSignature().getName() + " : " + (endTime - startTime) + " ms");
-            return result;
-        }
+<div id="performance-debugging">
+  <h2>Performance, debugging and when not to use AOP</h2>
+  <h3>Performance</h3>
+  <ul>
+    <li>Pointcut matching against a class happens mostly at <strong>proxy creation</strong> and is cached per method; the per-call cost is the proxy plus the interceptor chain, usually microseconds.</li>
+    <li><strong>Dynamic pointcuts</strong> (<code>args</code>, <code>this</code>, <code>@target</code>, <code>@args</code>) add runtime checks on every call.</li>
+    <li><strong>Overly broad pointcuts</strong> (<code>execution(* *(..))</code>, <code>within(com..*)</code>) proxy many beans, slow startup, and can try to proxy final or infrastructure classes. Scope by package or annotation.</li>
+    <li>Avoid heavy work in advice on hot paths: <code>getArgs()</code> allocates an array, string building for logs happens even if the level is disabled unless you use placeholders.</li>
+  </ul>
+  <h3>Debugging advice that does not run</h3>
+  <p>Use the <a href="#proxy-checklist">proxy checklist</a>. In a stack trace, <code>CglibAopProxy</code> and <code>ReflectiveMethodInvocation</code> frames above your method prove the call went through the proxy; their absence means it did not.</p>
+  <h3>When not to use AOP</h3>
+  <ul>
+    <li><strong>Business logic in aspects:</strong> discount rules or state changes that happen "magically" around a method are invisible when reading the service. Keep aspects for technical concerns.</li>
+    <li><strong>Control flow that callers must understand:</strong> an aspect that swallows exceptions or returns a fallback silently changes the contract.</li>
+    <li><strong>One or two call sites:</strong> an explicit method call or a decorator is clearer than a pointcut.</li>
+    <li><strong>When a framework feature exists:</strong> <code>@Transactional</code>, <code>@PreAuthorize</code>, filters and interceptors, Micrometer annotations, Resilience4j annotations.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet</h2>
+  <table>
+    <thead>
+      <tr><th>Need</th><th>Use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Validate or check before a call</td><td><code>@Before</code> (throw to stop)</td></tr>
+      <tr><td>Read the return value</td><td><code>@AfterReturning(returning = "result")</code></td></tr>
+      <tr><td>React to failures</td><td><code>@AfterThrowing(throwing = "ex")</code></td></tr>
+      <tr><td>Cleanup regardless of outcome</td><td><code>@After</code></td></tr>
+      <tr><td>Timing, retry, changing args/result, translating exceptions</td><td><code>@Around</code> with <code>proceed()</code></td></tr>
+      <tr><td>Apply to annotated methods</td><td><code>@annotation(param)</code> binding</td></tr>
+      <tr><td>Apply to a whole layer</td><td><code>within(com.shop..service..*)</code></td></tr>
+      <tr><td>Order several aspects</td><td><code>@Order</code> on the aspect class; lower = outer</td></tr>
+      <tr><td>Advice on self-calls, private methods, non-beans</td><td>AspectJ weaving, or restructure into separate beans</td></tr>
+      <tr><td>Check whether a bean is proxied</td><td><code>AopUtils.isAopProxy(bean)</code></td></tr>
+      <tr><td>Any proxy-based annotation "does nothing"</td><td>The <a href="#proxy-checklist">proxy checklist</a></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#what-is-aop">What is a cross-cutting concern? Give five examples from Spring itself.</a></li>
+    <li><a href="#q1-terms">What are aspect, advice, pointcut and join point?</a></li>
+    <li><a href="#aop-terminology">What are the weaving options, and which one does Spring AOP use?</a></li>
+    <li><a href="#advice-types">What are the five advice types, and which one can change the return value?</a></li>
+    <li><a href="#advice-order">In what order do advice methods in one aspect run, in normal and exceptional flow?</a></li>
+    <li><a href="#q6-around">What happens if an <code>@Around</code> advice forgets <code>proceed()</code> or swallows the exception?</a></li>
+    <li><a href="#pointcut-expressions">Explain the parts of an <code>execution</code> expression and the meaning of <code>*</code> and <code>..</code>.</a></li>
+    <li><a href="#pointcut-expressions">What is the difference between <code>this</code> and <code>target</code>, and between <code>@within</code> and <code>@target</code>?</a></li>
+    <li><a href="#pointcut-expressions">How do you bind an annotation or argument into advice parameters?</a></li>
+    <li><a href="#custom-annotation">How would you build a <code>@LogExecutionTime</code> annotation end to end?</a></li>
+    <li><a href="#q5-spring-aop-vs-aspectj">Spring AOP vs AspectJ: what are the differences?</a></li>
+    <li><a href="#q3-proxies">JDK dynamic proxy vs CGLIB: which does Spring Boot use and what are the limits?</a></li>
+    <li><a href="#proxies">At which point of the bean lifecycle is the proxy created?</a></li>
+    <li><a href="#q2-self-invocation">Why does my aspect not run when a method calls another method in the same class?</a></li>
+    <li><a href="#proxy-limitations">Why is <code>@Transactional</code> on a private or final method ignored?</a></li>
+    <li><a href="#proxy-checklist"><code>@Cacheable</code>, <code>@Async</code> or <code>@PreAuthorize</code> does nothing: what is your checklist?</a></li>
+    <li><a href="#proxy-checklist">Why does an <code>@Async</code> method run on the caller thread?</a></li>
+    <li><a href="#proxy-limitations">What does <code>BeanNotOfRequiredTypeException ... jdk.proxy</code> mean, and how do you fix it?</a></li>
+    <li><a href="#proxy-limitations">Which proxy features need an <code>@Enable*</code> annotation in Spring Boot, and which are auto-configured?</a></li>
+    <li><a href="#q6-around">An aspect runs but the advised method never executes: why?</a></li>
+    <li><a href="#q4-ordering">How do you control the order of multiple aspects, e.g. retry vs transaction?</a></li>
+    <li><a href="#real-world-examples">Write an <code>@Around</code> aspect for a custom <code>@Audited</code> annotation.</a></li>
+    <li><a href="#real-world-examples">Name real-world uses of AOP and when you would not use it.</a></li>
+    <li><a href="#q7-not-working">A custom aspect works in one service but not another: how do you debug it?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="aop-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-terms">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">What are aspect, advice, pointcut and join point?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">An <strong>aspect</strong> is a module for a cross-cutting concern (WHAT). An <strong>advice</strong> is the code the aspect runs and when it runs relative to the method: before, after returning, after throwing, after (finally) or around (WHEN). A <strong>pointcut</strong> is the expression that selects where the advice applies (WHICH). A <strong>join point</strong> is a concrete point in program execution where advice can run; in Spring AOP that is always the execution of a method on a Spring bean.</p>
+      <h4>All four in one class</h4>
+      <pre>@Aspect                                                         // aspect
+@Component
+public class AuditAspect {
+
+    @Pointcut("execution(public * com.shop.order.OrderService.*(..))")   // pointcut
+    void orderOperations() {}
+
+    @AfterReturning("orderOperations()")                          // advice (type: after returning)
+    public void audit(JoinPoint jp) {                             // jp = the current join point
+        log.info("{} completed", jp.getSignature().toShortString());
     }
-                        </pre>
-                    </div>
+}</pre>
+      <h4>Related terms</h4>
+      <ul>
+        <li><strong>Target:</strong> the bean being advised. <strong>Proxy:</strong> the wrapper Spring injects instead of it.</li>
+        <li><strong>Weaving:</strong> connecting aspects to targets; runtime proxies in Spring AOP, bytecode in AspectJ.</li>
+        <li><strong>Advisor:</strong> Spring's internal pair of one pointcut and one advice; <code>@Transactional</code> is a <code>BeanFactoryTransactionAttributeSourceAdvisor</code>.</li>
+        <li><strong>Introduction:</strong> adding an interface to existing beans with <code>@DeclareParents</code>.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "A pointcut is the predicate, a join point is one match of it at runtime. And in Spring AOP the only join point is method execution through the proxy, which is the root of every 'why didn't my advice run' bug: self-calls, private methods and objects created with <code>new</code> never pass through a proxy."</div>
+    </div>
+  </details>
 
-                    <h2>5. Exception handling</h2>
-                    <div class="example">
-                        <pre>    @Aspect
-    @Component
-    public class ExceptionHandlingAspect {
-    
-        @AfterThrowing(pointcut = "execution(* com.example.service.*.*(..))", throwing = "ex")
-        public void handleException(JoinPoint joinPoint, Throwable ex) {
-            // Centralized exception handling logic
-            System.out.println("Exception in method: " + joinPoint.getSignature().getName() + " with message: " + ex.getMessage());
-        }
-    }
-                        </pre>
-                    </div>
+  <details class="qa-item" id="q2-self-invocation">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">Why doesn't my aspect run when a method calls another method in the same class?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Because Spring AOP is <strong>proxy-based</strong>. Advice runs only when the call passes through the proxy. Inside the bean, <code>this.otherMethod()</code> calls the target object directly, so the proxy never sees it. That is why <code>@Transactional</code>, <code>@Cacheable</code>, <code>@Async</code>, <code>@PreAuthorize</code>, <code>@Retryable</code> and custom aspects are ignored on self-invocation. Fix it by moving the method to another bean (preferred), injecting the bean's own proxy with <code>@Lazy</code>, using <code>AopContext.currentProxy()</code> with <code>exposeProxy = true</code>, or switching to AspectJ weaving.</p>
+      <pre>@Service
+public class ReportService {
 
-                    <h2>6. Audit Logging</h2>
-                    <div class="example">
-                        <pre>    @Aspect
-    @Component
-    public class AuditLoggingAspect {
-    
-        @After("execution(* com.example.service.*.*(..)) &amp;&amp; @annotation(Auditable)")
-        public void logAudit(JoinPoint joinPoint) {
-            // Audit logging logic
-            System.out.println("Audit log for method: " + joinPoint.getSignature().getName());
-        }
+    public void generateAll(List&lt;Long&gt; ids) {
+        ids.forEach(this::generate);                   // self-invocation: no @Async, no @Transactional
     }
-                            </pre>
-                            </div>
+
+    @Async
+    @Transactional(readOnly = true)
+    public void generate(Long id) { ... }
+}</pre>
+      <p>The call diagram, the code for each fix and their trade-offs are in <a href="#proxy-limitations">Proxy-based limits</a>. Remember that CGLIB does not help: the proxy delegates to a separate target instance.</p>
+      <div class="ans-insight">Interview differentiator: "The first question I ask when an annotation 'doesn't work' is: who calls this method? If it is the same class, it is self-invocation. I fix it by extracting a collaborator, which usually also improves the design, because a class that needs two different transactional or async policies is often doing two jobs."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-proxies">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">JDK dynamic proxy vs CGLIB: which does Spring Boot use and what are the limitations?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A <strong>JDK dynamic proxy</strong> implements the target's interfaces and works only for interface methods; a <strong>CGLIB proxy</strong> is a runtime subclass of the target class. Plain Spring Framework uses JDK proxies when the bean implements an interface, but <strong>Spring Boot defaults to CGLIB</strong> for everything (<code>spring.aop.proxy-target-class=true</code>), so injection by concrete class works. CGLIB cannot proxy final classes or advise final or private methods; JDK proxies cannot be cast to or injected as the implementation class.</p>
+      <table>
+        <thead>
+          <tr><th>Limitation</th><th>JDK proxy</th><th>CGLIB</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Needs an interface</td><td>Yes</td><td>No</td></tr>
+          <tr><td>Inject/cast as implementation class</td><td>Fails</td><td>Works</td></tr>
+          <tr><td>Methods not in the interface</td><td>Not advised</td><td>Advised if public and non-final</td></tr>
+          <tr><td>Final class</td><td>Fine (not subclassed)</td><td>Cannot proxy: startup error</td></tr>
+          <tr><td>Final method</td><td>Fine if it is an interface method</td><td>Silently not advised</td></tr>
+          <tr><td>Private method</td><td>Not advised</td><td>Not advised</td></tr>
+          <tr><td>Self-invocation</td><td>Not advised</td><td>Not advised</td></tr>
+        </tbody>
+      </table>
+      <h4>Why Boot chose CGLIB</h4>
+      <ul>
+        <li>Fewer surprises: <code>BeanNotOfRequiredTypeException</code> when injecting a class type was a common Spring 4 problem.</li>
+        <li>Since Spring 4, CGLIB is repackaged in <code>spring-core</code> and uses Objenesis, so the old drawbacks (extra dependency, constructor called twice, needing a no-arg constructor) are gone.</li>
+      </ul>
+      <p>The final-method and final-class traps, with code, are in <a href="#proxy-limitations">Proxy-based limits</a>.</p>
+      <div class="ans-insight">Interview differentiator: "In a Boot app everything is a CGLIB subclass proxy unless I turn it off, so I think about final and private, not about interfaces. The practical limits are the same for both kinds: only external calls to overridable methods of Spring beans are intercepted."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-ordering">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">How do you control the order of multiple aspects, e.g. retry vs transaction?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Put <code>@Order</code> on each aspect class (or implement <code>Ordered</code>). Lower value means higher precedence, which means <strong>outermost</strong>: it runs first on the way in and last on the way out. Spring's own advisors have configurable orders too, e.g. <code>@EnableTransactionManagement(order = ...)</code>, <code>@EnableCaching(order = ...)</code>, <code>@EnableRetry(order = ...)</code>. For retry and transaction, retry must be outer so that each attempt runs in a new transaction; otherwise all attempts share one rollback-only transaction and stale persistence context.</p>
+      <pre>call -&gt; Retry advice -&gt; Transaction advice -&gt; StockService.decrement()
+        attempt 1:      begin ... rollback (optimistic lock failure)
+        attempt 2:      begin ...         commit</pre>
+      <p>The configuration (<code>@EnableRetry(order = LOWEST_PRECEDENCE - 1)</code> around a default-ordered transaction advisor) and the default orders of Spring's advisors are in <a href="#aspect-ordering">Ordering multiple aspects</a>.</p>
+      <h4>Rules</h4>
+      <ul>
+        <li>Without explicit orders, aspects with the same order value run in an undefined order; it may change when you add a bean.</li>
+        <li><code>@Order</code> goes on the aspect class, not on advice methods.</li>
+        <li>Inside one aspect, order is fixed by advice type; two advice of the same type in one aspect are unordered.</li>
+        <li>Typical stack from outer to inner: correlation id/logging, security, retry or circuit breaker, transaction, caching close to the method only if caching should happen inside the transaction (usually it should not).</li>
+        <li><code>@Async</code>'s advisor is added before existing advisors, so an <code>@Async @Transactional</code> method starts its transaction on the executor thread, as intended.</li>
+      </ul>
+      <h4>Testing the order</h4>
+      <pre>@Test
+void retriesInNewTransactions() {
+    // concurrent update causes a version conflict on the first attempt
+    stockService.decrement("SKU-1", 1);
+    assertThat(stockRepository.findBySku("SKU-1").orElseThrow().quantity()).isEqualTo(expected);
+}</pre>
+      <div class="ans-insight">Interview differentiator: "I draw the proxy chain as nested boxes. Whatever must repeat or catch failures of something else has to be outside it: retry outside the transaction, logging outside everything. And I set orders explicitly even when the defaults are right, because the next custom aspect someone adds with <code>@Order(1)</code> can change the nesting silently."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-spring-aop-vs-aspectj">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">Spring AOP vs AspectJ: what are the differences and when would you choose AspectJ?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Spring AOP weaves at <strong>runtime using proxies</strong>, supports only method-execution join points on Spring beans, and needs no special build. AspectJ weaves <strong>bytecode</strong> at compile time or load time, supports method calls, constructors, field access and static initialization, works on any object, and intercepts self-calls and private methods. Spring AOP borrows AspectJ's annotations and pointcut language but not its weaver. I choose AspectJ only when a proxy cannot reach the code I need to advise.</p>
+      <h4>Choose AspectJ when</h4>
+      <ul>
+        <li>You need advice on self-invocation, private methods or final methods.</li>
+        <li>You need to advise objects not created by Spring (domain entities, library objects).</li>
+        <li>You need field-level or constructor join points.</li>
+        <li>The per-call proxy overhead is measurable on an extremely hot path.</li>
+      </ul>
+      <h4>How to enable</h4>
+      <pre>// Load-time weaving for Spring infrastructure
+@EnableTransactionManagement(mode = AdviceMode.ASPECTJ)   // needs spring-aspects
+@EnableLoadTimeWeaving
+// JVM flag: -javaagent:aspectjweaver.jar  (plus META-INF/aop.xml listing aspects)
+
+// Or compile-time weaving with the AspectJ Maven/Gradle plugin</pre>
+      <div class="ans-insight">Interview differentiator: "Most teams never need AspectJ; the self-invocation problem is better solved by design than by bytecode weaving. When I have used it, it was for a specific need such as advising entities or a hot path, and I documented it because new developers expect proxy semantics."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-around">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text"><code>@Around</code>: what happens if you forget to call <code>proceed()</code> or swallow the exception?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">If you forget <code>proceed()</code>, the target method (and any inner advice) never runs; the caller receives whatever the advice returns, usually <code>null</code>, or an <code>AopInvocationException</code> if the method returns a primitive. If you swallow the exception, the caller sees a "successful" call with a <code>null</code> or fallback result, and an outer <code>@Transactional</code> commits instead of rolling back. A <code>void</code> around advice has the same effect as returning <code>null</code> for every intercepted method.</p>
+      <pre>// Wrong 1: no proceed(), the order is never placed
+@Around("@annotation(com.shop.aop.LogExecutionTime)")
+public Object time(ProceedingJoinPoint pjp) {
+    log.info("calling {}", pjp.getSignature());
+    return null;
+}
+
+// Wrong 2: void return type, every method returns null to the caller
+@Around("@annotation(com.shop.aop.LogExecutionTime)")
+public void time(ProceedingJoinPoint pjp) throws Throwable { pjp.proceed(); }
+
+// Wrong 3: swallowed exception, outer transaction commits partial work
+@Around("execution(* com.shop.payment..*(..))")
+public Object safe(ProceedingJoinPoint pjp) {
+    try { return pjp.proceed(); }
+    catch (Throwable t) { log.error("failed", t); return null; }
+}
+
+// Right
+@Around("@annotation(com.shop.aop.LogExecutionTime)")
+public Object time(ProceedingJoinPoint pjp) throws Throwable {
+    long start = System.nanoTime();
+    try {
+        return pjp.proceed();                          // run and return the real result
+    } finally {
+        log.info("{} took {} ms", pjp.getSignature().toShortString(), (System.nanoTime() - start) / 1_000_000);
+    }                                                  // exceptions propagate unchanged
+}</pre>
+      <h4>Legitimate uses of not proceeding</h4>
+      <ul>
+        <li>Caching: return a cached value instead of calling the method (that is what the cache interceptor does).</li>
+        <li>Feature flags or circuit breakers: return a documented fallback. Make it explicit in the method's contract.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "An around advice is a contract-preserving wrapper by default: call <code>proceed()</code> exactly once, return its value, let exceptions through, and use <code>finally</code> for timing and cleanup. Any deviation, such as a fallback or a translated exception, should be intentional and visible, because nobody reading the service will see it."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-not-working">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">A custom aspect works for one service but not for another. How do you debug it?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Go through the proxy conditions one by one: is the bean actually proxied, is the call coming from outside the bean, is the method public and not final, and does the pointcut really match that class and method. In practice the cause is almost always self-invocation, a pointcut that does not cover the package (<code>.</code> vs <code>..</code>), an unqualified annotation name, or the object not being a Spring bean.</p>
+      <ol>
+        <li><strong>Proxied?</strong> <code>AopUtils.isAopProxy(bean)</code> in a test, or check the class name in the debugger (<code>$$SpringCGLIB$$</code>).</li>
+        <li><strong>Called through the proxy?</strong> Put a breakpoint in the method and look for <code>CglibAopProxy</code> frames above it.</li>
+        <li><strong>Pointcut:</strong> <code>com.shop.service.*</code> does not match <code>com.shop.service.billing.InvoiceService</code>; you need <code>com.shop.service..*</code>.</li>
+        <li><strong>Annotation:</strong> retention <code>RUNTIME</code>; annotation on the class method, not only on the interface; fully qualified name or binding form.</li>
+        <li><strong>Method shape and bean:</strong> the generic items of the <a href="#proxy-checklist">proxy checklist</a> (public, non-final, Spring-managed, not called from <code>@PostConstruct</code>).</li>
+        <li><strong>Order:</strong> another aspect might short-circuit before yours (an outer <code>@Around</code> that does not proceed, or a security check that throws).</li>
+      </ol>
+      <pre>@Test
+void invoiceServiceIsAdvised() {
+    assertThat(AopUtils.isAopProxy(invoiceService)).isTrue();
+    assertThat(AopUtils.getTargetClass(invoiceService)).isEqualTo(InvoiceService.class);
+}</pre>
+      <div class="ans-insight">Interview differentiator: "I write a small test asserting the bean is a proxy and the advice fires. It turns an hour of guessing into a red or green answer, and it protects against someone later renaming a package that the pointcut depended on."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-transactional-aop">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">How is <code>@Transactional</code> implemented with AOP, and what does that imply?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Spring registers an advisor whose pointcut matches methods or classes annotated with <code>@Transactional</code> and whose advice is <code>TransactionInterceptor</code>. The auto-proxy creator wraps matching beans in a proxy; on each call the interceptor reads the transaction attributes, begins or joins a transaction through the <code>PlatformTransactionManager</code>, calls <code>proceed()</code>, and commits or rolls back. Therefore every proxy limit applies to transactions: no self-invocation, no private or final methods, only Spring beans.</p>
+      <pre>proxy.placeOrder()
+  TransactionInterceptor.invoke()
+      tm.getTransaction(attributes)        // begin or join, per propagation
+      try   { result = invocation.proceed(); }
+      catch (RuntimeException | Error e) { rollback; throw e; }   // checked: commit by default
+      commit
+  return result</pre>
+      <ul>
+        <li>Default rollback is only for unchecked exceptions and errors; use <code>rollbackFor</code> for checked ones.</li>
+        <li>Order relative to other advice matters (retry outside, see Q4).</li>
+        <li>Self-invocation and <code>REQUIRES_NEW</code>: calling a <code>REQUIRES_NEW</code> method on <code>this</code> does not start a new transaction.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "<code>@Transactional</code> is just an around advice that someone else wrote. Once you see it that way, all its surprises (self-calls, private methods, checked exceptions committing, ordering with retry) are predictable consequences of proxy-based AOP." More in <a href="/spring-boot/transactions/">Transactions</a>.</div>
+    </div>
+  </details>
+</div>

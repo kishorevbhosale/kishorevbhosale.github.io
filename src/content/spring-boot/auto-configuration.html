@@ -1,0 +1,1500 @@
+---
+title: "Spring Boot Auto-configuration Internals – From main() to Bean Creation"
+description: "Spring Boot 3 auto-configuration internals for interviews: @SpringBootApplication, the SpringApplication startup flow and event order, AutoConfigurationImportSelector and AutoConfiguration.imports, @Conditional annotations, ordering, the conditions report, the four ways to override or disable auto-configuration, custom starters with ApplicationContextRunner tests, embedded web server internals, and fat and layered jars."
+heading: "Spring Boot Auto-configuration Internals"
+nav: "Auto-configuration Internals"
+---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong><code>@SpringBootApplication</code>:</strong> <code>@SpringBootConfiguration</code> + <code>@EnableAutoConfiguration</code> + <code>@ComponentScan</code> (with <code>TypeExcludeFilter</code> and <code>AutoConfigurationExcludeFilter</code>).</li>
+    <li><strong>Auto-configuration:</strong> ordinary <code>@Configuration</code> classes shipped in jars, applied only when their <code>@Conditional</code> checks pass against the classpath, existing beans and properties.</li>
+    <li><strong><code>AutoConfigurationImportSelector</code>:</strong> a <code>DeferredImportSelector</code>, so auto-configuration is processed <strong>after</strong> all of your own configuration and component scanning.</li>
+    <li><strong>Candidate list:</strong> <code>META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports</code> (Boot 2.7+). The <code>spring.factories</code> <code>EnableAutoConfiguration</code> key no longer works in Boot 3.</li>
+    <li><strong>Back-off principle:</strong> <code>@ConditionalOnMissingBean</code> makes the auto-configured bean step aside when you define your own.</li>
+    <li><strong><code>@ConditionalOnBean</code> / <code>OnMissingBean</code>:</strong> only reliable in auto-configuration classes, because the result depends on which bean definitions were registered before.</li>
+    <li><strong>Ordering:</strong> <code>@AutoConfiguration(before/after)</code> and <code>@AutoConfigureOrder</code>; <code>@Order</code> has no effect on auto-configuration classes.</li>
+    <li><strong>Debugging:</strong> <code>--debug</code> prints the <strong>conditions evaluation report</strong>; <code>/actuator/conditions</code> shows the same at runtime.</li>
+    <li><strong>Custom starter:</strong> an <code>-autoconfigure</code> module (code + imports file) and a <code>-starter</code> module (dependencies only), named <code>acme-spring-boot-starter</code>, tested with <code>ApplicationContextRunner</code>.</li>
+    <li><strong>Startup in six beats:</strong> deduce app type, prepare the Environment, create the context, refresh (definitions, auto-config, web server, singletons), run runners, publish <code>ApplicationReadyEvent</code>.</li>
+    <li><strong>Override order:</strong> properties first, then a <code>*Customizer</code> bean, then your own replacement bean, and exclusion only as a last resort.</li>
+    <li><strong>Embedded web server:</strong> created in <code>onRefresh()</code> from the auto-configured <code>ServletWebServerFactory</code>, but its connector starts accepting requests only in <code>finishRefresh()</code>, after every singleton exists.</li>
+    <li><strong>Fat jar:</strong> <code>BOOT-INF/classes</code>, <code>BOOT-INF/lib</code>, <code>Main-Class: org.springframework.boot.loader.launch.JarLauncher</code> (Boot 3.2+) and <code>Start-Class</code> = your main class.</li>
+    <li><strong>Layered jars:</strong> dependencies, spring-boot-loader, snapshot-dependencies, application; extract with <code>java -Djarmode=tools -jar app.jar extract --layers</code> (Boot 3.3+) for cache-friendly Docker images.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="springbootapplication">
+  <h2>@SpringBootApplication anatomy</h2>
+  <p><code>@SpringBootApplication</code> is a <strong>composed annotation</strong>: it carries no logic of its own, it only combines three annotations that each trigger a different mechanism.</p>
+  <pre>@Target(ElementType.TYPE)
+@Retention(RetentionPolicy.RUNTIME)
+@Documented
+@Inherited
+@SpringBootConfiguration                       // = @Configuration, and marks "the" Boot config for tests
+@EnableAutoConfiguration                       // @Import(AutoConfigurationImportSelector.class)
+@ComponentScan(excludeFilters = {
+        @Filter(type = FilterType.CUSTOM, classes = TypeExcludeFilter.class),
+        @Filter(type = FilterType.CUSTOM, classes = AutoConfigurationExcludeFilter.class) })
+public @interface SpringBootApplication { ... }</pre>
+  <table>
+    <thead>
+      <tr><th>Part</th><th>What it does</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>@SpringBootConfiguration</code></td><td>Meta-annotated with <code>@Configuration</code>, so the main class can declare <code>@Bean</code> methods. <code>@SpringBootTest</code> and test slices search upward for it to find the configuration.</td></tr>
+      <tr><td><code>@EnableAutoConfiguration</code></td><td>Imports <code>AutoConfigurationImportSelector</code> and registers the main class package via <code>@AutoConfigurationPackage</code> (used by JPA entity scanning and Spring Data repository scanning).</td></tr>
+      <tr><td><code>@ComponentScan</code></td><td>Scans the main class's package and sub-packages for <code>@Component</code>, <code>@Service</code>, <code>@Repository</code>, <code>@Controller</code>, <code>@Configuration</code>.</td></tr>
+      <tr><td><code>TypeExcludeFilter</code></td><td>Lets test slices (<code>@WebMvcTest</code>, <code>@DataJpaTest</code>) exclude components that do not belong to the slice.</td></tr>
+      <tr><td><code>AutoConfigurationExcludeFilter</code></td><td>Skips classes that are auto-configurations even if they live under your scan root, so they are only applied through the ordered, conditional import path.</td></tr>
+    </tbody>
+  </table>
+  <h3>Attributes</h3>
+  <pre>@SpringBootApplication(
+        exclude = DataSourceAutoConfiguration.class,                    // class must be on the classpath
+        excludeName = "org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration", // by name: safe if absent
+        scanBasePackages = { "com.shop.orders", "com.shop.common" })    // alias for @ComponentScan(basePackages)
+public class OrderServiceApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(OrderServiceApplication.class, args);
+    }
+}</pre>
+  <ul>
+    <li><strong><code>exclude</code> / <code>excludeName</code>:</strong> aliases for the same attributes on <code>@EnableAutoConfiguration</code>. The property <code>spring.autoconfigure.exclude</code> does the same from configuration, which is handy per profile.</li>
+    <li><strong><code>scanBasePackages</code> / <code>scanBasePackageClasses</code>:</strong> widen the component scan. Prefer putting the main class in the root package instead.</li>
+    <li><strong><code>proxyBeanMethods</code>:</strong> alias for <code>@Configuration(proxyBeanMethods)</code>; default <code>true</code> on the main class.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> putting the main class in the default package (no <code>package</code> statement) makes Boot scan every jar on the classpath. Putting it in a sub-package (<code>com.shop.orders.app</code>) means beans in <code>com.shop.orders.service</code> are silently not found. Keep the main class in the root package of your code.</div>
+  <p>See also <a href="/spring-boot/annotations/">Spring Boot annotations</a> and <a href="/spring-boot/stereotype-annotations/">stereotype annotations</a>.</p>
+</div>
+
+<hr>
+
+<div id="startup-flow">
+  <h2>From main() to bean creation</h2>
+  <p>This is the flow interviewers expect when they ask "how does Spring Boot start?". Two ideas carry the whole answer: the <strong>Environment is fully prepared before the context exists</strong>, and auto-configuration only produces <strong>bean definitions</strong> during <code>refresh()</code>; beans are instantiated later in the same refresh.</p>
+  <pre>main()
+ '-- SpringApplication.run(OrderServiceApplication.class, args)
+      |
+      |-- new SpringApplication(primarySources)
+      |     |-- webApplicationType = deduceFromClasspath()    SERVLET | REACTIVE | NONE
+      |     |-- BootstrapRegistryInitializers   from spring.factories
+      |     |-- ApplicationContextInitializers  from spring.factories
+      |     |-- ApplicationListeners            from spring.factories
+      |     '-- mainApplicationClass = deduceMainApplicationClass()
+      |
+      '-- run(args)
+           |-- Startup timer, DefaultBootstrapContext, headless mode
+           |-- runListeners.starting()              ApplicationStartingEvent
+           |-- prepareEnvironment()
+           |     |-- create ApplicationServletEnvironment
+           |     |-- add commandLineArgs + defaultProperties sources
+           |     |-- environmentPrepared()          ApplicationEnvironmentPreparedEvent
+           |     |     '-- EnvironmentPostProcessors
+           |     |           |-- ConfigData: application.yml, profiles, imports
+           |     |           '-- SPRING_APPLICATION_JSON, random.*
+           |     '-- bind spring.main.* onto SpringApplication
+           |-- printBanner()
+           |-- createApplicationContext()
+           |     '-- AnnotationConfigServletWebServerApplicationContext
+           |-- prepareContext()
+           |     |-- apply initializers             ApplicationContextInitializedEvent
+           |     |-- register main class as a bean definition
+           |     '-- runListeners.contextLoaded()   ApplicationPreparedEvent
+           |-- refreshContext()  = AbstractApplicationContext.refresh()
+           |     |-- invokeBeanFactoryPostProcessors()
+           |     |     '-- ConfigurationClassPostProcessor
+           |     |           |-- parse main class
+           |     |           |-- @ComponentScan: your @Component classes
+           |     |           |-- your @Configuration, @Import, @Bean methods
+           |     |           '-- DeferredImportSelector runs LAST:
+           |     |                 AutoConfigurationImportSelector
+           |     |                 imports file, exclusions, import filters,
+           |     |                 sort, full @Conditional checks,
+           |     |                 register bean DEFINITIONS
+           |     |-- registerBeanPostProcessors()
+           |     |-- onRefresh()          create embedded Tomcat + ServletContext
+           |     |-- finishBeanFactoryInitialization()   create non-lazy singletons
+           |     '-- finishRefresh()      start SmartLifecycle beans, Tomcat
+           |                              accepts connections, ContextRefreshedEvent
+           |-- runListeners.started()               ApplicationStartedEvent
+           |                                        LivenessState.CORRECT
+           |-- callRunners()      ApplicationRunner, CommandLineRunner
+           '-- runListeners.ready()                 ApplicationReadyEvent
+                                                    ReadinessState.ACCEPTING_TRAFFIC</pre>
+
+  <h3>1. The SpringApplication constructor</h3>
+  <ul>
+    <li><strong>Deduce the web application type:</strong> <code>WebApplicationType.deduceFromClasspath()</code> returns <code>REACTIVE</code> if WebFlux's <code>DispatcherHandler</code> is present and Spring MVC's <code>DispatcherServlet</code> is not, <code>NONE</code> if no servlet classes are present, otherwise <code>SERVLET</code>. Override with <code>spring.main.web-application-type</code>.</li>
+    <li><strong>Load extension points from <code>META-INF/spring.factories</code>:</strong> <code>BootstrapRegistryInitializer</code>, <code>ApplicationContextInitializer</code> and <code>ApplicationListener</code> implementations from every jar. Listeners must come from here (not from beans) because they need events that fire before the context exists.</li>
+    <li><strong>Deduce the main class:</strong> by walking the stack for the frame whose method is <code>main</code>. It is used for logging and as the default package for things like the startup log.</li>
+  </ul>
+
+  <h3>2. run(): prepare the Environment</h3>
+  <ul>
+    <li><strong><code>SpringApplicationRunListeners</code>:</strong> the <code>EventPublishingRunListener</code> (registered in <code>spring.factories</code>) turns each phase into an application event: starting, environment prepared, context initialized, prepared, started, ready, failed.</li>
+    <li><strong>Create the Environment</strong> matching the web type, add the <code>commandLineArgs</code> property source (highest priority among the "real" sources) and attach the <code>configurationProperties</code> source that powers relaxed binding.</li>
+    <li><strong><code>ApplicationEnvironmentPreparedEvent</code></strong> triggers the <code>EnvironmentPostProcessorApplicationListener</code>, which runs every <code>EnvironmentPostProcessor</code> from <code>spring.factories</code>. The most important is <code>ConfigDataEnvironmentPostProcessor</code>: it loads <code>application.properties/yml</code>, profile-specific files and <code>spring.config.import</code> locations, and resolves active profiles. Details are on <a href="/spring-boot/externalized-configuration/">Configuration &amp; Profiles</a>.</li>
+    <li><strong>Logging is initialized</strong> here too (by <code>LoggingApplicationListener</code>), which is why <code>logging.*</code> properties work but properties added later via <code>@PropertySource</code> are too late for logging.</li>
+  </ul>
+
+  <h3>3. Create and prepare the ApplicationContext</h3>
+  <ul>
+    <li><strong>Context type:</strong> <code>AnnotationConfigServletWebServerApplicationContext</code> for SERVLET, <code>AnnotationConfigReactiveWebServerApplicationContext</code> for REACTIVE, <code>AnnotationConfigApplicationContext</code> for NONE. Constructing it registers the internal annotation processors, including <code>ConfigurationClassPostProcessor</code> and <code>AutowiredAnnotationBeanPostProcessor</code>.</li>
+    <li><strong><code>prepareContext</code>:</strong> sets the Environment, applies <code>ApplicationContextInitializer</code>s, registers <code>springApplicationArguments</code> and the banner as singletons, applies <code>spring.main.allow-bean-definition-overriding</code> (false by default) and <code>allow-circular-references</code> (false by default since 2.6), and registers the <strong>main class as a bean definition</strong>. No beans are created yet.</li>
+  </ul>
+
+  <h3>4. refresh(): where auto-configuration happens</h3>
+  <ol>
+    <li><strong><code>ConfigurationClassPostProcessor</code></strong> (a <code>BeanDefinitionRegistryPostProcessor</code>) parses the main class. Its <code>@ComponentScan</code> finds your components; their <code>@Configuration</code> classes, <code>@Import</code>s and <code>@Bean</code> methods are processed recursively.</li>
+    <li><strong><code>@EnableAutoConfiguration</code></strong> imports <code>AutoConfigurationImportSelector</code>. Because it is a <strong><code>DeferredImportSelector</code></strong>, Spring holds it back until all other configuration classes are parsed. That is the single reason "your bean wins": your definitions already exist when <code>@ConditionalOnMissingBean</code> is evaluated.</li>
+    <li>The selector loads candidates, removes exclusions, filters, sorts and hands the result back; each class then goes through full condition evaluation and its <code>@Bean</code> methods become <strong>bean definitions</strong>. See <a href="#auto-config-import">How candidates are loaded</a>.</li>
+    <li>Other <code>BeanFactoryPostProcessor</code>s run (for example <code>PropertySourcesPlaceholderConfigurer</code> resolves <code>${...}</code> in definitions), then <code>BeanPostProcessor</code>s are registered.</li>
+    <li><strong><code>onRefresh()</code></strong>: the servlet web context asks the <code>ServletWebServerFactory</code> bean (auto-configured <code>TomcatServletWebServerFactory</code>) to create the embedded server and initialize the <code>ServletContext</code>, registering <code>DispatcherServlet</code> and filters.</li>
+    <li><strong><code>finishBeanFactoryInitialization()</code></strong> instantiates all non-lazy singletons: constructor injection, <code>@Autowired</code>, <code>@PostConstruct</code>, AOP proxies (see <a href="/spring-boot/spring-beans/">bean lifecycle</a>).</li>
+    <li><strong><code>finishRefresh()</code></strong> starts <code>SmartLifecycle</code> beans; the web server's lifecycle bean starts the connector, so Tomcat only accepts requests once every singleton is ready. <code>ContextRefreshedEvent</code> is published.</li>
+  </ol>
+
+  <h3>5. After refresh</h3>
+  <ul>
+    <li><strong><code>ApplicationStartedEvent</code></strong> and liveness <code>CORRECT</code>.</li>
+    <li><strong>Runners:</strong> all <code>ApplicationRunner</code> and <code>CommandLineRunner</code> beans run in <code>@Order</code> order on the main thread. A long runner delays readiness; an exception fails startup.</li>
+    <li><strong><code>ApplicationReadyEvent</code></strong> and readiness <code>ACCEPTING_TRAFFIC</code>: the right moment for warm-up work that must not block startup.</li>
+    <li>On any exception, <code>ApplicationFailedEvent</code> is published, <code>FailureAnalyzer</code>s print a human-readable explanation ("Port 8080 was already in use", "No qualifying bean"), and the context is closed.</li>
+  </ul>
+  <table>
+    <thead>
+      <tr><th>Startup hook</th><th>Runs</th><th>Use it for</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>@PostConstruct</code></td><td>During creation of that one bean, before other beans may be ready; calls on <code>this</code> bypass proxies</td><td>Validating the bean's own state</td></tr>
+      <tr><td><code>CommandLineRunner</code> / <code>ApplicationRunner</code></td><td>After refresh, before ready; <code>ApplicationRunner</code> receives parsed <code>ApplicationArguments</code></td><td>One-off startup tasks that must finish before traffic</td></tr>
+      <tr><td><code>@EventListener(ApplicationReadyEvent.class)</code></td><td>After runners, when the app is ready to serve</td><td>Cache warm-up, registering with external systems</td></tr>
+    </tbody>
+  </table>
+  <p>The full lifecycle callback order of a single bean is on <a href="/spring-boot/spring-beans/#bean-lifecycle">Spring beans</a>.</p>
+
+  <h3 id="startup-events">Application events in order</h3>
+  <ol>
+    <li><code>ApplicationStartingEvent</code>: before anything except listener registration.</li>
+    <li><code>ApplicationEnvironmentPreparedEvent</code>: Environment ready, context not yet created.</li>
+    <li><code>ApplicationContextInitializedEvent</code>: context created, initializers applied, no bean definitions loaded.</li>
+    <li><code>ApplicationPreparedEvent</code>: bean definitions of the main sources loaded, before refresh.</li>
+    <li><code>ContextRefreshedEvent</code> and <code>WebServerInitializedEvent</code> (<code>ServletWebServerInitializedEvent</code>): end of refresh; the server port is known.</li>
+    <li><code>ApplicationStartedEvent</code>, then <code>AvailabilityChangeEvent</code> with <code>LivenessState.CORRECT</code>.</li>
+    <li>Runners execute.</li>
+    <li><code>ApplicationReadyEvent</code>, then <code>AvailabilityChangeEvent</code> with <code>ReadinessState.ACCEPTING_TRAFFIC</code>.</li>
+    <li>On failure at any point: <code>ApplicationFailedEvent</code>.</li>
+  </ol>
+  <pre>// WRONG: a @Component cannot receive events fired before the context exists
+@Component
+class EnvLogger implements ApplicationListener&lt;ApplicationEnvironmentPreparedEvent&gt; { ... }   // never called
+
+// RIGHT: register it with SpringApplication (or in META-INF/spring.factories)
+SpringApplication app = new SpringApplication(OrderServiceApplication.class);
+app.addListeners(new EnvLogger());
+app.run(args);</pre>
+  <div class="warn-box"><b>Pitfall:</b> listeners for <code>ApplicationStartingEvent</code>, <code>ApplicationEnvironmentPreparedEvent</code>, <code>ApplicationContextInitializedEvent</code> and <code>ApplicationPreparedEvent</code> must be registered through <code>SpringApplication.addListeners()</code> or <code>spring.factories</code>. Listener beans are only registered during refresh, so they receive <code>ContextRefreshedEvent</code> and everything after it.</div>
+  <div class="tip-box"><b>Interview tip:</b> distinguish <strong>bean definitions</strong> from <strong>beans</strong>. Conditions decide which definitions are registered during <code>invokeBeanFactoryPostProcessors</code>; instances are created later in <code>finishBeanFactoryInitialization</code>. That is why a condition cannot look at a bean's state, only at whether a definition of that type exists.</div>
+</div>
+
+<hr>
+
+<div id="auto-config-import">
+  <h2>How auto-configuration candidates are loaded</h2>
+  <p><code>AutoConfigurationImportSelector.getAutoConfigurationEntry()</code> runs these steps:</p>
+  <ol>
+    <li><strong>Enabled check:</strong> <code>spring.boot.enableautoconfiguration</code> (true by default).</li>
+    <li><strong>Load candidates:</strong> <code>ImportCandidates.load(AutoConfiguration.class, classLoader)</code> reads every <code>META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports</code> on the classpath. <code>spring-boot-autoconfigure</code> alone lists well over a hundred classes.</li>
+    <li><strong>Remove duplicates and exclusions:</strong> from <code>exclude</code>, <code>excludeName</code> and <code>spring.autoconfigure.exclude</code>. Excluding a class that is not an auto-configuration fails fast with an error.</li>
+    <li><strong>Fast filtering:</strong> <code>AutoConfigurationImportFilter</code> implementations (<code>OnClassCondition</code>, <code>OnBeanCondition</code>, <code>OnWebApplicationCondition</code>) drop candidates <strong>without loading their classes</strong>, using precomputed metadata in <code>META-INF/spring-autoconfigure-metadata.properties</code> (generated at build time by <code>spring-boot-autoconfigure-processor</code>). Typically most candidates are removed here.</li>
+    <li><strong>Fire <code>AutoConfigurationImportEvent</code>:</strong> this feeds the conditions evaluation report.</li>
+    <li><strong>Sort:</strong> alphabetically first, then by <code>@AutoConfigureOrder</code>, then by <code>before/after</code> constraints.</li>
+    <li><strong>Full evaluation:</strong> each surviving class is parsed like any <code>@Configuration</code>; class-level conditions, then each <code>@Bean</code> method's conditions, are evaluated by the <code>ConditionEvaluator</code>. Passing methods become bean definitions.</li>
+  </ol>
+  <pre># spring-boot-autoconfigure.jar!/META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports
+org.springframework.boot.autoconfigure.jackson.JacksonAutoConfiguration
+org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+org.springframework.boot.autoconfigure.web.servlet.DispatcherServletAutoConfiguration
+...
+
+# spring-autoconfigure-metadata.properties (generated): lets the filter skip class loading
+org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration.ConditionalOnClass=\
+  javax.sql.DataSource,org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType</pre>
+  <h3>spring.factories vs AutoConfiguration.imports</h3>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th><code>spring.factories</code> (legacy for auto-config)</th><th><code>AutoConfiguration.imports</code></th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Format</td><td>Properties: <code>interface=impl1,impl2</code> with backslash continuations</td><td>One fully qualified class name per line, <code>#</code> comments</td></tr>
+      <tr><td>Purpose</td><td>Generic <code>SpringFactoriesLoader</code> registry for many extension points</td><td>Dedicated to auto-configuration classes</td></tr>
+      <tr><td>Auto-config support</td><td>Key <code>EnableAutoConfiguration</code>: deprecated in 2.7, <strong>ignored in Boot 3</strong></td><td>Introduced in 2.7, the only mechanism in Boot 3</td></tr>
+      <tr><td>Still used for</td><td>Initializers, listeners, <code>EnvironmentPostProcessor</code>, <code>FailureAnalyzer</code>, import filters</td><td>-</td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Pitfall:</b> a company starter written for Boot 2 that registers its auto-configuration only in <code>spring.factories</code> compiles fine on Boot 3 but its beans silently never appear. Move the class names to the <code>.imports</code> file.</div>
+</div>
+
+<hr>
+
+<div id="auto-configuration-annotation">
+  <h2>@AutoConfiguration and proxyBeanMethods</h2>
+  <p><code>@AutoConfiguration</code> (Boot 2.7+) marks an auto-configuration class. It is meta-annotated with <code>@Configuration(proxyBeanMethods = false)</code>, <code>@AutoConfigureBefore</code> and <code>@AutoConfigureAfter</code>, and has <code>before</code>, <code>beforeName</code>, <code>after</code> and <code>afterName</code> attributes.</p>
+  <pre>@AutoConfiguration(after = DataSourceAutoConfiguration.class)
+@ConditionalOnClass(JdbcTemplate.class)
+@ConditionalOnSingleCandidate(DataSource.class)
+public class OrderJdbcAutoConfiguration {
+
+    @Bean
+    @ConditionalOnMissingBean
+    OrderRepository orderRepository(JdbcTemplate jdbcTemplate) {   // dependency via parameter, not a method call
+        return new JdbcOrderRepository(jdbcTemplate);
+    }
+}</pre>
+  <ul>
+    <li><strong><code>proxyBeanMethods = false</code> ("lite" mode):</strong> no CGLIB subclass is generated, so calling one <code>@Bean</code> method from another creates a <strong>new instance</strong> instead of returning the singleton. Inject dependencies as method parameters instead.</li>
+    <li><strong>Why Boot uses it everywhere:</strong> faster startup, less memory, and compatibility with GraalVM native images, where runtime subclassing is restricted.</li>
+    <li><strong>Must not be component-scanned:</strong> auto-configurations are applied only via the imports file so their ordering and conditions work. Put them in a package your applications do not scan.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> Spring Framework 6.2 / Boot 3.4+ also supports <code>@Bean(defaultCandidate = false)</code> for beans that should only be injected when explicitly qualified. Most interview answers do not need it, but it explains some newer auto-configuration code.</div>
+</div>
+
+<hr>
+
+<div id="conditions">
+  <h2>The @Conditional family</h2>
+  <p>A <strong>condition</strong> is an implementation of <code>org.springframework.context.annotation.Condition</code> with one method, <code>matches(ConditionContext, AnnotatedTypeMetadata)</code>. <code>@Conditional(MyCondition.class)</code> on a class or <code>@Bean</code> method skips it when the condition returns false. Boot ships a family of ready-made conditions.</p>
+  <table>
+    <thead>
+      <tr><th>Annotation</th><th>Matches when</th><th>Typical use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>@ConditionalOnClass</code> / <code>OnMissingClass</code></td><td>Classes are (not) on the classpath</td><td>Configure Jackson only if Jackson is present</td></tr>
+      <tr><td><code>@ConditionalOnBean</code> / <code>OnMissingBean</code></td><td>A bean definition of a type/name does (not) exist so far</td><td>Back off if the user defined a <code>DataSource</code></td></tr>
+      <tr><td><code>@ConditionalOnSingleCandidate</code></td><td>Exactly one bean of the type, or one <code>@Primary</code></td><td>Auto-create <code>JdbcTemplate</code> only for a single <code>DataSource</code></td></tr>
+      <tr><td><code>@ConditionalOnProperty</code></td><td>A property has a value (or is missing with <code>matchIfMissing</code>)</td><td>Feature flags, <code>spring.datasource.type</code></td></tr>
+      <tr><td><code>@ConditionalOnWebApplication</code> / <code>OnNotWebApplication</code></td><td>Context is (not) a web context; <code>type = SERVLET/REACTIVE/ANY</code></td><td>Register a servlet filter only in MVC apps</td></tr>
+      <tr><td><code>@ConditionalOnResource</code></td><td>A resource exists</td><td><code>classpath:git.properties</code> for build info</td></tr>
+      <tr><td><code>@ConditionalOnExpression</code></td><td>A SpEL expression is true</td><td>Combining properties (prefer composed conditions)</td></tr>
+      <tr><td><code>@ConditionalOnJava</code></td><td>Running JVM version matches a range</td><td>Features needing Java 21</td></tr>
+      <tr><td><code>@ConditionalOnCloudPlatform</code></td><td>Detected platform: <code>KUBERNETES</code>, <code>CLOUD_FOUNDRY</code>, ...</td><td>Enable probe health groups on Kubernetes</td></tr>
+      <tr><td><code>@ConditionalOnThreading</code> (3.2+)</td><td><code>Threading.VIRTUAL</code> or <code>PLATFORM</code> is in use</td><td>Virtual-thread executors</td></tr>
+      <tr><td><code>@Profile</code></td><td>Profile expression matches the active profiles</td><td>Beans for <code>dev</code> only</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Examples</h3>
+  <pre>@AutoConfiguration
+@ConditionalOnClass(name = "com.fasterxml.jackson.databind.ObjectMapper")   // String form: no class loading needed
+public class PaymentJsonAutoConfiguration { ... }
+
+// Enabled unless payments.fraud-check.enabled=false is set explicitly
+@Bean
+@ConditionalOnProperty(prefix = "payments.fraud-check", name = "enabled",
+                       havingValue = "true", matchIfMissing = true)
+FraudCheckClient fraudCheckClient() { ... }
+
+@Configuration(proxyBeanMethods = false)
+@ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
+static class ServletFilterConfiguration { ... }
+
+@Bean
+@ConditionalOnJava(JavaVersion.TWENTY_ONE)                    // range defaults to EQUAL_OR_NEWER
+@ConditionalOnCloudPlatform(CloudPlatform.KUBERNETES)
+PodInfoContributor podInfoContributor() { ... }
+
+@Bean
+@ConditionalOnResource(resources = "classpath:rules/discounts.drl")
+DiscountRuleEngine discountRuleEngine() { ... }
+
+@Bean
+@ConditionalOnExpression("${inventory.cache.enabled:true} and '${inventory.mode:lazy}' == 'eager'")
+InventoryWarmer inventoryWarmer() { ... }</pre>
+  <ul>
+    <li><strong><code>@ConditionalOnProperty</code> semantics:</strong> without <code>havingValue</code>, it matches when the property exists and is <strong>not</strong> <code>false</code>. <code>matchIfMissing</code> decides the result when the property is absent (default false).</li>
+    <li><strong><code>@ConditionalOnClass</code> on a class</strong> is safe even when the class is absent, because Spring reads annotations with ASM bytecode parsing. On a <code>@Bean</code> method whose return type is the missing class it can fail; put such beans in a nested <code>static</code> configuration class guarded by the condition.</li>
+    <li><strong>Multiple conditions are ANDed.</strong> For OR logic extend <code>AnyNestedCondition</code>; for NOT use <code>NoneNestedConditions</code>.</li>
+  </ul>
+
+  <h3 id="back-off">The back-off principle: worked example</h3>
+  <p>Auto-configured beans use <code>@ConditionalOnMissingBean</code> so that <strong>a user-defined bean wins</strong>. Because user configuration is parsed first (the deferred import), the condition sees your bean definition and the auto-configured one is never registered.</p>
+  <pre>// Simplified from Spring Boot's DataSourceAutoConfiguration
+@AutoConfiguration(before = SqlInitializationAutoConfiguration.class)
+@ConditionalOnClass({ DataSource.class, EmbeddedDatabaseType.class })
+@ConditionalOnMissingBean(type = "io.r2dbc.spi.ConnectionFactory")
+@EnableConfigurationProperties(DataSourceProperties.class)
+public class DataSourceAutoConfiguration {
+
+    @Configuration(proxyBeanMethods = false)
+    @Conditional(PooledDataSourceCondition.class)
+    @ConditionalOnMissingBean({ DataSource.class, XADataSource.class })    // back-off point
+    @Import({ DataSourceConfiguration.Hikari.class, DataSourceConfiguration.Tomcat.class, ... })
+    protected static class PooledDataSourceConfiguration { }
+}
+
+// DataSourceConfiguration.Hikari, simplified
+@ConditionalOnClass(HikariDataSource.class)
+@ConditionalOnMissingBean(DataSource.class)
+@ConditionalOnProperty(name = "spring.datasource.type",
+        havingValue = "com.zaxxer.hikari.HikariDataSource", matchIfMissing = true)
+static class Hikari {
+    @Bean
+    @ConfigurationProperties("spring.datasource.hikari")
+    HikariDataSource dataSource(DataSourceProperties properties, ...) { ... }
+}</pre>
+  <pre>// Your application: this bean definition exists before auto-config is evaluated
+@Configuration
+class ReportingDataSourceConfig {
+    @Bean
+    DataSource dataSource() {
+        HikariDataSource ds = new HikariDataSource();
+        ds.setJdbcUrl("jdbc:postgresql://reporting-db:5432/reports");
+        ds.setMaximumPoolSize(20);
+        return ds;
+    }
+}
+// Result: PooledDataSourceConfiguration "did not match" (bean found), but JdbcTemplate,
+// transaction manager and Flyway auto-configs still use YOUR DataSource.</pre>
+  <p><strong>Jackson</strong> works the same way: <code>JacksonAutoConfiguration</code> declares <code>@Bean @Primary @ConditionalOnMissingBean ObjectMapper jacksonObjectMapper(Jackson2ObjectMapperBuilder builder)</code>.</p>
+  <pre>// WRONG: replaces the ObjectMapper, so spring.jackson.* properties, JavaTimeModule
+// registration and every Jackson2ObjectMapperBuilderCustomizer are lost
+@Bean
+ObjectMapper objectMapper() {
+    return new ObjectMapper();
+}
+
+// RIGHT: keep Boot's mapper and add to it
+@Bean
+Jackson2ObjectMapperBuilderCustomizer orderJsonCustomizer() {
+    return builder -&gt; builder
+            .featuresToDisable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
+            .serializationInclusion(JsonInclude.Include.NON_NULL);
+}</pre>
+  <div class="tip-box"><b>Interview tip:</b> "To change an auto-configured bean, I first look for properties, then a <code>*Customizer</code> bean, and only replace the whole bean when I need full control, accepting that I now own all of its configuration."</div>
+
+  <h3>Writing a custom condition</h3>
+  <p>Extend <code>SpringBootCondition</code> rather than implementing <code>Condition</code> directly: it adds logging and a <code>ConditionOutcome</code> with a message that appears in the conditions report.</p>
+  <pre>public class OnPaymentProviderCondition extends SpringBootCondition {
+
+    @Override
+    public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {
+        String provider = context.getEnvironment().getProperty("payments.provider", "");
+        ConditionMessage.Builder message = ConditionMessage.forCondition("Payment provider");
+        if (provider.equalsIgnoreCase("stripe") || provider.equalsIgnoreCase("adyen")) {
+            return ConditionOutcome.match(message.foundExactly(provider));
+        }
+        return ConditionOutcome.noMatch(message.didNotFind("supported provider").atAll());
+    }
+}
+
+@Target({ ElementType.TYPE, ElementType.METHOD })
+@Retention(RetentionPolicy.RUNTIME)
+@Conditional(OnPaymentProviderCondition.class)
+public @interface ConditionalOnPaymentProvider { }   // reusable, self-documenting annotation</pre>
+  <ul>
+    <li>A condition runs <strong>before beans exist</strong>: use <code>context.getEnvironment()</code>, <code>getBeanFactory()</code> (definitions only), <code>getClassLoader()</code> and <code>getResourceLoader()</code>. Never call <code>getBean()</code> from a condition.</li>
+    <li>Implement <code>ConfigurationCondition</code> and return <code>ConfigurationPhase.REGISTER_BEAN</code> when the check depends on other bean definitions (that is what <code>OnBeanCondition</code> does).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="ordering">
+  <h2>Ordering auto-configurations</h2>
+  <p>Ordering matters because <code>@ConditionalOnBean</code>/<code>OnMissingBean</code> only see definitions registered <strong>before</strong> them. If your auto-configuration needs a <code>DataSource</code>, it must be processed after <code>DataSourceAutoConfiguration</code>.</p>
+  <pre>@AutoConfiguration(after = { DataSourceAutoConfiguration.class, JacksonAutoConfiguration.class },
+                   before = TransactionAutoConfiguration.class)
+public class AuditAutoConfiguration { ... }
+
+// Older style, still supported
+@AutoConfiguration
+@AutoConfigureAfter(DataSourceAutoConfiguration.class)
+public class LegacyAuditAutoConfiguration { ... }
+
+// Absolute order when there is no specific peer to reference
+@AutoConfiguration
+@AutoConfigureOrder(Ordered.HIGHEST_PRECEDENCE)
+public class TenantContextAutoConfiguration { ... }</pre>
+  <ul>
+    <li><strong>Sort algorithm:</strong> alphabetical by class name, then <code>@AutoConfigureOrder</code> (default 0), then <code>before/after</code> constraints applied as a topological sort. Cycles fail with an error.</li>
+    <li><strong>Use <code>afterName</code>/<code>beforeName</code></strong> when the referenced class might not be on the classpath.</li>
+    <li><strong>Why <code>@Order</code> does nothing here:</strong> <code>@Order</code> orders beans in injected collections and some callbacks; it is not read by <code>AutoConfigurationSorter</code>. Ordering auto-configuration is about the order of <strong>bean definition registration</strong>, a different problem.</li>
+    <li><strong>Ordering does not affect user configuration:</strong> all user configuration always comes before all auto-configuration.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> ordering controls definition registration, not instantiation. Beans are created later in dependency order, so you never need ordering just to "make bean A exist before bean B"; use injection for that.</div>
+</div>
+
+<hr>
+
+<div id="overriding">
+  <h2>Overriding and disabling auto-configuration: the 4 ways</h2>
+  <p>Every auto-configured bean can be changed. The four options differ in how much of Boot's work you keep; prefer them in this order.</p>
+  <table>
+    <thead>
+      <tr><th>#</th><th>Way</th><th>What you keep</th><th>Example</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>1</td><td><strong>Properties</strong></td><td>Everything; you only change values</td><td><code>spring.datasource.hikari.maximum-pool-size=20</code></td></tr>
+      <tr><td>2</td><td><strong>Customizer beans</strong></td><td>Boot still builds the bean and applies all other customizers</td><td><code>WebServerFactoryCustomizer</code>, <code>Jackson2ObjectMapperBuilderCustomizer</code>, <code>RestClientCustomizer</code>, <code>MeterRegistryCustomizer</code>, <code>HibernatePropertiesCustomizer</code></td></tr>
+      <tr><td>3</td><td><strong>Your own bean</strong></td><td>Nothing for that bean: <code>@ConditionalOnMissingBean</code> backs off and you own its whole configuration</td><td><code>@Bean DataSource dataSource()</code></td></tr>
+      <tr><td>4</td><td><strong>Exclude the auto-configuration</strong></td><td>Nothing from that class: all of its beans disappear</td><td><code>exclude</code> / <code>spring.autoconfigure.exclude</code></td></tr>
+    </tbody>
+  </table>
+  <pre>// 2. Customizer: keep Boot's ObjectMapper, add one setting
+@Bean
+Jackson2ObjectMapperBuilderCustomizer moneyAsString() {
+    return builder -&gt; builder.featuresToEnable(JsonGenerator.Feature.WRITE_BIGDECIMAL_AS_PLAIN);
+}
+
+// 4. Exclusion: in code (class must be on the classpath) ...
+@SpringBootApplication(exclude = SecurityAutoConfiguration.class)
+public class ReportingApplication { ... }
+
+// ... by name (safe if the class is absent), or from configuration (per profile)
+@SpringBootApplication(excludeName = "org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration")
+
+# application-local.yml
+spring.autoconfigure.exclude: org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration</pre>
+  <ul>
+    <li><strong>Jackson 3 / Boot 4:</strong> the Jackson customizer becomes <code>JsonMapperBuilderCustomizer</code>; the principle is unchanged.</li>
+    <li><strong>In tests</strong>, exclude per test class with <code>@SpringBootTest(properties = "spring.autoconfigure.exclude=...")</code>, or use a test slice that only imports what it needs (see <a href="/spring-boot/testing/#test-slices">test slices</a>).</li>
+    <li><strong>Disable everything</strong> (rare): <code>spring.boot.enableautoconfiguration=false</code>.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall: "my bean is not replacing Boot's bean".</b> Check the conditions report: the back-off condition matches on a <strong>type or name</strong>, and on the <strong>declared return type</strong> of your <code>@Bean</code> method. A method declared as returning <code>Object</code> or an unrelated interface is not seen. If your bean has the same <strong>name</strong> as Boot's but the type check did not back off, startup fails with "The bean 'objectMapper' ... could not be registered. A bean with that name has already been defined ... and overriding is disabled", because <code>spring.main.allow-bean-definition-overriding</code> is false.</div>
+  <div class="tip-box"><b>Interview tip:</b> "Properties, then customizers, then a replacement bean, then exclusion. Replacing a bean silently drops every default Boot applies to it, including ones added in future upgrades." The worked DataSource and Jackson examples are in <a href="#back-off">the back-off principle</a>.</div>
+</div>
+
+<hr>
+
+<div id="debugging">
+  <h2>Debugging auto-configuration</h2>
+  <h3>Conditions evaluation report</h3>
+  <p>Start with <code>--debug</code>, <code>-Ddebug</code> or <code>debug=true</code> in <code>application.properties</code>. This enables debug output for core loggers (not your application loggers) and prints the report after startup, or on failure.</p>
+  <pre>============================
+CONDITIONS EVALUATION REPORT
+============================
+
+
+Positive matches:
+-----------------
+
+   DataSourceAutoConfiguration matched:
+      - @ConditionalOnClass found required classes 'javax.sql.DataSource',
+        'org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType' (OnClassCondition)
+
+   JacksonAutoConfiguration.JacksonObjectMapperConfiguration#jacksonObjectMapper matched:
+      - @ConditionalOnMissingBean (types: com.fasterxml.jackson.databind.ObjectMapper;
+        SearchStrategy: all) did not find any beans (OnBeanCondition)
+
+
+Negative matches:
+-----------------
+
+   DataSourceAutoConfiguration.PooledDataSourceConfiguration:
+      Did not match:
+         - @ConditionalOnMissingBean (types: javax.sql.DataSource,javax.sql.XADataSource;
+           SearchStrategy: all) found beans of type 'javax.sql.DataSource' dataSource
+           (OnBeanCondition)
+
+   KafkaAutoConfiguration:
+      Did not match:
+         - @ConditionalOnClass did not find required class
+           'org.springframework.kafka.core.KafkaTemplate' (OnClassCondition)
+
+
+Exclusions:
+-----------
+
+    org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration
+
+
+Unconditional classes:
+----------------------
+
+    org.springframework.boot.autoconfigure.context.ConfigurationPropertiesAutoConfiguration
+    org.springframework.boot.autoconfigure.context.PropertyPlaceholderAutoConfiguration</pre>
+  <ul>
+    <li><strong>Positive matches:</strong> configurations and bean methods that were applied, with the reason.</li>
+    <li><strong>Negative matches:</strong> what was skipped and which condition failed. Search here for the bean you expected.</li>
+    <li><strong>Exclusions:</strong> explicitly excluded classes.</li>
+    <li><strong>Unconditional classes:</strong> auto-configurations with no class-level condition.</li>
+  </ul>
+
+  <h3>Actuator endpoints</h3>
+  <table>
+    <thead>
+      <tr><th>Endpoint</th><th>Answers</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>/actuator/conditions</code></td><td>The conditions report as JSON, on a running app</td></tr>
+      <tr><td><code>/actuator/beans</code></td><td>Every bean, its type, scope, dependencies and defining resource</td></tr>
+      <tr><td><code>/actuator/configprops</code></td><td>Bound <code>@ConfigurationProperties</code> values (sanitized)</td></tr>
+      <tr><td><code>/actuator/env</code></td><td>Property sources and which one supplied a value</td></tr>
+      <tr><td><code>/actuator/startup</code></td><td>Timed startup steps (needs <code>BufferingApplicationStartup</code>)</td></tr>
+    </tbody>
+  </table>
+  <pre>management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,conditions,beans,configprops,startup   # never expose all of these publicly
+
+spring:
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration
+
+logging:
+  level:
+    org.springframework.boot.autoconfigure: DEBUG     # condition logging without the global debug flag</pre>
+
+  <h3>Slow startup: measure with ApplicationStartup</h3>
+  <pre>public static void main(String[] args) {
+    SpringApplication app = new SpringApplication(OrderServiceApplication.class);
+    app.setApplicationStartup(new BufferingApplicationStartup(4096));   // keeps the last 4096 steps
+    app.run(args);
+}
+// GET /actuator/startup  -&gt; steps like "spring.beans.instantiate" with beanName and duration
+// FlightRecorderApplicationStartup sends the same steps to JFR instead</pre>
+  <p>This tells you <em>which</em> bean is slow. Making startup faster (lazy initialization and its production risk, <code>proxyBeanMethods = false</code>, CDS, Spring AOT and GraalVM native images, whose bean structure is frozen at build time) is covered on <a href="/spring-boot/production-readiness/#startup-time">Production readiness: startup time</a>.</p>
+
+  <h3 id="datasource-url-not-specified">Startup failure: "Failed to configure a DataSource"</h3>
+  <pre>***************************
+APPLICATION FAILED TO START
+***************************
+
+Description:
+
+Failed to configure a DataSource: 'url' attribute is not specified and no embedded
+datasource could be configured.
+
+Reason: Failed to determine a suitable driver class
+
+Action:
+
+Consider the following:
+    If you want an embedded database (H2, HSQL or Derby), please put it on the classpath.
+    If you have database settings to be loaded from a particular profile you may need
+    to activate it (no profiles are currently active).</pre>
+  <ul>
+    <li><strong>Cause:</strong> <code>spring-boot-starter-data-jpa</code> or <code>-jdbc</code> is on the classpath, so <code>DataSourceAutoConfiguration</code> matches (<code>@ConditionalOnClass(DataSource.class)</code>), but there is no <code>spring.datasource.url</code> and no embedded database to fall back to.</li>
+    <li><strong>Usual root causes:</strong> the URL lives in <code>application-dev.yml</code> and no profile is active (the message says so); the environment variable is misnamed (<code>SPRING_DATASOURCE_URL</code> is correct); a library dragged in JPA transitively; a module that genuinely has no database.</li>
+    <li><strong>Fixes:</strong> set <code>spring.datasource.url</code> for the active profile; add H2 with <code>test</code> scope for tests; or, if the app really has no database, exclude the auto-configuration (see <a href="#overriding">overriding and disabling</a>) or drop the starter.</li>
+  </ul>
+  <pre># app without a database that still has JPA on the classpath (for example a shared library)
+spring:
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+      - org.springframework.boot.autoconfigure.orm.jpa.HibernateJpaAutoConfiguration</pre>
+  <div class="tip-box"><b>Interview tip:</b> the report answers "was the bean's configuration applied?", <code>/actuator/beans</code> answers "does the bean exist and who created it?", and <code>/actuator/startup</code> answers "what took time?". Naming the right tool for each question shows real production experience.</div>
+</div>
+
+<hr>
+
+<div id="custom-starter">
+  <h2>Writing a custom starter</h2>
+  <p>A <strong>starter</strong> is a dependency that brings everything needed for a capability, and its auto-configuration wires it up with sensible, overridable defaults. Companies write starters for cross-cutting concerns: audit logging, tracing headers, an internal HTTP client, a security baseline.</p>
+  <h3>Naming and module layout</h3>
+  <ul>
+    <li><strong>Official:</strong> <code>spring-boot-starter-*</code> is reserved for the Spring Boot team.</li>
+    <li><strong>Third-party:</strong> <code>acme-audit-spring-boot-starter</code> and <code>acme-audit-spring-boot-autoconfigure</code>.</li>
+    <li><strong>Properties namespace:</strong> use your own prefix (<code>acme.audit.*</code>), never <code>spring.*</code>, <code>server.*</code> or <code>management.*</code>.</li>
+  </ul>
+  <pre>acme-audit/
+ |-- acme-audit-spring-boot-autoconfigure/      code + conditions + imports file
+ |     '-- src/main/resources/META-INF/spring/
+ |           org.springframework.boot.autoconfigure.AutoConfiguration.imports
+ '-- acme-audit-spring-boot-starter/            pom only: autoconfigure + runtime deps</pre>
+  <p>The split lets advanced users depend only on the autoconfigure module and pick their own libraries; the starter is the opinionated "just works" bundle. A single combined module is acceptable for internal starters.</p>
+
+  <h3>The autoconfigure module's pom</h3>
+  <pre>&lt;dependencies&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-autoconfigure&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;!-- optional: only configures the web filter if the app already uses Spring MVC --&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-webmvc&lt;/artifactId&gt;
+        &lt;optional&gt;true&lt;/optional&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;jakarta.servlet&lt;/groupId&gt;
+        &lt;artifactId&gt;jakarta.servlet-api&lt;/artifactId&gt;
+        &lt;optional&gt;true&lt;/optional&gt;
+    &lt;/dependency&gt;
+    &lt;!-- generates META-INF/spring-configuration-metadata.json for IDE auto-completion --&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-configuration-processor&lt;/artifactId&gt;
+        &lt;optional&gt;true&lt;/optional&gt;
+    &lt;/dependency&gt;
+    &lt;!-- generates spring-autoconfigure-metadata.properties for fast condition filtering --&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-autoconfigure-processor&lt;/artifactId&gt;
+        &lt;optional&gt;true&lt;/optional&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-starter-test&lt;/artifactId&gt;
+        &lt;scope&gt;test&lt;/scope&gt;
+    &lt;/dependency&gt;
+&lt;/dependencies&gt;</pre>
+  <p><strong>Optional dependencies</strong> are not passed on to the consuming application: the auto-configuration compiles against them, and <code>@ConditionalOnClass</code> activates the matching part only if the application brings them itself.</p>
+
+  <h3>Properties</h3>
+  <pre>package com.acme.audit.autoconfigure;
+
+@ConfigurationProperties("acme.audit")
+@Validated
+public record AuditProperties(
+        @DefaultValue("true") boolean enabled,
+        @NotBlank @DefaultValue("unknown-service") String serviceName,
+        @DefaultValue({ "password", "cardNumber", "cvv" }) List&lt;String&gt; maskedFields,
+        @DefaultValue Web web) {
+
+    public record Web(
+            @DefaultValue("true") boolean enabled,
+            @DefaultValue({ "/actuator/**" }) List&lt;String&gt; excludePatterns) { }
+}</pre>
+  <p>Javadoc on the components becomes the description in the generated metadata, which IDEs show during auto-completion.</p>
+
+  <h3>The library API and default implementation</h3>
+  <pre>package com.acme.audit;
+
+public record AuditEvent(String service, String actor, String action, String resource,
+                         Map&lt;String, Object&gt; details, Instant at) { }
+
+public interface AuditSink {                     // users can plug in Kafka, a DB table, etc.
+    void publish(AuditEvent event);
+}
+
+public class LoggingAuditSink implements AuditSink {
+    private static final Logger log = LoggerFactory.getLogger("AUDIT");
+    @Override
+    public void publish(AuditEvent event) {
+        log.info("{}", event);
+    }
+}
+
+public class AuditLogger {
+    private final AuditSink sink;
+    private final String serviceName;
+    private final Set&lt;String&gt; maskedFields;
+
+    public AuditLogger(AuditSink sink, String serviceName, Collection&lt;String&gt; maskedFields) {
+        this.sink = sink;
+        this.serviceName = serviceName;
+        this.maskedFields = Set.copyOf(maskedFields);
+    }
+
+    public void log(String actor, String action, String resource, Map&lt;String, Object&gt; details) {
+        Map&lt;String, Object&gt; safe = new LinkedHashMap&lt;&gt;();
+        details.forEach((k, v) -&gt; safe.put(k, maskedFields.contains(k) ? "****" : v));
+        sink.publish(new AuditEvent(serviceName, actor, action, resource, safe, Instant.now()));
+    }
+}</pre>
+
+  <h3>The auto-configuration class</h3>
+  <pre>package com.acme.audit.autoconfigure;
+
+@AutoConfiguration
+@ConditionalOnProperty(prefix = "acme.audit", name = "enabled", havingValue = "true",
+                       matchIfMissing = true)
+@EnableConfigurationProperties(AuditProperties.class)
+public class AuditAutoConfiguration {
+
+    @Bean
+    @ConditionalOnMissingBean                              // back off if the app defines its own sink
+    AuditSink auditSink() {
+        return new LoggingAuditSink();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    AuditLogger auditLogger(AuditSink auditSink, AuditProperties properties) {
+        return new AuditLogger(auditSink, properties.serviceName(), properties.maskedFields());
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
+    @ConditionalOnClass(OncePerRequestFilter.class)        // servlet types only loaded if present
+    @ConditionalOnProperty(prefix = "acme.audit.web", name = "enabled", havingValue = "true",
+                           matchIfMissing = true)
+    static class WebAuditConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(name = "auditRequestFilter")
+        FilterRegistrationBean&lt;AuditRequestFilter&gt; auditRequestFilter(AuditLogger auditLogger,
+                                                                     AuditProperties properties) {
+            var registration = new FilterRegistrationBean&lt;&gt;(
+                    new AuditRequestFilter(auditLogger, properties.web().excludePatterns()));
+            registration.setOrder(Ordered.LOWEST_PRECEDENCE - 10);   // after the security filter chain
+            return registration;
+        }
+    }
+}</pre>
+  <pre>public class AuditRequestFilter extends OncePerRequestFilter {
+    private final AuditLogger auditLogger;
+    private final List&lt;String&gt; excludePatterns;
+    private final AntPathMatcher matcher = new AntPathMatcher();
+
+    public AuditRequestFilter(AuditLogger auditLogger, List&lt;String&gt; excludePatterns) {
+        this.auditLogger = auditLogger;
+        this.excludePatterns = excludePatterns;
+    }
+
+    @Override
+    protected boolean shouldNotFilter(HttpServletRequest request) {
+        return excludePatterns.stream().anyMatch(p -&gt; matcher.match(p, request.getRequestURI()));
+    }
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+            throws ServletException, IOException {
+        try {
+            chain.doFilter(req, res);
+        } finally {                                        // audit even when the request fails
+            String actor = req.getUserPrincipal() != null ? req.getUserPrincipal().getName() : "anonymous";
+            auditLogger.log(actor, req.getMethod(), req.getRequestURI(),
+                    Map.of("status", res.getStatus()));
+        }
+    }
+}</pre>
+
+  <h3>Registration file</h3>
+  <pre># src/main/resources/META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports
+com.acme.audit.autoconfigure.AuditAutoConfiguration</pre>
+
+  <h3>The starter module's pom</h3>
+  <pre>&lt;artifactId&gt;acme-audit-spring-boot-starter&lt;/artifactId&gt;
+&lt;dependencies&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-starter&lt;/artifactId&gt;      &lt;!-- core, logging, YAML --&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;com.acme&lt;/groupId&gt;
+        &lt;artifactId&gt;acme-audit-spring-boot-autoconfigure&lt;/artifactId&gt;
+        &lt;version&gt;${project.version}&lt;/version&gt;
+    &lt;/dependency&gt;
+&lt;/dependencies&gt;</pre>
+
+  <h3>Testing with ApplicationContextRunner</h3>
+  <p><code>ApplicationContextRunner</code> starts a tiny, fast application context per test with exactly the configuration, properties and classpath you specify. No <code>@SpringBootTest</code> needed.</p>
+  <pre>class AuditAutoConfigurationTest {
+
+    private final ApplicationContextRunner runner = new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(AuditAutoConfiguration.class));
+
+    @Test
+    void createsDefaultBeans() {
+        runner.run(context -&gt; {
+            assertThat(context).hasSingleBean(AuditLogger.class);
+            assertThat(context).getBean(AuditSink.class).isInstanceOf(LoggingAuditSink.class);
+            assertThat(context).doesNotHaveBean("auditRequestFilter");   // not a web context
+        });
+    }
+
+    @Test
+    void backsOffWhenUserDefinesSink() {
+        runner.withUserConfiguration(KafkaSinkConfig.class).run(context -&gt; {
+            assertThat(context).hasSingleBean(AuditSink.class);
+            assertThat(context).getBean(AuditSink.class).isSameAs(context.getBean("kafkaAuditSink"));
+        });
+    }
+
+    @Test
+    void bindsProperties() {
+        runner.withPropertyValues("acme.audit.service-name=orders",
+                                  "acme.audit.masked-fields=iban,pin")
+              .run(context -&gt; {
+                  AuditProperties props = context.getBean(AuditProperties.class);
+                  assertThat(props.serviceName()).isEqualTo("orders");
+                  assertThat(props.maskedFields()).containsExactly("iban", "pin");
+              });
+    }
+
+    @Test
+    void disabledByProperty() {
+        runner.withPropertyValues("acme.audit.enabled=false")
+              .run(context -&gt; assertThat(context).doesNotHaveBean(AuditLogger.class));
+    }
+
+    @Test
+    void failsFastOnInvalidProperties() {
+        runner.withPropertyValues("acme.audit.service-name=")
+              .run(context -&gt; assertThat(context).hasFailed());     // @NotBlank; needs Hibernate Validator
+    }
+
+    @Test
+    void registersFilterInServletApp() {
+        new WebApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(AuditAutoConfiguration.class))
+                .run(context -&gt; assertThat(context).hasBean("auditRequestFilter"));
+    }
+
+    @Test
+    void noFilterWhenSpringMvcIsAbsent() {
+        new WebApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(AuditAutoConfiguration.class))
+                .withClassLoader(new FilteredClassLoader(OncePerRequestFilter.class))
+                .run(context -&gt; assertThat(context).doesNotHaveBean("auditRequestFilter"));
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class KafkaSinkConfig {
+        @Bean
+        AuditSink kafkaAuditSink() {
+            return event -&gt; { };                           // stand-in for a Kafka publisher
+        }
+    }
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> <code>@Validated</code> on the properties needs a Bean Validation provider (Hibernate Validator) on the classpath, otherwise validation is skipped. Either add <code>spring-boot-starter-validation</code> to the starter or document the requirement.</div>
+
+  <h3>Starter best practices</h3>
+  <ol>
+    <li><strong>Never component-scanned:</strong> keep auto-configuration classes out of your users' packages; register them only in the imports file.</li>
+    <li><strong><code>proxyBeanMethods = false</code></strong>, which <code>@AutoConfiguration</code> already implies.</li>
+    <li><strong>Every bean <code>@ConditionalOnMissingBean</code></strong>, and document the override contract: "define your own <code>RateLimitFilter</code> bean to replace ours" only works if the condition checks exactly that type.</li>
+    <li><strong>Optional libraries:</strong> <code>&lt;optional&gt;true&lt;/optional&gt;</code> plus <code>@ConditionalOnClass(name = "...")</code> (the String form avoids loading the class), tested with <code>FilteredClassLoader</code>.</li>
+    <li><strong>A <code>FailureAnalyzer</code></strong> (registered in <code>spring.factories</code>) for the misconfigurations your users will hit, so they get a readable "Action:" instead of a stack trace.</li>
+    <li><strong>State the limits:</strong> for example, an in-memory rate-limit starter limits per pod, not globally; say so and point to a Redis-backed or gateway-level limit for fleets.</li>
+  </ol>
+</div>
+
+<hr>
+
+<div id="embedded-tomcat">
+  <h2>Embedded web server internals</h2>
+  <p>In a Boot application the server lives <strong>inside</strong> your process: the application context creates and starts it, instead of a server deploying your WAR. Two classes carry the design: a <strong><code>ServletWebServerFactory</code></strong> bean that knows how to build a server, and the <strong><code>ServletWebServerApplicationContext</code></strong> that asks it to do so during refresh.</p>
+  <pre>refresh()
+  |-- invokeBeanFactoryPostProcessors()
+  |     '-- ServletWebServerFactoryAutoConfiguration registers
+  |           TomcatServletWebServerFactory        (Tomcat on classpath, no factory bean of yours)
+  |-- registerBeanPostProcessors()
+  |     '-- WebServerFactoryCustomizerBeanPostProcessor
+  |-- onRefresh()  -&gt;  createWebServer()
+  |     |-- getBean(ServletWebServerFactory)       customizers applied: server.* properties,
+  |     |                                          then your WebServerFactoryCustomizer beans
+  |     |-- factory.getWebServer(initializers)    Tomcat instance + ServletContext
+  |     '-- ServletContextInitializer beans        DispatcherServlet, FilterRegistrationBean,
+  |                                                Filter / Servlet / Listener beans registered
+  |-- finishBeanFactoryInitialization()           all singletons created
+  '-- finishRefresh()
+        '-- WebServerStartStopLifecycle.start()   connector bound: port open, requests accepted
+              '-- ServletWebServerInitializedEvent (local.server.port set)</pre>
+  <ul>
+    <li><strong>Factory selection:</strong> <code>ServletWebServerFactoryAutoConfiguration</code> imports one configuration per server, each guarded by <code>@ConditionalOnClass</code> and <code>@ConditionalOnMissingBean(ServletWebServerFactory.class)</code>. Tomcat comes with <code>spring-boot-starter-web</code>; Jetty and Undertow are alternatives in Boot 3 (Undertow is dropped in Boot 4).</li>
+    <li><strong>Why two phases:</strong> the server and <code>ServletContext</code> are created early so servlets and filters can be registered, but the connector is started only after every singleton exists, so no request reaches a half-initialized application.</li>
+    <li><strong>Customizers:</strong> <code>server.*</code> properties are themselves applied by Boot's own <code>WebServerFactoryCustomizer</code>s; yours run after them (order with <code>@Order</code>). Declaring your own <code>ServletWebServerFactory</code> bean replaces Boot's and loses that property binding.</li>
+    <li><strong>Filters and servlets:</strong> any <code>Filter</code> bean is registered for all URLs automatically; use a <code>FilterRegistrationBean</code> to set URL patterns and order, or to disable registration of a filter that should only run inside Spring Security.</li>
+    <li><strong>Request path:</strong> Tomcat's NIO connector accepts the socket, a worker thread (or a virtual thread with <code>spring.threads.virtual.enabled=true</code>, see <a href="/spring-boot/reactive-and-virtual-threads/#virtual-threads">virtual threads</a>) runs the filter chain and then <code>DispatcherServlet</code> (see <a href="/spring-boot/spring-mvc-internals/#request-flow">MVC request flow</a>).</li>
+    <li><strong>Reactive apps:</strong> the same pattern with <code>ReactiveWebServerFactory</code> and Netty as the default server.</li>
+  </ul>
+
+  <h3>Customizing the server</h3>
+  <pre>@Component
+class OrdersServerCustomizer implements WebServerFactoryCustomizer&lt;ConfigurableServletWebServerFactory&gt; {
+
+    @Override
+    public void customize(ConfigurableServletWebServerFactory factory) {
+        factory.setContextPath("/orders");                                  // same as server.servlet.context-path
+        factory.addErrorPages(new ErrorPage(HttpStatus.NOT_FOUND, "/not-found"));
+    }
+}
+// Server-specific hooks: TomcatServletWebServerFactory.addConnectorCustomizers(...),
+// addContextCustomizers(...) for things no property exposes</pre>
+
+  <h3>Switching Tomcat to Jetty</h3>
+  <pre>&lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-web&lt;/artifactId&gt;
+    &lt;exclusions&gt;
+        &lt;exclusion&gt;
+            &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+            &lt;artifactId&gt;spring-boot-starter-tomcat&lt;/artifactId&gt;
+        &lt;/exclusion&gt;
+    &lt;/exclusions&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-jetty&lt;/artifactId&gt;
+&lt;/dependency&gt;</pre>
+  <p>No code changes: the Tomcat configuration's <code>@ConditionalOnClass</code> no longer matches and the Jetty one does. That is auto-configuration working exactly as designed.</p>
+  <ul>
+    <li><strong>Random port:</strong> <code>server.port=0</code> picks a free port; read it from <code>local.server.port</code> or <code>@LocalServerPort</code> in tests.</li>
+    <li><strong>No server at all:</strong> <code>spring.main.web-application-type=none</code> for batch jobs and consumers that have the web starter on the classpath.</li>
+    <li><strong>Thread pools, connection limits, keep-alive and compression</strong> are tuning concerns: defaults and sizing rules are on <a href="/spring-boot/production-readiness/#throughput-tuning">Production readiness: throughput tuning</a>.</li>
+    <li><strong>Stopping:</strong> on <code>context.close()</code> the same lifecycle stops the server; since Boot 3.4 it drains in-flight requests first by default. Kubernetes coordination is on <a href="/spring-boot/production-readiness/#graceful-shutdown">Production readiness: graceful shutdown</a>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="fat-jar">
+  <h2>Fat jar layout and layered jars</h2>
+  <p><code>spring-boot-maven-plugin</code>'s <code>repackage</code> goal turns the normal jar into an <strong>executable fat jar</strong> containing your classes, every dependency jar and a small launcher.</p>
+  <pre>./mvnw clean package
+java -jar target/order-service-0.0.1-SNAPSHOT.jar</pre>
+  <pre>order-service.jar
+ |-- META-INF/
+ |    '-- MANIFEST.MF
+ |-- org/springframework/boot/loader/...      launcher classes (unpacked, plain classes)
+ '-- BOOT-INF/
+      |-- classes/                            your compiled classes + application.yml
+      |-- lib/                                dependency jars, stored uncompressed
+      |-- classpath.idx                       order of jars on the classpath
+      '-- layers.idx                          which file goes into which layer</pre>
+  <pre>Manifest-Version: 1.0
+Main-Class: org.springframework.boot.loader.launch.JarLauncher
+Start-Class: com.shop.orders.OrderServiceApplication
+Spring-Boot-Version: 3.4.1
+Spring-Boot-Classes: BOOT-INF/classes/
+Spring-Boot-Lib: BOOT-INF/lib/
+Spring-Boot-Classpath-Index: BOOT-INF/classpath.idx
+Spring-Boot-Layers-Index: BOOT-INF/layers.idx</pre>
+  <ul>
+    <li><strong><code>Main-Class</code></strong> is the launcher: <code>org.springframework.boot.loader.launch.JarLauncher</code> since Boot 3.2 (rewritten loader), <code>org.springframework.boot.loader.JarLauncher</code> before. <strong><code>Start-Class</code></strong> is your class.</li>
+    <li><strong>Nested jars:</strong> the JDK cannot load a jar inside a jar. The launcher creates a class loader with a custom URL handler that reads <code>BOOT-INF/lib/*.jar</code> entries directly from the outer file (they are stored uncompressed so they can be read at an offset), then calls <code>Start-Class.main()</code>.</li>
+    <li><strong><code>WarLauncher</code></strong> and <code>PropertiesLauncher</code> (supports <code>loader.path</code> for external jars) are the alternatives.</li>
+    <li><strong>WAR on an external server</strong> is still possible but rare: <code>&lt;packaging&gt;war&lt;/packaging&gt;</code>, the main class extends <code>SpringBootServletInitializer</code>, and <code>spring-boot-starter-tomcat</code> becomes <code>provided</code>. The server then creates the context, not <code>main()</code>.</li>
+  </ul>
+  <h3>Layered jars</h3>
+  <p>A container image is built from layers, and a layer is rebuilt and re-pushed when its content changes. Copying a 70 MB fat jar as one layer re-uploads everything for a one-line code change. Layered jars (default since Boot 2.4) split the content by how often it changes:</p>
+  <table>
+    <thead>
+      <tr><th>Layer (bottom to top)</th><th>Contents</th><th>Changes</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>dependencies</code></td><td>Release dependency jars</td><td>Rarely</td></tr>
+      <tr><td><code>spring-boot-loader</code></td><td>Launcher classes</td><td>On Boot upgrade</td></tr>
+      <tr><td><code>snapshot-dependencies</code></td><td><code>-SNAPSHOT</code> jars</td><td>Often</td></tr>
+      <tr><td><code>application</code></td><td>Your classes and resources</td><td>Every build</td></tr>
+    </tbody>
+  </table>
+  <pre>java -Djarmode=tools -jar app.jar list-layers                                 # Boot 3.3+
+java -Djarmode=tools -jar app.jar extract --layers --destination extracted
+# Boot 2.x to 3.2: java -Djarmode=layertools -jar app.jar extract</pre>
+  <p>The extracted layout also starts slightly faster than nested jars and is the basis for CDS. The layered Dockerfile, buildpacks (<code>spring-boot:build-image</code>), Jib and JVM flags for containers are on <a href="/spring-boot/production-readiness/#docker-images">Production readiness: Docker images</a>.</p>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet</h2>
+  <table>
+    <thead>
+      <tr><th>Need</th><th>Use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Disable one auto-configuration</td><td><code>exclude</code> or <code>spring.autoconfigure.exclude</code></td></tr>
+      <tr><td>See why a bean was or was not created</td><td><code>--debug</code> report, <code>/actuator/conditions</code></td></tr>
+      <tr><td>Replace an auto-configured bean</td><td>Declare your own bean of that type (back-off)</td></tr>
+      <tr><td>Tweak an auto-configured bean</td><td>Properties first, then a <code>*Customizer</code> bean</td></tr>
+      <tr><td>Register your auto-configuration</td><td><code>META-INF/spring/...AutoConfiguration.imports</code></td></tr>
+      <tr><td>Run after another auto-configuration</td><td><code>@AutoConfiguration(after = X.class)</code></td></tr>
+      <tr><td>Feature flag a bean</td><td><code>@ConditionalOnProperty(..., matchIfMissing = true)</code></td></tr>
+      <tr><td>Test an auto-configuration</td><td><code>ApplicationContextRunner</code>, <code>FilteredClassLoader</code></td></tr>
+      <tr><td>Find slow startup steps</td><td><code>BufferingApplicationStartup</code> + <code>/actuator/startup</code></td></tr>
+      <tr><td>Listen to pre-context events</td><td><code>SpringApplication.addListeners()</code> or <code>spring.factories</code></td></tr>
+      <tr><td>Warm-up work after startup</td><td><code>@EventListener(ApplicationReadyEvent.class)</code></td></tr>
+      <tr><td>Tweak the embedded server</td><td><code>server.*</code>, then <code>WebServerFactoryCustomizer</code></td></tr>
+      <tr><td>Switch Tomcat to Jetty</td><td>Exclude <code>spring-boot-starter-tomcat</code>, add <code>spring-boot-starter-jetty</code></td></tr>
+      <tr><td>Small Docker rebuilds</td><td>Layered jar + <code>-Djarmode=tools extract --layers</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#springbootapplication">Which three annotations make up <code>@SpringBootApplication</code>, and what do the two exclude filters do?</a></li>
+    <li><a href="#q1-auto-config-decision">How does Spring Boot decide which beans to create automatically?</a></li>
+    <li><a href="#startup-flow">Explain startup in six beats: what happens inside <code>SpringApplication.run()</code>, in order?</a></li>
+    <li><a href="#startup-events">List the application events in order. Why can't a <code>@Component</code> listen to <code>ApplicationEnvironmentPreparedEvent</code>?</a></li>
+    <li><a href="#startup-flow"><code>@PostConstruct</code> vs <code>CommandLineRunner</code> vs <code>ApplicationRunner</code> vs <code>ApplicationReadyEvent</code>: where does startup work belong?</a></li>
+    <li><a href="#embedded-tomcat">When is the embedded web server created, and when does it start accepting requests?</a></li>
+    <li><a href="#embedded-tomcat">How do you switch from Tomcat to Jetty, and why does it need no code change?</a></li>
+    <li><a href="#auto-config-import">Why is <code>AutoConfigurationImportSelector</code> a <code>DeferredImportSelector</code>?</a></li>
+    <li><a href="#q3-factories-vs-imports">What is the difference between <code>spring.factories</code> and <code>AutoConfiguration.imports</code>?</a></li>
+    <li><a href="#auto-configuration-annotation">Why do auto-configuration classes use <code>proxyBeanMethods = false</code>?</a></li>
+    <li><a href="#conditions">Name ten <code>@Conditional</code> annotations and when you would use each.</a></li>
+    <li><a href="#back-off">What is the back-off principle? Show it with DataSource or Jackson.</a></li>
+    <li><a href="#q4-conditionalonbean-risk">Why is <code>@ConditionalOnBean</code> risky in user configuration?</a></li>
+    <li><a href="#ordering">How do you order auto-configurations, and why doesn't <code>@Order</code> work?</a></li>
+    <li><a href="#q5-debug-startup">The app takes 40 seconds to start or a bean is missing: how do you debug it?</a></li>
+    <li><a href="#datasource-url-not-specified">Startup fails with "Failed to configure a DataSource: 'url' attribute is not specified": causes and fixes?</a></li>
+    <li><a href="#overriding">What are the four ways to override or disable auto-configuration, and in which order do you prefer them?</a></li>
+    <li><a href="#q8-override-bean">How do you customize an auto-configured bean without losing Boot's defaults?</a></li>
+    <li><a href="#overriding">Your own bean is not replacing Boot's bean: what do you check?</a></li>
+    <li><a href="#q10-second-datasource">Adding a second <code>DataSource</code> broke startup: why?</a></li>
+    <li><a href="#q2-custom-starter">How would you write and test a custom starter? Name its three essential parts.</a></li>
+    <li><a href="#custom-starter">Build a rate-limit starter: enabled by default, only with Bucket4j on the classpath, overridable by the user. Which conditions and tests?</a></li>
+    <li><a href="#q9-virtual-threads">Should you turn on virtual threads for Tomcat?</a></li>
+    <li><a href="#q7-fat-jar">What is inside a fat jar, how does <code>JarLauncher</code> start it, and why use layered jars?</a></li>
+    <li><a href="/spring-boot/production-readiness/#graceful-shutdown">How do you achieve zero-downtime graceful shutdown on Kubernetes? (Production readiness)</a></li>
+    <li><a href="/spring-boot/production-readiness/#startup-time">How would you reduce startup time from 40 s to under 5 s, and what does AOT trade away? (Production readiness)</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="auto-configuration-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-auto-config-decision">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">How does Spring Boot decide which beans to create automatically?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Spring Boot doesn't create beans by itself. <code>@EnableAutoConfiguration</code> imports <code>AutoConfigurationImportSelector</code>, a <strong>deferred</strong> import selector that runs <strong>after</strong> all of your own configuration has been parsed. It reads the candidate classes listed in <code>META-INF/spring/...AutoConfiguration.imports</code> in every jar, removes exclusions, quickly filters out candidates whose classes are missing, sorts the rest, and then evaluates their <code>@Conditional</code> annotations against the <strong>classpath</strong>, the <strong>bean definitions already registered</strong> and the <strong>Environment</strong>. Matching <code>@Bean</code> methods become bean definitions, and the container instantiates them later in the same <code>refresh()</code>.</p>
+      <h4>Step 1: main() and the SpringApplication constructor</h4>
+      <ul>
+        <li><code>SpringApplication.run(App.class, args)</code> creates a <code>SpringApplication</code>, which deduces the web type (SERVLET, REACTIVE or NONE) from the classpath and loads initializers and listeners from <code>spring.factories</code>.</li>
+        <li>The web type decides the context class, which decides whether an embedded server is started at all.</li>
+      </ul>
+      <h4>Step 2: the Environment comes first</h4>
+      <ul>
+        <li><code>run()</code> builds the Environment before any context exists: command-line arguments, environment variables, system properties, then <code>application.yml</code> and profile files loaded by <code>ConfigDataEnvironmentPostProcessor</code> on <code>ApplicationEnvironmentPreparedEvent</code>.</li>
+        <li>This ordering is what lets <code>@ConditionalOnProperty</code> and <code>spring.autoconfigure.exclude</code> work: all properties are known before conditions run.</li>
+      </ul>
+      <h4>Step 3: context creation and preparation</h4>
+      <ul>
+        <li>The banner is printed, an <code>AnnotationConfigServletWebServerApplicationContext</code> is created, initializers are applied and the main class is registered as a bean definition.</li>
+      </ul>
+      <h4>Step 4: refresh() and configuration class parsing</h4>
+      <ul>
+        <li><code>ConfigurationClassPostProcessor</code> parses the main class: <code>@ComponentScan</code> registers your components; your <code>@Configuration</code> classes and <code>@Bean</code> methods are registered as definitions.</li>
+        <li><code>AutoConfigurationImportSelector</code> is a <code>DeferredImportSelector</code>, so it is processed only after all of this is done.</li>
+      </ul>
+      <h4>Step 5: selecting auto-configurations</h4>
+      <table>
+        <thead>
+          <tr><th>Stage</th><th>Mechanism</th><th>Cost</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Load candidates</td><td><code>ImportCandidates.load</code> reads every <code>.imports</code> file</td><td>Cheap: just strings</td></tr>
+          <tr><td>Exclusions</td><td><code>exclude</code>, <code>excludeName</code>, <code>spring.autoconfigure.exclude</code></td><td>Cheap</td></tr>
+          <tr><td>Import filters</td><td><code>OnClassCondition</code>, <code>OnWebApplicationCondition</code>, <code>OnBeanCondition</code> over <code>spring-autoconfigure-metadata.properties</code></td><td>No class loading; removes most candidates</td></tr>
+          <tr><td>Sort</td><td>Alphabetical, <code>@AutoConfigureOrder</code>, <code>before/after</code></td><td>Cheap</td></tr>
+          <tr><td>Full conditions</td><td>Class-level, then per-<code>@Bean</code>-method conditions</td><td>Reads annotations via ASM</td></tr>
+        </tbody>
+      </table>
+      <h4>Step 6: what the conditions look at</h4>
+      <ul>
+        <li><strong>Classpath:</strong> <code>@ConditionalOnClass(HikariDataSource.class)</code>. Adding a starter adds classes, which is why "adding a dependency turns on a feature".</li>
+        <li><strong>Existing bean definitions:</strong> <code>@ConditionalOnMissingBean(DataSource.class)</code>. Because your configuration was processed first, your bean is seen and the auto-configured one backs off.</li>
+        <li><strong>Properties:</strong> <code>@ConditionalOnProperty("spring.datasource.type")</code>.</li>
+        <li><strong>Environment of the app:</strong> web type, Java version, cloud platform, resources.</li>
+      </ul>
+      <h4>Step 7: from definitions to beans</h4>
+      <ul>
+        <li>After all definitions are registered, placeholders are resolved and bean post-processors are registered.</li>
+        <li><code>onRefresh()</code> creates embedded Tomcat from the auto-configured <code>ServletWebServerFactory</code>.</li>
+        <li><code>finishBeanFactoryInitialization()</code> instantiates non-lazy singletons in dependency order; <code>@ConfigurationProperties</code> beans are bound here by <code>ConfigurationPropertiesBindingPostProcessor</code>.</li>
+        <li><code>finishRefresh()</code> starts Tomcat's connector; then <code>ApplicationStartedEvent</code>, runners and <code>ApplicationReadyEvent</code>.</li>
+      </ul>
+      <h4>Concrete trace: adding spring-boot-starter-data-jpa</h4>
+      <pre>classpath gains: HikariCP, Hibernate, spring-data-jpa, spring-jdbc
+DataSourceAutoConfiguration          OnClass DataSource         -&gt; match
+  PooledDataSourceConfiguration      OnMissingBean DataSource   -&gt; match (you defined none)
+    DataSourceConfiguration.Hikari   OnClass HikariDataSource   -&gt; HikariDataSource bean
+                                     bound to spring.datasource.* and spring.datasource.hikari.*
+HibernateJpaAutoConfiguration        OnClass EntityManager      -&gt; EntityManagerFactory
+JpaRepositoriesAutoConfiguration     OnBean DataSource          -&gt; scans the @AutoConfigurationPackage
+TransactionAutoConfiguration                                    -&gt; JpaTransactionManager</pre>
+      <h4>Pitfalls worth mentioning</h4>
+      <ul>
+        <li>Conditions see <strong>definitions, not instances</strong>, and only those registered so far: the reason <code>@ConditionalOnBean</code> belongs in auto-configuration with proper <code>after</code> ordering.</li>
+        <li>Bean definition overriding is disabled by default, so defining a bean with the same name as an auto-configured one (when the type check did not back off) fails startup instead of silently replacing it.</li>
+        <li>Auto-configuration classes picked up by component scanning bypass ordering; <code>AutoConfigurationExcludeFilter</code> prevents this for registered auto-configurations.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Auto-configuration is just conditional @Configuration loaded last. The whole 'convention over configuration' trick rests on one ordering guarantee, the DeferredImportSelector, plus three inputs to conditions: classpath, existing bean definitions and properties. When a bean is missing in production I never guess; I read the conditions report, which tells me exactly which of those three inputs failed."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-custom-starter">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">How would you write a custom Spring Boot starter?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">I create two modules: <code>acme-audit-spring-boot-autoconfigure</code> containing a type-safe <code>@ConfigurationProperties</code> class, an <code>@AutoConfiguration</code> class whose beans are guarded by conditions and <code>@ConditionalOnMissingBean</code> so applications can override them, and the registration file <code>META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports</code>; and <code>acme-audit-spring-boot-starter</code>, a pom-only module that pulls in the autoconfigure module and the runtime dependencies. I test every condition with <code>ApplicationContextRunner</code>.</p>
+      <h4>Design rules</h4>
+      <ul>
+        <li><strong>Naming:</strong> <code>acme-*-spring-boot-starter</code>; <code>spring-boot-starter-*</code> is reserved for official starters.</li>
+        <li><strong>Own property prefix</strong> (<code>acme.audit</code>), with defaults so it works with zero configuration.</li>
+        <li><strong>Every bean overridable:</strong> <code>@ConditionalOnMissingBean</code> on each <code>@Bean</code>; expose small interfaces (<code>AuditSink</code>) as extension points.</li>
+        <li><strong>Optional integrations</strong> as <code>&lt;optional&gt;</code> dependencies behind <code>@ConditionalOnClass</code> in nested static configuration classes.</li>
+        <li><strong>Feature switch:</strong> <code>@ConditionalOnProperty(..., matchIfMissing = true)</code> so teams can turn it off.</li>
+        <li><strong>Ordering:</strong> <code>@AutoConfiguration(after = ...)</code> if you depend on beans from other auto-configurations.</li>
+        <li><strong>No component scanning</strong> of the starter's packages and no <code>@Component</code> classes in it.</li>
+      </ul>
+      <h4>Properties</h4>
+      <pre>@ConfigurationProperties("acme.audit")
+@Validated
+public record AuditProperties(
+        @DefaultValue("true") boolean enabled,
+        @NotBlank @DefaultValue("unknown-service") String serviceName,
+        @DefaultValue({ "password", "cardNumber", "cvv" }) List&lt;String&gt; maskedFields,
+        @DefaultValue Web web) {
+
+    public record Web(@DefaultValue("true") boolean enabled,
+                      @DefaultValue({ "/actuator/**" }) List&lt;String&gt; excludePatterns) { }
+}</pre>
+      <h4>Auto-configuration</h4>
+      <pre>@AutoConfiguration
+@ConditionalOnProperty(prefix = "acme.audit", name = "enabled", havingValue = "true",
+                       matchIfMissing = true)
+@EnableConfigurationProperties(AuditProperties.class)
+public class AuditAutoConfiguration {
+
+    @Bean
+    @ConditionalOnMissingBean
+    AuditSink auditSink() {
+        return new LoggingAuditSink();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    AuditLogger auditLogger(AuditSink auditSink, AuditProperties properties) {
+        return new AuditLogger(auditSink, properties.serviceName(), properties.maskedFields());
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
+    @ConditionalOnClass(OncePerRequestFilter.class)
+    @ConditionalOnProperty(prefix = "acme.audit.web", name = "enabled", havingValue = "true",
+                           matchIfMissing = true)
+    static class WebAuditConfiguration {
+        @Bean
+        @ConditionalOnMissingBean(name = "auditRequestFilter")
+        FilterRegistrationBean&lt;AuditRequestFilter&gt; auditRequestFilter(AuditLogger logger,
+                                                                     AuditProperties props) {
+            return new FilterRegistrationBean&lt;&gt;(
+                    new AuditRequestFilter(logger, props.web().excludePatterns()));
+        }
+    }
+}</pre>
+      <pre># acme-audit-spring-boot-autoconfigure/src/main/resources/
+#   META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports
+com.acme.audit.autoconfigure.AuditAutoConfiguration</pre>
+      <h4>Build</h4>
+      <ul>
+        <li>Autoconfigure module: <code>spring-boot-autoconfigure</code>; optional <code>spring-webmvc</code> and <code>jakarta.servlet-api</code>; optional <code>spring-boot-configuration-processor</code> (IDE metadata) and <code>spring-boot-autoconfigure-processor</code> (fast filtering metadata).</li>
+        <li>Starter module: <code>spring-boot-starter</code> + the autoconfigure module, no code. Full poms are in <a href="#custom-starter">Writing a custom starter</a>.</li>
+        <li>Manage versions with the Spring Boot BOM and publish a compatibility matrix (starter 2.x for Boot 3.4+).</li>
+      </ul>
+      <h4>Tests</h4>
+      <pre>class AuditAutoConfigurationTest {
+
+    private final ApplicationContextRunner runner = new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(AuditAutoConfiguration.class));
+
+    @Test
+    void defaults() {
+        runner.run(ctx -&gt; {
+            assertThat(ctx).hasSingleBean(AuditLogger.class);
+            assertThat(ctx).getBean(AuditSink.class).isInstanceOf(LoggingAuditSink.class);
+        });
+    }
+
+    @Test
+    void userSinkWins() {
+        runner.withUserConfiguration(CustomSink.class)
+              .run(ctx -&gt; assertThat(ctx).getBean(AuditSink.class)
+                                         .isSameAs(ctx.getBean("kafkaAuditSink")));
+    }
+
+    @Test
+    void canBeDisabled() {
+        runner.withPropertyValues("acme.audit.enabled=false")
+              .run(ctx -&gt; assertThat(ctx).doesNotHaveBean(AuditLogger.class));
+    }
+
+    @Test
+    void bindsProperties() {
+        runner.withPropertyValues("acme.audit.service-name=orders")
+              .run(ctx -&gt; assertThat(ctx.getBean(AuditProperties.class).serviceName())
+                                .isEqualTo("orders"));
+    }
+
+    @Test
+    void invalidConfigFailsFast() {
+        runner.withPropertyValues("acme.audit.service-name=")
+              .run(ctx -&gt; assertThat(ctx).hasFailed());
+    }
+
+    @Test
+    void filterOnlyInServletAppsWithMvc() {
+        WebApplicationContextRunner web = new WebApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(AuditAutoConfiguration.class));
+        web.run(ctx -&gt; assertThat(ctx).hasBean("auditRequestFilter"));
+        web.withClassLoader(new FilteredClassLoader(OncePerRequestFilter.class))
+           .run(ctx -&gt; assertThat(ctx).doesNotHaveBean("auditRequestFilter"));
+        runner.run(ctx -&gt; assertThat(ctx).doesNotHaveBean("auditRequestFilter"));
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class CustomSink {
+        @Bean
+        AuditSink kafkaAuditSink() { return event -&gt; { }; }
+    }
+}</pre>
+      <ul>
+        <li><code>AutoConfigurations.of(...)</code> applies auto-configuration ordering, unlike <code>withUserConfiguration</code>, which simulates application configuration processed first.</li>
+        <li>Add one <code>@SpringBootTest</code> in a sample application to prove the imports file is picked up; <code>ApplicationContextRunner</code> bypasses it.</li>
+      </ul>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Registering only in <code>spring.factories</code>: ignored by Boot 3.</li>
+        <li>Calling one <code>@Bean</code> method from another in a <code>proxyBeanMethods = false</code> class: creates a second instance.</li>
+        <li>Referencing an optional class in a method signature of the top-level auto-configuration class: <code>NoClassDefFoundError</code> when it is absent. Use nested guarded classes.</li>
+        <li>Using <code>@ConditionalOnBean</code> on a bean from another auto-configuration without <code>after</code>: works or fails depending on alphabetical order.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "A good starter is opinionated but polite: it works with zero config, every bean backs off when the application defines its own, optional integrations activate only when their libraries are present, and each of those behaviors has a test in ApplicationContextRunner, including the FilteredClassLoader case. That test suite is what lets fifty teams upgrade the starter without fear."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-factories-vs-imports">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">What is the difference between spring.factories and AutoConfiguration.imports?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>META-INF/spring.factories</code> is Spring's general-purpose service-loader file, read by <code>SpringFactoriesLoader</code>, mapping an interface name to implementation names. Until Boot 2.6, auto-configurations were registered there under the <code>EnableAutoConfiguration</code> key. Boot 2.7 introduced the dedicated <code>META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports</code> file (one class per line) and deprecated the old key; <strong>Boot 3 ignores it</strong>. <code>spring.factories</code> is still used for other extension points.</p>
+      <pre># Boot 2.x (no longer read for auto-configuration in Boot 3)
+# META-INF/spring.factories
+org.springframework.boot.autoconfigure.EnableAutoConfiguration=\
+  com.acme.audit.autoconfigure.AuditAutoConfiguration,\
+  com.acme.audit.autoconfigure.AuditMetricsAutoConfiguration
+
+# Boot 2.7+ / 3.x
+# META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports
+com.acme.audit.autoconfigure.AuditAutoConfiguration
+com.acme.audit.autoconfigure.AuditMetricsAutoConfiguration</pre>
+      <h4>Still registered in spring.factories in Boot 3</h4>
+      <ul>
+        <li><code>ApplicationContextInitializer</code>, <code>ApplicationListener</code>, <code>SpringApplicationRunListener</code></li>
+        <li><code>EnvironmentPostProcessor</code>, <code>ConfigDataLocationResolver</code>, <code>ConfigDataLoader</code></li>
+        <li><code>FailureAnalyzer</code>, <code>AutoConfigurationImportFilter</code>, <code>AutoConfigurationImportListener</code></li>
+      </ul>
+      <h4>Why the change</h4>
+      <ul>
+        <li>A dedicated, simple format per annotation type (<code>ImportCandidates</code> also serves test slices through files like <code>...AutoConfigureWebMvc.imports</code>).</li>
+        <li>Clear separation between "auto-configuration classes" and "framework extension points".</li>
+        <li>Pairs with the <code>@AutoConfiguration</code> annotation introduced in the same release.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "During our Boot 3 migration, the scariest bug was silent: internal starters registered only in spring.factories compiled and started, but their beans were simply gone. I now check that every internal starter has an .imports file and a smoke test that asserts its beans exist in a real application."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-conditionalonbean-risk">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">Why is @ConditionalOnBean risky in user configuration?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>@ConditionalOnBean</code> and <code>@ConditionalOnMissingBean</code> check the bean definitions <strong>registered so far</strong>, at the moment the condition is evaluated. In user configuration, the order in which component scanning and configuration classes are processed is not something you control or should rely on, and <strong>all auto-configurations are processed after your configuration</strong>. So a user-level <code>@ConditionalOnBean(DataSource.class)</code> will not see Boot's auto-configured <code>DataSource</code> and evaluates to false, even though the bean exists at runtime.</p>
+      <pre>// WRONG: in application code, the auto-configured ObjectMapper/DataSource is not
+// registered yet when this condition runs, so this bean is never created
+@Configuration
+class ReportingConfig {
+    @Bean
+    @ConditionalOnBean(DataSource.class)
+    ReportExporter reportExporter(DataSource dataSource) { ... }
+}
+
+// RIGHT (application code): just inject it; fail fast if it is not there,
+// or decide on something stable such as a property
+@Configuration
+class ReportingConfig {
+    @Bean
+    @ConditionalOnProperty(name = "reports.export.enabled", havingValue = "true")
+    ReportExporter reportExporter(DataSource dataSource) { ... }
+}
+
+// RIGHT (library code): an auto-configuration ordered after the one that defines the bean
+@AutoConfiguration(after = DataSourceAutoConfiguration.class)
+class ReportingAutoConfiguration {
+    @Bean
+    @ConditionalOnSingleCandidate(DataSource.class)
+    ReportExporter reportExporter(DataSource dataSource) { ... }
+}</pre>
+      <h4>Other traps with bean conditions</h4>
+      <ul>
+        <li><strong>Type matching uses the declared return type</strong> of a <code>@Bean</code> method. If a method declares <code>Object</code> or a broad interface, the condition may not recognize it. Declare the most specific type.</li>
+        <li><strong>Alphabetical surprises:</strong> between auto-configurations without <code>after</code>, the result depends on class names and can change on upgrade.</li>
+        <li><strong><code>search = SearchStrategy.CURRENT</code></strong> vs <code>ALL</code> (default): in context hierarchies, decides whether parent contexts count.</li>
+        <li><strong>Condition on a definition, not on a ready bean:</strong> a matched bean can still fail to instantiate later.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The Spring Boot docs explicitly recommend using bean conditions only on auto-configuration classes. In application code, the honest alternative is either plain injection, Optional/ObjectProvider injection for genuinely optional dependencies, or a property flag. Conditions that depend on registration order are bugs waiting for a refactoring."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-debug-startup">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">Your app takes 40 seconds to start, or a bean you expected is missing. How do you debug auto-configuration?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">For a <strong>missing bean</strong>, I run with <code>--debug</code> and read the conditions evaluation report: the negative matches tell me which condition failed (missing class, bean already present, property not set, wrong web type, exclusion). On a running app the same data is at <code>/actuator/conditions</code>, and <code>/actuator/beans</code> shows what actually exists. For <strong>slow startup</strong>, I record startup steps with <code>BufferingApplicationStartup</code> and read <code>/actuator/startup</code> or a JFR recording to find the slow beans, then fix the cause, which is usually I/O done during bean creation.</p>
+      <h4>Missing bean: checklist</h4>
+      <ol>
+        <li><strong>Is the class even a bean candidate?</strong> Is it under the main class's package? Look for it in <code>/actuator/beans</code>.</li>
+        <li><strong>Conditions report:</strong> search the bean or auto-configuration name.
+          <ul>
+            <li>"did not find required class": the dependency is missing or has the wrong scope (<code>test</code>, <code>provided</code>). Check <code>mvn dependency:tree</code>.</li>
+            <li>"found beans of type": your own bean made it back off (often an accidental one from a library).</li>
+            <li>"@ConditionalOnProperty did not find property" or "found different value": a typo or the wrong profile.</li>
+            <li>"not a servlet web application": <code>spring.main.web-application-type</code> or a missing web starter.</li>
+            <li>Listed under <strong>Exclusions</strong>: someone excluded it, maybe in a profile file.</li>
+          </ul>
+        </li>
+        <li><strong>Properties:</strong> <code>/actuator/env/{name}</code> shows the effective value and which source supplied it; <code>/actuator/configprops</code> shows bound values.</li>
+        <li><strong>Boot 3 migration?</strong> Check the starter registers in <code>AutoConfiguration.imports</code>, not just <code>spring.factories</code>.</li>
+      </ol>
+      <h4>Slow startup: find where the time goes</h4>
+      <pre>SpringApplication app = new SpringApplication(OrderServiceApplication.class);
+app.setApplicationStartup(new BufferingApplicationStartup(10_000));
+app.run(args);
+
+# then
+curl -s localhost:8080/actuator/startup | jq '.timeline.events
+  | sort_by(.duration) | reverse | .[0:10]
+  | map({name: .startupStep.name, duration, tags: .startupStep.tags})'</pre>
+      <ul>
+        <li>Take 2 or 3 thread dumps (<code>jcmd &lt;pid&gt; Thread.print</code>) during the slow window: the <code>main</code> thread's stack shows exactly what it is waiting on.</li>
+        <li>The usual culprit is a bean doing network I/O during creation (JWKS fetch, Config Server, cloud metadata lookups retrying without credentials), followed by big schema validation, many migrations and a 1-CPU container limit. Causes, fixes, lazy initialization, CDS and AOT are on <a href="/spring-boot/production-readiness/#startup-time">Production readiness: startup time</a>.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I treat startup like any performance problem: measure first. The conditions report explains 'what was configured', the startup endpoint and thread dumps explain 'where time went'. In my experience a 40-second start is almost never Spring itself; it is one bean making a network call with a 30-second timeout."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-fat-jar">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">What is inside a Spring Boot fat jar, and why use layered jars?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A fat jar contains your classes and resources in <code>BOOT-INF/classes</code>, every dependency jar unmodified in <code>BOOT-INF/lib</code>, the Spring Boot loader classes at the root, and a manifest whose <code>Main-Class</code> is <code>org.springframework.boot.loader.launch.JarLauncher</code> (Boot 3.2+) and whose <code>Start-Class</code> is your application. The launcher builds a class loader that can read nested jars and then calls your <code>main</code>. <strong>Layered jars</strong> add a <code>layers.idx</code> that groups contents by change frequency, so Docker images reuse cached dependency layers and only the small application layer changes per build.</p>
+      <h4>How it starts</h4>
+      <ol>
+        <li><code>java -jar app.jar</code> reads <code>Main-Class</code> from the manifest: the launcher.</li>
+        <li><code>JarLauncher</code> builds a class loader over <code>BOOT-INF/classes</code> and the jars in <code>BOOT-INF/lib</code> (order from <code>classpath.idx</code>), reading nested entries in place because they are stored uncompressed.</li>
+        <li>It loads <code>Start-Class</code> and invokes its <code>main(String[])</code> on the main thread.</li>
+      </ol>
+      <h4>Why not a "shaded" uber jar?</h4>
+      <ul>
+        <li>Shading merges all classes into one tree: duplicate files (<code>META-INF/services</code>, <code>spring.factories</code>, licenses) collide and signed jars break.</li>
+        <li>Boot keeps jars intact, so jar-level metadata, signatures and the <code>.imports</code> files of each jar survive.</li>
+      </ul>
+      <h4>Why layered jars</h4>
+      <pre>Image layer                 Size     Changes            Cache hit on code-only change
+dependencies                ~80 MB   on dependency bump  yes
+spring-boot-loader          ~0.5 MB  on Boot upgrade     yes
+snapshot-dependencies       varies   often               usually
+application                 ~1 MB    every commit        no (only this is rebuilt/pushed)</pre>
+      <pre>java -Djarmode=tools -jar app.jar list-layers                    # Boot 3.3+
+java -Djarmode=tools -jar app.jar extract --layers --destination extracted
+# Boot 2.x / 3.0-3.2: java -Djarmode=layertools -jar app.jar extract</pre>
+      <ul>
+        <li>Custom layers (for example a <code>company-dependencies</code> layer) are configured in the Maven/Gradle plugin with a layers XML or DSL.</li>
+        <li>Buildpacks (<code>spring-boot:build-image</code>) use the layers automatically, with no Dockerfile to maintain.</li>
+        <li>An extracted layout (not nested jars) also starts slightly faster and enables CDS archives.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The fat jar is about simple deployment; layers are about efficient delivery. With a layered image, a typical commit pushes about a megabyte instead of a hundred, which speeds up CI, registry storage and node pulls during scale-out."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-override-bean">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">How do you customize an auto-configured bean (ObjectMapper, DataSource, RestClient) without losing Boot's defaults?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Use the least invasive option that works: first <strong>properties</strong> (<code>spring.jackson.*</code>, <code>spring.datasource.hikari.*</code>), then a <strong>customizer bean</strong> that Boot applies to the bean it builds (<code>Jackson2ObjectMapperBuilderCustomizer</code>, <code>RestClientCustomizer</code>, <code>WebServerFactoryCustomizer</code>), then build your own bean <strong>from Boot's builder</strong>, and only as a last resort replace the bean completely, which makes Boot back off and you take over all of its configuration.</p>
+      <table>
+        <thead>
+          <tr><th>Bean</th><th>Properties</th><th>Customizer / builder</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>ObjectMapper</code></td><td><code>spring.jackson.*</code></td><td><code>Jackson2ObjectMapperBuilderCustomizer</code>, any <code>Module</code> bean is registered</td></tr>
+          <tr><td>Embedded server</td><td><code>server.*</code></td><td><code>WebServerFactoryCustomizer</code></td></tr>
+          <tr><td><code>RestClient</code> / <code>RestTemplate</code></td><td>-</td><td>Inject <code>RestClient.Builder</code>; <code>RestClientCustomizer</code>; <code>RestTemplateBuilder</code></td></tr>
+          <tr><td><code>DataSource</code></td><td><code>spring.datasource.*</code>, <code>spring.datasource.hikari.*</code></td><td><code>DataSourceBuilder</code> with <code>@ConfigurationProperties</code></td></tr>
+          <tr><td>Hibernate</td><td><code>spring.jpa.properties.*</code></td><td><code>HibernatePropertiesCustomizer</code></td></tr>
+        </tbody>
+      </table>
+      <pre>// Jackson modules are picked up just by being beans
+@Bean
+Module moneyModule() {
+    return new SimpleModule().addSerializer(Money.class, new MoneySerializer());
+}
+
+// RestClient.Builder is a prototype-scoped, pre-configured builder: message converters,
+// observation (tracing/metrics) and customizers are already applied
+@Bean
+RestClient inventoryClient(RestClient.Builder builder) {
+    return builder.baseUrl("https://inventory.internal").build();
+}
+
+// Second DataSource bound from properties, keeping Boot's binding conventions
+@Bean
+@ConfigurationProperties("reporting.datasource")
+HikariDataSource reportingDataSource() {
+    return DataSourceBuilder.create().type(HikariDataSource.class).build();
+}</pre>
+      <div class="warn-box"><b>Pitfall:</b> <code>new RestTemplate()</code> or <code>RestClient.create()</code> instead of the injected builder silently loses Micrometer observations, so outbound calls disappear from traces and metrics.</div>
+      <div class="ans-insight">Interview differentiator: "Replacing an auto-configured bean is a one-way door: you get control, but you also lose every future default Boot adds in upgrades. So my order is properties, customizers, builder, and only then a full replacement, and I document why in the code review."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q9-virtual-threads">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">Should you enable virtual threads for Tomcat with spring.threads.virtual.enabled?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">For I/O-bound, blocking Spring MVC services on Java 21+, usually yes: Boot 3.2+ then runs each request on a virtual thread, so concurrency is no longer capped by Tomcat's worker pool. It moves the bottleneck rather than removing it: connection pools and downstream limits become the real limit, and pinning or heavy <code>ThreadLocal</code> use needs review. CPU-bound services gain nothing. The full checklist is on <a href="/spring-boot/reactive-and-virtual-threads/#virtual-threads">Reactive and virtual threads</a>.</p>
+      <div class="ans-insight">Interview differentiator: "Virtual threads make waiting cheap, not work faster. When I enable them I make the downstream limits explicit in the same change, because the thread pool used to be our accidental back-pressure."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q10-second-datasource">
+    <summary><span class="qa-q-num">Q9</span><span class="qa-q-text">You added a second DataSource bean and now JPA or JdbcTemplate is gone or startup fails. Why, and how do you fix it?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Defining any <code>DataSource</code> bean makes <code>DataSourceAutoConfiguration</code>'s pooled configuration <strong>back off</strong>, so Boot no longer creates the primary one from <code>spring.datasource.*</code>. With two candidates, configurations guarded by <code>@ConditionalOnSingleCandidate(DataSource.class)</code> (such as <code>JdbcTemplate</code> and the JPA auto-configuration) also back off, or injection fails with "expected single matching bean but found 2". The fix is to define both explicitly and mark one <code>@Primary</code>, so there is a single candidate again.</p>
+      <pre>@Configuration(proxyBeanMethods = false)
+class DataSourcesConfig {
+
+    @Bean
+    @Primary
+    @ConfigurationProperties("spring.datasource")
+    DataSourceProperties ordersDataSourceProperties() {
+        return new DataSourceProperties();
+    }
+
+    @Bean
+    @Primary
+    @ConfigurationProperties("spring.datasource.hikari")
+    HikariDataSource ordersDataSource(DataSourceProperties ordersDataSourceProperties) {
+        return ordersDataSourceProperties.initializeDataSourceBuilder()
+                .type(HikariDataSource.class).build();
+    }
+
+    @Bean
+    @ConfigurationProperties("reporting.datasource")
+    HikariDataSource reportingDataSource() {          // used via @Qualifier("reportingDataSource")
+        return DataSourceBuilder.create().type(HikariDataSource.class).build();
+    }
+}</pre>
+      <ul>
+        <li><code>@ConditionalOnSingleCandidate</code> matches when exactly one bean exists <strong>or</strong> one is <code>@Primary</code>, so JPA, <code>JdbcTemplate</code> and Flyway attach to the primary.</li>
+        <li>For JPA on the second database, define a separate <code>LocalContainerEntityManagerFactoryBean</code>, transaction manager and <code>@EnableJpaRepositories(basePackages, entityManagerFactoryRef, transactionManagerRef)</code>.</li>
+        <li>With <code>DataSourceBuilder.create()</code> bound to Hikari, use <code>jdbc-url</code> (Hikari's property name), not <code>url</code>.</li>
+        <li>Confirm with the conditions report: <code>PooledDataSourceConfiguration</code> "found beans of type DataSource" and JPA "did not find a primary bean".</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "This is the back-off principle and the single-candidate rule working as designed. Once I define one DataSource, I own all of them, so I recreate the primary from DataSourceProperties to keep Boot's property conventions and mark it @Primary so the rest of the auto-configuration keeps working."</div>
+    </div>
+  </details>
+</div>

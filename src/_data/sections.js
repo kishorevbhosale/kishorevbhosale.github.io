@@ -32,16 +32,16 @@ export default [
   },
   {
     id: 'java',
-    title: 'Core Java',
+    title: 'Java',
     short: 'Java',
     icon: 'coffee',
     hue: 25,
     tagline: 'JVM internals, OOP, collections, concurrency and modern Java.',
     description:
-      'Core Java interview preparation: JVM and memory model, OOP, collections internals, exception handling, multithreading and concurrency, and Java 8+ features.',
+      'Java interview preparation: JVM and memory model, OOP, collections internals, exception handling, multithreading and concurrency, and Java 8+ features.',
     groups: [
       {
-        title: 'Core Java',
+        title: 'Fundamentals',
         items: [
           '/java/basics/',
           '/java/ecosystem/',
@@ -51,11 +51,8 @@ export default [
           '/java/memory-management/',
           '/java/multithreading/',
           '/java/java-8-features/',
+          '/java/java-17-25-features/',
         ],
-      },
-      {
-        title: 'OOP deep dive',
-        items: ['/java/oop-fundamentals/', '/java/encapsulation/', '/java/inheritance/', '/java/polymorphism/', '/java/abstraction/'],
       },
     ],
   },
@@ -93,7 +90,7 @@ export default [
     hue: 140,
     tagline: 'From servlets and beans to production-ready REST services.',
     description:
-      'Spring and Spring Boot fundamentals for backend interviews — IoC, beans and scopes, autowiring, AOP, annotations, REST controllers, validation, exception handling and API docs.',
+      'Spring and Spring Boot for backend interviews — IoC and bean lifecycle, auto-configuration and externalized config, Spring MVC and REST design, JPA and @Transactional, Spring Security with JWT/OAuth2/OIDC, testing, AOP, caching, async, WebFlux and virtual threads, observability, production readiness, debugging, Spring Cloud and AWS.',
     groups: [
       {
         title: 'Foundations',
@@ -105,19 +102,57 @@ export default [
           '/spring-boot/spring-beans/',
           '/spring-boot/bean-scopes/',
           '/spring-boot/autowiring/',
-          '/spring-boot/aspect-oriented-programming/',
           '/spring-boot/stereotype-annotations/',
         ],
       },
       {
+        title: 'Spring Boot internals',
+        items: ['/spring-boot/auto-configuration/', '/spring-boot/externalized-configuration/', '/spring-boot/annotations/'],
+      },
+      {
         title: 'Building APIs',
         items: [
-          '/spring-boot/annotations/',
           '/spring-boot/controller-annotations/',
+          '/spring-boot/spring-mvc-internals/',
+          '/spring-boot/rest-api-design/',
           '/spring-boot/exception-handling/',
           '/spring-boot/input-validation/',
           '/spring-boot/rest-api-documentation/',
         ],
+      },
+      {
+        title: 'Data & transactions',
+        items: ['/spring-boot/spring-data-jpa/', '/spring-boot/transactions/'],
+      },
+      {
+        title: 'Security',
+        items: ['/spring-boot/spring-security/', '/spring-boot/jwt-oauth2-oidc/'],
+      },
+      {
+        title: 'Testing & cross-cutting',
+        items: [
+          '/spring-boot/testing/',
+          '/spring-boot/aspect-oriented-programming/',
+          '/spring-boot/caching/',
+          '/spring-boot/async-scheduling-events/',
+        ],
+      },
+      {
+        title: 'Production',
+        items: [
+          '/spring-boot/reactive-and-virtual-threads/',
+          '/spring-boot/actuator-observability/',
+          '/spring-boot/production-readiness/',
+          '/spring-boot/debugging-troubleshooting/',
+        ],
+      },
+      {
+        title: 'Cloud',
+        items: ['/spring-boot/spring-cloud-microservices/', '/spring-boot/aws-integration/'],
+      },
+      {
+        title: 'Revision',
+        items: ['/spring-boot/spring-boot-cheat-sheet/'],
       },
     ],
   },

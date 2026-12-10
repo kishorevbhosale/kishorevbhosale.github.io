@@ -1,0 +1,955 @@
+---
+title: "Spring Cloud Microservices – Gateway, Resilience4j, HTTP Clients, Outbox"
+description: "Spring Cloud interview guide: project map and release trains, Spring Cloud Gateway, Eureka vs Kubernetes discovery, Resilience4j circuit breaker, retry, bulkhead and decorator order, RestClient, WebClient and HTTP interface clients, Kafka messaging, transactional outbox, idempotent consumers and Spring Modulith."
+heading: "Microservices with Spring Cloud"
+nav: "Spring Cloud"
+---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Spring Cloud BOM:</strong> pick the release train that matches your Boot version (2024.0 for Boot 3.4, 2025.0 for Boot 3.5, 2025.1 for Boot 4.0); a mismatch shows up as <code>NoSuchMethodError</code> at startup.</li>
+    <li><strong>Retired Netflix stack:</strong> Hystrix, Ribbon and Zuul are gone; use Resilience4j, Spring Cloud LoadBalancer and Spring Cloud Gateway. Sleuth was replaced by Micrometer Tracing in Boot 3.</li>
+    <li><strong>On Kubernetes:</strong> skip Eureka and Config Server; Kubernetes DNS, ConfigMaps and Secrets already cover discovery and config.</li>
+    <li><strong>Gateway:</strong> routes = predicates (when) + filters (what); edge concerns such as routing, JWT validation, rate limiting, CORS and token relay.</li>
+    <li><strong>Circuit breaker:</strong> CLOSED, then OPEN when the failure or slow-call rate crosses a threshold (calls fail fast with <code>CallNotPermittedException</code>), then HALF_OPEN for trial calls.</li>
+    <li><strong>Resilience4j default aspect order:</strong> <code>Retry(CircuitBreaker(RateLimiter(TimeLimiter(Bulkhead(call)))))</code>; every retry attempt is recorded by the breaker.</li>
+    <li><strong>Retry rules:</strong> only idempotent operations and transient failures, exponential backoff with jitter, total time below the caller's timeout.</li>
+    <li><strong>Bulkhead:</strong> semaphore (limit concurrent calls on the caller thread) or thread pool (isolated pool, async return type).</li>
+    <li><strong>RestClient (6.1 / Boot 3.2+):</strong> the default blocking client; <code>WebClient</code> for reactive and streaming; <code>RestTemplate</code> is in maintenance mode.</li>
+    <li><strong>HTTP interface clients:</strong> <code>@GetExchange</code> interfaces proxied by <code>HttpServiceProxyFactory</code>; the built-in replacement for OpenFeign.</li>
+    <li><strong>Always set timeouts:</strong> connect and read timeouts on every client; no timeout means a slow dependency can take all your request threads.</li>
+    <li><strong>Inject Boot's builders:</strong> <code>RestClient.Builder</code> / <code>WebClient.Builder</code> carry observability (metrics, trace propagation) and Jackson config; <code>RestClient.create()</code> does not.</li>
+    <li><strong>Transactional outbox:</strong> save the business row and the event row in one transaction; a relay or CDC (Debezium) publishes it. Fixes the dual-write problem.</li>
+    <li><strong>Idempotent consumer:</strong> at-least-once delivery means duplicates; dedupe on the message ID with a unique constraint in the same transaction as the side effect.</li>
+    <li><strong>Spring Modulith:</strong> start with a modular monolith; <code>ApplicationModules.verify()</code> enforces boundaries and the event publication registry makes in-process events reliable.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="spring-cloud-map">
+  <h2>Spring Cloud map</h2>
+  <p><strong>Spring Cloud</strong> is a family of projects that implement common distributed-system patterns (gateway, discovery, config, client load balancing, circuit breaking, messaging) on top of Spring Boot. For the general microservice concepts behind them, see <a href="/microservices/monolith-vs-microservices/">Monolith vs microservices</a>, <a href="/microservices/cloud-native-applications/">Cloud-native applications</a> and the <a href="/microservices/15-factor-app/">15-factor app</a>. This page focuses on the Spring coding side.</p>
+  <table>
+    <thead>
+      <tr><th>Concern</th><th>Spring Cloud project</th><th>Status</th><th>Kubernetes / AWS alternative</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>API gateway</td><td><strong>Spring Cloud Gateway</strong> (WebFlux or MVC)</td><td>Active</td><td>AWS API Gateway, ALB, Ingress / Gateway API, Istio</td></tr>
+      <tr><td>Service discovery</td><td>Eureka, Consul, Spring Cloud Kubernetes</td><td>Active (Eureka mostly legacy estates)</td><td>Kubernetes Services + DNS, AWS Cloud Map, ECS Service Connect</td></tr>
+      <tr><td>Centralized config</td><td>Spring Cloud Config Server</td><td>Active</td><td>ConfigMaps, AWS AppConfig, Parameter Store</td></tr>
+      <tr><td>Client-side load balancing</td><td>Spring Cloud LoadBalancer</td><td>Active (replaced Ribbon)</td><td>Kubernetes Service (kube-proxy), service mesh</td></tr>
+      <tr><td>Resilience</td><td>Spring Cloud Circuit Breaker + <strong>Resilience4j</strong></td><td>Active (replaced Hystrix)</td><td>Mesh retries, timeouts, outlier detection</td></tr>
+      <tr><td>Declarative HTTP</td><td>Spring Cloud OpenFeign</td><td>Feature-complete, maintenance</td><td>Spring Framework <strong>HTTP interface clients</strong></td></tr>
+      <tr><td>Messaging</td><td>Spring Cloud Stream (Kafka, Rabbit, Kinesis, SQS binders)</td><td>Active</td><td>Direct Spring for Apache Kafka / Spring AMQP / Spring Cloud AWS</td></tr>
+      <tr><td>Serverless</td><td>Spring Cloud Function (AWS Lambda adapter)</td><td>Active</td><td>AWS Lambda</td></tr>
+      <tr><td>Contracts</td><td>Spring Cloud Contract</td><td>Active</td><td>Pact</td></tr>
+      <tr><td>Edge proxy</td><td>Zuul 1</td><td><strong>Retired</strong>, use Gateway</td><td>-</td></tr>
+      <tr><td>Circuit breaker</td><td>Hystrix</td><td><strong>Retired</strong>, use Resilience4j</td><td>-</td></tr>
+      <tr><td>Client load balancer</td><td>Ribbon</td><td><strong>Retired</strong>, use Spring Cloud LoadBalancer</td><td>-</td></tr>
+      <tr><td>Tracing</td><td>Sleuth</td><td><strong>Replaced</strong> by Micrometer Tracing (Boot 3)</td><td>X-Ray / OpenTelemetry</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Release train alignment</h3>
+  <p>Spring Cloud ships as a <strong>release train</strong> (a BOM of compatible project versions). Import the BOM that matches your Boot version: 2024.0 "Moorgate" for Boot 3.4, 2025.0 "Northfields" for Boot 3.5, 2025.1 "Oakwood" for Boot 4.0.</p>
+  <pre>&lt;dependencyManagement&gt;
+  &lt;dependencies&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.springframework.cloud&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-cloud-dependencies&lt;/artifactId&gt;
+      &lt;version&gt;${spring-cloud.version}&lt;/version&gt;
+      &lt;type&gt;pom&lt;/type&gt;&lt;scope&gt;import&lt;/scope&gt;
+    &lt;/dependency&gt;
+  &lt;/dependencies&gt;
+&lt;/dependencyManagement&gt;</pre>
+  <div class="warn-box"><b>Pitfall:</b> upgrading Boot without moving the Spring Cloud train is a classic cause of <code>NoSuchMethodError</code> / <code>ClassNotFoundException</code> at startup. Spring Cloud also runs a compatibility verifier that fails fast on unsupported combinations. Startup-failure diagnosis lives in <a href="/spring-boot/debugging-troubleshooting/#startup-failures">Debugging: startup failures</a>.</div>
+  <div class="tip-box"><b>Interview tip:</b> "On Kubernetes I don't run Eureka or Config Server: Kubernetes DNS and ConfigMaps/Secrets cover discovery and config. I still use Resilience4j in the app, a gateway at the edge and Micrometer Tracing." Know Eureka anyway, because legacy systems use it.</div>
+</div>
+
+<hr>
+
+<div id="gateway">
+  <h2>Spring Cloud Gateway</h2>
+  <p>An <strong>API gateway</strong> is the single entry point in front of your services. Spring Cloud Gateway models it as <strong>routes</strong>: each route has an id, a target <code>uri</code>, <strong>predicates</strong> that decide whether a request matches (path, host, method, header, weight) and <strong>filters</strong> that modify the request or response (strip prefix, add headers, circuit breaker, rate limiting, retry).</p>
+
+  <h3>Two variants</h3>
+  <table>
+    <thead>
+      <tr><th></th><th>Gateway Server WebFlux</th><th>Gateway Server MVC</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Stack</td><td>Reactor Netty, non-blocking</td><td>Servlet (Tomcat), works well with virtual threads</td></tr>
+      <tr><td>Maturity</td><td>Original, largest filter set</td><td>Newer (since the 2023.0 train), functional <code>RouterFunction</code> style</td></tr>
+      <tr><td>Rule</td><td>Never block inside filters</td><td>Blocking code is fine</td></tr>
+    </tbody>
+  </table>
+  <p>From the 2025.0 train the starters are named <code>spring-cloud-starter-gateway-server-webflux</code> / <code>-webmvc</code> and the properties moved under <code>spring.cloud.gateway.server.webflux.*</code> (older versions: <code>spring.cloud.gateway.*</code>).</p>
+
+  <h3>Route example</h3>
+  <pre>spring:
+  cloud:
+    gateway:
+      server:
+        webflux:                                   # older trains: spring.cloud.gateway.routes
+          routes:
+            - id: orders
+              uri: lb://order-service              # lb:// = resolve via LoadBalancer/discovery
+              predicates:
+                - Path=/api/orders/**
+              filters:
+                - StripPrefix=1
+                - TokenRelay=                      # forward the logged-in user's access token
+                - name: CircuitBreaker
+                  args: { name: ordersCb, fallbackUri: forward:/fallback/orders }
+                - name: RequestRateLimiter
+                  args:
+                    redis-rate-limiter.replenishRate: 50   # tokens per second
+                    redis-rate-limiter.burstCapacity: 100  # bucket size
+                    key-resolver: "#{@userKeyResolver}"
+                - name: Retry
+                  args: { retries: 2, methods: GET, statuses: BAD_GATEWAY }</pre>
+  <pre>@Bean
+KeyResolver userKeyResolver() {                   // rate-limit per user, not per gateway instance
+    return exchange -&gt; exchange.getPrincipal().map(Principal::getName);
+}</pre>
+
+  <h3>Rate limiting and token relay</h3>
+  <ul>
+    <li><strong>RequestRateLimiter</strong> with <code>RedisRateLimiter</code> implements a token bucket in Redis (needs <code>spring-boot-starter-data-redis-reactive</code>), so the limit is shared across gateway instances. Over-limit requests get <strong>429 Too Many Requests</strong>. See <a href="/databases/redis/">Redis</a>.</li>
+    <li>The <strong>key resolver</strong> decides what is limited: user, API key, client IP. If it resolves an empty key, the request is denied by default.</li>
+    <li><strong>TokenRelay</strong> (needs <code>spring-boot-starter-oauth2-client</code>) forwards the OAuth2 access token of the logged-in user downstream, which is the gateway half of the BFF pattern.</li>
+  </ul>
+
+  <h3>Gateway responsibilities</h3>
+  <ul>
+    <li>Routing, path rewriting and canary/weighted routing.</li>
+    <li>Authentication: validate the JWT once at the edge, and still validate in each service (zero trust). Full design in <a href="/spring-boot/jwt-oauth2-oidc/#gateway-design">JWT at the gateway</a>.</li>
+    <li>Rate limiting, request size limits, CORS, request/response header transformation.</li>
+    <li>Coarse resilience: timeouts, circuit breaker with fallback, retry of idempotent GETs.</li>
+    <li>TLS termination is often done earlier (ALB, ingress).</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> the gateway must not become a "smart pipe" holding business logic or aggregation of half the domain. Keep it thin, and do not let it be the only place authorization happens.</div>
+</div>
+
+<hr>
+
+<div id="service-discovery">
+  <h2>Service discovery and config: quick view</h2>
+  <p><strong>Service discovery</strong> lets a client call <code>order-service</code> by name instead of by IP. Concepts (client-side vs server-side discovery, registries, load balancers) are covered in <a href="/microservices/service-discovery/">Service discovery</a>; here are the Spring-specific facts.</p>
+
+  <h3>Eureka (client-side discovery)</h3>
+  <ul>
+    <li>A <strong>Eureka server</strong> (<code>@EnableEurekaServer</code>) keeps a registry. Clients register and send heartbeats every <strong>30 s</strong>; an instance is evicted after <strong>90 s</strong> without renewal.</li>
+    <li><strong>Self-preservation:</strong> if many heartbeats are lost at once (likely a network partition), Eureka stops evicting to avoid mass deregistration. It favours availability over consistency (AP).</li>
+    <li>Clients cache the registry and balance client-side with <strong>Spring Cloud LoadBalancer</strong> (round-robin by default).</li>
+    <li>Call by logical name with a <code>@LoadBalanced</code> builder:</li>
+  </ul>
+  <pre>@Bean
+@LoadBalanced                                     // resolves http://inventory-service via discovery
+RestClient.Builder loadBalancedBuilder() {
+    return RestClient.builder();
+}</pre>
+
+  <h3>Kubernetes (server-side discovery)</h3>
+  <ul>
+    <li>A Kubernetes <strong>Service</strong> gets a stable DNS name: <code>http://order-service.namespace.svc.cluster.local</code> (or just <code>http://order-service</code> in the same namespace). kube-proxy or the mesh balances the traffic.</li>
+    <li>Readiness probes decide whether a pod receives traffic; see <a href="/spring-boot/actuator-observability/#health-probes">health probes</a> and <a href="/microservices/liveness-and-readiness-probes/">Liveness and readiness probes</a>.</li>
+  </ul>
+  <table>
+    <thead>
+      <tr><th></th><th>Eureka</th><th>Kubernetes DNS</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Where balancing happens</td><td>In the client (LoadBalancer)</td><td>In the platform (Service / mesh)</td></tr>
+      <tr><td>Extra infrastructure</td><td>Eureka server cluster</td><td>None</td></tr>
+      <tr><td>Health source</td><td>Heartbeats</td><td>Readiness probes</td></tr>
+      <tr><td>Use when</td><td>VMs / legacy, no orchestrator</td><td>Anything running on Kubernetes</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Config Server</h3>
+  <p><strong>Spring Cloud Config Server</strong> serves properties from Git/Vault to clients, which load them with <code>spring.config.import=configserver:http://config:8888</code>. On Kubernetes or AWS, ConfigMaps, Secrets, Parameter Store or Secrets Manager usually replace it. Property loading, secrets handling and refresh are owned by <a href="/spring-boot/externalized-configuration/#secrets">Externalized configuration: secrets</a>; the general pattern is in <a href="/microservices/configuration-management/">Configuration management</a>; AWS specifics in <a href="/spring-boot/aws-integration/#secrets">AWS secrets</a>.</p>
+</div>
+
+<hr>
+
+<div id="resilience4j">
+  <h2>Resilience4j</h2>
+  <p><strong>Resilience4j</strong> is a lightweight fault-tolerance library (the successor of Hystrix) with independent modules: <strong>CircuitBreaker, Retry, Bulkhead, RateLimiter, TimeLimiter</strong>. In Spring Boot you use it through annotations (<code>resilience4j-spring-boot3</code> plus the AOP starter) or through the Spring Cloud Circuit Breaker abstraction (<code>spring-cloud-starter-circuitbreaker-resilience4j</code>, <code>CircuitBreakerFactory</code>). Single-service resilience basics (timeouts, pools, load shedding) are on <a href="/spring-boot/production-readiness/#resilience-basics">Production readiness</a>.</p>
+  <pre>&lt;dependency&gt;
+  &lt;groupId&gt;io.github.resilience4j&lt;/groupId&gt;
+  &lt;artifactId&gt;resilience4j-spring-boot3&lt;/artifactId&gt;
+&lt;/dependency&gt;
+&lt;!-- annotations are applied by aspects: the AOP starter must be on the classpath --&gt;</pre>
+
+  <h3 id="circuit-breaker">Circuit breaker: states and configuration</h3>
+  <pre>CLOSED --(failure or slow-call rate &gt;= threshold)--&gt; OPEN --(wait duration)--&gt; HALF_OPEN
+  ^                                                   | calls fail fast          |
+  |                                                   | CallNotPermittedException|
+  +-------------(trial calls succeed)-----------------+----(trial calls fail)----+--&gt; OPEN</pre>
+  <ul>
+    <li><strong>CLOSED:</strong> calls pass; outcomes are recorded in a <strong>sliding window</strong> (COUNT_BASED: last N calls, TIME_BASED: last N seconds).</li>
+    <li><strong>OPEN:</strong> calls are rejected immediately with <code>CallNotPermittedException</code>, which gives the dependency time to recover and frees your threads.</li>
+    <li><strong>HALF_OPEN:</strong> after <code>wait-duration-in-open-state</code>, a limited number of trial calls decide whether to close or re-open.</li>
+    <li>Special states: <code>DISABLED</code>, <code>FORCED_OPEN</code>, <code>METRICS_ONLY</code> (useful for kill switches and dark launches).</li>
+    <li>No rate is computed until <code>minimum-number-of-calls</code> have been recorded, so a breaker never opens on 2 failures out of 2 calls if the minimum is 10.</li>
+  </ul>
+  <pre>resilience4j:
+  circuitbreaker:
+    instances:
+      inventory:
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 20
+        minimum-number-of-calls: 10
+        failure-rate-threshold: 50            # % failed calls that opens the breaker
+        slow-call-duration-threshold: 2s      # a call slower than this counts as slow
+        slow-call-rate-threshold: 50          # % slow calls that also opens it
+        wait-duration-in-open-state: 30s
+        permitted-number-of-calls-in-half-open-state: 5
+        automatic-transition-from-open-to-half-open-enabled: true
+        record-exceptions: [java.io.IOException, org.springframework.web.client.ResourceAccessException]
+        ignore-exceptions: [com.shop.inventory.SkuNotFoundException]   # business 4xx is not a failure
+        register-health-indicator: true
+  retry:
+    instances:
+      inventory:
+        max-attempts: 3                       # includes the first call
+        wait-duration: 200ms
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2
+        retry-exceptions: [java.io.IOException, org.springframework.web.client.ResourceAccessException]
+  bulkhead:
+    instances:
+      inventory:
+        max-concurrent-calls: 20
+        max-wait-duration: 0                  # reject immediately when full
+  timelimiter:
+    instances:
+      inventory:
+        timeout-duration: 3s</pre>
+  <p>Library defaults worth knowing: failure-rate threshold 50%, sliding window and minimum calls 100, open-state wait 60 s, 10 permitted half-open calls, slow-call threshold 60 s. These are far too lax for most HTTP calls, so always configure instances explicitly.</p>
+
+  <h3 id="retry">Retry</h3>
+  <ul>
+    <li>Retry only <strong>idempotent</strong> operations (GET, PUT, or POST with an idempotency key) and <strong>transient</strong> failures (I/O errors, 503, 429 with backoff). Do not retry other 4xx.</li>
+    <li>Use exponential backoff with <strong>jitter</strong> (randomized wait, or <code>IntervalFunction.ofExponentialRandomBackoff</code>) so that many clients do not retry in lockstep.</li>
+    <li>Budget the time: attempts x (timeout + backoff) must fit inside your caller's own timeout.</li>
+    <li>Retries multiply load: three layers that each retry 3 times turn one request into 27 calls on the bottom service. Retry at one layer only.</li>
+  </ul>
+
+  <h3 id="bulkhead">Bulkhead: semaphore vs thread pool</h3>
+  <table>
+    <thead>
+      <tr><th></th><th>Semaphore bulkhead (default)</th><th>Thread-pool bulkhead</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>How</td><td>Limits concurrent calls; runs on the caller's thread</td><td>Runs the call on a dedicated bounded pool + queue</td></tr>
+      <tr><td>Return type</td><td>Any</td><td><code>CompletableFuture</code> / <code>CompletionStage</code></td></tr>
+      <tr><td>Config</td><td><code>max-concurrent-calls</code>, <code>max-wait-duration</code></td><td><code>thread-pool-bulkhead</code>: <code>max-thread-pool-size</code>, <code>core-thread-pool-size</code>, <code>queue-capacity</code></td></tr>
+      <tr><td>Use when</td><td>Most cases, and with virtual threads</td><td>You need isolation of caller threads from a slow dependency</td></tr>
+    </tbody>
+  </table>
+  <pre>@Bulkhead(name = "reports", type = Bulkhead.Type.THREADPOOL)
+public CompletableFuture&lt;Report&gt; build(long id) {  // thread-pool type requires an async return type
+    return CompletableFuture.completedFuture(reportClient.fetch(id));
+}</pre>
+
+  <h3 id="rate-time-limiter">Rate limiter and time limiter</h3>
+  <ul>
+    <li><strong>RateLimiter:</strong> at most <code>limit-for-period</code> calls per <code>limit-refresh-period</code>; callers wait up to <code>timeout-duration</code> for permission, then get <code>RequestNotPermitted</code>. Use it to respect a partner API quota (client-side), not to protect your own API (do that at the gateway).</li>
+    <li><strong>TimeLimiter:</strong> bounds the duration of an <strong>asynchronous</strong> call (<code>CompletableFuture</code>, <code>Mono</code>/<code>Flux</code>). With the annotation it has no effect on plain synchronous methods; for those, rely on the HTTP client's connect/read timeouts.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> with the Spring Cloud Circuit Breaker abstraction (<code>CircuitBreakerFactory.create("x").run(...)</code>), Resilience4j combines a circuit breaker with a <strong>TimeLimiter whose default timeout is 1 s</strong>. Slow-but-healthy calls then fail with <code>TimeoutException</code>. Configure the time limiter explicitly.</div>
+
+  <h3 id="decorator-order">Decorator order</h3>
+  <p>When several annotations sit on one method, the Resilience4j Spring Boot aspects apply this default order (outermost first):</p>
+  <pre>Retry ( CircuitBreaker ( RateLimiter ( TimeLimiter ( Bulkhead ( call ) ) ) ) )</pre>
+  <ul>
+    <li><strong>Retry is outermost</strong>, so each attempt goes through the breaker and is recorded as a separate call. Retries help the failure rate reach the threshold faster, and once the breaker is OPEN the remaining attempts fail fast with <code>CallNotPermittedException</code> (add it to <code>ignore-exceptions</code> of the retry if you do not want to waste attempts on it).</li>
+    <li><strong>Bulkhead is innermost</strong>, so a call holds a bulkhead permit only while actually executing, not while waiting for a retry backoff.</li>
+    <li>The order is changed with the aspect-order properties (<code>resilience4j.retry.retry-aspect-order</code>, <code>resilience4j.circuitbreaker.circuit-breaker-aspect-order</code>, and so on); the higher value has higher priority and therefore runs further out. Or compose explicitly with the functional API:</li>
+  </ul>
+  <pre>Supplier&lt;StockResponse&gt; call = () -&gt; inventoryClient.stock(sku);
+Supplier&lt;StockResponse&gt; decorated = Decorators.ofSupplier(call)
+        .withBulkhead(bulkhead)
+        .withCircuitBreaker(circuitBreaker)
+        .withRetry(retry)                          // last added = outermost
+        .withFallback(List.of(CallNotPermittedException.class, IOException.class),
+                      t -&gt; StockResponse.unknown(sku))
+        .decorate();</pre>
+
+  <h3 id="fallbacks">Annotations and fallbacks</h3>
+  <pre>@Service
+class InventoryGateway {
+
+    private final InventoryClient inventoryClient;
+
+    InventoryGateway(InventoryClient inventoryClient) { this.inventoryClient = inventoryClient; }
+
+    @CircuitBreaker(name = "inventory", fallbackMethod = "stockFallback")
+    @Retry(name = "inventory")
+    @Bulkhead(name = "inventory")
+    public StockResponse stock(String sku) {
+        return inventoryClient.stock(sku);
+    }
+
+    // same return type, same parameters + one exception parameter; must be in the same class
+    private StockResponse stockFallback(String sku, CallNotPermittedException e) {
+        return StockResponse.unknown(sku);              // breaker open: degrade explicitly
+    }
+
+    private StockResponse stockFallback(String sku, Throwable t) {
+        log.warn("inventory unavailable for {}: {}", sku, t.toString());
+        return StockResponse.unknown(sku);
+    }
+}</pre>
+  <ul>
+    <li>The most specific matching fallback (by exception type) is chosen.</li>
+    <li>Fallbacks must <strong>degrade explicitly</strong> ("stock unknown, accept order and reconcile later"), never silently return fake data that corrupts downstream state.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> "my <code>@CircuitBreaker</code> fallback is never called". Usual causes: the fallback signature does not match (parameters + exception, same return type), <strong>self-invocation</strong> (a method calling its own annotated method bypasses the proxy; see <a href="/spring-boot/aspect-oriented-programming/">AOP proxy limits</a>), the AOP starter is missing, or the method is not public on a Spring bean.</div>
+
+  <h3 id="r4j-metrics">Metrics and operations</h3>
+  <ul>
+    <li>Actuator endpoints: <code>/actuator/circuitbreakers</code> (current states) and <code>/actuator/circuitbreakerevents</code>; health indicator with <code>register-health-indicator: true</code>.</li>
+    <li>Micrometer metrics such as <code>resilience4j.circuitbreaker.state</code>, <code>resilience4j.circuitbreaker.calls</code>, <code>resilience4j.retry.calls</code>, <code>resilience4j.bulkhead.available.concurrent.calls</code>. Alert when a breaker goes OPEN. See <a href="/spring-boot/actuator-observability/#metrics">Metrics</a>.</li>
+    <li>Do not let an open circuit breaker make the service's <strong>liveness</strong> probe fail; a dependency outage is not a reason to restart your pods.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> Spring Framework 7 adds basic resilience annotations to the core (<code>@Retryable</code>, <code>@ConcurrencyLimit</code>). They cover simple retry and concurrency limits; you still need Resilience4j for circuit breaking. Simple retry with spring-retry is covered in <a href="/spring-boot/async-scheduling-events/#retry">Async: retry</a>. The cascading-failure incident walkthrough is in <a href="/spring-boot/debugging-troubleshooting/#integration-issues">Debugging: integration issues</a>.</div>
+</div>
+
+<hr>
+
+<div id="http-clients">
+  <h2>Service-to-service calls: HTTP clients</h2>
+
+  <h3 id="client-choice">Which client?</h3>
+  <table>
+    <thead>
+      <tr><th>Client</th><th>Style</th><th>Status</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>RestTemplate</code></td><td>Blocking, template methods</td><td>Maintenance mode; the Spring team plans to deprecate it in the Framework 7.x line</td></tr>
+      <tr><td><strong><code>RestClient</code></strong> (Framework 6.1 / Boot 3.2+)</td><td>Blocking, fluent</td><td>Default choice for Spring MVC apps (and with virtual threads)</td></tr>
+      <tr><td><code>WebClient</code></td><td>Non-blocking, reactive</td><td>For WebFlux, streaming, massive fan-out on an event loop</td></tr>
+      <tr><td><strong>HTTP interface clients</strong></td><td>Declarative interface (<code>@GetExchange</code>)</td><td>Built in; backed by RestClient, WebClient or RestTemplate</td></tr>
+      <tr><td>OpenFeign (Spring Cloud)</td><td>Declarative</td><td>Feature-complete / maintenance; prefer HTTP interfaces for new code</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="restclient">RestClient with timeouts and error handling</h3>
+  <pre>@Bean
+RestClient inventoryRestClient(RestClient.Builder builder) {  // Boot's builder: observability, Jackson, customizers
+    return builder.baseUrl("http://inventory-service")
+            .requestFactory(ClientHttpRequestFactoryBuilder.jdk()          // Boot 3.4+
+                    .build(ClientHttpRequestFactorySettings.defaults()
+                            .withConnectTimeout(Duration.ofSeconds(2))
+                            .withReadTimeout(Duration.ofSeconds(3))))
+            .defaultStatusHandler(HttpStatusCode::is4xxClientError,
+                    (req, res) -&gt; { throw new InventoryClientException(res.getStatusCode()); })
+            .build();
+}
+
+StockResponse stock(String sku) {
+    return inventoryRestClient.get()
+            .uri("/api/stock/{sku}", sku)
+            .retrieve()
+            .onStatus(status -&gt; status.value() == 404,
+                      (req, res) -&gt; { throw new SkuNotFoundException(sku); })   // per-call override
+            .body(StockResponse.class);
+}</pre>
+  <ul>
+    <li><strong>Connect timeout:</strong> how long to establish the TCP (and TLS) connection. Keep it short (1-2 s).</li>
+    <li><strong>Read (response) timeout:</strong> how long to wait for data once connected. Set it from the dependency's p99 plus margin.</li>
+    <li>Without <code>onStatus</code>, 4xx/5xx throw <code>HttpClientErrorException</code> / <code>HttpServerErrorException</code> (both <code>RestClientResponseException</code>); I/O errors and timeouts throw <code>ResourceAccessException</code>. WebClient throws <code>WebClientResponseException</code>.</li>
+    <li>Boot 3.4+ can set defaults for all auto-configured clients with <code>spring.http.client.factory</code>, <code>spring.http.client.connect-timeout</code> and <code>spring.http.client.read-timeout</code> (renamed under <code>spring.http.clients.*</code> in Boot 4).</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> no timeout. A slow downstream eventually ties up every Tomcat thread, and your service goes down with it (cascading failure). Always set connect and read timeouts, then add a circuit breaker and bulkhead.</div>
+  <div class="warn-box"><b>Pitfall:</b> <code>RestClient.create()</code> or <code>new RestTemplate()</code> skips Boot's auto-configured builder, so there are no HTTP client metrics and no trace propagation (downstream logs lose the trace ID). Inject <code>RestClient.Builder</code> (a prototype bean, so each injection point gets its own copy).</div>
+
+  <h3 id="http-interfaces">Declarative HTTP interface clients</h3>
+  <pre>@HttpExchange("/api/stock")
+public interface InventoryClient {
+    @GetExchange("/{sku}")
+    StockResponse stock(@PathVariable String sku);
+
+    @PostExchange("/reservations")
+    ReservationResponse reserve(@RequestBody ReserveRequest request);
+}
+
+@Bean
+InventoryClient inventoryClient(RestClient inventoryRestClient) {
+    return HttpServiceProxyFactory.builderFor(RestClientAdapter.create(inventoryRestClient))
+            .build()
+            .createClient(InventoryClient.class);
+}
+// reactive: WebClientAdapter.create(webClient), methods may return Mono/Flux
+// Boot 4 / Framework 7: @ImportHttpServices(group = "inventory", types = InventoryClient.class)
+//   + spring.http.serviceclient.inventory.base-url, removing the factory boilerplate</pre>
+  <p>The interface carries no client configuration: timeouts, status handlers, interceptors and the base URL live on the underlying <code>RestClient</code>, which is why it inherits Boot's observability.</p>
+
+  <h3 id="connection-pooling">Request factories and connection pooling</h3>
+  <table>
+    <thead>
+      <tr><th>Request factory</th><th>Pooling</th><th>Notes</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>JdkClientHttpRequestFactory</code> (JDK <code>HttpClient</code>)</td><td>Built-in, limited tuning</td><td>No extra dependency, HTTP/2; fine for most internal calls</td></tr>
+      <tr><td><code>HttpComponentsClientHttpRequestFactory</code> (Apache HttpClient 5)</td><td><code>PoolingHttpClientConnectionManager</code></td><td>Fine-grained pool: total and per-route limits, idle eviction, TTL. Defaults are small (25 total, 5 per route)</td></tr>
+      <tr><td><code>ReactorClientHttpRequestFactory</code> / WebClient (Reactor Netty)</td><td><code>ConnectionProvider</code></td><td><code>maxConnections</code>, <code>maxIdleTime</code>, <code>pendingAcquireTimeout</code></td></tr>
+      <tr><td><code>SimpleClientHttpRequestFactory</code> (<code>HttpURLConnection</code>)</td><td>JDK keep-alive only</td><td>Avoid for production service calls</td></tr>
+    </tbody>
+  </table>
+  <pre>@Bean
+RestClient paymentRestClient(RestClient.Builder builder) {
+    PoolingHttpClientConnectionManager pool = PoolingHttpClientConnectionManagerBuilder.create()
+            .setMaxConnTotal(200)
+            .setMaxConnPerRoute(100)               // default per route is tiny: requests queue for a connection
+            .setDefaultConnectionConfig(ConnectionConfig.custom()
+                    .setConnectTimeout(Timeout.ofSeconds(2))
+                    .setTimeToLive(TimeValue.ofMinutes(5))
+                    .build())
+            .build();
+    CloseableHttpClient http = HttpClients.custom()
+            .setConnectionManager(pool)
+            .evictIdleConnections(TimeValue.ofSeconds(30))   // below the LB / server idle timeout
+            .build();
+    HttpComponentsClientHttpRequestFactory factory = new HttpComponentsClientHttpRequestFactory(http);
+    factory.setReadTimeout(Duration.ofSeconds(3));
+    return builder.baseUrl("https://payments.internal").requestFactory(factory).build();
+}</pre>
+  <p>Size the pool for the concurrency you need (requests per second x calls per request x latency). An undersized per-route limit shows up as latency with low CPU: threads are waiting for a pooled connection, not for the network.</p>
+  <div class="note-box"><b>Note:</b> <code>Connection reset</code> or <code>Connection prematurely closed BEFORE response</code> usually means a load balancer, NAT or the server closed an idle connection that the client pool still considered usable. Make the client's idle eviction (<code>evictIdleConnections</code>, Reactor Netty <code>maxIdleTime</code>) shorter than the server or LB idle timeout (ALB default 60 s), and retry idempotent requests. Other symptoms are in <a href="/spring-boot/debugging-troubleshooting/#integration-issues">Debugging: integration issues</a>.</div>
+
+  <h3 id="client-retries">Retries, auth and trace propagation</h3>
+  <ul>
+    <li><strong>Retries:</strong> RestClient has no built-in retry. Wrap the call with Resilience4j <code>@Retry</code> (see <a href="#retry">Retry</a>), or <code>retryWhen(Retry.backoff(...))</code> on WebClient. Retry only idempotent calls.</li>
+    <li><strong>Service identity:</strong> call other services with an OAuth2 <strong>client-credentials</strong> token. Since Spring Security 6.4, <code>OAuth2ClientHttpRequestInterceptor</code> obtains and caches tokens for RestClient. Flow details in <a href="/spring-boot/jwt-oauth2-oidc/#client-credentials">Client credentials</a>.</li>
+    <li><strong>User identity:</strong> forward the user's token (token relay) when the downstream must authorize as the user.</li>
+    <li><strong>Trace context:</strong> builders from Boot propagate W3C <code>traceparent</code> headers automatically via Micrometer Tracing. See <a href="/spring-boot/actuator-observability/#tracing">Tracing</a>.</li>
+    <li><strong>Contracts:</strong> version APIs and use consumer-driven contract tests (<a href="/spring-boot/testing/#contract-testing">Contract testing</a>). Testing HTTP clients with WireMock or <code>MockRestServiceServer</code> is owned by <a href="/spring-boot/testing/">Testing</a>.</li>
+  </ul>
+  <pre>@Bean
+RestClient orderToInventory(RestClient.Builder builder, OAuth2AuthorizedClientManager manager) {
+    return builder.baseUrl("http://inventory-service")
+            .requestInterceptor(new OAuth2ClientHttpRequestInterceptor(manager))
+            .build();
+}
+// per request: .attributes(clientRegistrationId("inventory-client"))
+//   (static import from RequestAttributeClientRegistrationIdResolver)</pre>
+  <div class="tip-box"><b>Interview tip:</b> prefer <strong>asynchronous messaging</strong> for workflows that do not need an immediate answer. Every synchronous hop multiplies latency and couples availability: three services at 99.9% each give at most about 99.7% for the chain.</div>
+</div>
+
+<hr>
+
+<div id="messaging">
+  <h2>Messaging with Spring</h2>
+  <table>
+    <thead>
+      <tr><th>Option</th><th>Use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Spring for Apache Kafka (<code>KafkaTemplate</code>, <code>@KafkaListener</code>)</td><td>Event streaming, replay, high throughput, ordered per partition</td></tr>
+      <tr><td>Spring AMQP (<code>RabbitTemplate</code>, <code>@RabbitListener</code>)</td><td>Work queues, flexible routing</td></tr>
+      <tr><td>Spring Cloud AWS (<code>SqsTemplate</code>, <code>@SqsListener</code>, <code>SnsTemplate</code>)</td><td>AWS-native queues and fan-out; see <a href="/spring-boot/aws-integration/#sqs-sns">SQS and SNS</a></td></tr>
+      <tr><td>Spring Cloud Stream (functional beans + binders)</td><td>Broker-agnostic code; switch binder by dependency</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="kafka">Spring for Apache Kafka: listener, errors, DLT</h3>
+  <pre>@Component
+class PaymentEventsListener {
+
+    @KafkaListener(topics = "payments", groupId = "order-service", concurrency = "3")
+    void on(PaymentCompleted event, @Header(KafkaHeaders.RECEIVED_KEY) String orderId) {
+        orderService.markPaid(event);            // throw = retry by the error handler, then DLT
+    }
+}
+
+@Bean
+DefaultErrorHandler errorHandler(KafkaTemplate&lt;Object, Object&gt; template) {
+    var recoverer = new DeadLetterPublishingRecoverer(template);    // publishes to "payments.DLT"
+    var backOff = new ExponentialBackOffWithMaxRetries(4);         // bounded: then recover to the DLT
+    backOff.setInitialInterval(500);
+    backOff.setMultiplier(2.0);
+    var handler = new DefaultErrorHandler(recoverer, backOff);
+    handler.addNotRetryableExceptions(JsonProcessingException.class, ValidationException.class);
+    return handler;                              // Boot wires a single CommonErrorHandler bean into the factory
+}</pre>
+  <ul>
+    <li><strong>Offsets:</strong> Spring Kafka disables Kafka's auto-commit and commits after the listener returns (default ack mode <code>BATCH</code>). <code>ack-mode: manual</code> with an <code>Acknowledgment</code> parameter gives explicit control. Committing <em>before</em> processing loses messages on a crash; committing after means duplicates on a crash. You choose at-least-once and make the consumer idempotent.</li>
+    <li><strong>Blocking retries</strong> (<code>DefaultErrorHandler</code> + back-off) stall the partition while retrying. <strong>Non-blocking retries</strong> (<code>@RetryableTopic</code>) move the record to retry topics and keep the partition flowing, at the cost of ordering.</li>
+    <li><strong>Poison pills:</strong> deserialization errors need <code>ErrorHandlingDeserializer</code>, otherwise the consumer loops forever on the same offset.</li>
+    <li><strong>Ordering:</strong> only within a partition; use the aggregate ID (order ID) as the key.</li>
+  </ul>
+
+  <h3 id="exactly-once">Exactly-once caveats</h3>
+  <ul>
+    <li>Kafka producers are idempotent by default in recent clients (no duplicates from producer retries within a session).</li>
+    <li>Kafka <strong>transactions</strong> (<code>spring.kafka.producer.transaction-id-prefix</code>, consumers with <code>isolation.level=read_committed</code>) give exactly-once for <strong>consume-transform-produce within Kafka</strong>.</li>
+    <li>They do <strong>not</strong> cover side effects outside Kafka (DB writes, HTTP calls, emails). End to end you get at-least-once, so the consumer must be idempotent. Say this explicitly in interviews.</li>
+  </ul>
+
+  <h3 id="idempotent-consumer">Idempotent consumer</h3>
+  <pre>@Transactional
+public void handle(PaymentCompleted event) {
+    try {
+        processedMessages.saveAndFlush(new ProcessedMessage(event.eventId(), "order-service"));
+    } catch (DataIntegrityViolationException duplicate) {   // unique (message_id, consumer)
+        return;                                              // already processed: ack and skip
+    }
+    orderService.markPaid(event.orderId());                  // same transaction as the dedupe row
+}</pre>
+  <ul>
+    <li>Dedupe on a <strong>stable event ID</strong> set by the producer (not on the broker offset or SQS receipt handle).</li>
+    <li>The dedupe insert and the business change must be in the <strong>same transaction</strong>; otherwise a crash between them either loses or repeats work.</li>
+    <li>Alternatives: naturally idempotent operations (upsert, "set status to PAID if PENDING"), or Redis <code>SET NX</code> with TTL for non-transactional side effects (weaker).</li>
+    <li>This table is the <strong>inbox</strong> pattern: record incoming messages before or while processing them.</li>
+  </ul>
+
+  <h3 id="dlq">Messages processed twice or lost: diagnosis</h3>
+  <table>
+    <thead>
+      <tr><th>Symptom</th><th>Typical cause</th><th>Fix</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Processed twice</td><td>At-least-once delivery + non-idempotent consumer; rebalance or crash after processing but before commit; SQS visibility timeout shorter than processing</td><td>Idempotent consumer; tune <code>max.poll.interval.ms</code> / visibility timeout</td></tr>
+      <tr><td>Lost</td><td>Offset committed before processing (auto-commit, async work after listener returns); error handler that logs and skips; producer <code>acks=0/1</code></td><td>Commit after processing; DLT instead of skip; <code>acks=all</code></td></tr>
+      <tr><td>Event missing for a saved order</td><td>Dual write: DB commit then publish, and the publish failed</td><td><a href="#outbox">Transactional outbox</a></td></tr>
+      <tr><td>Event published for a rolled-back order</td><td>Publish inside the transaction before commit</td><td>Outbox, or at least <code>AFTER_COMMIT</code></td></tr>
+      <tr><td>Consumer stuck on one message</td><td>Poison message retried forever</td><td>Bounded retries + DLQ/DLT, alarm on DLQ depth, redrive after fix</td></tr>
+    </tbody>
+  </table>
+  <p>SQS-specific behaviour (visibility timeout, <code>maxReceiveCount</code>, redrive) is covered in <a href="/spring-boot/aws-integration/#sqs-sns">AWS: SQS and SNS</a>.</p>
+
+  <h3 id="outbox">Transactional outbox</h3>
+  <p>The <strong>dual-write problem</strong>: saving to the database and publishing to a broker are two separate systems, so no local transaction covers both. Publish after commit and a crash loses the event; publish before commit and a rollback leaves an event for an order that does not exist.</p>
+  <pre>@Transactional
+public Order place(PlaceOrder cmd) {
+    Order order = orders.save(Order.from(cmd));
+    outbox.save(new OutboxEvent(UUID.randomUUID(), "Order", order.getId(),
+            "OrderPlaced", json(order), Instant.now()));     // same DB transaction: both or neither
+    return order;
+}
+
+@Scheduled(fixedDelay = 1000)
+@Transactional
+public void relay() {
+    // SELECT ... WHERE published_at IS NULL ORDER BY created_at LIMIT 100 FOR UPDATE SKIP LOCKED
+    for (OutboxEvent e : outbox.lockNextBatch(100)) {
+        kafka.send("order-events", e.aggregateId().toString(), e.payload()).join();
+        e.markPublished(Instant.now());
+    }
+}</pre>
+  <ul>
+    <li><strong>Relay options:</strong> a poller (<code>@Scheduled</code> plus ShedLock, or <code>FOR UPDATE SKIP LOCKED</code> so several instances can relay in parallel), or <strong>CDC</strong>: Debezium reads the outbox table from the database log (with its outbox event router) and publishes to Kafka, without polling.</li>
+    <li>Delivery is at-least-once (the relay can crash after sending, before marking), so consumers must be idempotent.</li>
+    <li>Use the aggregate ID as the message key to keep per-order ordering. Clean up old rows; monitor <strong>outbox lag</strong> (oldest unpublished row).</li>
+    <li><code>@TransactionalEventListener(phase = AFTER_COMMIT)</code> alone is <strong>not</strong> enough: the event lives only in memory, and a crash right after commit loses it. Mechanics in <a href="/spring-boot/async-scheduling-events/#transactional-events">Transactional events</a>; ShedLock in <a href="/spring-boot/async-scheduling-events/#shedlock">ShedLock</a>.</li>
+    <li>Spring Modulith's event publication registry plus event externalization is a ready-made outbox (see below).</li>
+  </ul>
+
+  <h3 id="saga">Sagas</h3>
+  <p>For a business transaction across services (order, payment, stock), avoid two-phase commit. Use a <strong>saga</strong>: a sequence of local transactions with <strong>compensating actions</strong> (release stock when payment fails), coordinated by events (choreography) or by an orchestrator (a coordinator service or AWS Step Functions). Each step uses outbox + idempotent consumer.</p>
+
+  <h3 id="cloud-stream">Spring Cloud Stream (briefly)</h3>
+  <pre>@Bean
+Function&lt;OrderPlaced, PaymentRequested&gt; requestPayment() {
+    return e -&gt; new PaymentRequested(e.orderId(), e.total());
+}
+// spring.cloud.function.definition=requestPayment
+// spring.cloud.stream.bindings.requestPayment-in-0.destination=orders
+// spring.cloud.stream.bindings.requestPayment-out-0.destination=payments</pre>
+  <p>Business code is plain <code>Supplier</code>/<code>Function</code>/<code>Consumer</code> beans; the binder (Kafka, Rabbit, Kinesis, SQS) is chosen by dependency and configuration. Good for portability; you lose some broker-specific control compared with Spring Kafka directly.</p>
+</div>
+
+<hr>
+
+<div id="modulith">
+  <h2>Modular monolith first: Spring Modulith</h2>
+  <p>"Would you start with microservices?" Strong answer: <strong>start with a well-modularized monolith</strong> unless team size, independent deployment or very different scaling needs demand services. Microservices buy independent deployability at the price of network failures, distributed data, eventual consistency and operational overhead. Background: <a href="/microservices/monolith-vs-microservices/">Monolith vs microservices</a> and <a href="/microservices/right-sizing/">Right-sizing microservices</a>.</p>
+
+  <h3>How Spring Modulith works</h3>
+  <ul>
+    <li><strong>Application modules:</strong> each direct sub-package of the main application package is a module (<code>com.shop.order</code>, <code>com.shop.inventory</code>). Types in the module's base package are its API; sub-packages are internal.</li>
+    <li><strong>Verification:</strong> <code>ApplicationModules.of(ShopApplication.class).verify()</code> fails the test on cycles between modules or access to another module's internals. <code>@ApplicationModule(allowedDependencies = ...)</code> and <code>@NamedInterface</code> refine the rules.</li>
+    <li><strong>Events between modules:</strong> modules communicate by publishing application events. <code>@ApplicationModuleListener</code> is a shortcut for an async, <code>REQUIRES_NEW</code> transactional, after-commit listener.</li>
+    <li><strong>Event publication registry</strong> (<code>spring-modulith-starter-jpa</code> or JDBC): stores each publication in the same transaction as the business change and marks it complete when the listener succeeds. Incomplete publications can be resubmitted after a crash, which makes in-process events reliable.</li>
+    <li><strong>Externalization:</strong> events annotated with <code>@Externalized</code> are published to Kafka, AMQP, SQS or SNS from the registry, giving an outbox without hand-written relay code.</li>
+    <li><strong>Testing and docs:</strong> <code>@ApplicationModuleTest</code> bootstraps one module in isolation; the <code>Documenter</code> generates C4/PlantUML diagrams and module canvases.</li>
+  </ul>
+  <pre>class ModularityTests {
+
+    ApplicationModules modules = ApplicationModules.of(ShopApplication.class);
+
+    @Test
+    void verifiesModuleBoundaries() {
+        modules.verify();                         // fails on cycles or internal-package access
+    }
+
+    @Test
+    void writesDocumentation() {
+        new Documenter(modules).writeDocumentation();
+    }
+}
+
+@Service
+class InventoryEventHandler {
+    @ApplicationModuleListener                    // async, own transaction, after commit, tracked in registry
+    void on(OrderPlaced event) {
+        inventory.reserve(event.orderId(), event.lines());
+    }
+}</pre>
+  <div class="tip-box"><b>Interview tip:</b> "I start with a modular monolith and enforce boundaries in CI with Spring Modulith. When a module needs independent scaling or a separate team, I extract it along the same boundary: its events already go through the registry, so I switch them to externalized Kafka events and the rest of the code barely changes."</div>
+</div>
+
+<hr>
+
+<div id="traps">
+  <h2>Interview traps</h2>
+  <ul>
+    <li><strong>Circuit breaker vs retry:</strong> retry handles transient blips; the circuit breaker stops hammering a failing dependency and fails fast. Use both, with retries counted by the breaker.</li>
+    <li><strong>Fallback not called:</strong> signature mismatch, self-invocation, missing AOP starter (see <a href="#fallbacks">Fallbacks</a>).</li>
+    <li><strong>Feign or RestClient?</strong> OpenFeign is in maintenance; HTTP interface clients are the built-in declarative option.</li>
+    <li><strong>Discovery on Kubernetes:</strong> DNS, <code>http://order-service.namespace.svc.cluster.local</code>; no Eureka needed.</li>
+    <li><strong>Distributed transaction across Order and Payment databases:</strong> avoid 2PC; saga + outbox + idempotent consumers.</li>
+    <li><strong>Spring Cloud incompatible with Boot:</strong> align the release train with the Boot version.</li>
+    <li><strong>"Exactly-once with Kafka":</strong> only for Kafka-to-Kafka processing; side effects still need idempotency.</li>
+    <li><strong>TimeLimiter on a synchronous method:</strong> does nothing; use client timeouts.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet</h2>
+  <table>
+    <thead>
+      <tr><th>Need</th><th>Spring answer</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Edge routing, JWT check, rate limit</td><td>Spring Cloud Gateway (<a href="#gateway">Gateway</a>)</td></tr>
+      <tr><td>Discovery on Kubernetes</td><td>Kubernetes DNS, no Eureka</td></tr>
+      <tr><td>Fail fast on a broken dependency</td><td><code>@CircuitBreaker</code> + fallback</td></tr>
+      <tr><td>Transient blips</td><td><code>@Retry</code> with backoff + jitter, idempotent calls only</td></tr>
+      <tr><td>Isolate a slow dependency</td><td><code>@Bulkhead</code> + client timeouts</td></tr>
+      <tr><td>Respect a partner quota</td><td><code>@RateLimiter</code></td></tr>
+      <tr><td>Default annotation order</td><td>Retry(CircuitBreaker(RateLimiter(TimeLimiter(Bulkhead(call)))))</td></tr>
+      <tr><td>Blocking HTTP client</td><td><code>RestClient</code> from <code>RestClient.Builder</code></td></tr>
+      <tr><td>Declarative client</td><td><code>@HttpExchange</code> interface + <code>HttpServiceProxyFactory</code></td></tr>
+      <tr><td>Reliable event publishing</td><td>Transactional outbox (poller or Debezium) or Modulith registry</td></tr>
+      <tr><td>Duplicates</td><td>Idempotent consumer: unique event ID in the same transaction</td></tr>
+      <tr><td>Poison messages</td><td>Bounded retries + DLT/DLQ + alarm</td></tr>
+      <tr><td>Start of a new system</td><td>Modular monolith + Spring Modulith</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#spring-cloud-map">What does Spring Cloud provide, and which Netflix components were retired?</a></li>
+    <li><a href="#spring-cloud-map">Which Spring Cloud components do you skip on Kubernetes, and why?</a></li>
+    <li><a href="#spring-cloud-map">How do you keep Spring Cloud compatible with your Boot version?</a></li>
+    <li><a href="#q7-gateway">What are the gateway's responsibilities, and how does rate limiting work?</a></li>
+    <li><a href="#service-discovery">Eureka vs Kubernetes service discovery: what is self-preservation?</a></li>
+    <li><a href="#q1-circuit-breaker">Draw the circuit breaker states and transitions.</a></li>
+    <li><a href="#q1-circuit-breaker">Write Resilience4j config for: 50% failures opens for 30 s; 3 retries with exponential backoff.</a></li>
+    <li><a href="#q2-decorator-order">What is the default Resilience4j decorator order, and why does it matter?</a></li>
+    <li><a href="#bulkhead">Semaphore vs thread-pool bulkhead?</a></li>
+    <li><a href="#fallbacks">Why is a <code>@CircuitBreaker</code> fallback not called?</a></li>
+    <li><a href="#q3-http-clients">RestClient vs WebClient vs RestTemplate vs Feign?</a></li>
+    <li><a href="#http-clients">Why must every HTTP client have connect and read timeouts?</a></li>
+    <li><a href="#connection-pooling">What causes <code>Connection reset</code> on pooled connections?</a></li>
+    <li><a href="#q4-outbox">How do you guarantee an <code>OrderPlaced</code> event is published if the order is saved?</a></li>
+    <li><a href="#q5-duplicates">How do you handle duplicate messages?</a></li>
+    <li><a href="#exactly-once">What does Kafka exactly-once really guarantee?</a></li>
+    <li><a href="#dlq">Messages are processed twice or lost: what do you check?</a></li>
+    <li><a href="#saga">How do you handle a business transaction across two services?</a></li>
+    <li><a href="#q6-modular-monolith">When should you not use microservices? Why start with a modular monolith?</a></li>
+    <li><a href="#q8-propagation">How do you propagate auth and trace context between services?</a></li>
+    <li><a href="#q9-slow-dependency">A downstream became slow and your service went down: how do you design against it?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="spring-cloud-microservices-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-circuit-breaker">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">Explain the circuit breaker states. How do you tune a circuit breaker?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A circuit breaker wraps calls to a dependency and records their outcomes in a sliding window. In <strong>CLOSED</strong> calls pass; when the failure rate or slow-call rate crosses a threshold (after a minimum number of calls) it goes <strong>OPEN</strong> and rejects calls immediately with <code>CallNotPermittedException</code>. After a wait duration it goes <strong>HALF_OPEN</strong> and lets a few trial calls through: if they succeed it closes, otherwise it opens again. Tuning means choosing what counts as a failure, how much evidence is needed, and how long to back off.</p>
+      <h4>Tuning knobs and how I pick them</h4>
+      <table>
+        <thead>
+          <tr><th>Property</th><th>How to choose</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>sliding-window-type/size</code></td><td>COUNT_BASED for steady traffic; TIME_BASED (e.g. 10 s) when traffic is bursty</td></tr>
+          <tr><td><code>minimum-number-of-calls</code></td><td>Enough evidence to avoid opening on 2 of 3 failures at low traffic</td></tr>
+          <tr><td><code>failure-rate-threshold</code></td><td>Usually 50%; lower for critical dependencies where failing fast is better</td></tr>
+          <tr><td><code>slow-call-duration-threshold</code> / <code>slow-call-rate-threshold</code></td><td>Just below your read timeout: a dependency that is slow is often more dangerous than one that fails</td></tr>
+          <tr><td><code>wait-duration-in-open-state</code></td><td>Roughly the dependency's typical recovery time (10-60 s)</td></tr>
+          <tr><td><code>permitted-number-of-calls-in-half-open-state</code></td><td>A handful (3-10), so recovery is proven without a thundering herd</td></tr>
+          <tr><td><code>record-exceptions</code> / <code>ignore-exceptions</code></td><td>Count I/O errors, timeouts and 5xx; ignore business 4xx (404, validation)</td></tr>
+        </tbody>
+      </table>
+      <h4>Config for "50% failures opens for 30 s, 3 attempts with exponential backoff"</h4>
+      <pre>resilience4j:
+  circuitbreaker:
+    instances:
+      payment:
+        sliding-window-type: TIME_BASED
+        sliding-window-size: 10                   # seconds
+        minimum-number-of-calls: 20
+        failure-rate-threshold: 50
+        slow-call-duration-threshold: 2s
+        slow-call-rate-threshold: 80
+        wait-duration-in-open-state: 30s
+        permitted-number-of-calls-in-half-open-state: 5
+        ignore-exceptions: [com.shop.payment.PaymentDeclinedException]
+  retry:
+    instances:
+      payment:
+        max-attempts: 3
+        wait-duration: 200ms
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2         # 200 ms, 400 ms
+        retry-exceptions: [java.io.IOException]</pre>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Counting business errors as failures: a burst of invalid SKUs opens the breaker for everyone.</li>
+        <li>Library defaults (minimum calls 100, 60 s open, 60 s slow-call threshold) are rarely right for HTTP calls.</li>
+        <li>One shared breaker for unrelated endpoints of a dependency: a broken report endpoint blocks checkout calls. Use separate instances.</li>
+        <li>Never tie a breaker's state to liveness; a dependency outage should not restart your pods.</li>
+      </ul>
+      <p>Verify it: inject latency and 500s with WireMock or Toxiproxy and watch <code>/actuator/circuitbreakers</code> move from CLOSED to OPEN to HALF_OPEN.</p>
+      <div class="ans-insight">Interview differentiator: "I tune breakers from data: the dependency's p99 sets the slow-call threshold, traffic volume sets the window and minimum calls, and I only record infrastructure failures. Then I prove it with a chaos test and alert on the state metric, because a breaker nobody sees opening is just a silent outage."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-decorator-order">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">What is the Resilience4j decorator order, and why does it matter?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">With the Spring Boot annotations, the default aspect order from outermost to innermost is <code>Retry(CircuitBreaker(RateLimiter(TimeLimiter(Bulkhead(call)))))</code>. Retry is outermost, so every attempt passes through the circuit breaker and is recorded as a separate call; once the breaker opens, remaining attempts fail fast. Bulkhead is innermost, so a permit is held only while the call actually runs. The order is configurable via aspect-order properties or by composing decorators explicitly.</p>
+      <h4>Why this order makes sense</h4>
+      <ul>
+        <li><strong>Retry outside the breaker:</strong> each failed attempt counts toward the failure rate, so the breaker sees the real health of the dependency, and retries stop hammering it as soon as it opens.</li>
+        <li><strong>Breaker outside the rate limiter and bulkhead:</strong> an open breaker rejects calls before they consume rate-limit permits or bulkhead slots.</li>
+        <li><strong>TimeLimiter around the bulkhead:</strong> a call that times out releases its slot and is recorded as a failure (timeout) by the breaker.</li>
+      </ul>
+      <h4>Changing the order</h4>
+      <pre>resilience4j:
+  retry:
+    retry-aspect-order: 2                       # higher value = higher priority = further out
+  circuitbreaker:
+    circuit-breaker-aspect-order: 1</pre>
+      <p>Or, without annotations, build the chain explicitly with <code>Decorators.ofSupplier(...)</code>, where the last decorator added is the outermost (see <a href="#decorator-order">Decorator order</a>).</p>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Retrying <code>CallNotPermittedException</code> wastes attempts and backoff time: add it to the retry's <code>ignore-exceptions</code>.</li>
+        <li>If you put the breaker outside retry, the breaker only sees the final result of a whole retry sequence, so it reacts much later.</li>
+        <li>The Spring Cloud Circuit Breaker abstraction composes differently (breaker + time limiter with a 1 s default); do not assume annotation behaviour there.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Order is about accounting. I want the breaker to count each attempt, the bulkhead to hold slots only during real work, and an open circuit to short-circuit everything before it consumes permits. That is exactly the default; I only change it when I can explain what I want counted differently."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-http-clients">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">RestClient vs WebClient vs RestTemplate vs Feign: which do you use?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">For a Spring MVC service I use <strong>RestClient</strong> (blocking, fluent, Boot 3.2+), usually behind a declarative <strong>HTTP interface client</strong>. <strong>WebClient</strong> is for WebFlux, streaming or very large non-blocking fan-out. <strong>RestTemplate</strong> is in maintenance mode with deprecation planned, so I only keep it in legacy code. <strong>OpenFeign</strong> is feature-complete and in maintenance; Spring's own HTTP interfaces replace it without the extra Spring Cloud dependency.</p>
+      <table>
+        <thead>
+          <tr><th></th><th>RestClient</th><th>WebClient</th><th>RestTemplate</th><th>OpenFeign</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Model</td><td>Blocking</td><td>Reactive</td><td>Blocking</td><td>Blocking</td></tr>
+          <tr><td>API</td><td>Fluent</td><td>Fluent, <code>Mono</code>/<code>Flux</code></td><td>Template methods</td><td>Declarative interface</td></tr>
+          <tr><td>Declarative option</td><td>HTTP interfaces</td><td>HTTP interfaces</td><td>HTTP interfaces</td><td>Built in</td></tr>
+          <tr><td>Status</td><td>Recommended</td><td>Recommended for reactive</td><td>Maintenance</td><td>Maintenance</td></tr>
+        </tbody>
+      </table>
+      <h4>Production checklist whichever you pick</h4>
+      <ul>
+        <li>Built from Boot's injected builder (metrics + trace propagation).</li>
+        <li>Connect and read timeouts; a pooled request factory sized for your concurrency; idle eviction below the LB idle timeout.</li>
+        <li>Explicit error mapping with <code>onStatus</code> / <code>defaultStatusHandler</code> to domain exceptions.</li>
+        <li>Circuit breaker, bulkhead, and retries only for idempotent calls.</li>
+        <li>Auth: client-credentials interceptor or token relay.</li>
+      </ul>
+      <h4>Virtual threads change the calculus</h4>
+      <p>With <code>spring.threads.virtual.enabled=true</code>, blocking RestClient calls no longer pin a scarce platform thread, which removes most of the reason to adopt WebClient in an MVC app just for scalability. See <a href="/spring-boot/reactive-and-virtual-threads/#decision-guide">Reactive vs virtual threads</a>.</p>
+      <div class="ans-insight">Interview differentiator: "The client choice matters less than the configuration. I've seen more outages from a RestTemplate created with new and no timeouts than from picking the 'wrong' client. My default is an HTTP interface on top of a RestClient built from Boot's builder, with timeouts, a sized pool and a circuit breaker."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-outbox">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">How do you publish events reliably? (Orders exist without events, or events exist for rolled-back orders.)</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">That is the <strong>dual-write problem</strong>: the database and the broker cannot share a local transaction. I use the <strong>transactional outbox</strong>: in the same transaction that saves the order, insert an <code>outbox</code> row with the event. A relay (a poller with <code>FOR UPDATE SKIP LOCKED</code> or ShedLock, or Debezium CDC on the outbox table) publishes unpublished rows and marks them sent. Delivery becomes at-least-once, so consumers are idempotent.</p>
+      <h4>Why the naive options fail</h4>
+      <table>
+        <thead>
+          <tr><th>Approach</th><th>Failure</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Publish inside <code>@Transactional</code> before commit</td><td>Rollback after publish: event for an order that does not exist</td></tr>
+          <tr><td>Publish after commit</td><td>Crash or broker outage between commit and publish: order with no event</td></tr>
+          <tr><td><code>@TransactionalEventListener(AFTER_COMMIT)</code></td><td>Same as above: in-memory event lost if the JVM dies after commit</td></tr>
+          <tr><td>XA / 2PC</td><td>Most brokers and cloud services do not support it; slow and fragile</td></tr>
+        </tbody>
+      </table>
+      <h4>Implementation</h4>
+      <pre>create table outbox (
+  id uuid primary key,
+  aggregate_type varchar(50) not null,
+  aggregate_id   bigint not null,
+  event_type     varchar(100) not null,
+  payload        jsonb not null,
+  created_at     timestamptz not null,
+  published_at   timestamptz
+);
+create index outbox_unpublished on outbox (created_at) where published_at is null;</pre>
+      <p>The service code and the relay are shown in <a href="#outbox">Transactional outbox</a>. Operational points:</p>
+      <ul>
+        <li><strong>Ordering:</strong> key messages by aggregate ID; relay in <code>created_at</code> order per aggregate.</li>
+        <li><strong>Monitoring:</strong> alert on outbox lag (age of the oldest unpublished row) and relay failures.</li>
+        <li><strong>Housekeeping:</strong> delete or archive published rows on a schedule.</li>
+        <li><strong>CDC vs polling:</strong> Debezium gives low latency without polling load but adds Kafka Connect to operate; polling is simple and fine for moderate volume.</li>
+        <li><strong>Ready-made:</strong> Spring Modulith's event publication registry with <code>@Externalized</code> events.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I never trust 'save then send'. The outbox turns a distributed transaction into a local one plus an at-least-once relay, and idempotent consumers turn at-least-once into effectively-once. I also monitor outbox lag, because a stuck relay is the new failure mode the pattern introduces."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-duplicates">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">How do you handle duplicate messages?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Assume duplicates will happen: Kafka, SQS and Rabbit all give at-least-once delivery, and duplicates appear after consumer crashes, rebalances, visibility timeouts and producer retries. I make consumers <strong>idempotent</strong>: each event carries a stable ID, and the consumer records it in a <code>processed_messages</code> table with a unique constraint in the <strong>same transaction</strong> as the business change. A duplicate hits the constraint and is acknowledged and skipped.</p>
+      <h4>Techniques, strongest first</h4>
+      <ol>
+        <li><strong>Dedupe table in the same DB transaction</strong> (inbox), as in <a href="#idempotent-consumer">Idempotent consumer</a>.</li>
+        <li><strong>Naturally idempotent writes:</strong> upserts, conditional updates (<code>update orders set status='PAID' where id=? and status='PENDING'</code>), version checks.</li>
+        <li><strong>Idempotency keys on external calls:</strong> pass the event ID to the payment provider so a repeated charge request is ignored.</li>
+        <li><strong>Redis <code>SET NX</code> with TTL</strong> for side effects without a database (emails): weaker, since the key and the side effect are not atomic.</li>
+      </ol>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Deduping on broker metadata (offset, SQS receipt handle) instead of a business event ID.</li>
+        <li>Checking "exists?" and then inserting in separate steps without a unique constraint: two concurrent consumers both pass the check.</li>
+        <li>Relying on Kafka exactly-once or SQS FIFO deduplication alone: FIFO dedupes only within a 5-minute window, and Kafka transactions do not cover DB side effects.</li>
+        <li>Reducing duplicates is still worthwhile: commit offsets after processing, set the SQS visibility timeout above worst-case processing time.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Exactly-once delivery doesn't exist across system boundaries; exactly-once effect does. I get it with at-least-once delivery plus an idempotent consumer whose dedupe record commits atomically with the side effect."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-modular-monolith">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">When should you not use microservices? Why a modular monolith first?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Microservices solve organisational and scaling problems (many teams deploying independently, parts with very different scaling or availability needs) at the cost of network calls, distributed data, eventual consistency and much more operations. For a new product, a small team or an unclear domain, I start with a <strong>modular monolith</strong>: one deployable, strong module boundaries enforced by Spring Modulith, modules talking through events. I extract services later along boundaries that have proven stable.</p>
+      <h4>Signs you should not split (yet)</h4>
+      <ul>
+        <li>One or two teams; domain boundaries still moving.</li>
+        <li>Most features touch several "services" together (a distributed monolith in the making).</li>
+        <li>No platform for CI/CD per service, observability, tracing and on-call.</li>
+        <li>Strong consistency needs across what would be separate databases.</li>
+      </ul>
+      <h4>Signs it is time to extract a module</h4>
+      <ul>
+        <li>A team is blocked by others' release cadence.</li>
+        <li>A module needs different scaling (a CPU-heavy pricing engine) or a different runtime/SLA.</li>
+        <li>The module's boundary has been stable and it already communicates only by events.</li>
+      </ul>
+      <p>How Spring Modulith enforces this is in <a href="#modulith">Spring Modulith</a>.</p>
+      <div class="ans-insight">Interview differentiator: "A distributed monolith is the worst of both worlds. I'd rather have a monolith whose modules are verified in CI and communicate by events; extracting one later is a deployment change, not a rewrite."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q7-gateway">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">What are the responsibilities of an API gateway? How does rate limiting work in Spring Cloud Gateway?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The gateway is the single entry point that handles cross-cutting edge concerns: routing and path rewriting, authentication (JWT validation, token relay), rate limiting, CORS, header transformation, coarse timeouts and circuit breaking. It should stay thin: no business logic, and services still authorize every request themselves. Spring Cloud Gateway rate limiting uses the <code>RequestRateLimiter</code> filter with a Redis token bucket keyed by a <code>KeyResolver</code>.</p>
+      <h4>Rate limiting details</h4>
+      <ul>
+        <li><code>replenishRate</code>: tokens added per second (steady rate); <code>burstCapacity</code>: bucket size (allowed burst).</li>
+        <li>State in Redis, so all gateway instances share the limit; over-limit returns 429.</li>
+        <li>Key by user or API key, not only by IP (NAT puts many users behind one IP).</li>
+      </ul>
+      <h4>WebFlux vs MVC gateway</h4>
+      <p>The WebFlux variant runs on Netty; any blocking call in a custom filter stalls the event loop for all requests. The MVC variant runs on the servlet stack and pairs well with virtual threads. Pick based on the team and filter needs. See <a href="/spring-boot/reactive-and-virtual-threads/#blocking-event-loop">Blocking the event loop</a>.</p>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li>Authorization only at the gateway: any internal caller bypasses it.</li>
+        <li>Gateway retries on non-idempotent methods duplicate orders.</li>
+        <li>Aggregation logic creeping into the gateway, making it a bottleneck deployment.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The gateway enforces policies that are the same for every service: identity, quotas, CORS, routing. Anything that knows about orders or payments belongs behind it. And because of zero trust, the gateway's JWT check is an optimisation, not the security boundary."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q8-propagation">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">How do you propagate authentication and trace context between services?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><strong>Trace context</strong> propagates automatically when HTTP clients and messaging templates are built from Spring Boot's auto-configured builders: Micrometer Tracing adds W3C <code>traceparent</code> headers on the way out and continues the trace on the way in. For <strong>authentication</strong>, a service calls another either with its own identity (OAuth2 client-credentials token, via <code>OAuth2ClientHttpRequestInterceptor</code>) or on behalf of the user (forwarding the user's access token, or token relay at the gateway).</p>
+      <h4>Trace context: where it breaks</h4>
+      <ul>
+        <li>Clients created with <code>RestClient.create()</code> / <code>new RestTemplate()</code> instead of the builder.</li>
+        <li>Async boundaries (<code>@Async</code>, custom executors, <code>CompletableFuture</code>) without context propagation (Micrometer context-propagation, <code>ContextPropagatingTaskDecorator</code>).</li>
+        <li>Missing tracer bridge dependency (<code>micrometer-tracing-bridge-otel</code> or <code>-brave</code>).</li>
+        <li>Kafka: enable observation on the template and listener container (<code>spring.kafka.template.observation-enabled</code>, <code>spring.kafka.listener.observation-enabled</code>).</li>
+      </ul>
+      <h4>Auth: which token?</h4>
+      <table>
+        <thead>
+          <tr><th>Situation</th><th>Token</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Background job, service acting for itself</td><td>Client credentials, scoped to the target API</td></tr>
+          <tr><td>Downstream must authorize as the user</td><td>Forward the user's access token (audience must allow it) or token exchange</td></tr>
+          <tr><td>Browser behind a BFF / gateway</td><td>Session at the BFF; <code>TokenRelay</code> adds the access token</td></tr>
+          <tr><td>Strong service identity inside the mesh</td><td>mTLS (often in addition to tokens)</td></tr>
+        </tbody>
+      </table>
+      <p>Token flows and validation are owned by <a href="/spring-boot/jwt-oauth2-oidc/">JWT, OAuth2 and OIDC</a>; tracing setup by <a href="/spring-boot/actuator-observability/#tracing">Tracing</a>.</p>
+      <div class="ans-insight">Interview differentiator: "Both kinds of context ride on headers, so the rule is the same: never hand-build clients. Boot's builders add trace headers, and an interceptor adds the token, so every new client is correct by default."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q9-slow-dependency">
+    <summary><span class="qa-q-num">Q9</span><span class="qa-q-text">A downstream service became slow and took your service down with it. How do you design against that?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">That is a <strong>cascading failure</strong>: without timeouts, every request thread ends up waiting on the slow dependency, the pool is exhausted and healthy endpoints fail too. The defence is layered: short connect/read timeouts, a bulkhead to cap concurrent calls to that dependency, a circuit breaker with a slow-call threshold so calls fail fast, a fallback that degrades explicitly, and retries only with backoff and a total time budget.</p>
+      <h4>Layers, in the order I add them</h4>
+      <ol>
+        <li><strong>Timeouts</strong> on the client (connect 1-2 s, read from p99) and an overall deadline per request.</li>
+        <li><strong>Bulkhead</strong> per dependency so it can use at most N threads or connections.</li>
+        <li><strong>Circuit breaker</strong> with <code>slow-call-duration-threshold</code> below the read timeout.</li>
+        <li><strong>Fallback:</strong> cached value, partial response, or accept-and-reconcile (order as PENDING).</li>
+        <li><strong>Retries</strong> with jitter for idempotent calls only, inside the time budget.</li>
+        <li><strong>Async</strong> messaging for anything that does not need an immediate answer.</li>
+      </ol>
+      <p>The incident triage (thread dumps showing threads in socket read, Hikari or client pool pending) is in <a href="/spring-boot/debugging-troubleshooting/#integration-issues">Debugging: integration issues</a>.</p>
+      <div class="ans-insight">Interview differentiator: "A slow dependency is more dangerous than a dead one, because a dead one fails fast. So the first thing I check in any client is the timeout, and the first breaker setting I tune is the slow-call threshold."</div>
+    </div>
+  </details>
+</div>

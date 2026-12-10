@@ -1,320 +1,858 @@
 ---
-title: "Spring Boot CRUD Application – Layered Architecture Tutorial"
-description: "Build a complete Spring Boot CRUD application with layered architecture. Covers project setup, entity mapping, repository, service, and controller layers."
-heading: "Create Spring Boot CRUD Application"
-nav: "CRUD Application"
+title: "Your First Spring Boot App – Layered CRUD Service with DTOs & DevTools"
+description: "Build your first Spring Boot application: start.spring.io, project layout, the main class and first endpoint, a layered CRUD service with JPA, record DTOs, 201 Created and 204 responses, validation, H2 and PostgreSQL config, package-by-feature vs package-by-layer, and DevTools, Docker Compose and Testcontainers for local development."
+heading: "Your First Spring Boot App: a Layered CRUD Service"
+nav: "First App: CRUD Service"
 redirectFrom:
   - /design/pages/spring_boot/crud.html
 ---
-<div id="step">
-    <h2>Steps to create application</h2>
-    <b>Steps:</b>
-    <ol>
-        <li>Open URL:  <a href="https://start.spring.io/" rel="noopener">https://start.spring.io/</a></li>
-        <li>Select Project Type : Maven (default) or Gradle</li>
-        <li>Choose Language: Java (default), Kotlin, or Groovy</li>
-        <li>Spring Boot Version: Choose the latest stable version (e.g., 3.x.x)</li>
-        <li>Fill Project Metadata</li>
-        <li>Select Dependencies (like Spring Web, Spring Data JPA, MySQL Driver)</li><br>
-        <img src="/images/spring-start.png" alt="Spring start diagram"><br>
-        <li>Click Generate to download the .zip file.</li>
-        <li>Extract the project and open it in an IDE (IntelliJ IDEA, Eclipse, or VS Code).</li><br>
-        <img src="/images/spring-ide.png" alt="Spring ide diagram">
-    </ol>
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>start.spring.io:</strong> generates a ready project: Maven or Gradle, Java 21, Boot 3.5.x, chosen starters, Maven wrapper.</li>
+    <li><strong>Main class in the root package:</strong> <code>@SpringBootApplication</code> scans its own package and everything below it, never siblings.</li>
+    <li><strong>Maven wrapper:</strong> always build with <code>./mvnw</code> so every machine and CI uses the same Maven version.</li>
+    <li><strong>Layers:</strong> controller (HTTP) calls service (business rules, transactions) calls repository (data access).</li>
+    <li><strong>Thin controllers:</strong> parse and validate input, call one service method, map the result to a response; no business logic.</li>
+    <li><strong>Services own transactions:</strong> <code>@Transactional</code> goes on service methods, not on controllers or repositories.</li>
+    <li><strong>DTOs, not entities, in the API:</strong> Java records decouple the API contract from the database schema.</li>
+    <li><strong>Status codes:</strong> POST returns <code>201 Created</code> with a <code>Location</code> header, DELETE returns <code>204 No Content</code>, a missing id returns <code>404</code>.</li>
+    <li><strong>Constructor injection</strong> everywhere: final fields, no <code>@Autowired</code> needed with a single constructor.</li>
+    <li><strong>Package by feature</strong> (<code>user/</code>, <code>order/</code>) beats package by layer (<code>controller/</code>, <code>service/</code>) as the app grows.</li>
+    <li><strong>DevTools:</strong> fast automatic restart through a second class loader, LiveReload and dev-friendly defaults; disabled when running a packaged jar.</li>
+    <li><strong>Docker Compose support (3.1+):</strong> starts <code>compose.yaml</code> services on boot and wires their connection details automatically.</li>
+  </ul>
 </div>
+
 <hr>
 
-<div id="arch">
-    <h2>Layred Architecture in Spring Boot</h2>
-    <img src="/images/spring-layred-arch.png" alt="Spring layred arch diagram">
+<div id="create-project">
+  <h2>Create the project with start.spring.io</h2>
+  <ol>
+    <li>Open <a href="https://start.spring.io/" rel="noopener">start.spring.io</a> (also built into IntelliJ IDEA and VS Code).</li>
+    <li><strong>Project:</strong> Maven (or Gradle). <strong>Language:</strong> Java. <strong>Spring Boot:</strong> the latest stable 3.5.x (or 4.0.x for new projects that can adopt it).</li>
+    <li><strong>Metadata:</strong> group <code>com.example</code>, artifact <code>user-service</code>, packaging Jar, Java 21.</li>
+    <li><strong>Dependencies:</strong> Spring Web, Validation, Spring Data JPA, H2 Database, Actuator, Spring Boot DevTools (add PostgreSQL Driver and Docker Compose Support for the production-like setup).</li>
+  </ol>
+  <img src="/images/spring-start.png" alt="Spring start diagram">
+  <ol start="5">
+    <li>Click <strong>Generate</strong>, extract the zip and open it in your IDE (IntelliJ IDEA, Eclipse or VS Code).</li>
+  </ol>
+  <img src="/images/spring-ide.png" alt="Spring ide diagram">
+  <div class="note-box"><b>Note:</b> since Boot 2.3, <code>spring-boot-starter-web</code> no longer includes Bean Validation. Without <code>spring-boot-starter-validation</code>, <code>@Valid</code> compiles but nothing is validated.</div>
 </div>
+
 <hr>
 
-<div id="project">
-    <h2>Spring Boot project structure</h2>
-    <ul>
-        <p>
-            Here is the Spring Boot project structure based on the CRUD application using DTO, Controller, Service, Repository, Entity, and H2 Database:
-        </p>
-    <pre>        spring-boot-crud/
-        │── src/
-        │   ├── main/
-        │   │   ├── java/com/example/demo/
-        │   │   │   ├── controller/
-        │   │   │   │   ├── UserController.java
-        │   │   │   ├── dto/
-        │   │   │   │   ├── UserRequestDTO.java
-        │   │   │   │   ├── UserResponseDTO.java
-        │   │   │   ├── entity/
-        │   │   │   │   ├── User.java
-        │   │   │   ├── repository/
-        │   │   │   │   ├── UserRepository.java
-        │   │   │   ├── service/
-        │   │   │   │   ├── UserService.java
-        │   │   │   ├── DemoApplication.java
-        │   ├── resources/
-        │   │   ├── application.properties
-        │   │   ├── data.sql  (Optional: Preload Data)
-        │── pom.xml
-        │── README.md
-    </pre>
-    </ul>
+<div id="project-layout">
+  <h2>Project layout</h2>
+  <pre>user-service/
+|-- pom.xml
+|-- mvnw, mvnw.cmd, .mvn/            Maven wrapper: pins the Maven version; always use ./mvnw
+|-- compose.yaml                     optional: local PostgreSQL / Redis for dev
+'-- src/
+    |-- main/
+    |   |-- java/com/example/users/
+    |   |   |-- UserServiceApplication.java   @SpringBootApplication in the ROOT package
+    |   |   |-- user/                          package-by-feature
+    |   |   |   |-- User.java                  entity
+    |   |   |   |-- UserRepository.java
+    |   |   |   |-- UserService.java
+    |   |   |   |-- UserController.java
+    |   |   |   |-- UserRequest.java           request DTO (record)
+    |   |   |   |-- UserResponse.java          response DTO (record)
+    |   |   |   '-- UserNotFoundException.java
+    |   |   '-- config/                        cross-cutting configuration
+    |   '-- resources/
+    |       |-- application.yml
+    |       |-- application-dev.yml            profile-specific overrides
+    |       |-- db/migration/                  Flyway scripts (V1__init.sql ...)
+    |       '-- static/  templates/            only for server-rendered UIs
+    '-- test/java/com/example/users/</pre>
+  <ul>
+    <li><strong><code>src/main/resources</code></strong> is on the classpath, so <code>application.yml</code> there is picked up automatically; profiles such as <code>application-dev.yml</code> are explained on <a href="/spring-boot/externalized-configuration/#profiles">profiles</a>.</li>
+    <li><strong>Tests mirror the main package</strong> so <code>@SpringBootTest</code> and test slices find the main configuration by searching upwards.</li>
+    <li><strong>Maven directory conventions and the pom</strong> are explained on the <a href="/spring-boot/maven/">Maven page</a>.</li>
+  </ul>
 </div>
+
 <hr>
 
-<div id="code">
-    <h2>Explanation of Each Class</h2>
-    <b>Controller</b>
+<div id="main-class">
+  <h2>The main class</h2>
+  <pre>package com.example.users;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication       // @SpringBootConfiguration + @EnableAutoConfiguration + @ComponentScan
+public class UserServiceApplication {
+
+    public static void main(String[] args) {
+        SpringApplication.run(UserServiceApplication.class, args);
+    }
+}</pre>
+  <ul>
+    <li><strong><code>@ComponentScan</code> starts at this class's package</strong> (<code>com.example.users</code>) and goes down. That is why the main class must sit in the root package.</li>
+    <li><strong>Exclude an auto-configuration</strong> you don't want: <code>@SpringBootApplication(exclude = DataSourceAutoConfiguration.class)</code>.</li>
+    <li>What each meta-annotation does: <a href="/spring-boot/auto-configuration/#springbootapplication">@SpringBootApplication</a>. What <code>run()</code> does: <a href="/spring-boot/auto-configuration/#startup-flow">startup flow</a>.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> a controller in <code>com.example.api</code> (a sibling of <code>com.example.users</code>) is never scanned, so its URLs return 404 with no error at startup. Move it under the root package, or (less clean) use <code>@SpringBootApplication(scanBasePackages = "com.example")</code>. See <a href="#q5-controller-404">Q5</a>.</div>
+</div>
+
+<hr>
+
+<div id="first-endpoint">
+  <h2>First endpoint</h2>
+  <pre>package com.example.users;
+
+@RestController
+@RequestMapping("/api")
+class HelloController {
+
+    @GetMapping("/hello")
+    String hello(@RequestParam(defaultValue = "world") String name) {
+        return "Hello, " + name;
+    }
+}</pre>
+  <pre>./mvnw spring-boot:run
+curl 'localhost:8080/api/hello?name=Kiran'      # Hello, Kiran
+curl localhost:8080/actuator/health             # {"status":"UP"}
+
+# build the executable jar and run it on another port via an environment variable
+./mvnw clean package
+SERVER_PORT=9090 java -jar target/user-service-0.0.1-SNAPSHOT.jar</pre>
+  <ul>
+    <li><strong>Classes can be package-private:</strong> Spring creates beans and calls handler methods reflectively, so <code>public</code> is not required.</li>
+    <li><strong>The jar is a fat jar</strong> with every dependency inside; its layout is on <a href="/spring-boot/auto-configuration/#fat-jar">fat jar layout</a>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="layered-architecture">
+  <h2>Layered architecture</h2>
+  <img src="/images/spring-layred-arch.png" alt="Spring layred arch diagram">
+  <pre>HTTP request (JSON)
+      |
+      v
+Controller (web)        -- request DTO in, response DTO out; @Valid; status codes
+      |
+      v
+Service (business)      -- rules, orchestration, @Transactional; maps entity &lt;-&gt; DTO
+      |
+      v
+Repository (data)       -- Spring Data interface; queries
+      |
+      v
+Database                -- entities are mapped to tables</pre>
+  <table>
+    <thead>
+      <tr><th>Layer</th><th>Responsibility</th><th>Must not</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Controller</strong> (<code>@RestController</code>)</td><td>Map URL and verb, bind and validate input, call one service method, choose the status code</td><td>Contain business rules, call repositories directly, return entities</td></tr>
+      <tr><td><strong>Service</strong> (<code>@Service</code>)</td><td>Business rules, orchestration across repositories and clients, transaction boundaries, DTO mapping</td><td>Know about HTTP (<code>HttpServletRequest</code>, <code>ResponseEntity</code>)</td></tr>
+      <tr><td><strong>Repository</strong> (<code>JpaRepository</code>)</td><td>Persistence and queries</td><td>Contain business logic or own transactions for use cases</td></tr>
+      <tr><td><strong>Entity</strong> (<code>@Entity</code>)</td><td>Persistent state plus invariants that belong to the data</td><td>Leak into JSON responses</td></tr>
+      <tr><td><strong>DTO</strong> (records)</td><td>The API contract: exactly the fields a client may send or see</td><td>Carry JPA annotations or lazy associations</td></tr>
+    </tbody>
+  </table>
+  <h3>Rules senior reviewers enforce</h3>
+  <ol>
+    <li><strong>Controllers are thin:</strong> parse/validate, delegate, map to a response.</li>
+    <li><strong>Services own transactions:</strong> one use case, one transaction, on the service method (<a href="/spring-boot/transactions/">transactions</a>).</li>
+    <li><strong>Never expose JPA entities in the API:</strong> use record DTOs (see <a href="#why-dtos">why DTOs</a>).</li>
+    <li><strong>Constructor injection everywhere</strong> (<a href="/spring-boot/autowiring/#injection-types">injection styles</a>).</li>
+    <li><strong>Dependencies point one way:</strong> controller to service to repository, never back.</li>
+  </ol>
+  <p>Which stereotype annotation each layer uses and what extra behavior <code>@Repository</code> brings is on <a href="/spring-boot/stereotype-annotations/">stereotype annotations</a>.</p>
+
+  <div id="why-dtos">
+    <h3>Why DTOs instead of entities</h3>
     <ul>
-        <p>
-            Handles HTTP requests.
-        </p>
-        <pre>            import com.preparationzone.learnspringboot.dto.UserRequestDTO;
-            import com.preparationzone.learnspringboot.dto.UserResponseDTO;
-            import com.preparationzone.learnspringboot.service.UserService;
-            import jakarta.validation.Valid;
-            import org.springframework.beans.factory.annotation.Autowired;
-            import org.springframework.web.bind.annotation.*;
-            
-            import java.util.List;
-            
-            @RestController
-            @RequestMapping("/api/users")
-            public class UserController {
-                @Autowired
-                private UserService userService;
-            
-                // Create User
-                @PostMapping
-                public UserResponseDTO createUser(@Valid @RequestBody UserRequestDTO userRequestDTO) {
-                    return userService.createUser(userRequestDTO);
-                }
-            
-                // Get All Users
-                @GetMapping
-                public List<userresponsedto> getAllUsers() {
-                    return userService.getAllUsers();
-                }
-            
-                // Get User by ID
-                @GetMapping("/{id}")
-                public UserResponseDTO getUserById(@PathVariable Long id) {
-                    return userService.getUserById(id);
-                }
-            
-                // Update User
-                @PutMapping("/{id}")
-                public UserResponseDTO updateUser(@PathVariable Long id, @Valid @RequestBody UserRequestDTO userRequestDTO) {
-                    return userService.updateUser(id, userRequestDTO);
-                }
-            
-                // Delete User
-                @DeleteMapping("/{id}")
-                public void deleteUser(@PathVariable Long id) {
-                    userService.deleteUser(id);
-                }
-            }
-            
-            
-        </userresponsedto></pre>
+      <li><strong>No lazy-loading surprises:</strong> serializing an entity touches lazy associations outside the transaction, causing <code>LazyInitializationException</code> or hidden N+1 queries.</li>
+      <li><strong>No accidental exposure:</strong> new columns (password hash, internal flags) don't silently appear in responses, and clients cannot mass-assign fields such as <code>id</code> or <code>role</code>.</li>
+      <li><strong>Independent evolution:</strong> you can rename a column or split a table without breaking API clients.</li>
+      <li><strong>No serialization loops:</strong> bidirectional relationships don't recurse infinitely in Jackson.</li>
+      <li><strong>Different shapes per use case:</strong> the create request has no <code>id</code>, the response has no password.</li>
     </ul>
-    <hr class="thin-line">
+    <p>More on DTOs and response types in controllers: <a href="/spring-boot/controller-annotations/#dtos">controller annotations: DTOs</a>.</p>
+  </div>
+</div>
 
-    <b>DTO's</b>
+<hr>
+
+<div id="package-structure">
+  <h2>Package by feature vs package by layer</h2>
+  <pre>Package by layer                      Package by feature
+com.example.users                     com.example.shop
+|-- controller/                       |-- user/
+|   |-- UserController                |   |-- UserController
+|   '-- OrderController               |   |-- UserService
+|-- service/                          |   |-- UserRepository
+|   |-- UserService                   |   '-- User
+|   '-- OrderService                  |-- order/
+|-- repository/                       |   |-- OrderController
+'-- entity/                           |   |-- OrderService
+                                      |   '-- ...
+                                      '-- config/</pre>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>By layer</th><th>By feature</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Changing one feature</td><td>Touches four packages</td><td>Touches one package</td></tr>
+      <tr><td>Encapsulation</td><td>Everything must be <code>public</code> to cross packages</td><td>Repository and entity can be package-private; only the service API is public</td></tr>
+      <tr><td>Finding code</td><td>Easy in tiny apps</td><td>Scales: the folder tree reads like the domain</td></tr>
+      <tr><td>Extracting a microservice</td><td>Hard, the feature is spread out</td><td>Move one package</td></tr>
+      <tr><td>Tooling</td><td>-</td><td>Spring Modulith can verify module boundaries (<a href="/spring-boot/spring-cloud-microservices/#modulith">Modulith</a>)</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview tip:</b> "Package by layer groups code by what it is; package by feature groups code by what it does. I start feature-first so each package can hide its repository and entities, which is the cheapest way to get a modular monolith that can be split later."</div>
+</div>
+
+<hr>
+
+<div id="crud-walkthrough">
+  <h2>Building the CRUD service</h2>
+
+  <div id="entity">
+    <h3>Entity</h3>
+    <pre>package com.example.users.user;
+
+import jakarta.persistence.*;
+
+@Entity
+@Table(name = "users")               // "user" is a reserved word in PostgreSQL and H2
+public class User {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(nullable = false)
+    private String name;
+
+    @Column(nullable = false, unique = true)
+    private String email;
+
+    protected User() { }             // required by JPA, not for application code
+
+    public User(String name, String email) {
+        this.name = name;
+        this.email = email;
+    }
+
+    void update(String name, String email) {    // intention-revealing method instead of public setters
+        this.name = name;
+        this.email = email;
+    }
+
+    public Long getId()      { return id; }
+    public String getName()  { return name; }
+    public String getEmail() { return email; }
+}</pre>
+    <p>Lombok <code>@Getter</code> is fine on entities; avoid <code>@Data</code> because its generated <code>equals</code>/<code>hashCode</code>/<code>toString</code> touch every field, including lazy associations (<a href="/spring-boot/spring-data-jpa/#equals-hashcode">entity equals/hashCode</a>).</p>
+  </div>
+
+  <div id="repository">
+    <h3>Repository</h3>
+    <pre>package com.example.users.user;
+
+import org.springframework.data.jpa.repository.JpaRepository;
+import java.util.Optional;
+
+interface UserRepository extends JpaRepository&lt;User, Long&gt; {    // package-private: only UserService uses it
+
+    Optional&lt;User&gt; findByEmail(String email);
+
+    boolean existsByEmail(String email);
+}</pre>
+    <p>Spring Data generates the implementation at startup from the method names. How that works, and queries beyond derived methods, is on <a href="/spring-boot/spring-data-jpa/#repositories">Spring Data repositories</a>.</p>
+  </div>
+
+  <div id="dtos">
+    <h3>DTOs as records, with validation</h3>
+    <pre>// UserRequest.java
+package com.example.users.user;
+
+import jakarta.validation.constraints.Email;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
+
+public record UserRequest(
+        @NotBlank @Size(max = 100) String name,
+        @NotBlank @Email String email) {
+}
+
+// UserResponse.java
+public record UserResponse(Long id, String name, String email) {
+
+    static UserResponse from(User user) {        // mapping lives next to the DTO
+        return new UserResponse(user.getId(), user.getName(), user.getEmail());
+    }
+}</pre>
     <ul>
-        <p>
-            Used to transfer request and response data.
-        </p>
-        <b>UserRequestDTO</b>
-        <pre>            import jakarta.validation.constraints.Email;
-            import jakarta.validation.constraints.NotBlank;
-            import lombok.Getter;
-            import lombok.Setter;
-            
-            @Getter
-            @Setter
-            public class UserRequestDTO {
-                @NotBlank(message = "Name is required")
-                private String name;
-            
-                @NotBlank(message = "Email is required")
-                @Email(message = "Invalid email format")
-                private String email;
-            }
-        </pre><br>
-        <b>UserResponseDTO</b>
-        <pre>            import lombok.AllArgsConstructor;
-            import lombok.Getter;
-            import lombok.Setter;
-
-            @Getter
-            @Setter
-            @AllArgsConstructor
-            public class UserResponseDTO {
-                private Long id;
-                private String name;
-                private String email;
-            }
-        </pre>
+      <li><strong>Records</strong> are immutable and give <code>equals</code>, <code>hashCode</code> and <code>toString</code> for free; Jackson (2.12+) binds them through the canonical constructor.</li>
+      <li><strong>Mapping options:</strong> a static factory on the DTO (above), a small mapper class, or MapStruct for many large DTOs. Keep mapping out of controllers.</li>
+      <li>Constraint annotations, groups and custom validators: <a href="/spring-boot/input-validation/">input validation</a>.</li>
     </ul>
-    <hr class="thin-line">
+  </div>
 
-    <b>Entity Class</b>
+  <div id="not-found">
+    <h3>A not-found exception</h3>
+    <pre>package com.example.users.user;
+
+public class UserNotFoundException extends RuntimeException {
+
+    public UserNotFoundException(long id) {
+        super("User " + id + " not found");
+    }
+}
+
+// DuplicateEmailException.java: same shape, mapped to 409 Conflict
+public class DuplicateEmailException extends RuntimeException {
+
+    public DuplicateEmailException(String email) {
+        super("Email already registered: " + email);
+    }
+}</pre>
+    <p>The service throws it; a global <code>@RestControllerAdvice</code> turns it into a <code>404</code> with an RFC 9457 <code>ProblemDetail</code> body. The handler code is on <a href="/spring-boot/exception-handling/#controller-advice">exception handling: @ControllerAdvice</a>. Without a handler, the exception becomes a <code>500</code>.</p>
+  </div>
+
+  <div id="service">
+    <h3>Service</h3>
+    <pre>package com.example.users.user;
+
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import java.util.List;
+
+@Service
+@Transactional(readOnly = true)                  // default for queries; writes override below
+public class UserService {
+
+    private final UserRepository repository;
+
+    public UserService(UserRepository repository) {   // constructor injection, no @Autowired
+        this.repository = repository;
+    }
+
+    @Transactional
+    public UserResponse create(UserRequest request) {
+        if (repository.existsByEmail(request.email())) {
+            throw new DuplicateEmailException(request.email());    // mapped to 409 by the advice
+        }
+        User saved = repository.save(new User(request.name(), request.email()));
+        return UserResponse.from(saved);
+    }
+
+    public List&lt;UserResponse&gt; findAll() {
+        return repository.findAll().stream().map(UserResponse::from).toList();
+    }
+
+    public UserResponse findById(long id) {
+        return repository.findById(id)
+                .map(UserResponse::from)
+                .orElseThrow(() -&gt; new UserNotFoundException(id));
+    }
+
+    @Transactional
+    public UserResponse update(long id, UserRequest request) {
+        User user = repository.findById(id).orElseThrow(() -&gt; new UserNotFoundException(id));
+        user.update(request.name(), request.email());   // managed entity: dirty checking flushes at commit
+        return UserResponse.from(user);
+    }
+
+    @Transactional
+    public void delete(long id) {
+        if (!repository.existsById(id)) {
+            throw new UserNotFoundException(id);      // Spring Data 3 deleteById ignores unknown ids silently
+        }
+        repository.deleteById(id);
+    }
+}</pre>
     <ul>
-        <p>Defines the database structure.</p>
-        <pre>            import jakarta.persistence.*;
-            import lombok.*;
-            
-            @Entity
-            @Table(name = "users")
-            @Getter
-            @Setter
-            @NoArgsConstructor
-            @AllArgsConstructor
-            public class User {
-                @Id
-                @GeneratedValue(strategy = GenerationType.IDENTITY)
-                private Long id;
-            
-                @Column(nullable = false)
-                private String name;
-            
-                @Column(nullable = false, unique = true)
-                private String email;
-            }
-        </pre>
+      <li><strong>No <code>save()</code> in <code>update</code>:</strong> the entity loaded in the transaction is managed, so Hibernate writes the change at commit (<a href="/spring-boot/spring-data-jpa/#persistence-context">persistence context</a>).</li>
+      <li><strong>The <code>existsByEmail</code> check is not enough on its own:</strong> two concurrent requests can both pass it. The <code>unique</code> constraint is the real guard; translate its <code>DataIntegrityViolationException</code> to 409 as well.</li>
+      <li><strong><code>findAll()</code> without paging</strong> is fine for a demo, not for a real table; use <code>Pageable</code> (<a href="/spring-boot/rest-api-design/#pagination">pagination</a>).</li>
     </ul>
-    <hr class="thin-line">
+  </div>
 
-    <b>Repository Layer</b>
+  <div id="controller">
+    <h3>Controller</h3>
+    <pre>package com.example.users.user;
+
+import jakarta.validation.Valid;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
+import java.net.URI;
+import java.util.List;
+
+@RestController
+@RequestMapping("/api/users")
+class UserController {
+
+    private final UserService service;
+
+    UserController(UserService service) {
+        this.service = service;
+    }
+
+    @PostMapping
+    ResponseEntity&lt;UserResponse&gt; create(@Valid @RequestBody UserRequest request) {
+        UserResponse created = service.create(request);
+        URI location = ServletUriComponentsBuilder.fromCurrentRequest()
+                .path("/{id}").buildAndExpand(created.id()).toUri();
+        return ResponseEntity.created(location).body(created);     // 201 + Location: /api/users/42
+    }
+
+    @GetMapping
+    List&lt;UserResponse&gt; findAll() {
+        return service.findAll();                                  // 200
+    }
+
+    @GetMapping("/{id}")
+    UserResponse findById(@PathVariable long id) {
+        return service.findById(id);                               // 200, or 404 via the advice
+    }
+
+    @PutMapping("/{id}")
+    UserResponse update(@PathVariable long id, @Valid @RequestBody UserRequest request) {
+        return service.update(id, request);
+    }
+
+    @DeleteMapping("/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)                         // 204, empty body
+    void delete(@PathVariable long id) {
+        service.delete(id);
+    }
+}</pre>
     <ul>
-        <p>
-            Handles database operations.
-        </p>
-        <pre>            import com.preparationzone.learnspringboot.entity.User;
-            import org.springframework.data.jpa.repository.JpaRepository;
-            import java.util.Optional;
-            
-            public interface UserRepository extends JpaRepository<user, long=""> {
-                Optional<user> findByEmail(String email);
-            }
-        </user></user,></pre>
+      <li><strong><code>@Valid</code></strong> on <code>@RequestBody</code> triggers Bean Validation; a failure throws <code>MethodArgumentNotValidException</code>, which Boot maps to 400 (<a href="/spring-boot/input-validation/#error-responses">validation error responses</a>).</li>
+      <li><strong>Why 201 + Location and 204:</strong> <a href="/spring-boot/rest-api-design/#status-codes">status codes</a> and <a href="/spring-boot/controller-annotations/#q3-201-created">returning 201 Created</a>.</li>
     </ul>
-    <hr class="thin-line">
+    <div class="warn-box"><b>Pitfall:</b> <code>@PathVariable long id</code> without an explicit name relies on the <code>-parameters</code> compiler flag. <code>spring-boot-starter-parent</code> sets it; with a custom parent you must enable it yourself, otherwise Spring Framework 6.1+ fails to resolve the parameter name at runtime.</div>
+  </div>
+</div>
 
-    <b>Service Layer</b>
+<hr>
+
+<div id="configuration">
+  <h2>Configuration: H2 for the demo, PostgreSQL for real</h2>
+  <pre># src/main/resources/application.yml
+spring:
+  application:
+    name: user-service
+  datasource:
+    url: jdbc:h2:mem:usersdb          # in-memory, wiped on restart
+    username: sa
+    password:
+  jpa:
+    hibernate:
+      ddl-auto: create-drop           # demo only; Boot's default for embedded databases
+    open-in-view: false               # no lazy loading from the web layer
+  h2:
+    console:
+      enabled: true                   # http://localhost:8080/h2-console, JDBC URL jdbc:h2:mem:usersdb
+
+logging:
+  level:
+    org.hibernate.SQL: debug          # see generated SQL; better than spring.jpa.show-sql</pre>
+  <ul>
+    <li><strong>No dialect setting:</strong> Hibernate 6 detects the dialect from the JDBC connection. Setting <code>spring.jpa.database-platform</code> to <code>H2Dialect</code> is unnecessary and logs a deprecation warning.</li>
+    <li><strong>No driver class:</strong> Boot derives it from the URL.</li>
+    <li><strong><code>open-in-view: false</code>:</strong> Boot enables it by default and warns at startup; why to turn it off is on <a href="/spring-boot/transactions/#open-session-in-view">Open Session in View</a>.</li>
+  </ul>
+  <h3>Switching to PostgreSQL</h3>
+  <pre>&lt;dependency&gt;
+  &lt;groupId&gt;org.postgresql&lt;/groupId&gt;
+  &lt;artifactId&gt;postgresql&lt;/artifactId&gt;
+  &lt;scope&gt;runtime&lt;/scope&gt;               &lt;!-- version managed by the Boot BOM --&gt;
+&lt;/dependency&gt;</pre>
+  <pre>spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5432/users
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}          # from the environment or a secret store, never committed
+  jpa:
+    hibernate:
+      ddl-auto: validate              # schema comes from Flyway migrations, Hibernate only checks it</pre>
+  <div class="warn-box"><b>Pitfall:</b> <code>ddl-auto: update</code> (used in many tutorials) is not a migration tool: it never drops or renames columns and can't be reviewed. Use Flyway or Liquibase for any shared database (<a href="/spring-boot/spring-data-jpa/#schema-migrations">schema migrations</a>), and keep H2 for demos only, since its SQL dialect differs from PostgreSQL. For tests use Testcontainers.</div>
+</div>
+
+<hr>
+
+<div id="run-and-test">
+  <h2>Run and test the API</h2>
+  <pre>./mvnw spring-boot:run
+
+curl -i -X POST localhost:8080/api/users \
+     -H 'Content-Type: application/json' \
+     -d '{"name":"Asha","email":"asha@example.com"}'
+# HTTP/1.1 201
+# Location: http://localhost:8080/api/users/1
+# {"id":1,"name":"Asha","email":"asha@example.com"}
+
+curl localhost:8080/api/users            # 200 [ ... ]
+curl -i localhost:8080/api/users/99      # 404
+curl -i -X PUT localhost:8080/api/users/1 -H 'Content-Type: application/json' \
+     -d '{"name":"Asha R","email":"asha@example.com"}'           # 200
+curl -i -X DELETE localhost:8080/api/users/1                     # 204
+curl -i -X POST localhost:8080/api/users -H 'Content-Type: application/json' \
+     -d '{"name":"","email":"not-an-email"}'                     # 400</pre>
+  <table>
+    <thead>
+      <tr><th>Endpoint</th><th>Success</th><th>Errors</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>POST /api/users</code></td><td>201 + <code>Location</code></td><td>400 invalid, 409 duplicate email</td></tr>
+      <tr><td><code>GET /api/users</code></td><td>200</td><td>-</td></tr>
+      <tr><td><code>GET /api/users/{id}</code></td><td>200</td><td>404</td></tr>
+      <tr><td><code>PUT /api/users/{id}</code></td><td>200</td><td>400, 404, 409</td></tr>
+      <tr><td><code>DELETE /api/users/{id}</code></td><td>204</td><td>404</td></tr>
+    </tbody>
+  </table>
+  <p>Automated tests for each layer (<code>@WebMvcTest</code> for the controller, <code>@DataJpaTest</code> for the repository, plain unit tests for the service) are on the <a href="/spring-boot/testing/">testing page</a>.</p>
+</div>
+
+<hr>
+
+<div id="request-flow">
+  <h2>How a request flows through the layers</h2>
+  <pre>POST /api/users {"name":"Asha","email":"asha@example.com"}
+ |
+ |- Tomcat worker thread takes the request          (one thread per request)
+ |- servlet filters (security, logging)
+ |- DispatcherServlet finds UserController.create
+ |- Jackson converts JSON -&gt; UserRequest; @Valid runs Bean Validation   (fail: 400)
+ |- UserController.create -&gt; userService.create(request)
+ |     transaction proxy opens a transaction
+ |     |- repository.existsByEmail -&gt; SELECT
+ |     |- repository.save(new User(...)) -&gt; INSERT
+ |     |- UserResponse.from(saved)
+ |     transaction proxy commits                      (exception: rollback)
+ |- controller builds 201 + Location
+ '- Jackson writes UserResponse as JSON</pre>
+  <ul>
+    <li><strong>The service bean you call is a proxy:</strong> <code>@Transactional</code> works because Spring injected a proxy that starts and commits the transaction around the method.</li>
+    <li><strong>Exceptions travel up</strong> from service to controller to the <code>DispatcherServlet</code>, where the <code>@RestControllerAdvice</code> turns them into a response.</li>
+    <li>The servlet-container part is on <a href="/spring-boot/servlets/#thread-per-request">thread per request</a>; the <code>DispatcherServlet</code> part on <a href="/spring-boot/spring-mvc-internals/#request-flow">Spring MVC request flow</a>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="devtools">
+  <h2>DevTools and developer experience</h2>
+  <pre>&lt;dependency&gt;
+  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-boot-devtools&lt;/artifactId&gt;
+  &lt;scope&gt;runtime&lt;/scope&gt;
+  &lt;optional&gt;true&lt;/optional&gt;       &lt;!-- not passed on to modules that depend on this one --&gt;
+&lt;/dependency&gt;</pre>
+  <h3>What DevTools does</h3>
+  <ul>
+    <li><strong>Automatic restart:</strong> when a file on the classpath changes (your IDE recompiles a class), the app restarts in about a second.</li>
+    <li><strong>Why it is fast, two class loaders:</strong> a <em>base</em> class loader holds the jars that don't change (Spring, Hibernate); a <em>restart</em> class loader holds your classes. On restart only the restart class loader is thrown away and recreated, so libraries are not reloaded.</li>
+    <li><strong>Static resources don't restart:</strong> changes under <code>static/</code>, <code>public/</code> and <code>templates/</code> are excluded from restart by default.</li>
+    <li><strong>LiveReload:</strong> an embedded LiveReload server tells a browser extension to refresh the page when resources change.</li>
+    <li><strong>Dev-friendly property defaults:</strong> template caching off (Thymeleaf, FreeMarker), the H2 console on, more detail logged for web errors.</li>
+    <li><strong>Global settings</strong> in <code>~/.config/spring-boot/spring-boot-devtools.yml</code> apply to every project on your machine.</li>
+  </ul>
+  <h3>Restart vs reload</h3>
+  <table>
+    <thead>
+      <tr><th></th><th>Restart (DevTools)</th><th>Reload / hot swap (JRebel, IDE HotSwap)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>What happens</td><td>Application context is recreated in a new class loader</td><td>Classes are replaced inside the running JVM</td></tr>
+      <tr><td>State</td><td>Lost (in-memory H2 is wiped, sessions gone)</td><td>Kept</td></tr>
+      <tr><td>Handles new beans, changed annotations</td><td>Yes</td><td>JVM HotSwap: only method bodies; JRebel: much more</td></tr>
+      <tr><td>Speed</td><td>Seconds</td><td>Instant</td></tr>
+    </tbody>
+  </table>
+  <h3>Why it never runs in production</h3>
+  <ul>
+    <li><strong>Automatically disabled</strong> when the app is launched from a packaged jar with <code>java -jar</code> or from a custom class loader: Boot treats that as a production run.</li>
+    <li><strong>Excluded from the fat jar:</strong> the <code>repackage</code> goal leaves DevTools out by default, and <code>&lt;optional&gt;</code> (Maven) or the <code>developmentOnly</code> configuration (Gradle) stops it leaking to other modules.</li>
+    <li><strong>It would hurt there anyway:</strong> restarts on classpath changes, disabled caching and an open LiveReload port.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> objects deserialized by a library loaded in the base class loader (some caches, serialization frameworks) can hit a <code>ClassCastException</code> "X cannot be cast to X" after a restart, because the same class now exists in two class loaders. Disable restart for that case (<code>spring.devtools.restart.enabled=false</code>) or include the library in the restart class loader.</div>
+
+  <div id="docker-compose">
+    <h3>Docker Compose support (Boot 3.1+)</h3>
+    <pre># compose.yaml in the project root
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: users
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: secret
+    ports:
+      - "5432"</pre>
     <ul>
-        <p>
-            Implements business logic.
-        </p>
-        <pre>            import com.preparationzone.learnspringboot.dto.UserRequestDTO;
-            import com.preparationzone.learnspringboot.dto.UserResponseDTO;
-            import com.preparationzone.learnspringboot.entity.User;
-            import com.preparationzone.learnspringboot.repository.UserRepository;
-            import org.springframework.beans.factory.annotation.Autowired;
-            import org.springframework.stereotype.Service;
-            
-            import java.util.List;
-            import java.util.stream.Collectors;
-            
-            @Service
-            public class UserService {
-                @Autowired
-                private UserRepository userRepository;
-            
-                // Create User
-                public UserResponseDTO createUser(UserRequestDTO userRequestDTO) {
-                    User user = new User();
-                    user.setName(userRequestDTO.getName());
-                    user.setEmail(userRequestDTO.getEmail());
-                    user = userRepository.save(user);
-                    return new UserResponseDTO(user.getId(), user.getName(), user.getEmail());
-                }
-            
-                // Get All Users
-                public List&lt;UserResponseDTO&gt; getAllUsers() {
-                    return userRepository.findAll()
-                            .stream()
-                            .map(user -&gt; new UserResponseDTO(user.getId(), user.getName(), user.getEmail()))
-                            .collect(Collectors.toList());
-                }
-            
-                // Get User by ID
-                public UserResponseDTO getUserById(Long id) {
-                    User user = userRepository.findById(id)
-                            .orElseThrow(() -&gt; new RuntimeException("User not found"));
-                    return new UserResponseDTO(user.getId(), user.getName(), user.getEmail());
-                }
-            
-                // Update User
-                public UserResponseDTO updateUser(Long id, UserRequestDTO userRequestDTO) {
-                    User user = userRepository.findById(id)
-                            .orElseThrow(() -&gt; new RuntimeException("User not found"));
-                    user.setName(userRequestDTO.getName());
-                    user.setEmail(userRequestDTO.getEmail());
-                    userRepository.save(user);
-                    return new UserResponseDTO(user.getId(), user.getName(), user.getEmail());
-                }
-            
-                // Delete User
-                public void deleteUser(Long id) {
-                    userRepository.deleteById(id);
-                }
-            }
-        </pre>
+      <li>Add <code>spring-boot-docker-compose</code> (optional / <code>developmentOnly</code>). On startup Boot runs <code>docker compose up</code>, waits for the containers, and stops them on shutdown.</li>
+      <li><strong>Connection details are wired automatically:</strong> Boot recognizes the <code>postgres</code> image and creates the connection details bean, so no <code>spring.datasource.url</code> is needed for local runs.</li>
+      <li>Skipped in tests by default, and not active in a packaged jar.</li>
     </ul>
-    <hr class="thin-line">
+  </div>
 
-    <b>Main Application Class</b>
-    <ul>
-        <pre>            import org.springframework.boot.SpringApplication;
-            import org.springframework.boot.autoconfigure.SpringBootApplication;
-            
-            @SpringBootApplication
-            public class LearnspringbootApplication {
-            
-                public static void main(String[] args) {
-                    SpringApplication.run(LearnspringbootApplication.class, args);
-                }
-            
-            }
-        </pre>
-    </ul>
-    <hr class="thin-line">
+  <div id="testcontainers-dev">
+    <h3>Testcontainers at development time</h3>
+    <pre>// src/test/java: a dev-time entry point that starts real dependencies in containers
+@TestConfiguration(proxyBeanMethods = false)
+class ContainersConfig {
 
-    <b>application.properties</b>
-    <ul>
-        <pre>        # H2 Database Configuration
-        spring.datasource.url=jdbc:h2:mem:testdb
-        spring.datasource.driverClassName=org.h2.Driver
-        spring.datasource.username=sa
-        spring.datasource.password=
-        spring.jpa.database-platform=org.hibernate.dialect.H2Dialect
-        spring.jpa.hibernate.ddl-auto=update
-        spring.h2.console.enabled=true
+    @Bean
+    @ServiceConnection                       // Boot reads URL, user and password from the container
+    PostgreSQLContainer&lt;?&gt; postgres() {
+        return new PostgreSQLContainer&lt;&gt;("postgres:17");
+    }
+}
 
-        # Show SQL Queries
-        spring.jpa.show-sql=true
+public class TestUserServiceApplication {
+    public static void main(String[] args) {
+        SpringApplication.from(UserServiceApplication::main)
+                .with(ContainersConfig.class)
+                .run(args);
+    }
+}
+// run with ./mvnw spring-boot:test-run   (Gradle: ./gradlew bootTestRun)</pre>
+    <p>The same <code>ContainersConfig</code> is reused by integration tests, so dev and test run against the same database version. Details: <a href="/spring-boot/testing/#testcontainers">Testcontainers</a>.</p>
+  </div>
+</div>
 
-        server.port=8081
-        </pre>
-    </ul>
-    <hr class="thin-line">
+<hr>
 
-    <b>How to run and test</b>
-    <ul>
-        <li><b>Run command : </b></li>
-        <pre>            $ mvn spring-boot:run
-        </pre>
-        <li><b>H2 Console URL: http://localhost:8081/h2-console</b></li>
-        <li><b>JDBC URL: jdbc:h2:mem:testdb</b></li>
-        <li><b>Access API Endpoints:</b></li>
-        <ul>
-            <pre>        POST /api/users
-        GET /api/users
-        PUT /api/users/{id}
-        DELETE /api/users/{id}
-            </pre>
-        </ul>
-    </ul>
+<div id="cheat-sheet">
+  <h2>Cheat sheet</h2>
+  <table>
+    <thead>
+      <tr><th>Item</th><th>One-liner</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Main class</td><td>Root package; scans its package and below</td></tr>
+      <tr><td><code>./mvnw spring-boot:run</code></td><td>Run from source</td></tr>
+      <tr><td><code>./mvnw clean package</code> + <code>java -jar</code></td><td>Build and run the fat jar</td></tr>
+      <tr><td><code>SERVER_PORT=9090</code></td><td>Change port via environment variable</td></tr>
+      <tr><td>Controller</td><td>HTTP mapping, <code>@Valid</code>, status codes; no business logic</td></tr>
+      <tr><td>Service</td><td>Business rules, <code>@Transactional</code>, DTO mapping</td></tr>
+      <tr><td>Repository</td><td><code>JpaRepository&lt;User, Long&gt;</code>, derived queries</td></tr>
+      <tr><td>DTO</td><td>Java record; never return entities</td></tr>
+      <tr><td>POST / DELETE</td><td>201 + <code>Location</code> / 204</td></tr>
+      <tr><td>Missing resource</td><td>Throw a not-found exception, map to 404 in the advice</td></tr>
+      <tr><td><code>ddl-auto</code></td><td><code>create-drop</code> for demos, <code>validate</code> + Flyway for real</td></tr>
+      <tr><td>DevTools</td><td>Restart class loader, LiveReload; off in packaged jars</td></tr>
+      <tr><td><code>spring-boot-docker-compose</code></td><td>Starts <code>compose.yaml</code>, wires connection details</td></tr>
+      <tr><td><code>spring-boot:test-run</code></td><td>Run the app with Testcontainers dependencies</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#create-project">Which dependencies do you pick on start.spring.io for a REST service, and why do you need the validation starter?</a></li>
+    <li><a href="#project-layout">What does a standard Spring Boot project layout look like, and what is the Maven wrapper for?</a></li>
+    <li><a href="#main-class">Why must the main class be in the root package?</a></li>
+    <li><a href="#q5-controller-404">A new controller returns 404 with no error. What do you check?</a></li>
+    <li><a href="#first-endpoint">How do you run the jar on port 9090 using an environment variable?</a></li>
+    <li><a href="#layered-architecture">What is each layer responsible for, and what must it not do?</a></li>
+    <li><a href="#q1-request-flow">Trace a POST request through the controller, service and repository.</a></li>
+    <li><a href="#q2-why-dtos">Why are DTOs preferred over returning entities?</a></li>
+    <li><a href="#q3-package-structure">Package by feature or package by layer: which and why?</a></li>
+    <li><a href="#q6-transactions-in-service">Why do transactions belong on the service layer?</a></li>
+    <li><a href="#controller">What should POST and DELETE return, and how do you build the Location header?</a></li>
+    <li><a href="#service">Why doesn't the update method call <code>save()</code>?</a></li>
+    <li><a href="#service">Is an <code>existsByEmail</code> check enough to prevent duplicates?</a></li>
+    <li><a href="#configuration">Why is <code>ddl-auto: update</code> a bad idea outside demos?</a></li>
+    <li><a href="#q4-devtools">What does DevTools do, and why is it not in production?</a></li>
+    <li><a href="#devtools">What is the difference between restart and reload?</a></li>
+    <li><a href="#docker-compose">How does Docker Compose support remove local datasource configuration?</a></li>
+    <li><a href="#testcontainers-dev">How do you run the app locally against a real PostgreSQL with Testcontainers?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="crud-application-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q1-request-flow">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">How does a request flow through the controller, service and repository layers?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A Tomcat worker thread receives the request, runs the servlet filters and hands it to the <code>DispatcherServlet</code>, which finds the controller method, converts the JSON body into a request DTO and validates it. The controller calls one service method through a transactional proxy; the service applies business rules and calls repositories, which issue SQL in that transaction. The service maps the entity to a response DTO, the proxy commits, and the controller returns it with the right status while Jackson serializes it. All of this happens on the same thread.</p>
+      <h4>Where each concern sits</h4>
+      <table>
+        <thead>
+          <tr><th>Step</th><th>Component</th><th>Failure becomes</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>JSON to DTO</td><td>Jackson message converter</td><td>400 (malformed JSON)</td></tr>
+          <tr><td>Validation</td><td><code>@Valid</code> + Bean Validation</td><td>400 with field errors</td></tr>
+          <tr><td>Business rule</td><td>Service</td><td>409 / 422 via the advice</td></tr>
+          <tr><td>Transaction</td><td>Proxy around the service</td><td>Rollback on runtime exception</td></tr>
+          <tr><td>Not found</td><td>Service throws <code>UserNotFoundException</code></td><td>404 via the advice</td></tr>
+          <tr><td>Response</td><td>Controller + Jackson</td><td>201 / 200 / 204</td></tr>
+        </tbody>
+      </table>
+      <h4>Why the thread matters</h4>
+      <ul>
+        <li>The transaction and the security context are bound to the current thread, so they are visible in every layer without being passed around.</li>
+        <li>A slow repository call holds a Tomcat thread and a database connection for its whole duration.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I describe it as three boundaries: the HTTP boundary in the controller, the transaction boundary on the service proxy, and the persistence boundary in the repository. Knowing that the service is a proxy explains both why @Transactional works there and why calling another @Transactional method on this from inside the service doesn't."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q2-why-dtos">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">Why use DTOs instead of returning JPA entities from controllers?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">An entity models the database; a DTO models the API contract. Returning entities couples clients to your schema, can leak fields you never meant to expose, lets clients mass-assign fields like <code>id</code> or <code>role</code>, and makes Jackson trigger lazy loading outside the transaction (<code>LazyInitializationException</code> or hidden N+1 queries) or recurse through bidirectional relations. Record DTOs fix all of that and make the contract explicit and immutable.</p>
+      <h4>Wrong vs right</h4>
+      <pre>// Wrong: entity in, entity out
+@PostMapping
+User create(@RequestBody User user) {          // client can send "id" or "role"
+    return repository.save(user);              // response includes every column, lazy fields...
+}
+
+// Right: separate request and response shapes
+@PostMapping
+ResponseEntity&lt;UserResponse&gt; create(@Valid @RequestBody UserRequest request) { ... }
+
+public record UserRequest(@NotBlank String name, @NotBlank @Email String email) { }
+public record UserResponse(Long id, String name, String email) { }</pre>
+      <h4>Trade-offs</h4>
+      <ul>
+        <li><strong>Mapping code:</strong> a static factory per DTO is enough for small services; MapStruct generates mappers at compile time for large ones.</li>
+        <li><strong>Where to map:</strong> in the service (so the transaction is still open when lazy fields are read) or in a dedicated mapper called by the service.</li>
+        <li><strong>Read-heavy endpoints</strong> can skip entities entirely with Spring Data projections (<a href="/spring-boot/spring-data-jpa/#projections">projections</a>).</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The strongest argument isn't lazy loading, it's change independence: with DTOs I can refactor the schema without a coordinated client release, and a new sensitive column can never leak because the response type has to change explicitly."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q3-package-structure">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">Package by feature or package by layer: which do you choose and why?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">For anything beyond a toy app I package by feature: <code>user/</code>, <code>order/</code>, <code>payment/</code>, each containing its controller, service, repository, entity and DTOs. A change to one feature touches one package, and Java's package-private visibility lets each feature hide its repository and entities so other features can only use its service API. Package by layer looks tidy at first but forces everything to be public and spreads every feature across four folders.</p>
+      <h4>Encapsulation in practice</h4>
+      <pre>package com.example.shop.order;
+
+public class OrderService { ... }             // the only public entry point of the feature
+interface OrderRepository extends JpaRepository&lt;Order, Long&gt; { }   // package-private
+class Order { ... }                           // entity hidden from other features
+
+package com.example.shop.payment;
+// orderRepository is not visible here: payment must go through OrderService
+// (or, better, react to an OrderPlaced event)</pre>
+      <h4>When layers still make sense</h4>
+      <ul>
+        <li>Very small services with one or two aggregates.</li>
+        <li>Inside a large feature package, sub-packages per layer are fine (<code>order/web</code>, <code>order/domain</code>).</li>
+      </ul>
+      <div class="warn-box"><b>Pitfall:</b> the main class must still sit above all feature packages (<code>com.example.shop</code>), or component scanning misses some features.</div>
+      <div class="ans-insight">Interview differentiator: "Package by feature is how I get a modular monolith for free: package-private types enforce boundaries, Spring Modulith can verify them in a test, and if a feature later needs to become its own service, it is already one folder with one public API."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q4-devtools">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">What does Spring Boot DevTools do, and why is it not used in production?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">DevTools speeds up the development loop: it restarts the application automatically when classes on the classpath change, triggers LiveReload in the browser for resource changes, and applies development defaults such as disabled template caching. Restarts are fast because it uses two class loaders: libraries stay loaded in a base class loader and only your code's restart class loader is recreated. It is disabled automatically when the app runs from a packaged jar and is excluded from the fat jar by default, because restarts, disabled caches and a LiveReload port have no place in production.</p>
+      <h4>How it is wired</h4>
+      <pre>&lt;dependency&gt;
+  &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+  &lt;artifactId&gt;spring-boot-devtools&lt;/artifactId&gt;
+  &lt;scope&gt;runtime&lt;/scope&gt;
+  &lt;optional&gt;true&lt;/optional&gt;
+&lt;/dependency&gt;
+
+# tune or disable
+spring.devtools.restart.enabled=false
+spring.devtools.restart.additional-exclude=reports/**</pre>
+      <h4>Restart is not hot reload</h4>
+      <ul>
+        <li>Restart recreates the whole context, so in-memory state (H2 data, sessions) is lost.</li>
+        <li>True reload (JRebel, or JVM HotSwap for method bodies) keeps state but is a different tool.</li>
+        <li>In IntelliJ, restart triggers only after a build, so enable automatic build or press Build.</li>
+      </ul>
+      <h4>The modern dev loop</h4>
+      <ul>
+        <li><strong>Docker Compose support</strong> starts PostgreSQL/Redis from <code>compose.yaml</code> and wires connection details.</li>
+        <li><strong>Testcontainers at dev time</strong> (<code>spring-boot:test-run</code>) runs the app against the same containers the integration tests use.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "The class-loader split is the whole trick, and it's also its main gotcha: a library in the base loader holding instances of my classes gives 'X cannot be cast to X' after a restart. For production parity I care more about Docker Compose or Testcontainers at dev time than about restart speed."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q5-controller-404">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">Scenario: you add a new controller and its endpoint returns 404 with no error in the log. Why?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">The most common cause is component scanning: <code>com.example.orders.OrderServiceApplication</code> scans <code>com.example.orders</code> and below, so a controller in <code>com.example.api</code> (a sibling) is never registered, and Spring has no reason to complain. Move the controller under the main class's package (preferred) or widen the scan with <code>scanBasePackages</code>. If the bean is registered, the mapping or the URL is wrong.</p>
+      <h4>Checklist in order</h4>
+      <ol>
+        <li><strong>Package:</strong> is the controller under the main class's package?</li>
+        <li><strong>Annotation:</strong> <code>@RestController</code> (or <code>@Controller</code> + <code>@ResponseBody</code>) present, not just <code>@Component</code>?</li>
+        <li><strong>Mapping:</strong> class-level <code>@RequestMapping</code> plus method path, right HTTP verb (a wrong verb gives 405, not 404).</li>
+        <li><strong>Context path:</strong> is <code>server.servlet.context-path</code> set, so the URL is <code>/app/products</code>?</li>
+        <li><strong>Trailing slash:</strong> Spring Framework 6 no longer matches <code>/products/</code> to <code>/products</code>.</li>
+        <li><strong>Profile or condition:</strong> a <code>@Profile</code> on the controller that isn't active.</li>
+      </ol>
+      <h4>How to verify quickly</h4>
+      <pre># is the route registered? (expose the mappings endpoint in dev only)
+management.endpoints.web.exposure.include=health,mappings
+curl localhost:8080/actuator/mappings        # search the output for "/products"
+
+# see how each request is matched; TRACE also lists every mapping at startup
+logging.level.org.springframework.web=debug</pre>
+      <div class="ans-insight">Interview differentiator: "404 with a clean startup log almost always means the bean doesn't exist, not that it's broken. I check /actuator/mappings first: if the route isn't listed, it's scanning or a profile; if it is listed, it's the URL, verb or context path."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q6-transactions-in-service">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">Why should @Transactional go on the service layer and not on controllers or repositories?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">A transaction should match a business use case, and the service method is exactly that unit: "create a user" may check, insert and publish an event, and all of it must commit or roll back together. Repository methods are too small (each Spring Data method has its own transaction, so two calls from a non-transactional caller are two separate commits), and controllers are too big and HTTP-aware, holding a database connection while JSON is serialized and remote calls are made.</p>
+      <h4>Wrong vs right</h4>
+      <pre>// Wrong: no transaction around the use case; each repository call commits on its own
+public void transfer(long from, long to, BigDecimal amount) {
+    accounts.save(debit(from, amount));     // commits
+    accounts.save(credit(to, amount));      // fails: money disappeared
+}
+
+// Right: one use case, one transaction
+@Transactional
+public void transfer(long from, long to, BigDecimal amount) {
+    Account a = accounts.findById(from).orElseThrow();
+    Account b = accounts.findById(to).orElseThrow();
+    a.debit(amount);
+    b.credit(amount);                       // both changes flushed at commit, or none
+}</pre>
+      <h4>Guidelines</h4>
+      <ul>
+        <li><code>@Transactional(readOnly = true)</code> at class level, <code>@Transactional</code> on write methods.</li>
+        <li>Keep remote HTTP calls out of the transaction where possible, so connections are not held while waiting.</li>
+        <li>Calling a <code>@Transactional</code> method on <code>this</code> bypasses the proxy (<a href="/spring-boot/transactions/#self-invocation">self-invocation</a>).</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I size transactions by business invariants: whatever must be consistent together lives in one service method. That also keeps connection hold time short, which matters more under load than anything else in this layer."</div>
+    </div>
+  </details>
 </div>

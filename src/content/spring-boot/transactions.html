@@ -1,0 +1,881 @@
+---
+title: "@Transactional Deep Dive – Proxies, Propagation, Isolation & Rollback"
+description: "Spring @Transactional interview guide: how the AOP proxy and TransactionInterceptor work, the top 10 pitfalls including self-invocation, rollback rules, all seven propagation levels, REQUIRES_NEW pitfalls, isolation levels and anomalies, readOnly, Open Session In View, transactions in tests, UnexpectedRollbackException and distributed transactions."
+heading: "@Transactional Deep Dive: Proxies, Propagation & Isolation"
+nav: "@Transactional"
+---
+
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Mechanism:</strong> <code>@Transactional</code> works through an AOP proxy; the <code>TransactionInterceptor</code> begins, commits or rolls back around the call.</li>
+    <li><strong>Thread binding:</strong> the connection / <code>EntityManager</code> is bound to the current thread by <code>TransactionSynchronizationManager</code> (ThreadLocal).</li>
+    <li><strong>Self-invocation:</strong> <code>this.method()</code> skips the proxy, so its <code>@Transactional</code> settings are ignored.</li>
+    <li><strong>Visibility:</strong> with CGLIB proxies (Boot's default), public, protected and package-private methods work (Spring 6); private, final and static never do.</li>
+    <li><strong>Rollback rules:</strong> rollback on <code>RuntimeException</code> and <code>Error</code>; checked exceptions <strong>commit</strong> unless <code>rollbackFor</code> says otherwise.</li>
+    <li><strong>REQUIRED (default):</strong> join the existing transaction or start one. An inner failure marks the whole transaction rollback-only.</li>
+    <li><strong>REQUIRES_NEW:</strong> suspends the outer transaction and uses a second connection; its commit survives the outer rollback.</li>
+    <li><strong>NESTED:</strong> a savepoint inside the outer transaction; fully supported with JDBC, limited with JPA.</li>
+    <li><strong><code>UnexpectedRollbackException</code>:</strong> the outer code caught an inner exception, but the shared transaction was already marked rollback-only.</li>
+    <li><strong>Isolation defaults:</strong> PostgreSQL and Oracle use READ COMMITTED; MySQL InnoDB uses REPEATABLE READ.</li>
+    <li><strong><code>readOnly = true</code>:</strong> Hibernate flush mode MANUAL, no dirty-checking snapshots, and a read-only JDBC hint; can route to replicas.</li>
+    <li><strong>Keep transactions short:</strong> no HTTP calls or message sends inside; use an outbox or <code>@TransactionalEventListener(AFTER_COMMIT)</code>.</li>
+    <li><strong>OSIV:</strong> <code>spring.jpa.open-in-view</code> is true by default; set it to false in services.</li>
+    <li><strong>Tests:</strong> <code>@Transactional</code> tests roll back by default and can hide lazy-loading and flush bugs.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="acid-and-managers">
+  <h2>ACID, programmatic vs declarative, transaction managers</h2>
+  <h3>ACID recap</h3>
+  <ul>
+    <li><strong>Atomicity:</strong> all statements commit or none do.</li>
+    <li><strong>Consistency:</strong> constraints (keys, foreign keys, checks) hold before and after.</li>
+    <li><strong>Isolation:</strong> concurrent transactions do not see each other's intermediate state, to the degree set by the isolation level.</li>
+    <li><strong>Durability:</strong> once committed, the change survives crashes (write-ahead log).</li>
+  </ul>
+  <p>Spring does not implement transactions; the database does. Spring decides <strong>where</strong> a transaction begins and ends and binds the resource to the thread, behind one abstraction: <code>PlatformTransactionManager</code>.</p>
+  <h3>Transaction managers</h3>
+  <table>
+    <thead>
+      <tr><th>Manager</th><th>Used for</th><th>Boot auto-configures it when</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>JpaTransactionManager</code></td><td>JPA/Hibernate (also covers <code>JdbcTemplate</code> on the same <code>DataSource</code>)</td><td>Spring Data JPA is on the classpath</td></tr>
+      <tr><td><code>DataSourceTransactionManager</code> / <code>JdbcTransactionManager</code></td><td>Plain JDBC, <code>JdbcTemplate</code>, <code>JdbcClient</code>, MyBatis</td><td>JDBC only, no JPA</td></tr>
+      <tr><td><code>JtaTransactionManager</code></td><td>XA across several resources (two databases, DB + JMS)</td><td>A JTA provider is present</td></tr>
+      <tr><td><code>ReactiveTransactionManager</code> (e.g. <code>R2dbcTransactionManager</code>)</td><td>WebFlux / R2DBC; context in the Reactor <code>Context</code>, not a ThreadLocal</td><td>R2DBC is on the classpath</td></tr>
+    </tbody>
+  </table>
+  <p>Boot's <code>TransactionAutoConfiguration</code> enables annotation-driven transactions, so you do not need <code>@EnableTransactionManagement</code>. With several managers, choose one per method: <code>@Transactional("ordersTxManager")</code>.</p>
+  <h3>Programmatic transactions</h3>
+  <pre>@Service
+public class PaymentService {
+    private final TransactionTemplate tx;
+
+    PaymentService(PlatformTransactionManager tm) {
+        this.tx = new TransactionTemplate(tm);
+        this.tx.setTimeout(5);                         // seconds
+    }
+
+    public Receipt pay(PaymentRequest req) {
+        GatewayResult result = gateway.charge(req);    // remote call OUTSIDE the transaction
+        return tx.execute(status -&gt; {                  // short transaction only for the DB work
+            Payment p = paymentRepository.save(Payment.from(req, result));
+            if (!result.approved()) status.setRollbackOnly();
+            return Receipt.of(p);
+        });
+    }
+}
+
+// Lowest level: what TransactionTemplate does for you
+TransactionStatus status = tm.getTransaction(new DefaultTransactionDefinition());
+try {
+    // work
+    tm.commit(status);
+} catch (RuntimeException e) {
+    tm.rollback(status);
+    throw e;
+}</pre>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>Declarative <code>@Transactional</code></th><th>Programmatic <code>TransactionTemplate</code></th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Boundary</strong></td><td>Whole public method</td><td>Any block of code</td></tr>
+      <tr><td><strong>Proxy pitfalls</strong></td><td>Yes (self-invocation, visibility)</td><td>None</td></tr>
+      <tr><td><strong>Readability</strong></td><td>Clean business code</td><td>More explicit, slightly noisier</td></tr>
+      <tr><td><strong>Best for</strong></td><td>Most service methods</td><td>Mixed remote + DB work, loops of small transactions, self-invocation cases</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="how-it-works">
+  <h2>How @Transactional works: proxy, interceptor, thread binding</h2>
+  <ul>
+    <li>At startup, Spring finds beans with <code>@Transactional</code> and wraps each in an <strong>AOP proxy</strong>. Other beans get the proxy injected, not the target.</li>
+    <li><strong>JDK dynamic proxy</strong> implements the bean's interfaces; <strong>CGLIB proxy</strong> is a generated subclass. Spring Boot sets <code>spring.aop.proxy-target-class=true</code>, so it uses <strong>CGLIB</strong> even when an interface exists.</li>
+    <li>The proxy delegates to <strong><code>TransactionInterceptor</code></strong>, which reads the attributes (<code>TransactionAttributeSource</code>), asks the <code>PlatformTransactionManager</code> for a transaction, invokes the target, then commits or rolls back.</li>
+    <li>The manager binds the resource (JDBC <code>Connection</code> holder or <code>EntityManager</code> holder) to the thread via <strong><code>TransactionSynchronizationManager</code></strong>, a set of <code>ThreadLocal</code>s. <code>JdbcTemplate</code>, repositories and the shared <code>EntityManager</code> look it up there, which is how they all join the same transaction without passing a connection around.</li>
+  </ul>
+  <pre>Caller (OrderController)
+   |  orderService.placeOrder(cmd)        orderService is the PROXY
+   v
++---------------------------------+
+| OrderService$$SpringCGLIB$$0    |
++---------------------------------+
+   |
+   v
++---------------------------------+    getTransaction(def)
+| TransactionInterceptor          | -----------------------&gt; JpaTransactionManager
+|  1. read @Transactional attrs   |      opens EntityManager, borrows Connection,
+|  2. begin / join / suspend      |      setAutoCommit(false), binds both to the
+|                                 |      thread (TransactionSynchronizationManager)
++---------------------------------+
+   |  invoke target
+   v
++---------------------------------+
+| OrderService (target)           |   repositories / JdbcTemplate find the
+|  placeOrder() { ... }           |   thread-bound EntityManager / Connection
++---------------------------------+
+   |  returns normally        |  throws
+   v                          v
+ commit: flush + COMMIT     rollback rules match? ROLLBACK : COMMIT
+   |                          |
+   +------ unbind resources, return connection to pool ------+</pre>
+  <div class="tip-box"><b>Interview tip:</b> almost every "@Transactional doesn't work" bug follows from two facts: the transaction lives in the <strong>proxy</strong>, and the resource lives in a <strong>ThreadLocal</strong>. Any call that skips the proxy, or any work on another thread, is outside the transaction.</div>
+</div>
+
+<hr>
+
+<div id="proxy-pitfalls">
+  <h2>Proxy pitfalls</h2>
+
+  <div id="self-invocation">
+    <h3>Self-invocation</h3>
+    <pre>@Service
+public class OrderService {
+
+    public void importOrders(List&lt;OrderCmd&gt; cmds) {
+        for (OrderCmd c : cmds) {
+            this.importOne(c);              // self-invocation: bypasses the proxy, no transaction
+        }
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void importOne(OrderCmd c) { ... }  // annotation is never evaluated on this path
+}</pre>
+    <p>The call goes from the target object to itself, never through the proxy, so the interceptor does not run. The annotation is silently ignored: no error, no warning. Transaction-specific consequences:</p>
+    <ul>
+      <li>If the caller has no transaction, each repository call inside <code>importOne</code> auto-commits on its own: no atomicity, and saved rows are not rolled back when a later step throws.</li>
+      <li>If the caller is transactional, the inner settings (<code>REQUIRES_NEW</code>, <code>readOnly</code>, isolation, <code>rollbackFor</code>) are ignored and the work simply joins the outer transaction.</li>
+    </ul>
+    <pre>// Preferred fix for transactions: move the transactional method to another bean
+@Service
+class OrderImportService {
+    private final OrderWriter writer;                    // separate bean = proxied call
+    public void importOrders(List&lt;OrderCmd&gt; cmds) { cmds.forEach(writer::importOne); }
+}
+@Service
+class OrderWriter {
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void importOne(OrderCmd c) { ... }
+}
+
+// Or make the boundary explicit, no proxy involved
+cmds.forEach(c -&gt; txTemplate.executeWithoutResult(s -&gt; importOne(c)));</pre>
+    <p>Other options (lazy self-injection, <code>AopContext.currentProxy()</code>, AspectJ weaving) and the general proxy mechanics are covered in <a href="/spring-boot/aspect-oriented-programming/#proxy-limitations">Proxy-based limits</a>; the comparison for transactions is in <a href="#q-self-invocation">the deep-dive answer</a>.</p>
+  </div>
+
+  <h3>Method visibility, final and static</h3>
+  <ul>
+    <li><strong>Public methods</strong> always work.</li>
+    <li><strong>Protected and package-private</strong> methods work with class-based (CGLIB) proxies since Spring Framework 6.0. Interface-based (JDK) proxies only intercept interface methods.</li>
+    <li><strong>Private methods never</strong> work: a subclass cannot override them. The annotation is silently ignored.</li>
+    <li><strong>Final methods</strong> cannot be overridden by CGLIB: the call runs on the proxy instance itself, whose fields are not injected, often ending in a <code>NullPointerException</code>. Kotlin classes are final by default (use the <code>kotlin-spring</code> plugin).</li>
+    <li><strong>Static methods</strong> are not proxied at all.</li>
+  </ul>
+  <h3>@Transactional on interfaces vs classes</h3>
+  <p>Annotations on interface methods are honored by both JDK and (since Spring 5) CGLIB proxies, but not by AspectJ mode. Spring recommends annotating the <strong>concrete class</strong> (or its methods) so the behavior does not depend on the proxy type. A class-level annotation applies to all its methods; a method-level one overrides it.</p>
+  <h3>@PostConstruct and initialization callbacks</h3>
+  <pre>@Service
+public class CacheWarmer {
+    @PostConstruct
+    @Transactional                                   // ignored: runs on the raw target before proxying
+    public void warm() { ... }
+
+    @EventListener(ApplicationReadyEvent.class)      // runs later, called through the proxy
+    @Transactional(readOnly = true)
+    public void warmOnReady() { ... }
+}</pre>
+  <p><code>@PostConstruct</code> runs during initialization on the target object; the transactional proxy is created afterwards by a <code>BeanPostProcessor</code>. Use <code>ApplicationReadyEvent</code>, <code>SmartInitializingSingleton</code>, or a <code>TransactionTemplate</code> inside <code>@PostConstruct</code>.</p>
+  <h3>New threads, @Async and CompletableFuture</h3>
+  <pre>@Transactional
+public void placeOrder(OrderCmd cmd) {
+    orderRepository.save(order);
+    CompletableFuture.runAsync(() -&gt; auditRepository.save(audit));   // other thread: NOT in this tx
+    notifier.sendAsync(order.getId());                               // @Async: also another thread
+}</pre>
+  <ul>
+    <li>The transaction is bound to the calling thread's <code>ThreadLocal</code>. Work on another thread runs in its own transaction (or none), can commit even if the outer one rolls back, and may not see the uncommitted order row yet.</li>
+    <li>Passing managed entities to another thread leads to <code>LazyInitializationException</code> (see <a href="/spring-boot/spring-data-jpa/#fetching">Fetching and lazy loading</a>) and thread-safety issues. Pass IDs, and trigger async work after commit (see <a href="#transaction-design">Keeping transactions short</a>).</li>
+  </ul>
+  <h3>Catching or swallowing exceptions</h3>
+  <pre>// WRONG: the interceptor never sees the exception, so the partial work COMMITS
+@Transactional
+public void transfer(Long from, Long to, BigDecimal amt) {
+    try {
+        debit(from, amt);
+        credit(to, amt);                  // throws
+    } catch (Exception e) {
+        log.error("transfer failed", e);  // swallowed: debit is committed, money disappears
+    }
+}
+
+// RIGHT: let it propagate, or mark rollback explicitly
+} catch (InsufficientFundsException e) {
+    TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+    return TransferResult.rejected(e.getMessage());
+}</pre>
+  <div class="warn-box"><b>Pitfall:</b> the reverse also bites. If an <em>inner</em> <code>@Transactional</code> bean throws and the outer method catches it, the transaction is already marked rollback-only, and the outer commit fails with <code>UnexpectedRollbackException</code>. See <a href="#rollback-rules">Rollback rules</a>.</div>
+</div>
+
+<hr>
+
+<div id="rollback-rules">
+  <h2>Rollback rules</h2>
+  <ul>
+    <li><strong>Default:</strong> roll back on unchecked exceptions (<code>RuntimeException</code>) and <code>Error</code>; <strong>commit</strong> on checked exceptions.</li>
+    <li><strong>Why:</strong> EJB heritage. A checked exception was seen as an expected business outcome the caller handles, not a system failure.</li>
+    <li><strong><code>rollbackFor</code> / <code>noRollbackFor</code></strong> (and the <code>...ForClassName</code> variants) change it per method or class. Rules match the exception class and its subclasses.</li>
+    <li>Spring Framework 6.2 added a global option: <code>@EnableTransactionManagement(rollbackOn = RollbackOn.ALL_EXCEPTIONS)</code>.</li>
+  </ul>
+  <pre>public class PaymentDeclinedException extends Exception { }   // checked
+
+// WRONG: the order and stock reservation commit even though payment failed
+@Transactional
+public void checkout(Cart cart) throws PaymentDeclinedException {
+    orderRepository.save(Order.from(cart));
+    inventory.reserve(cart);
+    payments.charge(cart);                // throws checked PaymentDeclinedException -&gt; COMMIT
+}
+
+// RIGHT
+@Transactional(rollbackFor = PaymentDeclinedException.class)
+public void checkout(Cart cart) throws PaymentDeclinedException { ... }
+
+// Opposite case: keep the work despite a runtime exception
+@Transactional(noRollbackFor = DuplicateNotificationException.class)</pre>
+  <h3>Rollback-only marking and UnexpectedRollbackException</h3>
+  <pre>@Service
+class OrderService {
+    private final LoyaltyService loyalty;
+
+    @Transactional
+    public void placeOrder(OrderCmd cmd) {
+        orderRepository.save(Order.from(cmd));
+        try {
+            loyalty.addPoints(cmd.customerId(), cmd.total());   // REQUIRED: joins this transaction
+        } catch (RuntimeException e) {
+            log.warn("loyalty failed, continuing", e);          // caught... but too late
+        }
+    }   // commit -&gt; UnexpectedRollbackException: Transaction silently rolled back
+        //          because it has been marked as rollback-only
+}
+
+@Service
+class LoyaltyService {
+    @Transactional                                              // participates in the outer tx
+    public void addPoints(Long customerId, BigDecimal total) {
+        throw new IllegalStateException("loyalty account locked");
+    }
+}</pre>
+  <ol>
+    <li><code>addPoints</code> participates in the outer transaction. When it throws, its interceptor applies the rollback rule, but it cannot roll back a transaction it did not start, so it <strong>marks the shared transaction rollback-only</strong> (<code>globalRollbackOnParticipationFailure</code> is true by default).</li>
+    <li><code>placeOrder</code> catches the exception and returns normally, so its interceptor calls <code>commit</code>.</li>
+    <li>The manager sees the rollback-only flag, rolls back, and throws <code>UnexpectedRollbackException</code> so the caller is not misled into thinking the order was saved.</li>
+  </ol>
+  <p>Fixes depend on intent; see <a href="#q-unexpected-rollback">the deep-dive answer</a>.</p>
+</div>
+
+<hr>
+
+<div id="propagation">
+  <h2>Propagation</h2>
+  <p>Propagation answers: <em>what should happen when this method is called and a transaction may already exist?</em></p>
+  <table>
+    <thead>
+      <tr><th>Propagation</th><th>Outer transaction exists</th><th>No outer transaction</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong><code>REQUIRED</code></strong> (default)</td><td>Join it</td><td>Start a new one</td></tr>
+      <tr><td><strong><code>REQUIRES_NEW</code></strong></td><td>Suspend it; start an independent one (new connection)</td><td>Start a new one</td></tr>
+      <tr><td><strong><code>NESTED</code></strong></td><td>Savepoint inside the outer one; inner rollback goes to the savepoint</td><td>Behaves like REQUIRED</td></tr>
+      <tr><td><strong><code>SUPPORTS</code></strong></td><td>Join it</td><td>Run non-transactionally</td></tr>
+      <tr><td><strong><code>NOT_SUPPORTED</code></strong></td><td>Suspend it; run non-transactionally</td><td>Run non-transactionally</td></tr>
+      <tr><td><strong><code>MANDATORY</code></strong></td><td>Join it</td><td>Throw <code>IllegalTransactionStateException</code></td></tr>
+      <tr><td><strong><code>NEVER</code></strong></td><td>Throw <code>IllegalTransactionStateException</code></td><td>Run non-transactionally</td></tr>
+    </tbody>
+  </table>
+  <pre>REQUIRED                     REQUIRES_NEW                 NESTED
+outer tx (conn A)            outer tx (conn A)            outer tx (conn A)
+|--- inner joins (conn A)    |  [A suspended]             |--- SAVEPOINT sp1
+|    throws -&gt; whole tx      |--- inner tx (conn B)       |    inner work fails
+|    marked rollback-only    |    commit/rollback B       |    -&gt; ROLLBACK TO sp1
+|                            |  [A resumed]               |    (outer continues)
+COMMIT or ROLLBACK A         COMMIT/ROLLBACK A            COMMIT A includes inner
+(all or nothing)             (B's commit survives)        work unless rolled back</pre>
+  <h3>NESTED in detail</h3>
+  <ul>
+    <li>Uses JDBC savepoints in the same physical transaction and connection; the inner work commits only if the outer one commits.</li>
+    <li>Fully supported by <code>DataSourceTransactionManager</code> / <code>JdbcTransactionManager</code>.</li>
+    <li><strong>Limited with JPA:</strong> <code>JpaTransactionManager</code> can create the savepoint for JDBC access on the same connection, but rolling back to it does not roll back the Hibernate persistence context: managed entities still hold the changes and queued actions, so they may be flushed later or leave the context inconsistent. Do not rely on NESTED to undo JPA entity changes.</li>
+  </ul>
+  <h3>REQUIRES_NEW pitfalls</h3>
+  <ul>
+    <li><strong>Two connections per thread:</strong> the outer connection stays checked out while suspended. Under load, with a pool of 10, ten threads can each hold one connection and wait for a second: the pool deadlocks until <code>connection-timeout</code> (30 s) expires.</li>
+    <li><strong>Independent outcome:</strong> the inner commit survives an outer rollback. That is the point for audit logs, and a bug for business data that must be atomic.</li>
+    <li><strong>Visibility:</strong> the inner transaction cannot see the outer transaction's uncommitted rows (for example the order just inserted).</li>
+    <li><strong>Self-deadlock:</strong> if the inner transaction updates a row the outer one already locked (updated or <code>SELECT ... FOR UPDATE</code>), it waits for a lock held by its own suspended caller, which never resumes.</li>
+    <li><strong>Self-invocation:</strong> <code>REQUIRES_NEW</code> on a method called via <code>this</code> does nothing.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> when you propose <code>REQUIRES_NEW</code>, say in the same breath "it costs a second connection and the outer transaction is suspended, so I keep the inner work tiny and never touch rows the outer transaction has locked."</div>
+</div>
+
+<hr>
+
+<div id="isolation">
+  <h2>Isolation levels and anomalies</h2>
+  <table>
+    <thead>
+      <tr><th>Anomaly</th><th>Meaning</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Dirty read</strong></td><td>Reading another transaction's uncommitted data</td></tr>
+      <tr><td><strong>Non-repeatable read</strong></td><td>Reading the same row twice gives different values (another tx committed in between)</td></tr>
+      <tr><td><strong>Phantom read</strong></td><td>Re-running a range query returns new or missing rows</td></tr>
+      <tr><td><strong>Lost update</strong></td><td>Two transactions read-modify-write the same row; one overwrites the other</td></tr>
+      <tr><td><strong>Write skew</strong></td><td>Two transactions read overlapping data, write different rows, and together break an invariant (two doctors both go off call)</td></tr>
+    </tbody>
+  </table>
+  <table>
+    <thead>
+      <tr><th>Level</th><th>Dirty read</th><th>Non-repeatable</th><th>Phantom</th><th>Lost update</th><th>Write skew</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>READ_UNCOMMITTED</code></td><td>Possible</td><td>Possible</td><td>Possible</td><td>Possible</td><td>Possible</td></tr>
+      <tr><td><code>READ_COMMITTED</code></td><td>Prevented</td><td>Possible</td><td>Possible</td><td>Possible</td><td>Possible</td></tr>
+      <tr><td><code>REPEATABLE_READ</code></td><td>Prevented</td><td>Prevented</td><td>Possible (standard); PostgreSQL prevents</td><td>PostgreSQL detects; MySQL does not</td><td>Possible</td></tr>
+      <tr><td><code>SERIALIZABLE</code></td><td>Prevented</td><td>Prevented</td><td>Prevented</td><td>Prevented</td><td>Prevented</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Defaults:</strong> PostgreSQL and Oracle use READ COMMITTED; MySQL InnoDB uses REPEATABLE READ. <code>Isolation.DEFAULT</code> means "use the database default".</li>
+    <li><strong>PostgreSQL REPEATABLE READ</strong> is snapshot isolation: a concurrent update to a row you read fails with "could not serialize access due to concurrent update", so you must retry. PostgreSQL SERIALIZABLE (SSI) also detects write skew. READ UNCOMMITTED behaves like READ COMMITTED.</li>
+    <li><strong>MySQL REPEATABLE READ</strong> gives consistent snapshot reads, but <code>UPDATE</code> and locking reads work on the latest committed row, so a read-modify-write in Java can still lose updates. Use <code>SELECT ... FOR UPDATE</code>, <code>@Version</code> or an atomic update.</li>
+    <li>Higher isolation means more locking or more serialization failures to retry; it is not free correctness.</li>
+  </ul>
+  <pre>@Transactional(isolation = Isolation.REPEATABLE_READ)
+public Report monthlyReport(YearMonth month) { ... }   // several queries see one consistent snapshot</pre>
+  <div class="note-box"><b>Note:</b> standard JPA has no API for isolation. <code>JpaTransactionManager</code> applies a custom isolation level only through a <code>JpaDialect</code> that supports it; Boot uses <code>HibernateJpaDialect</code>, which does. With a plain JPA dialect you get "Standard JPA does not support custom isolation levels". The isolation is applied when the transaction starts, so it is ignored when a method joins an existing transaction.</div>
+</div>
+
+<hr>
+
+<div id="read-only">
+  <h2>readOnly, timeout and labels</h2>
+  <h3>What readOnly = true does</h3>
+  <ul>
+    <li><strong>Hibernate session:</strong> <code>HibernateJpaDialect</code> sets the flush mode to <code>MANUAL</code> and makes the session default read-only, so loaded entities get <strong>no snapshots and no dirty checking</strong>: less memory and CPU for large reads, and accidental setter calls are not flushed.</li>
+    <li><strong>JDBC:</strong> calls <code>Connection.setReadOnly(true)</code>, a hint the driver and database may use (PostgreSQL starts a <code>READ ONLY</code> transaction and rejects writes; MySQL can optimize; others ignore it).</li>
+    <li><strong>Replica routing:</strong> the flag is visible through <code>TransactionSynchronizationManager.isCurrentTransactionReadOnly()</code>, so a routing <code>DataSource</code> behind <code>LazyConnectionDataSourceProxy</code> can send read-only transactions to a replica. Configuration and replica-lag caveats: <a href="/spring-boot/spring-data-jpa/#multiple-datasources">Multiple DataSources and read replicas</a>.</li>
+    <li><strong>What it is not:</strong> not a guarantee that no write happens on every database; native SQL or JDBC writes may still succeed. And like isolation, it only applies when the transaction starts: a <code>readOnly</code> method joining a read-write transaction does not make it read-only.</li>
+  </ul>
+  <pre>@Service
+@Transactional(readOnly = true)                 // default for the class: queries
+public class OrderQueryService { ... }
+
+@Service
+public class OrderCommandService {
+    @Transactional                               // writes: read-write
+    public void cancel(Long id) { ... }
+}</pre>
+  <h3>timeout and label</h3>
+  <ul>
+    <li><code>@Transactional(timeout = 5)</code> is in <strong>seconds</strong>. Spring checks the deadline when statements are issued (and applies it as a JDBC query timeout with <code>JdbcTemplate</code> and JPA); expiry throws <code>TransactionTimedOutException</code> or a query timeout exception. It does not interrupt Java code that is not talking to the database.</li>
+    <li><code>@Transactional(label = "checkout")</code> (Spring 5.3+) attaches descriptive labels that a custom transaction manager can interpret; the standard managers ignore them.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="transaction-design">
+  <h2>Where to put @Transactional and keeping transactions short</h2>
+  <ul>
+    <li><strong>Service layer:</strong> one transaction per use case (place order = save order + reserve stock + record payment). The service knows the unit of work.</li>
+    <li><strong>Not on controllers:</strong> the transaction would include request parsing, validation and response serialization, and HTTP concerns would mix with persistence.</li>
+    <li><strong>Not only on repositories:</strong> each repository call would be its own transaction; two calls are no longer atomic. Repositories are already transactional per call.</li>
+    <li><strong>Short:</strong> a transaction holds a connection, row locks and (on MVCC databases) an old snapshot that blocks cleanup. Milliseconds, not seconds.</li>
+    <li><strong>No remote calls inside:</strong> an HTTP call that takes 10 s holds a connection for 10 s; if the call succeeds and the commit fails, the remote side has acted on data that never existed.</li>
+    <li><strong>No message sends inside:</strong> a Kafka message sent before commit announces an order that may roll back. Publish after commit, or use a transactional outbox when delivery must be guaranteed.</li>
+  </ul>
+  <p><strong>After-commit work:</strong> publish an application event inside the transaction and handle it with <code>@TransactionalEventListener</code> (default phase <code>AFTER_COMMIT</code>), so emails and downstream calls run only if the data really committed. Two caveats: writes inside such a listener need their own <code>REQUIRES_NEW</code> transaction, and an in-memory event is lost if the JVM dies right after commit. Phases, pitfalls and code: <a href="/spring-boot/async-scheduling-events/#transactional-events">Transactional events</a>; guaranteed delivery with the outbox pattern: <a href="/spring-boot/spring-cloud-microservices/#messaging">Messaging and outbox</a>.</p>
+</div>
+
+<hr>
+
+<div id="open-session-in-view">
+  <h2>Open Session In View (OSIV)</h2>
+  <ul>
+    <li><strong>Default:</strong> <code>spring.jpa.open-in-view=true</code> in Spring Boot, with a startup warning: "spring.jpa.open-in-view is enabled by default. Therefore, database queries may be performed during view rendering."</li>
+    <li><strong>How it works:</strong> <code>OpenEntityManagerInViewInterceptor</code> opens an <code>EntityManager</code> at the start of each web request and binds it to the thread; service transactions reuse it; it closes after the response is rendered. Lazy loading therefore works in controllers, views and Jackson serialization.</li>
+  </ul>
+  <h3>Why it is an antipattern for services</h3>
+  <ul>
+    <li><strong>Connection held for the whole request:</strong> once a connection is used, it stays with the request through serialization and view rendering, so slow clients and big responses hold connections, leading to pool exhaustion under load.</li>
+    <li><strong>Hidden N+1:</strong> lazy loads triggered by Jackson or templates run outside any transaction, each in auto-commit mode, invisible in the service code.</li>
+    <li><strong>Blurred layering:</strong> the API contract becomes "whatever the entity graph lazily reaches", and data-access decisions leak into the web layer.</li>
+    <li><strong>Hides <code>LazyInitializationException</code></strong> in development, which then shows up in batch jobs, message listeners and <code>@Async</code> code where OSIV does not exist. The right fixes (fetch joins, entity graphs, DTO projections) are in <a href="/spring-boot/spring-data-jpa/#fetching">Fetching and LazyInitializationException</a> and <a href="/spring-boot/spring-data-jpa/#n-plus-one">N+1</a>.</li>
+  </ul>
+  <pre>spring:
+  jpa:
+    open-in-view: false     # fetch explicitly in the service and return DTOs</pre>
+  <div class="tip-box"><b>Interview tip:</b> "The first thing I change in a new Spring Boot service is <code>open-in-view=false</code>. Then every <code>LazyInitializationException</code> points me to a query that needs a fetch plan or a DTO."</div>
+</div>
+
+<hr>
+
+<div id="testing-transactions">
+  <h2>Transactions in tests</h2>
+  <p>A <code>@Transactional</code> test (and every <code>@DataJpaTest</code>) runs in a transaction that is rolled back afterwards. Because production code joins that test transaction, the test shares one persistence context with it, may never flush, and never exercises the real transaction boundary: lazy loading, constraint violations and rollback behavior can look fine in the test and fail in production. Use <code>flush()</code> and <code>clear()</code>, or test service flows without a test transaction; details in <a href="/spring-boot/testing/#transactional-tests">@Transactional in tests</a>.</p>
+</div>
+
+<hr>
+
+<div id="spring-data-transactions">
+  <h2>Spring Data repositories are transactional</h2>
+  <ul>
+    <li><code>SimpleJpaRepository</code> is annotated <code>@Transactional(readOnly = true)</code> at class level, and write methods (<code>save</code>, <code>delete</code>, <code>deleteAll</code>, ...) override it with <code>@Transactional</code>.</li>
+    <li>So each inherited repository call outside a service transaction is its own short transaction; inside one, it joins it (REQUIRED).</li>
+    <li>Declared query methods (derived queries, <code>@Query</code>) get no transactional configuration by default; <code>@Modifying</code> queries and derived <code>deleteBy</code> methods need a surrounding transaction, or they fail with <code>TransactionRequiredException</code>. See <a href="/spring-boot/spring-data-jpa/">Spring Data JPA &amp; Hibernate</a>.</li>
+    <li>You can redeclare methods in your interface with different settings, for example <code>@Transactional(timeout = 10)</code> on <code>findAll</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="distributed-transactions">
+  <h2>Distributed transactions</h2>
+  <ul>
+    <li><strong>2PC / XA</strong> (via JTA) coordinates commits across several resources: a prepare phase, then commit. It needs XA-capable drivers and a coordinator, holds locks across the network during prepare, and a coordinator failure can leave participants in doubt.</li>
+    <li><strong>Why not in microservices:</strong> each service owns its database, communicates over HTTP or messaging (not XA resources), and must stay available when others are down. 2PC couples availability and latency of all participants.</li>
+    <li><strong>Saga:</strong> a sequence of local transactions, each publishing an event or command; failures trigger <strong>compensating actions</strong> (refund payment, release stock). Orchestrated (a coordinator service) or choreographed (services react to events). Gives eventual consistency, so design for intermediate states (<code>PENDING</code>) and idempotent handlers.</li>
+    <li><strong>Transactional outbox:</strong> write the business change and an event row in one local transaction, and let a relay publish it, which solves the "DB commit succeeded but message send failed" dual-write problem. Relay options and consumer idempotency: <a href="/spring-boot/spring-cloud-microservices/#messaging">Messaging and outbox</a>.</li>
+    <li><strong>Two databases in one service</strong> are not atomic either without JTA; see <a href="/spring-boot/spring-data-jpa/#multiple-datasources">Multiple DataSources</a>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="cheat-sheet">
+  <h2>Cheat sheet: @Transactional pitfalls and symptoms</h2>
+  <div id="top-10-pitfalls">
+    <h3>The top 10 @Transactional pitfalls</h3>
+    <ol>
+      <li><strong>Self-invocation:</strong> <code>this.method()</code> skips the proxy, so no transaction (<a href="#self-invocation">details</a>).</li>
+      <li><strong>Private or final methods:</strong> CGLIB cannot intercept them; protected and package-private work since Spring 6, but public is the safe choice (<a href="#proxy-pitfalls">details</a>).</li>
+      <li><strong>Checked exceptions commit</strong> unless <code>rollbackFor</code> says otherwise (<a href="#rollback-rules">details</a>).</li>
+      <li><strong>Swallowed exceptions:</strong> a <code>catch</code> that logs and returns commits the partial work (<a href="#proxy-pitfalls">details</a>).</li>
+      <li><strong>Not a Spring bean:</strong> an object created with <code>new</code> has no proxy at all.</li>
+      <li><strong>On a controller:</strong> the transaction spans parsing, validation and serialization; put it on the service (<a href="#transaction-design">details</a>).</li>
+      <li><strong>Long transactions:</strong> HTTP calls or message sends inside hold a connection and locks, exhausting the pool (<a href="#transaction-design">details</a>).</li>
+      <li><strong><code>REQUIRES_NEW</code> in a loop or under load:</strong> a second connection per thread while the first is held, so the pool can deadlock (<a href="#q-pool-deadlock">details</a>).</li>
+      <li><strong>Async and new threads:</strong> the transaction is thread-bound; <code>@Async</code> and <code>CompletableFuture</code> work runs outside it (<a href="#proxy-pitfalls">details</a>).</li>
+      <li><strong><code>@PostConstruct</code>:</strong> runs on the raw target before the proxy exists (<a href="#proxy-pitfalls">details</a>).</li>
+    </ol>
+    <p>Two more that catch seniors: <code>readOnly</code> and isolation are ignored when a method joins an existing transaction, and with two databases a plain <code>@Transactional</code> uses the primary transaction manager.</p>
+  </div>
+  <h3>Symptom to fix</h3>
+  <table>
+    <thead>
+      <tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>No transaction at all</td><td>Self-invocation, private/final method, <code>@PostConstruct</code></td><td>Call through another bean, or <code>TransactionTemplate</code></td></tr>
+      <tr><td>Committed despite exception</td><td>Checked exception, or exception caught</td><td><code>rollbackFor</code>, rethrow, <code>setRollbackOnly()</code></td></tr>
+      <tr><td><code>UnexpectedRollbackException</code></td><td>Inner REQUIRED threw, outer caught</td><td>Propagate, or <code>REQUIRES_NEW</code> for optional work</td></tr>
+      <tr><td>Audit row lost on rollback</td><td>Audit joined the business tx</td><td><code>REQUIRES_NEW</code> in a separate bean</td></tr>
+      <tr><td>Pool exhausted under load</td><td>Long tx, remote calls, OSIV, nested REQUIRES_NEW</td><td>Short tx, outbox, <code>open-in-view=false</code></td></tr>
+      <tr><td>Work done in async task not rolled back</td><td>Other thread, other transaction</td><td>Run after commit with IDs</td></tr>
+      <tr><td>Isolation / readOnly ignored</td><td>Method joined an existing transaction</td><td>Set it on the outermost method</td></tr>
+      <tr><td>Wrong database updated / no rollback</td><td>Wrong transaction manager</td><td><code>@Transactional("txManagerName")</code></td></tr>
+      <tr><td>Test passes, prod throws lazy exception</td><td>Test transaction shares the context</td><td><a href="/spring-boot/testing/#transactional-tests">Transactional tests</a></td></tr>
+      <tr><td>Changes not saved, no exception</td><td>No transaction, detached entity, readOnly class default</td><td><a href="/spring-boot/spring-data-jpa/#bug-data-not-saved">Checklist</a></td></tr>
+      <tr><td>Duplicate rows after a retry</td><td>Check-then-insert without a constraint</td><td><a href="/spring-boot/spring-data-jpa/#bug-duplicate-rows">Unique key + idempotency</a></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <p>Answer each question aloud, then follow the link to check your answer.</p>
+  <ol>
+    <li><a href="#acid-and-managers">What is the difference between declarative and programmatic transactions, and when would you use <code>TransactionTemplate</code>?</a></li>
+    <li><a href="#acid-and-managers">Which transaction manager does Boot configure for JPA, and does it cover <code>JdbcTemplate</code>?</a></li>
+    <li><a href="#how-it-works">How does <code>@Transactional</code> work internally?</a></li>
+    <li><a href="#q-self-invocation">Why does <code>@Transactional</code> not work on a self-invoked method? Give three fixes.</a></li>
+    <li><a href="#top-10-pitfalls">List seven of the top ten <code>@Transactional</code> pitfalls.</a></li>
+    <li><a href="#proxy-pitfalls">Does <code>@Transactional</code> work on private, protected, final or static methods?</a></li>
+    <li><a href="#proxy-pitfalls">Why does <code>@Transactional</code> on a <code>@PostConstruct</code> method not work?</a></li>
+    <li><a href="#proxy-pitfalls">What happens to the transaction inside <code>@Async</code> or <code>CompletableFuture</code> code?</a></li>
+    <li><a href="#q-no-rollback">Why didn't my transaction roll back on an exception?</a></li>
+    <li><a href="#rollback-rules">Why are checked exceptions not rolled back by default?</a></li>
+    <li><a href="#propagation">Explain all seven propagation levels.</a></li>
+    <li><a href="#q-requires-new">REQUIRED vs REQUIRES_NEW: give a real use case.</a></li>
+    <li><a href="#propagation">How is NESTED different from REQUIRES_NEW, and does it work with JPA?</a></li>
+    <li><a href="#isolation">What anomalies does each isolation level prevent?</a></li>
+    <li><a href="#q-money-transfer">Which isolation level would you choose for a money transfer?</a></li>
+    <li><a href="#q-read-only">What does <code>readOnly = true</code> actually do?</a></li>
+    <li><a href="#transaction-design">Where should <code>@Transactional</code> go, and what must not happen inside a transaction?</a></li>
+    <li><a href="#q-osiv">What is Open Session In View and why disable it?</a></li>
+    <li><a href="#testing-transactions">How can a <code>@Transactional</code> test hide production bugs?</a></li>
+    <li><a href="#spring-data-transactions">Are Spring Data repository methods transactional?</a></li>
+    <li><a href="#q-unexpected-rollback">Explain and fix <code>UnexpectedRollbackException</code>.</a></li>
+    <li><a href="#distributed-transactions">Why avoid XA in microservices, and what do you use instead?</a></li>
+    <li><a href="#q-pool-deadlock">Under load, requests hang for 30 s in a method using REQUIRES_NEW. Why?</a></li>
+  </ol>
+</div>
+
+<hr>
+
+<div class="qa-section" id="transactions-interview-questions">
+  <div class="qa-section-header">
+    <h2 class="qa-section-title">Deep-dive interview questions</h2>
+  </div>
+
+  <details class="qa-item" id="q-self-invocation">
+    <summary><span class="qa-q-num">Q1</span><span class="qa-q-text">Why does @Transactional not work on a self-invoked method?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Because Spring implements <code>@Transactional</code> with a proxy around the bean, and the transaction logic runs only when a call passes through that proxy. Inside the bean, <code>this.method()</code> is a plain Java call on the target object, so the <code>TransactionInterceptor</code> never runs and the annotation's settings (a new transaction, <code>REQUIRES_NEW</code>, <code>readOnly</code>, <code>rollbackFor</code>) are silently ignored. The fix is to make the call go through a proxy (another bean, a lazy self-reference) or to not depend on proxies (<code>TransactionTemplate</code>, AspectJ weaving).</p>
+      <h4>What happens at runtime</h4>
+      <pre>controller ---&gt; [ proxy ] ---&gt; TransactionInterceptor ---&gt; target.importOrders()
+                                                             |
+                                                             | this.importOne(c)
+                                                             v
+                                                        target.importOne(c)   (no interceptor)</pre>
+      <pre>@Service
+public class InvoiceService {
+
+    public void generateAll(List&lt;Long&gt; customerIds) {
+        customerIds.forEach(id -&gt; generate(id));      // implicit this.generate(): no transaction
+    }
+
+    @Transactional
+    public void generate(Long customerId) {
+        invoiceRepository.save(...);                  // each repository call auto-commits on its own
+        ledgerRepository.save(...);                   // failure here leaves a half-written invoice
+    }
+}</pre>
+      <h4>Consequences</h4>
+      <ul>
+        <li>If the outer method has no transaction, each repository call runs in its own transaction: no atomicity.</li>
+        <li>If the outer method is transactional, the inner one simply joins it: <code>REQUIRES_NEW</code>, <code>readOnly</code> or a different isolation are ignored, so one failing customer rolls back all of them.</li>
+        <li>Lazy loading in the inner method may throw <code>LazyInitializationException</code> because there is no session.</li>
+      </ul>
+      <h4>Fixes, best first</h4>
+      <table>
+        <thead>
+          <tr><th>Fix</th><th>Notes</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Move the method to another bean</td><td>Clean design: often reveals a missing responsibility (<code>InvoiceGenerator</code>)</td></tr>
+          <tr><td><code>TransactionTemplate</code></td><td>Explicit boundary per iteration; no proxy involved</td></tr>
+          <tr><td>Self-injection with <code>@Lazy</code></td><td>Works, but hides the design smell and confuses readers</td></tr>
+          <tr><td><code>AopContext.currentProxy()</code></td><td>Needs <code>exposeProxy = true</code>; ties code to Spring AOP</td></tr>
+          <tr><td>AspectJ mode (compile/load-time weaving)</td><td>Intercepts self-calls and private methods; extra build/runtime setup</td></tr>
+        </tbody>
+      </table>
+      <pre>// Fix with TransactionTemplate: one transaction per customer, failures isolated
+public void generateAll(List&lt;Long&gt; customerIds) {
+    for (Long id : customerIds) {
+        try {
+            txTemplate.executeWithoutResult(status -&gt; generate(id));
+        } catch (RuntimeException e) {
+            log.error("invoice failed for customer {}", id, e);   // others continue
+        }
+    }
+}</pre>
+      <h4>Related traps with the same root cause</h4>
+      <ul>
+        <li>Private methods (never proxied), final methods (CGLIB cannot override), static methods.</li>
+        <li><code>@PostConstruct</code> (runs on the target before the proxy exists).</li>
+        <li>The same applies to <code>@Async</code>, <code>@Cacheable</code>, <code>@Retryable</code> and any proxy-based annotation. See <a href="/spring-boot/aspect-oriented-programming/">AOP</a>.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Spring AOP is proxy-based, so annotations only apply on calls that cross the bean boundary. When I see self-invocation of a transactional method, I treat it as a design hint and extract a collaborator; if I need per-item transactions in a loop, I use TransactionTemplate because the boundary is then visible in the code."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q-requires-new">
+    <summary><span class="qa-q-num">Q2</span><span class="qa-q-text">REQUIRED vs REQUIRES_NEW: give a real use case.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct"><code>REQUIRED</code> joins the caller's transaction, so everything commits or rolls back together; it is right for the business operation itself (order, stock, payment record). <code>REQUIRES_NEW</code> suspends the caller's transaction and runs in a separate one with its own connection, so its result is independent. The classic use case is a record that must persist even when the business transaction rolls back: an audit log entry or a failed-payment attempt. Another is allocating a number (invoice number block) that must not be held locked for the length of the outer transaction.</p>
+      <h4>Use case: record a failed payment attempt</h4>
+      <pre>@Service
+class CheckoutService {
+    private final PaymentAttemptRecorder attempts;     // separate bean: the call goes through its proxy
+
+    @Transactional
+    public void checkout(Cart cart) {
+        Order order = orderRepository.save(Order.from(cart));
+        inventory.reserve(cart);                       // REQUIRED: part of the same unit of work
+        try {
+            gateway.charge(order);
+        } catch (PaymentDeclinedException e) {
+            attempts.recordFailure(order.getCustomerId(), cart.total(), e.getCode());   // survives
+            throw new CheckoutFailedException(e);      // runtime: rolls back order + reservation
+        }
+    }
+}
+
+@Service
+class PaymentAttemptRecorder {
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void recordFailure(Long customerId, BigDecimal amount, String code) {
+        attemptRepository.save(new PaymentAttempt(customerId, amount, code, Instant.now()));
+    }   // commits here, before the outer transaction rolls back
+}</pre>
+      <ul>
+        <li>The attempt is committed even though the order is rolled back, so fraud rules ("5 declines in 10 minutes") see it.</li>
+        <li>The attempt row stores <code>customerId</code>, not the order ID: the order row was never committed and is invisible to the inner transaction.</li>
+        <li>(Calling the payment gateway inside the transaction is kept here for brevity; in production, call it outside and keep the transaction short.)</li>
+      </ul>
+      <h4>The same code with REQUIRED</h4>
+      <pre>@Transactional                                  // REQUIRED
+public void recordFailure(...) { attemptRepository.save(...); }
+// the attempt joins the checkout transaction and is rolled back with it: the record is lost</pre>
+      <h4>The UnexpectedRollbackException variant</h4>
+      <pre>@Transactional
+public void checkout(Cart cart) {
+    orderRepository.save(Order.from(cart));
+    try {
+        loyalty.addPoints(cart);              // REQUIRED, throws RuntimeException
+    } catch (RuntimeException e) {
+        log.warn("points failed");            // we want the order anyway...
+    }
+}   // ...but commit fails: UnexpectedRollbackException, the order is NOT saved
+
+// Fix: make the optional work independent
+@Transactional(propagation = Propagation.REQUIRES_NEW)
+public void addPoints(Cart cart) { ... }      // its failure rolls back only its own transaction</pre>
+      <h4>Pitfalls</h4>
+      <ul>
+        <li><strong>Connection pool:</strong> the suspended outer transaction keeps its connection; the inner one needs another. With high concurrency the pool can deadlock (all threads hold one, wait for a second).</li>
+        <li><strong>Lock self-deadlock:</strong> if the outer transaction updated or locked a row and the inner one updates the same row, the inner waits forever for its own caller.</li>
+        <li><strong>Visibility:</strong> the inner transaction sees only committed data.</li>
+        <li><strong>Consistency:</strong> inner commits are not undone; if they must be, you need compensation logic.</li>
+        <li><strong>Self-invocation:</strong> <code>REQUIRES_NEW</code> on a method in the same class does nothing; put it in a separate bean.</li>
+        <li><strong>Number allocation:</strong> a <code>REQUIRES_NEW</code> counter update avoids holding the counter row lock for the whole outer transaction, but allocated numbers are "burned" if the outer transaction rolls back; if gaps are illegal (some invoice regulations), allocate in the same transaction instead and accept the contention.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "I use REQUIRES_NEW only for small, independent side records whose outcome must not follow the business transaction, like audit trails and failed attempts, and I put them in a separate bean. I always mention the cost: a second connection per thread and a suspended transaction that still holds its locks, which is why I never let the inner transaction touch rows the outer one has written."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q-no-rollback">
+    <summary><span class="qa-q-num">Q3</span><span class="qa-q-text">Why didn't my transaction roll back on an exception?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Either there was no transaction around the failing code, or the exception never reached the transaction interceptor as a rollback-worthy exception. The usual causes are: a checked exception (commits by default), an exception caught inside the method, the method not called through the proxy (self-invocation, private/final method), a different transaction manager or data source than the one doing the work, and work running on another thread (<code>@Async</code>, executors). I check them in that order.</p>
+      <h4>Cause by cause</h4>
+      <table>
+        <thead>
+          <tr><th>Cause</th><th>How to spot it</th><th>Fix</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Checked exception</td><td><code>throws SomeException</code> where it extends <code>Exception</code></td><td><code>rollbackFor = SomeException.class</code>, or make it unchecked</td></tr>
+          <tr><td>Exception caught</td><td><code>try/catch</code> that logs and returns</td><td>Rethrow, or <code>setRollbackOnly()</code></td></tr>
+          <tr><td>Self-invocation</td><td><code>this.save()</code> or call from the same class</td><td>Call through another bean</td></tr>
+          <tr><td>Private / final / static method</td><td>Method modifiers</td><td>Make it public (or protected/package-private with CGLIB)</td></tr>
+          <tr><td>Wrong transaction manager</td><td>Two data sources; tx on manager A, writes through B</td><td><code>@Transactional("bTxManager")</code></td></tr>
+          <tr><td>Other thread</td><td><code>@Async</code>, <code>CompletableFuture</code>, executor</td><td>Own transaction there, or run after commit</td></tr>
+          <tr><td>Non-transactional resource</td><td>MyISAM tables, a remote API call, a file written</td><td>Transactional storage engine; compensation</td></tr>
+          <tr><td>DDL in MySQL</td><td><code>CREATE</code>/<code>ALTER</code> inside the tx</td><td>DDL causes implicit commit; separate it</td></tr>
+          <tr><td>Bean not a Spring bean</td><td>Created with <code>new</code></td><td>Inject it</td></tr>
+        </tbody>
+      </table>
+      <h4>Checked exception example</h4>
+      <pre>@Transactional
+public void importFile(Path file) throws IOException {
+    customerRepository.saveAll(parseHeader(file));
+    lineRepository.saveAll(parseLines(file));      // IOException here: customers COMMITTED
+}
+
+@Transactional(rollbackFor = Exception.class)        // explicit: any exception rolls back
+public void importFile(Path file) throws IOException { ... }</pre>
+      <h4>How to debug</h4>
+      <pre>logging.level.org.springframework.transaction.interceptor=TRACE   # "Getting transaction for [..]"
+logging.level.org.springframework.orm.jpa.JpaTransactionManager=DEBUG  # begin / commit / rollback</pre>
+      <p>Also check <code>TransactionSynchronizationManager.isActualTransactionActive()</code> at the failing line.</p>
+      <div class="ans-insight">Interview differentiator: "I ask two questions: was the code really inside the transaction I think it was, and did the interceptor see an exception its rules roll back for? Turning on TRACE logging for the transaction interceptor answers the first in seconds; the second is almost always a checked exception or a catch block."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q-read-only">
+    <summary><span class="qa-q-num">Q4</span><span class="qa-q-text">What does readOnly = true actually do?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">It is an optimization hint, not a security feature. With JPA/Hibernate, Spring sets the session's flush mode to <code>MANUAL</code> and makes it default read-only, so entities are loaded without dirty-checking snapshots and nothing is flushed. It also calls <code>Connection.setReadOnly(true)</code>, which some databases enforce (PostgreSQL rejects writes) and some only optimize. And it exposes the flag to routing data sources that can send the transaction to a read replica.</p>
+      <h4>Effects layer by layer</h4>
+      <table>
+        <thead>
+          <tr><th>Layer</th><th>Effect</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Hibernate session</td><td><code>FlushMode.MANUAL</code>; entities read-only: no snapshots, no dirty checking, less memory</td></tr>
+          <tr><td>JDBC</td><td><code>setReadOnly(true)</code> on the connection; database-specific behavior</td></tr>
+          <tr><td>Spring</td><td><code>isCurrentTransactionReadOnly()</code> true; routing can pick a replica</td></tr>
+          <tr><td>Your writes</td><td>Entity changes are not flushed; native/JDBC writes may still succeed on some databases</td></tr>
+        </tbody>
+      </table>
+      <h4>Replica routing</h4>
+      <p>An <code>AbstractRoutingDataSource</code> whose lookup key is <code>isCurrentTransactionReadOnly() ? REPLICA : PRIMARY</code>, wrapped in <code>LazyConnectionDataSourceProxy</code> so the physical connection is chosen after the transaction attributes are known. Full configuration: <a href="/spring-boot/spring-data-jpa/#multiple-datasources">Multiple DataSources and read replicas</a>.</p>
+      <h4>Caveats</h4>
+      <ul>
+        <li>Ignored when the method joins an existing read-write transaction: read-only is decided by the outermost transaction.</li>
+        <li>Replicas lag: a user who just wrote may not see it on the next read-only request.</li>
+        <li>Use it at class level for query services, and on read endpoints that load many entities.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "For me readOnly is mainly a Hibernate memory and CPU optimization, because it removes the snapshot per loaded entity, plus a routing signal for replicas. I never rely on it to prevent writes; that is the job of database permissions."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q-osiv">
+    <summary><span class="qa-q-num">Q5</span><span class="qa-q-text">What is Open Session In View and why disable it?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">Open Session In View keeps a JPA <code>EntityManager</code> open for the entire web request through <code>OpenEntityManagerInViewInterceptor</code>, so lazy associations can load in controllers, views and JSON serialization. Spring Boot enables it by default and logs a warning. I disable it because it holds a database connection for the whole request after first use, hides N+1 queries in the web layer, runs those lazy loads outside any transaction, and masks <code>LazyInitializationException</code>s that then appear in non-web code.</p>
+      <h4>Timeline of one request with OSIV</h4>
+      <pre>request start   EntityManager opened and bound to the thread (no connection yet)
+service call    transaction begins: connection borrowed; commit at the end
+                connection is NOT returned: the open EntityManager keeps it
+controller      order.getItems() -&gt; lazy SELECT (auto-commit, no transaction)
+Jackson         order.getCustomer().getAddress() -&gt; more SELECTs (N+1)
+response sent   EntityManager closed, connection finally returned</pre>
+      <h4>What to do instead</h4>
+      <ul>
+        <li><code>spring.jpa.open-in-view=false</code>.</li>
+        <li>Fetch what each use case needs in the service (<code>JOIN FETCH</code>, <code>@EntityGraph</code>, projections).</li>
+        <li>Return DTOs from services; never serialize entities.</li>
+        <li>For an existing large application, disable it per area, watch for <code>LazyInitializationException</code> in tests, and fix each by adding the fetch.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "OSIV trades a visible exception for invisible queries and long-held connections. Under load, the connection hold time is what hurts: with a pool of 10 and slow clients, the service stalls even though the database is idle. Disabling it forces explicit fetch plans, which is the design I want anyway."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q-money-transfer">
+    <summary><span class="qa-q-num">Q6</span><span class="qa-q-text">Which isolation level would you choose for a money transfer, and how do you prevent lost updates?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">I keep the database default, READ COMMITTED on PostgreSQL, and prevent lost updates explicitly: lock both account rows with <code>SELECT ... FOR UPDATE</code> in a consistent order, or use atomic conditional updates. Raising isolation alone is not a reliable answer: MySQL's REPEATABLE READ still loses read-modify-write updates, and PostgreSQL's REPEATABLE READ or SERIALIZABLE prevent them by failing transactions, which you then must retry. SERIALIZABLE with retries is valid when the invariant spans many rows (write skew).</p>
+      <h4>The lost update</h4>
+      <pre>T1: read balance(A) = 100            T2: read balance(A) = 100
+T1: balance = 100 - 30 = 70          T2: balance = 100 - 50 = 50
+T1: UPDATE ... SET balance = 70      T2: UPDATE ... SET balance = 50   -- T1's debit lost</pre>
+      <h4>Option 1: pessimistic locks in a fixed order</h4>
+      <pre>@Transactional(timeout = 5)
+public void transfer(long fromId, long toId, BigDecimal amount) {
+    List&lt;Account&gt; locked = accountRepository.lockAllByIdOrdered(List.of(fromId, toId));  // FOR UPDATE, ORDER BY id
+    Account from = find(locked, fromId), to = find(locked, toId);
+    from.debit(amount);                       // throws InsufficientFunds (runtime) -&gt; rollback
+    to.credit(amount);
+    ledgerRepository.save(LedgerEntry.transfer(fromId, toId, amount));
+}</pre>
+      <h4>Option 2: atomic conditional update</h4>
+      <pre>@Modifying
+@Query("update Account a set a.balance = a.balance - :amt where a.id = :id and a.balance &gt;= :amt")
+int debit(long id, BigDecimal amt);           // 0 rows = insufficient funds or no account
+
+@Modifying
+@Query("update Account a set a.balance = a.balance + :amt where a.id = :id")
+int credit(long id, BigDecimal amt);</pre>
+      <h4>Option 3: optimistic locking with retry</h4>
+      <p><code>@Version</code> on <code>Account</code> and a retry wrapper outside the transaction. Good when transfers on the same account are rare; poor for hot accounts (merchant accounts receiving many payments).</p>
+      <h4>Other essentials</h4>
+      <ul>
+        <li><strong>Idempotency key</strong> per transfer request (unique constraint) so client retries don't double-transfer.</li>
+        <li><strong>Double-entry ledger</strong>: immutable ledger rows are the source of truth; balances are derived or cached.</li>
+        <li><strong>Short transaction</strong>: no remote calls inside; external notification after commit.</li>
+        <li>Deadlock victims (<code>CannotAcquireLockException</code>) and serialization failures should be retried with backoff.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Isolation levels describe which anomalies the database prevents, and they differ by vendor, so I don't rely on the level to protect a balance. I make the conflict explicit, with row locks in ID order or a conditional update, and I add an idempotency key and a ledger, because in payments a duplicate request is more common than a race."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q-unexpected-rollback">
+    <summary><span class="qa-q-num">Q7</span><span class="qa-q-text">Scenario: "UnexpectedRollbackException: Transaction silently rolled back because it has been marked as rollback-only". Explain and fix.</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">An inner <code>@Transactional</code> method using the default <code>REQUIRED</code> joined the outer transaction and threw a runtime exception. Because it did not own the transaction, its interceptor could only mark the shared transaction rollback-only. The outer method caught the exception and returned normally, so Spring tried to commit, found the flag, rolled back, and threw <code>UnexpectedRollbackException</code> so the caller is not misled. The fix depends on intent: if the inner work is essential, let the exception propagate; if it is optional, isolate it with <code>REQUIRES_NEW</code> or make it non-transactional.</p>
+      <h4>Typical stack trace</h4>
+      <pre>org.springframework.transaction.UnexpectedRollbackException: Transaction silently rolled back because it has been marked as rollback-only
+    at org.springframework.transaction.support.AbstractPlatformTransactionManager.processRollback(AbstractPlatformTransactionManager.java)
+    at org.springframework.transaction.support.AbstractPlatformTransactionManager.commit(AbstractPlatformTransactionManager.java)
+    at org.springframework.transaction.interceptor.TransactionAspectSupport.commitTransactionAfterReturning(TransactionAspectSupport.java)
+    at org.springframework.transaction.interceptor.TransactionInterceptor.invoke(TransactionInterceptor.java)
+    at com.shop.order.OrderService$$SpringCGLIB$$0.placeOrder(&lt;generated&gt;)</pre>
+      <p>The frame <code>commitTransactionAfterReturning</code> tells you the outer method returned normally; search its body for a <code>catch</code> around a call to another transactional bean. Earlier in the logs you usually find the swallowed exception.</p>
+      <h4>Reproduction</h4>
+      <pre>@Transactional
+public void placeOrder(OrderCmd cmd) {
+    orderRepository.save(Order.from(cmd));
+    try {
+        couponService.redeem(cmd.couponCode());     // @Transactional (REQUIRED), throws
+    } catch (CouponExpiredException e) {            // RuntimeException subclass
+        log.info("coupon ignored");
+    }
+}</pre>
+      <h4>Fixes by intent</h4>
+      <table>
+        <thead>
+          <tr><th>Intent</th><th>Fix</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Order must fail if the coupon fails</td><td>Remove the catch; let the exception propagate (and map it to a 4xx)</td></tr>
+          <tr><td>Coupon is optional, its writes independent</td><td><code>@Transactional(propagation = REQUIRES_NEW)</code> on <code>redeem</code></td></tr>
+          <tr><td>Side effect can happen later (loyalty points, notifications)</td><td>Publish an event and handle it after commit (<code>@TransactionalEventListener</code>, async and retryable); the order commits regardless</td></tr>
+          <tr><td>Expected business outcome, not an error</td><td>Validate first (<code>couponService.isValid(code)</code>) or return a result object instead of throwing</td></tr>
+          <tr><td>Exception should not roll back</td><td><code>@Transactional(noRollbackFor = CouponExpiredException.class)</code> on <code>redeem</code></td></tr>
+          <tr><td>Inner method has no writes</td><td>Remove <code>@Transactional</code> from it (any propagation that participates, including <code>SUPPORTS</code>, still marks rollback-only)</td></tr>
+        </tbody>
+      </table>
+      <pre>// Result object instead of exception for an expected outcome
+@Transactional
+public RedeemResult redeem(String code) {
+    Coupon c = couponRepository.findByCode(code).orElse(null);
+    if (c == null || c.isExpired()) return RedeemResult.rejected("expired");
+    c.markRedeemed();
+    return RedeemResult.ok(c.discount());
+}</pre>
+      <h4>Things to avoid</h4>
+      <ul>
+        <li>Setting <code>globalRollbackOnParticipationFailure=false</code> on the transaction manager globally: it lets partial failures commit everywhere.</li>
+        <li>Catching <code>UnexpectedRollbackException</code> and continuing: the data is already rolled back.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "Rollback-only is Spring protecting atomicity: the inner participant said 'this unit of work is broken', and a caller can't overrule that by catching the exception. So I decide whether the inner work belongs to the unit of work. If yes, the exception propagates; if not, it gets its own transaction or it stops using exceptions for an expected outcome."</div>
+    </div>
+  </details>
+
+  <details class="qa-item" id="q-pool-deadlock">
+    <summary><span class="qa-q-num">Q8</span><span class="qa-q-text">Scenario: under load, requests hang for 30 s and then fail in a flow that uses REQUIRES_NEW. Why?</span></summary>
+    <div class="qa-answer">
+      <span class="ans-label">Answer</span>
+      <p class="ans-direct">This is pool starvation caused by nested transactions. Each request's outer transaction holds one connection, and the <code>REQUIRES_NEW</code> method needs a second one while the first stays checked out. When concurrent requests reach the pool size, every thread holds one connection and waits for another that no one will release, until Hikari's 30-second <code>connection-timeout</code> throws <code>SQLTransientConnectionException</code>.</p>
+      <pre>pool size = 10, 10 concurrent requests
+thread-1: outer tx holds conn-1 ... REQUIRES_NEW waits for a connection
+thread-2: outer tx holds conn-2 ... REQUIRES_NEW waits for a connection
+...
+thread-10: outer tx holds conn-10 ... waits
+-&gt; no free connection, no thread can finish: all time out after 30 s</pre>
+      <h4>Diagnosis</h4>
+      <ul>
+        <li>Hikari metrics: active = max, pending &gt; 0, and the database shows those sessions as "idle in transaction".</li>
+        <li>A thread dump shows threads parked in <code>HikariPool.getConnection</code> with <code>TransactionInterceptor</code> frames twice in the same stack.</li>
+      </ul>
+      <h4>Fixes</h4>
+      <ul>
+        <li>Remove the nesting: run the independent work after the outer transaction (<code>@TransactionalEventListener(AFTER_COMMIT)</code> calling a <code>REQUIRES_NEW</code> method, or an outbox).</li>
+        <li>Move it before the outer transaction begins.</li>
+        <li>If nesting is unavoidable, cap concurrency of that flow (a bulkhead / semaphore) below the pool size, or size the pool so that pool &gt;= threads in the flow x 2. Larger pools alone only postpone the problem.</li>
+        <li>Check for the related self-deadlock: inner transaction updating a row locked by the outer one.</li>
+      </ul>
+      <div class="ans-insight">Interview differentiator: "REQUIRES_NEW is the one propagation that needs two connections per thread, so it turns a pool into a deadlock risk under load. I look for it whenever I see Hikari timeouts with an idle database, and I usually restructure it into an after-commit step."</div>
+    </div>
+  </details>
+</div>
