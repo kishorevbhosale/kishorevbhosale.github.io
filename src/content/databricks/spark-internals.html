@@ -1,0 +1,218 @@
+---
+title: "Apache Spark Internals on Databricks – DAG, Shuffle, AQE, Joins"
+description: "Spark internals for Databricks interviews: driver and executors, jobs, stages and tasks, lazy evaluation, narrow vs wide transformations, Catalyst and Tungsten, AQE, partitioning, join strategies, caching and memory."
+heading: "Apache Spark Internals for Databricks Engineers"
+nav: "Spark Internals"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Driver</strong> builds the plan and schedules tasks; <strong>executors</strong> run tasks and hold cached data. One task processes one partition on one core.</li>
+    <li><strong>Transformations</strong> are lazy (<code>select</code>, <code>filter</code>, <code>join</code>); <strong>actions</strong> trigger a job (<code>count</code>, <code>collect</code>, <code>write</code>, <code>display</code>).</li>
+    <li><strong>Narrow</strong> transformations (filter, map, union) need no data movement; <strong>wide</strong> ones (groupBy, join, distinct, repartition, window) cause a <strong>shuffle</strong> and a new <strong>stage</strong>.</li>
+    <li>Hierarchy: <strong>application → job (per action) → stage (split at shuffles) → task (per partition)</strong>.</li>
+    <li><strong>Catalyst</strong> optimizer: unresolved logical plan → analyzed → optimized (predicate pushdown, column pruning, constant folding) → physical plans → cost-based selection → code generation.</li>
+    <li><strong>Tungsten</strong>: off-heap binary row format, whole-stage code generation, cache-aware algorithms.</li>
+    <li><strong>AQE</strong> (on by default): re-optimizes at shuffle boundaries using runtime stats — coalesces small partitions, switches sort-merge to broadcast join, splits skewed partitions.</li>
+    <li><code>spark.sql.shuffle.partitions</code> default 200; on Databricks set it to <code>auto</code> or let AQE coalesce. Target 100–200 MB per shuffle partition.</li>
+    <li><code>repartition(n)</code> = full shuffle, can increase or decrease; <code>coalesce(n)</code> = merges partitions without shuffle, decrease only.</li>
+    <li>Join strategies: <strong>broadcast hash</strong> (small side &lt; threshold, default 10 MB; AQE uses a higher runtime threshold), <strong>shuffle hash</strong>, <strong>sort-merge</strong> (default for large-large), broadcast nested loop / cartesian (non-equi joins).</li>
+    <li><code>cache()</code> on DataFrames = <code>MEMORY_AND_DISK</code>; Databricks <strong>disk cache</strong> caches remote Parquet files on local SSDs automatically.</li>
+    <li>Executor memory = execution (shuffle, joins, sorts) + storage (cache), unified and borrowable; overflow leads to <strong>spill</strong> to disk.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="architecture">
+  <h2>Spark architecture</h2>
+  <pre><code class="language-text">          ┌──────────────── Driver ────────────────┐
+          │ SparkSession → Catalyst → DAG scheduler │
+          │ → Task scheduler → task results         │
+          └──────┬─────────────┬──────────────┬─────┘
+                 │ tasks       │              │
+        ┌────────▼───┐  ┌──────▼─────┐  ┌─────▼──────┐
+        │ Executor 1 │  │ Executor 2 │  │ Executor 3 │   one JVM per worker on Databricks
+        │ 4 cores =  │  │ 4 slots    │  │ 4 slots    │   slots = cores
+        │ 4 slots    │  │ cache      │  │ shuffle    │
+        └────────────┘  └────────────┘  └────────────┘</code></pre>
+  <ul>
+    <li><strong>SparkSession</strong> (<code>spark</code>) is pre-created in Databricks notebooks.</li>
+    <li><strong>Cluster manager</strong> (Databricks' own) allocates executors.</li>
+    <li><strong>Spark Connect</strong> (used by serverless, standard access mode and Databricks Connect) separates the client from the driver: the client sends unresolved logical plans over gRPC. That is why some low-level APIs are unavailable there.</li>
+    <li><strong>Parallelism</strong> = total cores across executors. 10 workers × 8 cores = 80 tasks at a time. A stage with 2,000 partitions runs in 25 "waves".</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="lazy-evaluation">
+  <h2>Lazy evaluation, jobs, stages and tasks</h2>
+  <pre><code class="language-python">orders = spark.read.table("main.sales.orders")              # no job yet
+big = orders.filter("amount > 100").select("customer_id", "amount")   # still lazy
+agg = big.groupBy("customer_id").sum("amount")              # wide transformation, lazy
+agg.write.mode("overwrite").saveAsTable("main.sales.cust_totals")      # ACTION → job</code></pre>
+  <p>The write triggers one job with two stages:</p>
+  <ol>
+    <li><strong>Stage 1:</strong> scan + filter + project + partial aggregation (map-side combine), then write shuffle files.</li>
+    <li><strong>Stage 2:</strong> read shuffle blocks, final aggregation, write Delta files.</li>
+  </ol>
+  <table>
+    <thead><tr><th>Narrow (no shuffle)</th><th>Wide (shuffle → new stage)</th></tr></thead>
+    <tbody>
+      <tr><td><code>select</code>, <code>filter</code>, <code>withColumn</code>, <code>map</code>, <code>union</code>, <code>coalesce</code>, broadcast join</td><td><code>groupBy</code>, <code>join</code> (non-broadcast), <code>distinct</code>, <code>orderBy</code>, <code>repartition</code>, window functions with <code>partitionBy</code></td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Why lazy?</b> Spark sees the whole pipeline before running it, so Catalyst can push filters into the scan, prune columns, reorder joins and fuse operators into one generated function. Laziness also means errors in a transformation surface only when an action runs — a frequent interview trick question.</div>
+</div>
+
+<hr>
+
+<div id="catalyst-tungsten">
+  <h2>Catalyst optimizer and Tungsten</h2>
+  <ol>
+    <li><strong>Unresolved logical plan:</strong> parsed from SQL or DataFrame calls.</li>
+    <li><strong>Analysis:</strong> resolve tables and columns against the catalog (errors like <code>UNRESOLVED_COLUMN</code> happen here).</li>
+    <li><strong>Logical optimization:</strong> rule-based — predicate pushdown, projection pruning, constant folding, boolean simplification, subquery rewrite.</li>
+    <li><strong>Physical planning:</strong> generate candidate physical plans; the cost model (with table statistics) chooses join strategies and order.</li>
+    <li><strong>Code generation:</strong> whole-stage codegen compiles a chain of operators into a single Java function (shown as <code>*(1)</code> in plans), or Photon executes it natively.</li>
+  </ol>
+  <pre><code class="language-python">df.explain("formatted")     # simple | extended | codegen | cost | formatted</code></pre>
+  <p>What to look for in a plan: <code>PushedFilters</code> and <code>PartitionFilters</code> in the scan, <code>Exchange</code> (shuffle), <code>BroadcastExchange</code>, <code>SortMergeJoin</code> vs <code>BroadcastHashJoin</code>, <code>Photon</code> operators, and <code>AdaptiveSparkPlan isFinalPlan=true</code>.</p>
+  <div class="warn-box"><b>Pitfall:</b> Python UDFs are opaque to Catalyst: no pushdown through them, row-by-row serialization between the JVM and Python, and no Photon. Prefer built-in functions; if you need Python, use a vectorized <code>pandas_udf</code> or Arrow-optimized UDFs.</div>
+</div>
+
+<hr>
+
+<div id="aqe">
+  <h2>Adaptive Query Execution (AQE)</h2>
+  <p>AQE re-plans the remaining query after each shuffle stage completes, using actual sizes instead of estimates. Enabled by default (<code>spark.sql.adaptive.enabled=true</code>).</p>
+  <ul>
+    <li><strong>Coalesce shuffle partitions:</strong> merges many tiny post-shuffle partitions into fewer right-sized ones.</li>
+    <li><strong>Convert sort-merge join to broadcast join:</strong> when one side turns out small at runtime.</li>
+    <li><strong>Skew join handling:</strong> splits a partition that is much larger than the median (default: 5× median and &gt; 256 MB) into sub-partitions and replicates the other side.</li>
+    <li><strong>Dynamic partition pruning (DPP):</strong> uses filter results from a dimension table to skip partitions of the fact table at runtime.</li>
+  </ul>
+  <pre><code class="language-python">spark.conf.set("spark.sql.shuffle.partitions", "auto")          # Databricks: auto-optimized shuffle
+spark.conf.set("spark.sql.adaptive.skewJoin.enabled", "true")
+spark.conf.set("spark.sql.autoBroadcastJoinThreshold", 50 * 1024 * 1024)   # 50 MB</code></pre>
+</div>
+
+<hr>
+
+<div id="partitioning">
+  <h2>Partitions: in-memory vs on-disk</h2>
+  <p>"Partition" means two different things — clarify which one in interviews.</p>
+  <table>
+    <thead><tr><th>Concept</th><th>In-memory partition</th><th>On-disk (table) partition</th></tr></thead>
+    <tbody>
+      <tr><td>What</td><td>Chunk of a DataFrame processed by one task</td><td>Directory per value, e.g. <code>date=2026-01-01/</code></td></tr>
+      <tr><td>Controlled by</td><td>File split size (<code>spark.sql.files.maxPartitionBytes</code>, 128 MB), shuffle partitions, <code>repartition</code></td><td><code>PARTITIONED BY</code> / <code>partitionBy()</code> at write</td></tr>
+      <tr><td>Goal</td><td>Balanced parallelism, no spill</td><td>Data skipping for filters on the partition column</td></tr>
+    </tbody>
+  </table>
+  <h3>Sizing rules of thumb</h3>
+  <ul>
+    <li>Partition count ≥ 2–3 × total cores so all cores stay busy.</li>
+    <li>Shuffle partitions sized 100–200 MB; read partitions about 128 MB.</li>
+    <li>On-disk partitioning only for low-cardinality columns with ≥ 1 GB per partition. For most new Delta tables, use <a href="/databricks/delta-lake/#liquid-clustering">liquid clustering</a> instead.</li>
+  </ul>
+  <pre><code class="language-python">df.rdd.getNumPartitions()                    # dedicated compute only
+df.repartition(64, "customer_id")            # hash shuffle by key
+df.coalesce(8).write...                      # fewer output files, no shuffle (may reduce parallelism upstream!)</code></pre>
+  <div class="warn-box"><b>Pitfall:</b> <code>coalesce(1)</code> before a write collapses the <em>entire last stage</em> to one task, not just the write. Use <code>repartition(1)</code> if you really need one file, so upstream work stays parallel.</div>
+</div>
+
+<hr>
+
+<div id="joins">
+  <h2>Join strategies</h2>
+  <table>
+    <thead><tr><th>Strategy</th><th>When chosen</th><th>Cost</th></tr></thead>
+    <tbody>
+      <tr><td>Broadcast hash join</td><td>One side smaller than the broadcast threshold, or <code>broadcast()</code> hint</td><td>No shuffle of the big side; small side copied to every executor</td></tr>
+      <tr><td>Shuffle hash join</td><td>One side much smaller but too big to broadcast; preferred by Photon and AQE in some cases</td><td>Shuffle both sides; hash table built per partition</td></tr>
+      <tr><td>Sort-merge join</td><td>Default for large equi-joins</td><td>Shuffle + sort both sides; robust, spills gracefully</td></tr>
+      <tr><td>Broadcast nested loop</td><td>Non-equi join with a small side</td><td>O(n × m); dangerous</td></tr>
+      <tr><td>Cartesian</td><td>Cross join of large sides</td><td>Avoid</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-python">from pyspark.sql.functions import broadcast
+facts.join(broadcast(dim_country), "country_code")</code></pre>
+  <pre><code class="language-sql">SELECT /*+ BROADCAST(d) */ f.*, d.country_name
+FROM facts f JOIN dim_country d USING (country_code);</code></pre>
+  <div class="tip-box"><b>Interview tip:</b> Broadcasting a table that is "small" on disk can still OOM the driver — compressed Parquet expands 3–10× in memory, and the driver collects the table before broadcasting it. Hints are a last resort; first fix statistics (<code>ANALYZE TABLE ... COMPUTE STATISTICS</code>) and let AQE decide.</div>
+</div>
+
+<hr>
+
+<div id="caching-memory">
+  <h2>Caching and executor memory</h2>
+  <h3>Two different caches</h3>
+  <table>
+    <thead><tr><th>Aspect</th><th>Spark cache (<code>df.cache()</code>)</th><th>Databricks disk cache</th></tr></thead>
+    <tbody>
+      <tr><td>Stores</td><td>Computed DataFrame result</td><td>Copies of remote Parquet/Delta files on local NVMe SSD</td></tr>
+      <tr><td>Trigger</td><td>Explicit, materialized on first action</td><td>Automatic on supported instance types</td></tr>
+      <tr><td>Staleness</td><td>Does not see later table changes</td><td>Always consistent; invalidated on file changes</td></tr>
+      <tr><td>Use</td><td>Reused intermediate results in iterative work</td><td>Repeated reads of the same tables (BI, SQL warehouses)</td></tr>
+    </tbody>
+  </table>
+  <p>Call <code>unpersist()</code> when done. Caching is not available for all APIs on serverless; on serverless, rely on the disk cache and result caching.</p>
+  <h3>Executor memory layout</h3>
+  <ul>
+    <li><strong>Reserved</strong> (300 MB) + <strong>user memory</strong> (UDF objects, data structures) + <strong>unified memory</strong> (<code>spark.memory.fraction</code> 0.6 of heap).</li>
+    <li>Unified memory is shared by <strong>execution</strong> (shuffles, joins, sorts, aggregations) and <strong>storage</strong> (cache, broadcast); execution can evict cached blocks.</li>
+    <li><strong>Overhead memory</strong> (off-heap, Python workers, Arrow buffers) lives outside the heap; PySpark UDFs consume it.</li>
+    <li>When execution memory runs out, Spark <strong>spills</strong> to local disk — slow but survivable. When it cannot spill, you get <code>OutOfMemoryError</code> or the executor is killed by the OS.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="dataframe-essentials">
+  <h2>DataFrame API essentials</h2>
+  <pre><code class="language-python">from pyspark.sql import functions as F, Window
+
+df = (spark.read.table("main.sales.orders")
+        .filter(F.col("order_ts") >= "2026-01-01")
+        .withColumn("order_date", F.to_date("order_ts"))
+        .withColumn("amount_usd", F.round(F.col("amount") * F.col("fx_rate"), 2)))
+
+# Latest record per key — the most-asked window function pattern
+w = Window.partitionBy("order_id").orderBy(F.col("updated_at").desc())
+latest = (df.withColumn("rn", F.row_number().over(w))
+            .filter("rn = 1").drop("rn"))
+
+# Explode nested JSON arrays
+items = latest.select("order_id", F.explode("line_items").alias("item")) \
+              .select("order_id", "item.sku", "item.qty")
+
+# Semi-structured: parse JSON string with schema
+schema = "id STRING, payload STRUCT&lt;device STRING, temp DOUBLE&gt;"
+parsed = raw.withColumn("j", F.from_json("value", schema)).select("j.*")</code></pre>
+  <ul>
+    <li><code>VARIANT</code> type (DBR 15.3+) stores semi-structured JSON efficiently; query with <code>payload:device::string</code>.</li>
+    <li>Prefer <code>spark.read.table</code> / three-level names over file paths so Unity Catalog governs access.</li>
+    <li><code>display(df)</code> in notebooks samples results; <code>collect()</code> brings all rows to the driver — avoid on large data.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#architecture">What are the roles of the driver and executors? How many tasks run in parallel?</a></li>
+    <li><a href="#lazy-evaluation">Explain jobs, stages and tasks. What creates a new stage?</a></li>
+    <li><a href="#lazy-evaluation">Narrow vs wide transformations — give examples.</a></li>
+    <li><a href="#catalyst-tungsten">Walk through Catalyst's phases. Why are Python UDFs slow?</a></li>
+    <li><a href="#aqe">What three things does AQE do at runtime?</a></li>
+    <li><a href="#partitioning">repartition vs coalesce. What does coalesce(1) do to the last stage?</a></li>
+    <li><a href="#partitioning">How do you choose the number of shuffle partitions?</a></li>
+    <li><a href="#joins">Compare broadcast, shuffle hash and sort-merge joins.</a></li>
+    <li><a href="#caching-memory">Spark cache vs Databricks disk cache.</a></li>
+    <li><a href="#caching-memory">What is spill and how is it different from OOM?</a></li>
+    <li><a href="#dataframe-essentials">Write code to keep the latest record per key.</a></li>
+  </ol>
+</div>

@@ -1,0 +1,269 @@
+---
+title: "Lakeflow Declarative Pipelines (DLT) – Expectations, AUTO CDC, SCD2"
+description: "Lakeflow Declarative Pipelines (formerly Delta Live Tables) interview guide: streaming tables vs materialized views, flows, expectations, AUTO CDC / APPLY CHANGES for SCD1 and SCD2, pipeline modes, event log, full refresh and best practices."
+heading: "Lakeflow Declarative Pipelines (formerly Delta Live Tables)"
+nav: "Declarative Pipelines (DLT)"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Declarative ETL: you define <em>what</em> datasets should contain; the engine builds the DAG, manages compute, checkpoints, retries, schema and table maintenance.</li>
+    <li>Renamed from <strong>Delta Live Tables (DLT)</strong>; the core is open-sourced in Apache Spark as <strong>Spark Declarative Pipelines</strong>. Python module <code>pyspark.pipelines</code> (legacy <code>import dlt</code> still works).</li>
+    <li><strong>Streaming table</strong>: incremental, append-oriented processing; each input row processed once. Use for ingestion and low-latency transforms.</li>
+    <li><strong>Materialized view</strong>: result always correct for its query; refreshed incrementally when possible (Enzyme), fully recomputed otherwise. Use for joins, aggregations, gold tables.</li>
+    <li><strong>View</strong> (temporary): intermediate logic, not persisted.</li>
+    <li><strong>Expectations</strong>: data-quality rules — <code>expect</code> (warn, keep row), <code>expect_or_drop</code>, <code>expect_or_fail</code>; metrics recorded in the event log.</li>
+    <li><strong>AUTO CDC</strong> (formerly <code>APPLY CHANGES INTO</code>): CDC into SCD Type 1 or 2 with out-of-order handling via <code>SEQUENCE BY</code>.</li>
+    <li>Modes: <strong>triggered</strong> (run once, stop) vs <strong>continuous</strong>; <strong>development</strong> (reuse cluster, no retries) vs <strong>production</strong> (retries, restart on recoverable errors).</li>
+    <li><strong>Event log</strong> holds lineage, data-quality metrics, progress, autoscaling and errors — query it for observability.</li>
+    <li><strong>Full refresh</strong> clears streaming table state and reprocesses all source data — dangerous if sources have retention limits.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="why">
+  <h2>Why declarative pipelines</h2>
+  <p>With plain notebooks you hand-write: dependency ordering, checkpoints for each stream, retries, schema evolution, data-quality checks, OPTIMIZE/VACUUM, and cluster sizing. Declarative pipelines turn this into a framework concern.</p>
+  <table>
+    <thead><tr><th>Concern</th><th>Hand-written Spark jobs</th><th>Declarative pipelines</th></tr></thead>
+    <tbody>
+      <tr><td>Dependencies</td><td>Task DAG maintained manually</td><td>Inferred from dataset references</td></tr>
+      <tr><td>Checkpoints</td><td>One path per stream, managed by you</td><td>Managed automatically</td></tr>
+      <tr><td>Data quality</td><td>Custom code</td><td>Expectations with metrics</td></tr>
+      <tr><td>CDC / SCD2</td><td>Complex MERGE logic</td><td><code>AUTO CDC</code> one statement</td></tr>
+      <tr><td>Recovery</td><td>Job retries</td><td>Automatic retries at flow/pipeline level</td></tr>
+      <tr><td>Maintenance</td><td>Scheduled OPTIMIZE/VACUUM</td><td>Automatic</td></tr>
+      <tr><td>Flexibility</td><td>Full control</td><td>Some limitations (pipeline-owned tables, restricted APIs)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="datasets">
+  <h2>Datasets: streaming tables, materialized views, views</h2>
+  <h3>SQL</h3>
+  <pre><code class="language-sql">-- Bronze: incremental ingestion with Auto Loader
+CREATE OR REFRESH STREAMING TABLE orders_bronze
+COMMENT 'Raw orders from landing volume'
+AS SELECT *, _metadata.file_path AS _source_file, current_timestamp() AS _ingest_ts
+FROM STREAM read_files('/Volumes/prod/bronze/landing/orders/', format => 'json');
+
+-- Silver: cleaned with expectations
+CREATE OR REFRESH STREAMING TABLE orders_silver (
+  CONSTRAINT valid_id     EXPECT (order_id IS NOT NULL)        ON VIOLATION DROP ROW,
+  CONSTRAINT valid_amount EXPECT (amount >= 0)                 ON VIOLATION DROP ROW,
+  CONSTRAINT known_ccy    EXPECT (currency IN ('USD','EUR','INR'))     -- warn only
+)
+CLUSTER BY (order_date)
+AS SELECT order_id, customer_id, CAST(amount AS DECIMAL(18,2)) AS amount, currency,
+          to_date(order_ts) AS order_date, order_ts
+FROM STREAM(orders_bronze);
+
+-- Gold: aggregate as a materialized view (incrementally refreshed when possible)
+CREATE OR REFRESH MATERIALIZED VIEW daily_revenue
+AS SELECT order_date, currency, SUM(amount) AS revenue, COUNT(*) AS orders
+FROM orders_silver
+GROUP BY order_date, currency;</code></pre>
+
+  <h3>Python</h3>
+  <pre><code class="language-python">from pyspark import pipelines as dp          # legacy: import dlt  (@dlt.table, dlt.read_stream)
+from pyspark.sql import functions as F
+
+@dp.table(comment="Raw orders")
+def orders_bronze():
+    return (spark.readStream.format("cloudFiles")
+              .option("cloudFiles.format", "json")
+              .load("/Volumes/prod/bronze/landing/orders/"))
+
+@dp.table(cluster_by=["order_date"])
+@dp.expect_or_drop("valid_id", "order_id IS NOT NULL")
+@dp.expect_all_or_drop({"valid_amount": "amount >= 0"})
+@dp.expect("known_ccy", "currency IN ('USD','EUR','INR')")
+def orders_silver():
+    return (spark.readStream.table("orders_bronze")
+              .withColumn("order_date", F.to_date("order_ts")))
+
+@dp.materialized_view
+def daily_revenue():
+    return (spark.read.table("orders_silver")
+              .groupBy("order_date", "currency")
+              .agg(F.sum("amount").alias("revenue")))</code></pre>
+
+  <table>
+    <thead><tr><th>Aspect</th><th>Streaming table</th><th>Materialized view</th></tr></thead>
+    <tbody>
+      <tr><td>Processing</td><td>Each source row processed once (stateful stream)</td><td>Result kept consistent with source query</td></tr>
+      <tr><td>Source changes (updates/deletes)</td><td>Not reflected unless you use CDC/AUTO CDC</td><td>Reflected on next refresh</td></tr>
+      <tr><td>Joins with changing dimensions</td><td>Stream-static: dimension snapshot at processing time</td><td>Always recomputed correctly</td></tr>
+      <tr><td>Cost</td><td>Low, proportional to new data</td><td>Incremental when possible; full recompute otherwise</td></tr>
+      <tr><td>Best for</td><td>Ingestion, append-only transforms, low latency</td><td>Aggregations, joins, gold layer, BI</td></tr>
+    </tbody>
+  </table>
+  <h3 id="views">Views in pipelines</h3>
+  <p>
+    A <strong>view</strong> (<code>CREATE TEMPORARY VIEW</code> in SQL, <code>@dp.temporary_view</code> in Python)
+    is a named query that exists only inside the pipeline. It is not written to storage and is not
+    published to Unity Catalog, so other jobs cannot query it. Use views to break complex logic into
+    readable steps, to apply expectations on intermediate data, or to reuse a filtered source in
+    several tables without paying to store it. It is recomputed by each consumer, so do not use a view
+    for an expensive result that many tables read — make it a table instead.
+  </p>
+  <table>
+    <thead><tr><th>Dataset</th><th>Persisted?</th><th>Visible outside the pipeline?</th><th>Use for</th></tr></thead>
+    <tbody>
+      <tr><td>Streaming table</td><td>Yes</td><td>Yes (UC table)</td><td>Incremental ingestion and append-style transforms</td></tr>
+      <tr><td>Materialized view</td><td>Yes</td><td>Yes (UC object)</td><td>Joins, aggregations, gold layer</td></tr>
+      <tr><td>View</td><td>No</td><td>No</td><td>Intermediate logic, expectations on intermediate data</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview tip:</b> The most common design mistake is building gold aggregates as streaming tables. A streaming aggregate never revisits old rows, so corrections upstream are lost. Use streaming tables to <em>ingest</em>, materialized views to <em>aggregate and join</em>.</div>
+</div>
+
+<hr>
+
+<div id="expectations">
+  <h2>Expectations and data quality</h2>
+  <table>
+    <thead><tr><th>Action</th><th>SQL</th><th>Python</th><th>Effect</th></tr></thead>
+    <tbody>
+      <tr><td>Warn</td><td><code>EXPECT (cond)</code></td><td><code>@dp.expect</code></td><td>Keep row, record violation metric</td></tr>
+      <tr><td>Drop</td><td><code>ON VIOLATION DROP ROW</code></td><td><code>@dp.expect_or_drop</code></td><td>Drop invalid rows, record metric</td></tr>
+      <tr><td>Fail</td><td><code>ON VIOLATION FAIL UPDATE</code></td><td><code>@dp.expect_or_fail</code></td><td>Fail the flow; transaction rolls back</td></tr>
+    </tbody>
+  </table>
+  <h3>Quarantine pattern</h3>
+  <p>Dropping rows silently loses data. Instead route invalid rows to a quarantine table for investigation:</p>
+  <pre><code class="language-python">rules = {"valid_id": "order_id IS NOT NULL", "valid_amount": "amount >= 0"}
+quarantine_expr = "NOT ({})".format(" AND ".join(f"({r})" for r in rules.values()))
+
+@dp.table
+def orders_flagged():
+    return spark.readStream.table("orders_bronze").withColumn("is_quarantined", F.expr(quarantine_expr))
+
+@dp.table
+def orders_clean():
+    return spark.readStream.table("orders_flagged").filter("NOT is_quarantined")
+
+@dp.table
+def orders_quarantine():
+    return spark.readStream.table("orders_flagged").filter("is_quarantined")</code></pre>
+  <p>Store rules in a Delta table or YAML so business users can maintain them, and load them into the decorators dynamically.</p>
+</div>
+
+<hr>
+
+<div id="auto-cdc">
+  <h2>AUTO CDC: SCD Type 1 and Type 2</h2>
+  <pre><code class="language-sql">CREATE OR REFRESH STREAMING TABLE customers_silver;
+
+CREATE FLOW customers_cdc AS AUTO CDC INTO customers_silver
+FROM STREAM(customers_cdc_bronze)
+KEYS (customer_id)
+APPLY AS DELETE WHEN op = 'D'
+APPLY AS TRUNCATE WHEN op = 'T'
+SEQUENCE BY event_seq                    -- ordering column: handles out-of-order events
+COLUMNS * EXCEPT (op, event_seq, _ingest_ts)
+STORED AS SCD TYPE 2
+TRACK HISTORY ON * EXCEPT (last_login_ts);   -- don't create versions for noisy columns</code></pre>
+  <pre><code class="language-python">dp.create_streaming_table("customers_silver")
+
+dp.create_auto_cdc_flow(               # legacy: dlt.apply_changes(...)
+    target="customers_silver",
+    source="customers_cdc_bronze",
+    keys=["customer_id"],
+    sequence_by=F.col("event_seq"),
+    apply_as_deletes=F.expr("op = 'D'"),
+    except_column_list=["op", "event_seq"],
+    stored_as_scd_type=2,
+)</code></pre>
+  <ul>
+    <li>SCD2 output adds <code>__START_AT</code> and <code>__END_AT</code> columns (current rows have <code>__END_AT IS NULL</code>).</li>
+    <li><strong>SEQUENCE BY</strong> must be a monotonically increasing value per key (LSN, commit timestamp, sequence number). Late-arriving older events are placed correctly in history instead of overwriting newer data.</li>
+    <li>Deletes are kept as tombstones for a retention period to handle late out-of-order updates.</li>
+    <li><code>create_auto_cdc_from_snapshot_flow</code> handles sources that deliver full snapshots instead of change events (it computes the diff).</li>
+    <li>The target is a streaming table; downstream streaming reads of an SCD1 target see updates/deletes, so consume it with a materialized view or CDF.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="flows">
+  <h2>Flows, sinks and advanced patterns</h2>
+  <ul>
+    <li><strong>Append flows:</strong> multiple sources write into one streaming table (e.g. union of regional Kafka topics) and you can add a new source later without a full refresh.</li>
+    <li><strong>Once flows:</strong> one-time backfill into a streaming table alongside an ongoing flow.</li>
+    <li><strong>Sinks:</strong> write to Kafka, Event Hubs or external Delta tables from a pipeline.</li>
+    <li><strong>Parameterization:</strong> pipeline configuration values (<code>spark.conf.get("source_path")</code>) for environment-specific paths.</li>
+    <li><strong>Metaprogramming:</strong> generate tables in a Python loop from a config list (one bronze table per source system).</li>
+  </ul>
+  <pre><code class="language-python">dp.create_streaming_table("events_all")
+
+for region in ["us", "eu", "apac"]:
+    @dp.append_flow(target="events_all", name=f"events_{region}")
+    def ingest(region=region):              # bind loop variable
+        return (spark.readStream.format("kafka")
+                  .option("subscribe", f"events-{region}")
+                  .option("kafka.bootstrap.servers", spark.conf.get("brokers"))
+                  .load())</code></pre>
+</div>
+
+<hr>
+
+<div id="operations">
+  <h2>Running pipelines</h2>
+  <table>
+    <thead><tr><th>Setting</th><th>Options</th><th>Guidance</th></tr></thead>
+    <tbody>
+      <tr><td>Pipeline mode</td><td>Triggered / Continuous</td><td>Triggered on a schedule for most workloads; continuous for low latency</td></tr>
+      <tr><td>Environment</td><td>Development / Production</td><td>Development keeps the cluster warm and disables retries for fast iteration</td></tr>
+      <tr><td>Compute</td><td>Serverless / classic with enhanced autoscaling</td><td>Serverless recommended; enhanced autoscaling understands streaming backlog</td></tr>
+      <tr><td>Target</td><td>Default catalog and schema</td><td>Tables can publish to multiple schemas/catalogs</td></tr>
+      <tr><td>Channel</td><td>Current / Preview</td><td>Current for prod</td></tr>
+    </tbody>
+  </table>
+  <h3>Refresh semantics</h3>
+  <ul>
+    <li><strong>Update (refresh):</strong> streaming tables process new data; materialized views refresh.</li>
+    <li><strong>Full refresh:</strong> truncates streaming tables and their checkpoints, reprocesses from scratch. If Kafka retention is 7 days, a full refresh loses older data — set <code>pipelines.reset.allowed = false</code> on bronze tables to protect them.</li>
+    <li><strong>Selective refresh:</strong> refresh only chosen tables.</li>
+  </ul>
+  <h3 id="event-log">Event log</h3>
+  <pre><code class="language-sql">SELECT timestamp, details:flow_progress.data_quality.expectations
+FROM event_log(TABLE(prod.silver.orders_silver))
+WHERE event_type = 'flow_progress'
+ORDER BY timestamp DESC;</code></pre>
+  <p>Use the event log for data-quality dashboards, lineage, backlog metrics, and to see why a materialized view was fully recomputed instead of incrementally refreshed.</p>
+</div>
+
+<hr>
+
+<div id="limitations">
+  <h2>Limitations and when not to use pipelines</h2>
+  <ul>
+    <li>Tables are owned by the pipeline; other jobs should not write to them.</li>
+    <li>Some imperative patterns (arbitrary side effects, complex control flow, calling external APIs per batch) fit better in jobs with plain Spark or <code>foreachBatch</code>.</li>
+    <li>Changing a streaming table's query in a stateful way may require a full refresh of that table.</li>
+    <li>Identity columns and certain table features have constraints on streaming tables / MVs.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level answer:</b> "Pipelines for the 80% of standard medallion ETL; jobs with custom Spark for the 20% with unusual control flow; both orchestrated by Lakeflow Jobs and deployed with Asset Bundles."</div>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#why">What problems do declarative pipelines solve over hand-written jobs?</a></li>
+    <li><a href="#datasets">Streaming table vs materialized view vs view.</a></li>
+    <li><a href="#datasets">Why shouldn't gold aggregates be streaming tables?</a></li>
+    <li><a href="#expectations">Three expectation actions; how do you quarantine bad records?</a></li>
+    <li><a href="#auto-cdc">Implement SCD Type 2 from a CDC feed. What does SEQUENCE BY do?</a></li>
+    <li><a href="#flows">How do you union multiple sources into one streaming table and add one later?</a></li>
+    <li><a href="#operations">Development vs production mode; triggered vs continuous.</a></li>
+    <li><a href="#operations">What is the risk of a full refresh and how do you guard bronze tables?</a></li>
+    <li><a href="#event-log">How do you monitor data quality across pipelines?</a></li>
+    <li><a href="#limitations">When would you not use declarative pipelines?</a></li>
+  </ol>
+</div>

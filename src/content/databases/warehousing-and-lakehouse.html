@@ -1,0 +1,278 @@
+---
+title: "Data Warehousing and Lakehouse – Columnar Formats, Table Formats, Catalogs, Ingestion"
+description: "Data warehouse, data lake and lakehouse for interviews: columnar storage and Parquet internals, Delta Lake vs Apache Iceberg vs Hudi, catalogs (Unity Catalog, Glue, Hive Metastore, Iceberg REST), ingestion patterns (batch, incremental watermark, CDC, streaming), ETL vs ELT, medallion layers, partitioning and clustering, and querying a lakehouse with SQL."
+heading: "Data Warehousing & Lakehouse"
+nav: "Warehousing & Lakehouse"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Warehouse</strong>: curated, structured, SQL, proprietary storage (Snowflake, BigQuery, Redshift). <strong>Lake</strong>: raw files of any format on cheap object storage, no transactions. <strong>Lakehouse</strong>: lake storage + open <strong>table format</strong> (ACID, schema, time travel) + catalog/governance + warehouse-grade engines.</li>
+    <li><strong>Columnar formats</strong> (Parquet, ORC) store each column contiguously → read only needed columns, compress well, skip data with min/max statistics.</li>
+    <li>Parquet file → <strong>row groups</strong> (~128 MB) → <strong>column chunks</strong> → <strong>pages</strong>; footer holds schema and per-column statistics.</li>
+    <li><strong>Table formats</strong> add a metadata/transaction layer over Parquet: <strong>Delta Lake</strong> (<code>_delta_log</code> JSON + checkpoints), <strong>Iceberg</strong> (metadata.json → manifest lists → manifests), <strong>Hudi</strong> (timeline; copy-on-write/merge-on-read).</li>
+    <li><strong>Catalog</strong> maps table names to metadata locations and enforces permissions: Unity Catalog, AWS Glue, Hive Metastore, Iceberg REST catalogs (Polaris, Unity Catalog's Iceberg endpoint).</li>
+    <li>Ingestion: <strong>full load</strong>, <strong>incremental by watermark</strong> (<code>updated_at &gt; last</code>), <strong>log-based CDC</strong> (Debezium, DMS, Lakeflow Connect), <strong>streaming</strong> (Kafka → Structured Streaming), <strong>file ingestion</strong> (Auto Loader, COPY INTO).</li>
+    <li><strong>ELT</strong> (load raw, transform in the engine) is the modern default; ETL transforms before loading.</li>
+    <li><strong>Medallion</strong>: bronze (raw, append-only), silver (cleaned, deduplicated, conformed), gold (business aggregates, star schemas).</li>
+    <li>Small files kill performance — compact (OPTIMIZE), cluster (liquid clustering/Z-order), aim for ~128 MB–1 GB files.</li>
+    <li>Idempotent pipelines: MERGE on business keys, deterministic dedup, checkpoints, replayable bronze.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="evolution">
+  <h2>Warehouse vs lake vs lakehouse</h2>
+  <table>
+    <thead><tr><th></th><th>Data warehouse</th><th>Data lake</th><th>Lakehouse</th></tr></thead>
+    <tbody>
+      <tr><td>Storage</td><td>Proprietary, managed</td><td>Object storage (S3/ADLS/GCS), open files</td><td>Object storage, open table formats</td></tr>
+      <tr><td>Data types</td><td>Structured</td><td>Structured, semi-structured, unstructured</td><td>All</td></tr>
+      <tr><td>Schema</td><td>Schema-on-write</td><td>Schema-on-read</td><td>Enforced schema with evolution</td></tr>
+      <tr><td>Transactions</td><td>ACID</td><td>None (partial writes, inconsistent reads)</td><td>ACID via table format</td></tr>
+      <tr><td>Workloads</td><td>BI, SQL</td><td>Data science, ML, archival</td><td>BI, SQL, streaming, ML, AI on one copy</td></tr>
+      <tr><td>Lock-in</td><td>High</td><td>Low</td><td>Low (open formats, multiple engines)</td></tr>
+      <tr><td>Problems</td><td>Cost, copies to ML systems</td><td>"Data swamp", no governance, small files</td><td>Needs table maintenance and governance discipline</td></tr>
+    </tbody>
+  </table>
+  <p>Databricks implementation details: <a href="/databricks/platform-architecture/">platform architecture</a>.</p>
+</div>
+
+<hr>
+
+<div id="columnar">
+  <h2>Columnar storage and file formats</h2>
+  <pre><code class="language-text">Row layout:     [1, Asha, Pune, 250] [2, Ravi, Delhi, 90] [3, Meera, Pune, 40]
+Column layout:  id: [1,2,3]  name: [Asha,Ravi,Meera]  city: [Pune,Delhi,Pune]  amount: [250,90,40]
+
+SELECT SUM(amount) FROM sales WHERE city = 'Pune'
+  → row store reads every column of every row
+  → column store reads only city + amount, compressed, and skips files whose city min/max exclude 'Pune'</code></pre>
+  <h3 id="parquet">Parquet internals</h3>
+  <pre><code class="language-text">file.parquet
+├── Row group 1 (~128 MB)
+│   ├── Column chunk: id      → pages (dictionary page + data pages) + stats (min, max, null_count)
+│   ├── Column chunk: city    → dictionary-encoded, RLE
+│   └── Column chunk: amount
+├── Row group 2 ...
+└── Footer: schema, row group metadata, column statistics, (optional) bloom filters, page index</code></pre>
+  <ul>
+    <li><strong>Encodings</strong>: dictionary (low-cardinality strings), run-length (repeated values), delta (sorted ints/timestamps), bit packing. Then compression (Snappy, ZSTD).</li>
+    <li><strong>Predicate pushdown</strong>: engines skip row groups/pages using min/max stats — effective only if data is <em>clustered</em> on the filter column.</li>
+    <li><strong>Projection pushdown</strong>: read only selected columns.</li>
+    <li>Nested data supported via Dremel repetition/definition levels.</li>
+  </ul>
+  <table>
+    <thead><tr><th>Format</th><th>Layout</th><th>Best for</th></tr></thead>
+    <tbody>
+      <tr><td>Parquet</td><td>Columnar</td><td>Analytics, the lakehouse default</td></tr>
+      <tr><td>ORC</td><td>Columnar</td><td>Hive ecosystems</td></tr>
+      <tr><td>Avro</td><td>Row-based, schema embedded</td><td>Kafka messages, write-heavy ingestion, schema evolution with a registry</td></tr>
+      <tr><td>JSON / CSV</td><td>Text, row-based</td><td>Interchange and raw landing only — slow and untyped</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="table-formats">
+  <h2>Open table formats: Delta Lake vs Iceberg vs Hudi</h2>
+  <p>Plain Parquet folders lack atomic commits, schema enforcement, safe concurrent writes and efficient updates. Table formats add a metadata layer that defines exactly which files make up each table version.</p>
+  <table>
+    <thead><tr><th></th><th>Delta Lake</th><th>Apache Iceberg</th><th>Apache Hudi</th></tr></thead>
+    <tbody>
+      <tr><td>Metadata</td><td><code>_delta_log/</code> ordered JSON commits + Parquet checkpoints</td><td><code>metadata.json</code> → manifest list (snapshot) → manifest files → data files</td><td>Timeline of instants in <code>.hoodie/</code></td></tr>
+      <tr><td>Commit</td><td>Atomic put-if-absent of next log file; optimistic concurrency</td><td>Atomic swap of the current metadata pointer in the catalog</td><td>Timeline actions with concurrency control</td></tr>
+      <tr><td>Partitioning</td><td>Hive-style or liquid clustering</td><td><strong>Hidden partitioning</strong> with transforms (<code>days(ts)</code>, <code>bucket(16, id)</code>) and partition evolution</td><td>Hive-style</td></tr>
+      <tr><td>Row-level changes</td><td>Copy-on-write or deletion vectors (merge-on-read)</td><td>Copy-on-write or merge-on-read (positional/equality deletes, deletion vectors in v3)</td><td>Copy-on-write or merge-on-read (strong upsert focus)</td></tr>
+      <tr><td>Time travel</td><td>Version/timestamp</td><td>Snapshot id/timestamp, branches and tags</td><td>Instant time</td></tr>
+      <tr><td>Ecosystem</td><td>Databricks, Spark, Trino, Flink; UniForm exposes Iceberg metadata</td><td>Broadest engine support (Spark, Trino, Flink, Snowflake, BigQuery, Athena, Dremio)</td><td>Spark, Flink; strong in CDC-heavy pipelines</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Staff-level answer on "Delta or Iceberg?":</b> "Both give ACID, time travel and schema evolution on Parquet. The decision is about the engine and catalog ecosystem. On Databricks, Delta with Unity Catalog is the native path, and UniForm or managed Iceberg tables let Iceberg engines read the same data — so we avoid a format war and pick the catalog strategy first."</div>
+  <p>Deep dive on the transaction log, MERGE, liquid clustering and deletion vectors: <a href="/databricks/delta-lake/">Delta Lake</a>.</p>
+</div>
+
+<hr>
+
+<div id="catalogs">
+  <h2>Catalogs and governance</h2>
+  <ul>
+    <li><strong>Technical catalog / metastore</strong>: maps <code>catalog.schema.table</code> to storage location, schema and table format metadata; required for engines to find tables.</li>
+    <li><strong>Governance</strong>: permissions (table, column, row level), lineage, audit logs, data classification, sharing.</li>
+    <li><strong>Discovery</strong>: search, descriptions, ownership, tags (business catalog).</li>
+  </ul>
+  <table>
+    <thead><tr><th>Catalog</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td>Hive Metastore</td><td>Legacy standard; schema + partitions in an RDBMS; weak governance</td></tr>
+      <tr><td>AWS Glue Data Catalog</td><td>Managed Hive-compatible catalog for Athena, EMR, Redshift Spectrum; Lake Formation adds permissions</td></tr>
+      <tr><td>Unity Catalog</td><td>Databricks governance for tables, volumes, models, functions: three-level namespace, fine-grained ACLs, lineage, Delta Sharing; open-sourced and serves Iceberg REST</td></tr>
+      <tr><td>Iceberg REST catalogs</td><td>Open API (Apache Polaris, Snowflake Open Catalog, Nessie, Lakekeeper) so any engine can commit to Iceberg tables</td></tr>
+    </tbody>
+  </table>
+  <p>Deep dive: <a href="/databricks/unity-catalog/">Unity Catalog</a>.</p>
+</div>
+
+<hr>
+
+<div id="ingestion">
+  <h2>Data ingestion patterns</h2>
+  <table>
+    <thead><tr><th>Pattern</th><th>How</th><th>Pros</th><th>Cons</th></tr></thead>
+    <tbody>
+      <tr><td>Full load / snapshot</td><td>Copy the whole source table each run</td><td>Simple, captures deletes</td><td>Expensive, slow for large tables</td></tr>
+      <tr><td>Incremental by watermark</td><td><code>WHERE updated_at &gt; :last_watermark</code></td><td>Cheap, easy</td><td>Misses hard deletes; needs a reliable, indexed <code>updated_at</code>; clock skew and late commits can skip rows (use overlap windows)</td></tr>
+      <tr><td>Log-based CDC</td><td>Read the database WAL/binlog (Debezium, AWS DMS, Lakeflow Connect, Fivetran)</td><td>Captures inserts, updates, deletes in order; low source load</td><td>More infrastructure; schema changes and initial snapshot to manage</td></tr>
+      <tr><td>Streaming events</td><td>Kafka/Kinesis/Event Hubs → Structured Streaming</td><td>Low latency, replayable</td><td>Exactly-once and ordering concerns; late data</td></tr>
+      <tr><td>File-based</td><td>Files land in object storage → Auto Loader / COPY INTO / Snowpipe</td><td>Decoupled from producers, scalable</td><td>Small files, schema drift</td></tr>
+      <tr><td>API / SaaS</td><td>Connectors (Salesforce, Workday, SAP)</td><td>Managed</td><td>Rate limits, cost</td></tr>
+    </tbody>
+  </table>
+  <h3 id="cdc">Applying CDC to a lakehouse table</h3>
+  <pre><code class="language-sql">-- Bronze holds raw change events: op (c/u/d), key, payload, source LSN/commit timestamp
+MERGE INTO silver.customers AS t
+USING (
+  SELECT * FROM (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY source_lsn DESC) AS rn
+    FROM bronze.customer_changes
+    WHERE ingest_date = :run_date
+  ) WHERE rn = 1                                   -- one latest change per key
+) AS s
+ON t.customer_id = s.customer_id
+WHEN MATCHED AND s.op = 'd' THEN DELETE
+WHEN MATCHED AND s.source_lsn &gt; t.source_lsn THEN UPDATE SET *     -- ignore stale replays
+WHEN NOT MATCHED AND s.op &lt;&gt; 'd' THEN INSERT *;</code></pre>
+  <ul>
+    <li>Order by the <strong>source log position</strong> (LSN, binlog position, SCN), not by ingestion time.</li>
+    <li>On Databricks, <code>AUTO CDC</code> in Lakeflow pipelines handles ordering, deletes and SCD Type 1/2 declaratively. See <a href="/databricks/lakeflow-declarative-pipelines/">Lakeflow pipelines</a>.</li>
+  </ul>
+  <h3>ETL vs ELT</h3>
+  <ul>
+    <li><strong>ETL</strong>: transform in a separate engine before loading — used when the target is expensive or strict.</li>
+    <li><strong>ELT</strong>: land raw data first (bronze), transform with SQL/Spark inside the lakehouse/warehouse (dbt, Lakeflow) — reprocessable, auditable, the modern default.</li>
+  </ul>
+  <p>Auto Loader, COPY INTO, Kafka and JDBC ingestion on Databricks: <a href="/databricks/data-ingestion/">Data ingestion</a>.</p>
+</div>
+
+<hr>
+
+<div id="medallion">
+  <h2>Medallion layers and modeling</h2>
+  <table>
+    <thead><tr><th>Layer</th><th>Contents</th><th>Rules</th></tr></thead>
+    <tbody>
+      <tr><td>Bronze</td><td>Raw data as received + ingestion metadata (file name, load time, source offset)</td><td>Append-only, replayable, minimal transformation, schema evolution allowed</td></tr>
+      <tr><td>Silver</td><td>Cleaned, typed, deduplicated, conformed entities; CDC applied</td><td>Data quality checks (expectations), one row per business key/version</td></tr>
+      <tr><td>Gold</td><td>Star schemas, aggregates, feature tables, serving tables for BI/ML</td><td>Business definitions, documented metrics, optimized for consumers</td></tr>
+    </tbody>
+  </table>
+  <p>Details and dimensional modeling on Databricks: <a href="/databricks/medallion-architecture/">Medallion architecture</a> and <a href="/databases/data-modeling/#dimensional">dimensional modeling</a>.</p>
+</div>
+
+<hr>
+
+<div id="layout">
+  <h2>Physical layout: partitioning, clustering, file sizes</h2>
+  <ul>
+    <li><strong>Partition</strong> only on low-cardinality columns that nearly every query filters on, with ≥ ~1 GB per partition (e.g. <code>event_date</code> for very large tables). Over-partitioning creates millions of tiny files.</li>
+    <li><strong>Cluster</strong> (liquid clustering, Z-order, Iceberg sort orders) on high-cardinality filter/join columns so min/max data skipping works.</li>
+    <li><strong>File size</strong>: target ~128 MB–1 GB. Fix small files with optimized writes, auto compaction and scheduled <code>OPTIMIZE</code> / Iceberg <code>rewrite_data_files</code>.</li>
+    <li><strong>Statistics</strong>: keep table and column stats current for the optimizer (<code>ANALYZE TABLE</code>, predictive optimization).</li>
+    <li><strong>Retention</strong>: <code>VACUUM</code> (Delta) / <code>expire_snapshots</code> + <code>remove_orphan_files</code> (Iceberg) to control storage cost, balanced against time-travel needs.</li>
+  </ul>
+  <pre><code class="language-sql">-- Iceberg (Spark SQL): hidden partitioning by day + bucket
+CREATE TABLE lake.sales.events (
+  event_id STRING, user_id BIGINT, event_ts TIMESTAMP, event_type STRING
+) USING iceberg
+PARTITIONED BY (days(event_ts), bucket(16, user_id));
+-- Queries filter on event_ts directly; Iceberg prunes partitions without a derived date column
+
+-- Delta (Databricks): liquid clustering
+CREATE TABLE main.sales.events (
+  event_id STRING, user_id BIGINT, event_ts TIMESTAMP, event_type STRING
+) CLUSTER BY (user_id, event_ts);</code></pre>
+</div>
+
+<hr>
+
+<div id="engines">
+  <h2>Query engines and serving</h2>
+  <table>
+    <thead><tr><th>Engine</th><th>Strength</th></tr></thead>
+    <tbody>
+      <tr><td>Apache Spark / Databricks (Photon)</td><td>Large-scale ETL, streaming, ML, SQL warehouse for BI</td></tr>
+      <tr><td>Trino / Presto, Athena</td><td>Interactive federated SQL over lake tables and other sources</td></tr>
+      <tr><td>Snowflake, BigQuery, Redshift</td><td>Managed warehouses; increasingly read/write Iceberg</td></tr>
+      <tr><td>Flink</td><td>Low-latency stateful streaming into table formats</td></tr>
+      <tr><td>DuckDB</td><td>Embedded, single-node analytics on Parquet/Delta/Iceberg — great for local work</td></tr>
+      <tr><td>ClickHouse, Pinot, Druid</td><td>Sub-second user-facing analytics</td></tr>
+    </tbody>
+  </table>
+  <p>Serving pattern: heavy transformations in the lakehouse → gold tables → BI via SQL warehouse; low-latency lookups (feature serving, APIs) via a synced online store (Redis, DynamoDB, Lakebase/PostgreSQL).</p>
+</div>
+
+<hr>
+
+<div id="lakehouse-sql">
+  <h2>Everyday lakehouse SQL</h2>
+  <pre><code class="language-sql">-- Time travel and audit
+SELECT * FROM main.sales.orders VERSION AS OF 120;
+SELECT * FROM main.sales.orders TIMESTAMP AS OF '2026-12-16T00:00:00';
+DESCRIBE HISTORY main.sales.orders;
+
+-- Idempotent partition overwrite for a backfill
+INSERT INTO main.gold.daily_revenue
+REPLACE WHERE order_date = DATE '2026-12-16'
+SELECT order_date, region, SUM(amount) AS revenue
+FROM main.silver.orders
+WHERE order_date = DATE '2026-12-16'
+GROUP BY order_date, region;
+
+-- Incremental read of changes (Change Data Feed)
+SELECT * FROM table_changes('main.silver.orders', 120);
+
+-- Latest row per key with QUALIFY
+SELECT * FROM main.bronze.customer_changes
+QUALIFY ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY source_lsn DESC) = 1;
+
+-- Semi-structured data
+SELECT payload:device.os::string AS os, COUNT(*) FROM main.bronze.events GROUP BY ALL;</code></pre>
+  <p>More: <a href="/databricks/databricks-sql/">Databricks SQL</a>, and practice queries on <a href="/databases/sql-interview-queries/">SQL interview queries</a>.</p>
+</div>
+
+<hr>
+
+<div id="quality">
+  <h2>Reliability: idempotency, quality and late data</h2>
+  <ul>
+    <li><strong>Idempotency</strong>: re-running a job for the same input must not duplicate data — MERGE on keys, <code>REPLACE WHERE</code> for partitions, streaming checkpoints, deterministic dedup.</li>
+    <li><strong>Data quality</strong>: constraints (<code>NOT NULL</code>, <code>CHECK</code>), pipeline expectations (warn/drop/fail), quarantine tables, row-count and freshness monitors, reconciliation against the source.</li>
+    <li><strong>Late and out-of-order data</strong>: watermarks in streaming, MERGE with ordering guards, reprocessing windows.</li>
+    <li><strong>Schema drift</strong>: rescue unexpected columns in bronze, evolve deliberately in silver, contract-test gold.</li>
+    <li><strong>Backfills</strong>: parameterize by date range, run in parallel partitions, isolate compute, compare outputs before swapping.</li>
+    <li><strong>GDPR deletes</strong>: delete in silver/gold, purge deletion vectors, VACUUM; keep bronze retention short or encrypt PII with per-user keys (crypto-shredding).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#evolution">Warehouse vs data lake vs lakehouse — what problem does the lakehouse solve?</a></li>
+    <li><a href="#columnar">Why are columnar formats faster for analytics?</a></li>
+    <li><a href="#parquet">Explain Parquet's structure: row groups, column chunks, pages, footer statistics.</a></li>
+    <li><a href="#table-formats">Why do we need table formats on top of Parquet?</a></li>
+    <li><a href="#table-formats">Compare Delta Lake, Iceberg and Hudi. What is hidden partitioning?</a></li>
+    <li><a href="#catalogs">What does a catalog do? Unity Catalog vs Glue vs Hive Metastore vs Iceberg REST.</a></li>
+    <li><a href="#ingestion">Watermark-based incremental load vs log-based CDC — trade-offs?</a></li>
+    <li><a href="#cdc">How do you apply CDC events to a lakehouse table correctly (ordering, deletes, replays)?</a></li>
+    <li><a href="#ingestion">ETL vs ELT.</a></li>
+    <li><a href="#medallion">Explain bronze, silver and gold layers.</a></li>
+    <li><a href="#layout">How do you choose partitioning vs clustering? What is the small-file problem?</a></li>
+    <li><a href="#quality">How do you make pipelines idempotent and handle late data and backfills?</a></li>
+    <li><a href="#quality">How do you implement a GDPR delete in a lakehouse?</a></li>
+  </ol>
+</div>

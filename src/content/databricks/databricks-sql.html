@@ -1,0 +1,200 @@
+---
+title: "Databricks SQL – Warehouses, Query Profile, Advanced SQL Patterns"
+description: "Databricks SQL interview guide: serverless vs pro vs classic warehouses, sizing and scaling, caching layers, query profile, materialized views, streaming tables, SQL scripting, window functions, semi-structured data, AI functions, dashboards and Genie."
+heading: "Databricks SQL & Warehouses"
+nav: "Databricks SQL"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>SQL warehouse</strong> = compute for SQL: <strong>serverless</strong> (recommended, instant start, Intelligent Workload Management), <strong>pro</strong>, <strong>classic</strong>.</li>
+    <li>Size (2X-Small … 4X-Large) controls per-query power; <strong>scaling (min/max clusters)</strong> controls concurrency.</li>
+    <li>Caches: <strong>query result cache</strong> (identical query, unchanged data), <strong>disk cache</strong> (local SSD copies of files), metadata cache.</li>
+    <li><strong>Query profile</strong> shows operators, time, rows, bytes read, pruning, spill — first stop for slow queries.</li>
+    <li>Databricks SQL can create <strong>streaming tables</strong> and <strong>materialized views</strong> with schedules, without a separate pipeline definition.</li>
+    <li>ANSI SQL by default, plus <code>MERGE</code>, <code>QUALIFY</code>, <code>GROUP BY ALL</code>, lateral column aliases, pipe syntax, SQL scripting (<code>BEGIN ... END</code>, loops), named parameters (<code>:param</code>).</li>
+    <li>Semi-structured: <code>VARIANT</code>, <code>:</code> path syntax, <code>from_json</code>, <code>explode</code>, higher-order functions (<code>transform</code>, <code>filter</code>, <code>aggregate</code>).</li>
+    <li><strong>AI functions</strong>: <code>ai_query</code>, <code>ai_classify</code>, <code>ai_extract</code>, <code>ai_summarize</code>, <code>ai_parse_document</code> — LLMs inside SQL.</li>
+    <li>AI/BI <strong>dashboards</strong> and <strong>Genie</strong> spaces (natural language to SQL over curated tables).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="warehouses">
+  <h2>SQL warehouse types and sizing</h2>
+  <table>
+    <thead><tr><th>Type</th><th>Startup</th><th>Features</th><th>Use</th></tr></thead>
+    <tbody>
+      <tr><td>Serverless</td><td>Seconds</td><td>Photon, Predictive I/O, Intelligent Workload Management, fast autoscaling</td><td>Default choice for BI and SQL ETL</td></tr>
+      <tr><td>Pro</td><td>Minutes</td><td>Photon, Predictive I/O, runs in your VPC</td><td>When serverless is not allowed (networking/compliance)</td></tr>
+      <tr><td>Classic</td><td>Minutes</td><td>Photon, basic features</td><td>Legacy / lowest feature set</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Scale up</strong> (larger T-shirt size) when single queries are slow and spill — more memory and cores per query.</li>
+    <li><strong>Scale out</strong> (more clusters) when many queries queue — each cluster handles a number of concurrent queries.</li>
+    <li><strong>Auto-stop</strong> after idle minutes (serverless can be very short, e.g. 5–10 min).</li>
+    <li>Separate warehouses per workload class (BI dashboards vs heavy ETL vs ad-hoc) to avoid noisy neighbors and attribute cost.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="query-profile">
+  <h2>Reading the query profile</h2>
+  <ul>
+    <li><strong>Time spent per operator:</strong> find the dominant scan, join or aggregate.</li>
+    <li><strong>Files/bytes read vs pruned:</strong> low pruning = bad layout or non-sargable filters (functions on columns, implicit casts).</li>
+    <li><strong>Rows output per operator:</strong> exploding joins (duplicate keys) show rows multiplying.</li>
+    <li><strong>Spill:</strong> warehouse too small for the query or a skewed join.</li>
+    <li><strong>Cache hits:</strong> result cache and disk cache usage.</li>
+    <li><strong>Photon coverage:</strong> non-Photon operators indicate unsupported functions/UDFs.</li>
+  </ul>
+  <p>
+    A <strong>non-sargable</strong> predicate ("not Search ARGument ABLE") wraps the filtered column in a
+    function or cast, e.g. <code>date_format(order_ts, ...) = ...</code>, <code>upper(email) = ...</code> or
+    comparing a <code>STRING</code> column to a number. The engine can no longer compare the filter with
+    per-file min/max statistics, so data skipping and partition pruning are lost and every file is read.
+    Rewrite the filter so the bare column is compared with constants (ranges, pre-computed values).
+  </p>
+  <pre><code class="language-sql">-- Non-sargable: prevents data skipping on order_ts
+SELECT * FROM orders WHERE date_format(order_ts, 'yyyy-MM') = '2026-12';
+-- Sargable rewrite
+SELECT * FROM orders WHERE order_ts >= '2026-12-01' AND order_ts &lt; '2027-01-01';
+
+-- Slowest queries in the last day from system tables
+SELECT statement_text, executed_by, total_duration_ms, read_bytes, spilled_local_bytes
+FROM system.query.history
+WHERE start_time >= current_timestamp() - INTERVAL 1 DAY
+ORDER BY total_duration_ms DESC LIMIT 20;</code></pre>
+</div>
+
+<hr>
+
+<div id="advanced-sql">
+  <h2>SQL patterns interviewers love</h2>
+  <h3>Top-N per group with QUALIFY</h3>
+  <pre><code class="language-sql">SELECT customer_id, order_id, amount
+FROM orders
+QUALIFY row_number() OVER (PARTITION BY customer_id ORDER BY amount DESC) &lt;= 3;</code></pre>
+  <h3>Running totals, moving averages, gaps</h3>
+  <pre><code class="language-sql">SELECT order_date, revenue,
+       SUM(revenue) OVER (ORDER BY order_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_total,
+       AVG(revenue) OVER (ORDER BY order_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW)        AS ma_7d,
+       revenue - LAG(revenue) OVER (ORDER BY order_date)                                        AS dod_change
+FROM daily_revenue;</code></pre>
+  <h3>Sessionization (gaps and islands)</h3>
+  <pre><code class="language-sql">WITH flagged AS (
+  SELECT user_id, event_ts,
+         CASE WHEN event_ts - LAG(event_ts) OVER (PARTITION BY user_id ORDER BY event_ts)
+                   > INTERVAL 30 MINUTES THEN 1 ELSE 0 END AS new_session
+  FROM clicks
+)
+SELECT user_id, event_ts,
+       SUM(new_session) OVER (PARTITION BY user_id ORDER BY event_ts) AS session_id
+FROM flagged;</code></pre>
+  <h3>Semi-structured data</h3>
+  <pre><code class="language-sql">-- VARIANT column with path extraction
+SELECT payload:device.os::string AS os, payload:metrics.cpu::double AS cpu
+FROM events WHERE payload:event_type::string = 'heartbeat';
+
+-- Arrays: explode and higher-order functions
+SELECT order_id, item.sku, item.qty
+FROM orders LATERAL VIEW explode(line_items) t AS item;
+
+SELECT order_id,
+       aggregate(line_items, 0D, (acc, x) -> acc + x.price * x.qty) AS order_total,
+       filter(line_items, x -> x.qty > 10)                           AS bulk_items
+FROM orders;</code></pre>
+  <h3>Pivot, GROUP BY ALL, parameters</h3>
+  <pre><code class="language-sql">SELECT * FROM (SELECT region, month, revenue FROM monthly)
+PIVOT (SUM(revenue) FOR month IN ('2026-10' AS oct, '2026-11' AS nov, '2026-12' AS dec));
+
+SELECT region, product, SUM(amount) AS revenue FROM sales WHERE year = :year GROUP BY ALL;</code></pre>
+  <h3>SQL scripting</h3>
+  <pre><code class="language-sql">BEGIN
+  DECLARE n INT DEFAULT 0;
+  SET n = (SELECT count(*) FROM staging.orders WHERE _ingest_date = current_date());
+  IF n = 0 THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'No staged orders today';
+  END IF;
+  MERGE INTO prod.silver.orders t USING staging.orders s ON t.order_id = s.order_id
+  WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *;
+END;</code></pre>
+</div>
+
+<hr>
+
+<div id="mv-st">
+  <h2>Materialized views and streaming tables in Databricks SQL</h2>
+  <pre><code class="language-sql">CREATE OR REPLACE MATERIALIZED VIEW prod.gold.store_daily
+SCHEDULE EVERY 1 HOUR
+AS SELECT store_id, order_date, SUM(amount) AS revenue, COUNT(*) AS orders
+   FROM prod.silver.orders GROUP BY ALL;
+
+CREATE OR REFRESH STREAMING TABLE prod.bronze.web_logs
+SCHEDULE EVERY 15 MINUTES
+AS SELECT * FROM STREAM read_files('/Volumes/prod/bronze/landing/web_logs/', format => 'json');
+
+REFRESH MATERIALIZED VIEW prod.gold.store_daily;
+-- or TRIGGER ON UPDATE: refresh automatically when source tables change</code></pre>
+  <p>These are backed by serverless pipelines. How a materialized view refresh works:</p>
+  <ol>
+    <li>The engine (the Enzyme optimizer) analyzes the MV's query and decides, per refresh, the cheapest correct strategy based on a cost model.</li>
+    <li>If the query shape is supported (filters, projections, inner/outer joins, aggregations such as <code>SUM</code>/<code>COUNT</code>, some window functions) and the sources expose their changes (<strong>row tracking</strong>, <strong>deletion vectors</strong>, <strong>change data feed</strong>), it reads only the rows changed since the last refresh and merges their effect into the stored result — e.g. recomputing only the affected groups.</li>
+    <li>Otherwise (non-deterministic functions, unsupported operators, sources without change tracking, or changes too large to be worth it), it falls back to a <strong>full recompute</strong>.</li>
+    <li>The pipeline event log records which technique was used for each refresh, so you can see why an MV was not refreshed incrementally.</li>
+  </ol>
+</div>
+
+<hr>
+
+<div id="ai-functions">
+  <h2>AI functions in SQL</h2>
+  <pre><code class="language-sql">-- Classify support tickets and extract fields in a batch SQL job
+SELECT ticket_id,
+       ai_classify(body, ARRAY('billing', 'bug', 'feature_request', 'other'))       AS category,
+       ai_extract(body, ARRAY('product', 'order_id'))                                AS entities,
+       ai_query('databricks-meta-llama-3-3-70b-instruct',
+                concat('Summarize in one sentence: ', body))                         AS summary
+FROM prod.silver.support_tickets
+WHERE created_date = current_date();
+
+-- Parse PDFs from a volume into structured text for RAG
+SELECT path, ai_parse_document(content) AS parsed
+FROM read_files('/Volumes/prod/docs/contracts/', format => 'binaryFile');</code></pre>
+  <ul>
+    <li><code>ai_query</code> calls any Model Serving endpoint (foundation models, external models, custom models) with batch inference optimizations.</li>
+    <li>Use <code>responseFormat</code> / structured output for reliable JSON.</li>
+    <li>Cost and latency scale with tokens — filter first, test on samples, persist results.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="bi">
+  <h2>Dashboards, Genie and BI integration</h2>
+  <ul>
+    <li><strong>AI/BI dashboards:</strong> built on SQL datasets, shareable with embedded credentials, scheduled snapshots.</li>
+    <li><strong>Genie spaces:</strong> business users ask questions in natural language; quality depends on curated tables, metadata comments, example SQL and instructions — the "semantic layer" work matters.</li>
+    <li><strong>Alerts:</strong> SQL alerts on thresholds for data monitoring.</li>
+    <li><strong>External BI:</strong> Power BI, Tableau, Looker via JDBC/ODBC or partner connect; use serverless warehouses, push aggregations down, and avoid import of huge tables.</li>
+    <li><strong>dbt</strong> on Databricks SQL: models materialize as tables, views, incremental (merge), materialized views or streaming tables.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#warehouses">Serverless vs pro vs classic warehouses. Scale up vs scale out?</a></li>
+    <li><a href="#query-profile">How do you diagnose a slow SQL query? What is a non-sargable predicate?</a></li>
+    <li><a href="#advanced-sql">Write top-N per group, running totals and sessionization queries.</a></li>
+    <li><a href="#advanced-sql">How do you query nested JSON and arrays?</a></li>
+    <li><a href="#mv-st">How do materialized views refresh incrementally?</a></li>
+    <li><a href="#ai-functions">How would you classify a million support tickets with an LLM in SQL?</a></li>
+    <li><a href="#bi">What makes a Genie space accurate?</a></li>
+  </ol>
+</div>

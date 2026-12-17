@@ -1,0 +1,314 @@
+---
+title: "Data Modeling for Interviews – Normalization, Keys, Star Schema & SCD"
+description: "Data modeling interview guide: ER modeling, primary key choice (auto-increment vs UUID vs UUIDv7), normal forms 1NF to BCNF with examples, denormalization, multi-tenancy, soft deletes, JSON columns, star vs snowflake schema, fact table types, slowly changing dimensions, NoSQL access-pattern modeling and zero-downtime schema migrations."
+heading: "Data Modeling"
+nav: "Data Modeling"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Model in three steps: <strong>conceptual</strong> (entities, relationships) → <strong>logical</strong> (tables, keys, normal form) → <strong>physical</strong> (types, indexes, partitions).</li>
+    <li><strong>Normalize OLTP</strong> to 3NF/BCNF to avoid update anomalies; <strong>denormalize deliberately</strong> for read paths and analytics.</li>
+    <li>1NF: atomic values, no repeating groups. 2NF: no partial dependency on part of a composite key. 3NF: no transitive dependency (non-key → non-key). BCNF: every determinant is a candidate key.</li>
+    <li><strong>Surrogate keys</strong> (BIGINT identity, UUIDv7) for stability; enforce <strong>natural keys</strong> with <code>UNIQUE</code> constraints.</li>
+    <li>Random UUIDv4 as a clustered PK fragments B-trees; use <strong>UUIDv7/ULID</strong> (time-ordered) or BIGINT internally and expose a UUID publicly.</li>
+    <li>Many-to-many → junction table with a composite PK and an index on the reverse direction.</li>
+    <li><strong>Star schema</strong>: fact table (measures, foreign keys, grain) + denormalized dimensions. <strong>Snowflake</strong>: dimensions normalized.</li>
+    <li>Always state the <strong>grain</strong> of a fact table ("one row per order line").</li>
+    <li><strong>SCD Type 1</strong> overwrite, <strong>Type 2</strong> new row with validity range (history), <strong>Type 3</strong> previous-value column.</li>
+    <li><strong>NoSQL modeling</strong> starts from access patterns, not entities; duplicate data to make each query a single key lookup.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="keys">
+  <h2>Keys</h2>
+  <table>
+    <thead><tr><th>Term</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td>Super key</td><td>Any set of columns that uniquely identifies a row</td></tr>
+      <tr><td>Candidate key</td><td>Minimal super key (no column can be removed)</td></tr>
+      <tr><td>Primary key</td><td>The chosen candidate key; unique and not null</td></tr>
+      <tr><td>Alternate key</td><td>Other candidate keys — enforce with <code>UNIQUE</code></td></tr>
+      <tr><td>Foreign key</td><td>Column referencing another table's key; enforces referential integrity</td></tr>
+      <tr><td>Composite key</td><td>Key made of multiple columns, e.g. <code>(order_id, line_no)</code></td></tr>
+      <tr><td>Natural key</td><td>Business-meaningful (email, ISBN, PAN) — can change, can be reused</td></tr>
+      <tr><td>Surrogate key</td><td>System-generated, meaningless, stable (identity, sequence, UUID)</td></tr>
+    </tbody>
+  </table>
+  <h3 id="pk-choice">Choosing a primary key type</h3>
+  <table>
+    <thead><tr><th>Option</th><th>Pros</th><th>Cons</th></tr></thead>
+    <tbody>
+      <tr><td>BIGINT identity / sequence</td><td>8 bytes, sequential inserts, compact indexes</td><td>Single-writer generation; guessable (do not expose in URLs); merging databases is hard</td></tr>
+      <tr><td>UUIDv4 (random)</td><td>Generate anywhere, no coordination, not guessable</td><td>16 bytes; random inserts → page splits, poor cache locality in InnoDB/SQL Server clustered indexes</td></tr>
+      <tr><td>UUIDv7 / ULID (time-ordered)</td><td>Generate anywhere and roughly sequential</td><td>16 bytes; leaks creation time</td></tr>
+      <tr><td>Snowflake ID (64-bit: time + machine + sequence)</td><td>Distributed, sortable, 8 bytes</td><td>Needs worker-id assignment and clock discipline</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Good default answer:</b> "BIGINT identity as the internal PK for joins and clustering, a UUIDv7 public id with a unique index for APIs, and natural keys enforced with UNIQUE constraints."</div>
+</div>
+
+<hr>
+
+<div id="normalization">
+  <h2>Normalization with one running example</h2>
+  <p>Start with a flat order sheet:</p>
+  <table>
+    <thead><tr><th>order_id</th><th>customer</th><th>customer_city</th><th>products</th><th>order_date</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>Asha</td><td>Pune</td><td>Pen x2, Book x1</td><td>2026-12-01</td></tr>
+      <tr><td>2</td><td>Asha</td><td>Pune</td><td>Bag x1</td><td>2026-12-03</td></tr>
+    </tbody>
+  </table>
+  <h3>Anomalies this causes</h3>
+  <ul>
+    <li><strong>Update anomaly</strong>: Asha moves → update every order row; miss one → inconsistent.</li>
+    <li><strong>Insert anomaly</strong>: cannot store a new customer until they order.</li>
+    <li><strong>Delete anomaly</strong>: deleting her only order loses the customer.</li>
+  </ul>
+  <h3>1NF — atomic values</h3>
+  <p>Split the multi-valued <code>products</code> column into one row per product: <code>order_lines(order_id, product, qty, customer, customer_city, order_date)</code>, key <code>(order_id, product)</code>.</p>
+  <h3>2NF — no partial dependencies</h3>
+  <p><code>customer</code> and <code>order_date</code> depend only on <code>order_id</code>, which is part of the composite key. Move them out: <code>orders(order_id, customer, customer_city, order_date)</code> and <code>order_lines(order_id, product, qty)</code>.</p>
+  <h3>3NF — no transitive dependencies</h3>
+  <p><code>customer_city</code> depends on <code>customer</code>, not on <code>order_id</code>. Move it: <code>customers(customer_id, name, city)</code>, <code>orders(order_id, customer_id, order_date)</code>.</p>
+  <h3>BCNF — every determinant is a candidate key</h3>
+  <p>Example: <code>teaching(student, course, instructor)</code> where each instructor teaches one course. <code>instructor → course</code>, but <code>instructor</code> is not a key. Split into <code>instructor_course(instructor, course)</code> and <code>student_instructor(student, instructor)</code>.</p>
+  <h3>4NF and 5NF (know the definitions)</h3>
+  <ul>
+    <li><strong>4NF</strong>: no independent multi-valued facts in one table (an employee's skills and languages stored together create a cross product).</li>
+    <li><strong>5NF</strong>: no join dependency — the table cannot be losslessly split further.</li>
+  </ul>
+  <pre><code class="language-sql">CREATE TABLE customers  (customer_id BIGINT PRIMARY KEY, name TEXT NOT NULL, city TEXT);
+CREATE TABLE products   (product_id  BIGINT PRIMARY KEY, name TEXT NOT NULL, price NUMERIC(10,2) NOT NULL);
+CREATE TABLE orders     (order_id    BIGINT PRIMARY KEY,
+                         customer_id BIGINT NOT NULL REFERENCES customers,
+                         order_date  DATE NOT NULL);
+CREATE TABLE order_lines(order_id    BIGINT REFERENCES orders,
+                         product_id  BIGINT REFERENCES products,
+                         qty         INT NOT NULL CHECK (qty &gt; 0),
+                         unit_price  NUMERIC(10,2) NOT NULL,       -- price at time of sale: intentional copy
+                         PRIMARY KEY (order_id, product_id));</code></pre>
+  <div class="tip-box"><b>Subtle point interviewers like:</b> <code>order_lines.unit_price</code> is not a normalization violation — it is a different fact (the price <em>at the time of sale</em>), not a copy of the current product price.</div>
+</div>
+
+<hr>
+
+<div id="denormalization">
+  <h2>Denormalization — when and how</h2>
+  <ul>
+    <li><strong>Why</strong>: avoid expensive joins on hot read paths, precompute aggregates, serve a document in one read.</li>
+    <li><strong>Techniques</strong>: redundant columns (<code>orders.customer_name</code>), counters (<code>posts.like_count</code>), summary tables, materialized views, JSON snapshots, search indexes.</li>
+    <li><strong>Cost</strong>: write amplification and consistency risk. Keep the normalized table as the source of truth and update derived data via the same transaction, triggers, CDC or async jobs.</li>
+    <li><strong>Hot counters</strong>: a single <code>like_count</code> row becomes a lock hotspot — shard the counter into N rows and sum, or buffer in Redis and flush.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="oltp-patterns">
+  <h2>Common OLTP modeling patterns</h2>
+  <table>
+    <thead><tr><th>Need</th><th>Pattern</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td>Many-to-many</td><td>Junction table <code>student_course(student_id, course_id, PK both)</code></td><td>Add an index on <code>(course_id, student_id)</code> for the reverse lookup; add attributes (enrolled_at)</td></tr>
+      <tr><td>Hierarchy / tree</td><td>Adjacency list (<code>parent_id</code>) + recursive CTE; materialized path (<code>/1/4/9/</code>, PostgreSQL <code>ltree</code>); closure table</td><td>Adjacency is simple; closure table is fastest for subtree queries but costs writes</td></tr>
+      <tr><td>Soft delete</td><td><code>deleted_at TIMESTAMPTZ NULL</code></td><td>Every query must filter; unique constraints need partial indexes (<code>WHERE deleted_at IS NULL</code>); consider an archive table instead</td></tr>
+      <tr><td>Audit history</td><td>Append-only history table via trigger or CDC; temporal tables (SQL Server, MariaDB)</td><td>Who/what/when; never update history</td></tr>
+      <tr><td>Multi-tenancy</td><td>Shared table with <code>tenant_id</code>; schema per tenant; database per tenant</td><td>Shared + <code>tenant_id</code> leading every index + row-level security is most scalable; DB per tenant gives isolation for big customers</td></tr>
+      <tr><td>Flexible attributes</td><td>JSONB column; EAV (entity-attribute-value)</td><td>JSONB with GIN/expression indexes beats EAV; promote frequently queried attributes to real columns</td></tr>
+      <tr><td>Polymorphic association</td><td>Separate FK columns per type with a CHECK that exactly one is set, or one table per type</td><td>Avoid <code>(target_type, target_id)</code> — no FK integrity</td></tr>
+      <tr><td>Money</td><td><code>NUMERIC(19,4)</code> or integer minor units + currency code</td><td>Never float</td></tr>
+      <tr><td>Status / state machine</td><td>Lookup table or enum + <code>CHECK</code>; status history table</td><td>Guard transitions with <code>UPDATE … WHERE status = 'expected'</code></td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-sql">-- Multi-tenant table with row-level security (PostgreSQL)
+CREATE TABLE invoices (
+  tenant_id  BIGINT NOT NULL,
+  invoice_id BIGINT NOT NULL,
+  amount     NUMERIC(12,2) NOT NULL,
+  PRIMARY KEY (tenant_id, invoice_id)
+);
+ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON invoices
+  USING (tenant_id = current_setting('app.tenant_id')::bigint);</code></pre>
+</div>
+
+<hr>
+
+<div id="dimensional">
+  <h2>Dimensional modeling (warehouse and lakehouse)</h2>
+  <pre><code class="language-text">                 dim_date
+                    │
+ dim_customer ── fact_sales ── dim_product
+                    │
+                 dim_store
+fact_sales grain: one row per order line
+  keys: date_key, customer_key, product_key, store_key
+  measures: quantity, net_amount, discount_amount</code></pre>
+  <table>
+    <thead><tr><th></th><th>Star schema</th><th>Snowflake schema</th></tr></thead>
+    <tbody>
+      <tr><td>Dimensions</td><td>Denormalized (product has category name inline)</td><td>Normalized (product → category → department)</td></tr>
+      <tr><td>Joins</td><td>Fewer, simpler</td><td>More</td></tr>
+      <tr><td>Storage</td><td>Some redundancy (cheap in columnar formats)</td><td>Less</td></tr>
+      <tr><td>Use</td><td>Default for BI</td><td>Very large or shared dimension hierarchies</td></tr>
+    </tbody>
+  </table>
+  <h3>Fact table types</h3>
+  <table>
+    <thead><tr><th>Type</th><th>Grain</th><th>Example</th></tr></thead>
+    <tbody>
+      <tr><td>Transaction</td><td>One row per event</td><td>Order line, payment, click</td></tr>
+      <tr><td>Periodic snapshot</td><td>One row per entity per period</td><td>Daily account balance, monthly inventory</td></tr>
+      <tr><td>Accumulating snapshot</td><td>One row per process instance, updated as milestones occur</td><td>Order lifecycle with ordered/shipped/delivered dates</td></tr>
+      <tr><td>Factless</td><td>Records that an event happened, no measures</td><td>Student attendance, promotion coverage</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Additive</strong> measures sum across all dimensions (revenue); <strong>semi-additive</strong> not across time (balance — use last value); <strong>non-additive</strong> never (ratios — store numerator and denominator).</li>
+    <li><strong>Conformed dimensions</strong> are shared across facts so metrics line up (one <code>dim_customer</code> everywhere).</li>
+    <li><strong>Degenerate dimension</strong>: a dimension key with no table (order number in the fact).</li>
+    <li><strong>Junk dimension</strong>: combine low-cardinality flags into one small dimension.</li>
+    <li>Alternatives: <strong>Data Vault</strong> (hubs, links, satellites) for auditable integration layers; <strong>One Big Table</strong> (wide denormalized) for simple BI on columnar engines.</li>
+  </ul>
+  <h3 id="scd">Slowly changing dimensions</h3>
+  <table>
+    <thead><tr><th>Type</th><th>Behaviour</th><th>Use</th></tr></thead>
+    <tbody>
+      <tr><td>0</td><td>Never change (original value kept)</td><td>Date of birth, original signup channel</td></tr>
+      <tr><td>1</td><td>Overwrite</td><td>Corrections; history not needed</td></tr>
+      <tr><td>2</td><td>Insert a new row with <code>valid_from</code>, <code>valid_to</code>, <code>is_current</code>; facts reference the surrogate key valid at the time</td><td>Customer segment, address — reporting "as it was"</td></tr>
+      <tr><td>3</td><td>Add <code>previous_value</code> column</td><td>Only the last change matters</td></tr>
+      <tr><td>4</td><td>Current table + separate history table</td><td>Rapidly changing attributes</td></tr>
+      <tr><td>6</td><td>1 + 2 + 3 hybrid (history rows plus current value on every row)</td><td>Report by historical or current value</td></tr>
+    </tbody>
+  </table>
+  <p>SCD Type 2 MERGE implementation: <a href="/databricks/delta-lake/#scd2">Delta Lake SCD2</a>. Point-in-time join: <a href="/databases/sql-interview-queries/">SQL interview queries, P38</a>.</p>
+</div>
+
+<hr>
+
+<div id="nosql-modeling">
+  <h2>NoSQL data modeling</h2>
+  <ol>
+    <li><strong>List access patterns first</strong> with expected volume and latency: "get user profile by id", "list a user's orders newest first", "get order by id".</li>
+    <li><strong>Design keys for those queries</strong>; each pattern should be one key lookup or one partition range query.</li>
+    <li><strong>Denormalize and duplicate</strong> — storage is cheap, cross-partition joins do not exist.</li>
+    <li><strong>Embed vs reference</strong> (documents): embed data read together and bounded in size (order lines in an order); reference unbounded or shared data (comments on a viral post, user profiles).</li>
+    <li><strong>Avoid hot partitions</strong>: high-cardinality partition keys, write sharding for hot items.</li>
+  </ol>
+  <table>
+    <thead><tr><th>Concern</th><th>Relational</th><th>NoSQL (DynamoDB / Cassandra / MongoDB)</th></tr></thead>
+    <tbody>
+      <tr><td>Start from</td><td>Entities and relationships</td><td>Queries</td></tr>
+      <tr><td>Joins</td><td>At read time</td><td>Pre-joined at write time</td></tr>
+      <tr><td>New query pattern</td><td>Add an index</td><td>Often a new index/table or backfill</td></tr>
+      <tr><td>Integrity</td><td>Constraints and FKs</td><td>Application logic, conditional writes</td></tr>
+    </tbody>
+  </table>
+  <p>Single-table design and key overloading: <a href="/databases/dynamodb/#single-table">DynamoDB</a>.</p>
+</div>
+
+<hr>
+
+<div id="migrations">
+  <h2>Zero-downtime schema changes</h2>
+  <p><strong>Expand → migrate → contract</strong>, so old and new application versions can run side by side:</p>
+  <ol>
+    <li><strong>Expand</strong>: add the new nullable column/table; deploy code that writes to both old and new.</li>
+    <li><strong>Backfill</strong> in small batches (throttled to avoid replication lag).</li>
+    <li><strong>Switch reads</strong> to the new column; verify.</li>
+    <li><strong>Contract</strong>: stop writing the old column; drop it in a later release.</li>
+  </ol>
+  <ul>
+    <li>Renaming a column directly breaks running code — use expand/contract.</li>
+    <li>Adding a column with a default is instant in PostgreSQL 11+ and MySQL 8 (<code>ALGORITHM=INSTANT</code>); adding <code>NOT NULL</code> to a huge table needs a validated <code>CHECK</code> first (PostgreSQL: <code>ADD CONSTRAINT … NOT VALID</code>, then <code>VALIDATE</code>).</li>
+    <li>Build indexes concurrently/online; large MySQL table changes use <code>gh-ost</code> or <code>pt-online-schema-change</code>.</li>
+    <li>Version migrations with Flyway or Liquibase and run them in CI.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="design-exercise">
+  <h2>Interview exercise: model an e-commerce order system</h2>
+  <pre><code class="language-sql">CREATE TABLE customers (
+  customer_id  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  public_id    UUID NOT NULL UNIQUE,
+  email        CITEXT NOT NULL UNIQUE,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE addresses (
+  address_id   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  customer_id  BIGINT NOT NULL REFERENCES customers,
+  line1 TEXT NOT NULL, city TEXT NOT NULL, postal_code TEXT NOT NULL, country CHAR(2) NOT NULL
+);
+CREATE TABLE products (
+  product_id   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  sku          TEXT NOT NULL UNIQUE,
+  name         TEXT NOT NULL,
+  price        NUMERIC(12,2) NOT NULL CHECK (price &gt;= 0),
+  attributes   JSONB NOT NULL DEFAULT '{}'
+);
+CREATE TABLE inventory (
+  product_id   BIGINT PRIMARY KEY REFERENCES products,
+  on_hand      INT NOT NULL CHECK (on_hand &gt;= 0),
+  version      INT NOT NULL DEFAULT 0
+);
+CREATE TABLE orders (
+  order_id     BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  customer_id  BIGINT NOT NULL REFERENCES customers,
+  status       TEXT NOT NULL CHECK (status IN ('CREATED','PAID','SHIPPED','DELIVERED','CANCELLED')),
+  ship_address JSONB NOT NULL,                     -- snapshot: address at order time
+  total_amount NUMERIC(12,2) NOT NULL,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_orders_customer_created ON orders (customer_id, created_at DESC);
+CREATE TABLE order_items (
+  order_id     BIGINT NOT NULL REFERENCES orders,
+  product_id   BIGINT NOT NULL REFERENCES products,
+  qty          INT NOT NULL CHECK (qty &gt; 0),
+  unit_price   NUMERIC(12,2) NOT NULL,
+  PRIMARY KEY (order_id, product_id)
+);
+CREATE TABLE payments (
+  payment_id       BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  order_id         BIGINT NOT NULL REFERENCES orders,
+  idempotency_key  TEXT NOT NULL UNIQUE,
+  amount           NUMERIC(12,2) NOT NULL,
+  status           TEXT NOT NULL,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);</code></pre>
+  <p>Points to say out loud:</p>
+  <ul>
+    <li>Address and price are <strong>snapshotted</strong> on the order — later changes must not rewrite history.</li>
+    <li><code>CHECK (on_hand &gt;= 0)</code> plus an atomic <code>UPDATE … SET on_hand = on_hand - :qty</code> prevents overselling.</li>
+    <li><code>idempotency_key UNIQUE</code> makes payment retries safe.</li>
+    <li>Index for "my orders, newest first"; keyset pagination on <code>(created_at, order_id)</code>.</li>
+    <li>At scale: shard by <code>customer_id</code>; send events via outbox to search and analytics.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#keys">Candidate vs primary vs surrogate vs natural key?</a></li>
+    <li><a href="#pk-choice">Auto-increment vs UUID primary keys — trade-offs? What is UUIDv7?</a></li>
+    <li><a href="#normalization">Explain 1NF, 2NF, 3NF and BCNF with an example.</a></li>
+    <li><a href="#normalization">What are insert, update and delete anomalies?</a></li>
+    <li><a href="#denormalization">When would you denormalize, and how do you keep the copies consistent?</a></li>
+    <li><a href="#oltp-patterns">How do you model a many-to-many relationship? A tree? Multi-tenancy?</a></li>
+    <li><a href="#oltp-patterns">JSON column vs EAV vs extra columns.</a></li>
+    <li><a href="#dimensional">Star vs snowflake schema. What is the grain of a fact table?</a></li>
+    <li><a href="#dimensional">Additive vs semi-additive vs non-additive measures.</a></li>
+    <li><a href="#scd">Explain SCD types 1, 2 and 3.</a></li>
+    <li><a href="#nosql-modeling">How does data modeling differ in NoSQL? Embed vs reference?</a></li>
+    <li><a href="#migrations">How do you rename a column with zero downtime?</a></li>
+    <li><a href="#design-exercise">Design the schema for an e-commerce order system.</a></li>
+  </ol>
+</div>

@@ -1,422 +1,287 @@
 ---
-title: "Database Fundamentals – SQL vs NoSQL, Replication, Sharding & Indexes"
-description: "Database fundamentals for interviews: relational vs NoSQL, ACID, replication, partitioning and sharding, and clustered vs non-clustered indexes."
-heading: "Database"
+title: "Database Fundamentals – Storage Engines, ACID, CAP, Replication & Sharding"
+description: "Database fundamentals for senior and staff interviews: how a query executes, B-tree vs LSM storage engines, WAL and ACID, CAP and PACELC, replication models and lag, quorum, partitioning and sharding, rebalancing and hot keys."
+heading: "Database Fundamentals"
 nav: "Database Fundamentals"
 redirectFrom:
   - /design/pages/db/database.html
 ---
-
-
-
-
-<div id="db-file">
-    <h2>Why Choose Databases Over File Storage?</h2>
-    <p>Yes, it's possible to create a software application without using databases by storing data in files.<br>         
-        However, this approach has significant limitations:
-        </p><ul>
-            <li><b>Concurrency: </b>Managing multiple users accessing the same file from different locations can lead to data corruption.</li>
-            <li><b>Access Control: </b>It's difficult to enforce different access rights for different users.</li>
-            <li><b>Scalability: </b>As the number of entries grows, performance declines, making it hard to scale.</li>
-            <li><b>Search Efficiency: </b>Retrieving specific user data becomes slow and inefficient as the file size increases.</li>
-        </ul>
-        These limitations make databases a better choice for applications that require reliable, scalable, and efficient data management.
-    
-    <b>There are two basic types of databases:</b>
-    <ul>
-        <li>SQL (relational databases)</li>
-        <li>NoSQL (non-relational databases)</li>
-    </ul>
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>A database = <strong>query layer</strong> (parser → planner/optimizer → executor) + <strong>storage engine</strong> (buffer pool, write-ahead log, on-disk data structures, lock/MVCC manager).</li>
+    <li><strong>B-tree</strong> engines (InnoDB, PostgreSQL) update pages in place → fast reads, predictable latency. <strong>LSM-tree</strong> engines (RocksDB, Cassandra, DynamoDB's storage, ScyllaDB) append to memtable + immutable SSTables → fast writes, compaction cost.</li>
+    <li><strong>Durability</strong> comes from the <strong>WAL</strong>: the change is appended and fsynced to the log before commit returns; data pages are flushed lazily and recovered by replaying the log.</li>
+    <li><strong>ACID</strong>: Atomicity (undo/rollback), Consistency (constraints — the application's invariants), Isolation (locks/MVCC), Durability (WAL + fsync + replication).</li>
+    <li><strong>CAP</strong>: during a network partition choose Consistency or Availability. <strong>PACELC</strong> adds: Else (no partition) choose Latency or Consistency.</li>
+    <li><strong>Replication</strong>: single-leader (most RDBMS), multi-leader (multi-region writes, conflicts), leaderless (Dynamo-style, quorum <code>W + R &gt; N</code>).</li>
+    <li><strong>Async replication</strong> → replication lag → stale reads; fix with read-your-writes (read from leader after write), monotonic reads (sticky replica), or synchronous/semi-synchronous replication.</li>
+    <li><strong>Partitioning/sharding</strong>: range (good for scans, hot spots on sequential keys), hash (even spread, no range scans), consistent hashing (minimal movement on resize), directory/lookup (flexible, extra hop).</li>
+    <li>Shard key = the most important decision: high cardinality, even access, present in most queries, avoids cross-shard transactions.</li>
+    <li>Scale reads with replicas and caches; scale writes with sharding; scale analytics by moving to a columnar warehouse/lakehouse.</li>
+  </ul>
 </div>
+
 <hr>
 
-<div id="Essential">
-    <h2>Why Databases Are Essential for Businesses?</h2>
-    <ol>
-        <li><b>Handling Large Data: </b>Databases manage large volumes of data effectively, which is challenging with other tools.</li>
-        <li><b>Accurate Data Retrieval: </b>Databases use constraints to ensure you get accurate and consistent data whenever needed.</li>
-        <li><b>Easy Updates: </b>Updating data is straightforward with databases using Data Manipulation Language (DML).</li>
-        <li><b>Security: </b>Databases protect data by allowing access only to authorized users.</li>
-        <li><b>Data Integrity: </b>Databases maintain data accuracy and consistency through various constraints.</li>
-        <li><b>Availability: </b>Databases can be replicated across servers, ensuring data is always available and up-to-date.</li>
-        <li><b>Scalability: </b>Databases can be partitioned to manage large amounts of data across multiple nodes, enhancing scalability.</li>
-    </ol>
+<div id="why-database">
+  <h2>Why a database and not files?</h2>
+  <table>
+    <thead><tr><th>Problem with plain files</th><th>What a database provides</th></tr></thead>
+    <tbody>
+      <tr><td>Two processes write at once → corrupted or lost updates</td><td>Concurrency control: locks, MVCC, transactions</td></tr>
+      <tr><td>Crash mid-write leaves half a record</td><td>Atomic commits and crash recovery via the write-ahead log</td></tr>
+      <tr><td>Finding one record means scanning the whole file</td><td>Indexes (B-tree, hash, inverted) and a query optimizer</td></tr>
+      <tr><td>Everyone can read everything</td><td>Authentication, role-based access control, row/column security, auditing</td></tr>
+      <tr><td>Invalid data slips in</td><td>Types, <code>NOT NULL</code>, <code>UNIQUE</code>, <code>CHECK</code>, foreign keys</td></tr>
+      <tr><td>One machine, one disk</td><td>Replication for availability, partitioning for scale, backups and point-in-time recovery</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview framing:</b> "Files are fine for immutable blobs and append-only logs (that is literally what S3 + Parquet lakehouses are). The moment you need concurrent updates, point lookups or integrity, you need a database or a table format that adds transactions on top of files (Delta, Iceberg)."</div>
 </div>
+
 <hr>
 
-<div id="Relational">
-    <h2>What is a Relational Database?</h2>
-        <p>A relational database is a type of database that organizes data into tables (relations) which can be linked—or related—based on common data attributes. Each table consists of rows (records) and columns (attributes), and relationships between tables are established using keys.</p>
-        <hr class="thin-line">
-        <b>Why Relational Databases?</b>
-        <ul>
-            <li><b>Structured Data:</b> Data is organized into tables with predefined schemas, making it easy to understand and manage.</li>
-            <li><b>Flexibility: </b>In SQL, Data Definition Language (DDL) lets us easily modify the database, like changing tables or columns, even while the server is running and handling other queries.</li>
-            <li><b>Concurrency: </b>Concurrency in databases ensures data consistency when many users access it simultaneously, using transactions to handle operations atomically and prevent issues like double bookings.</li>
-            <li><b>Data Integrity:</b> Relationships between tables ensure data accuracy and reduce redundancy.</li>
-            <li><b>Efficient Querying:</b> SQL (Structured Query Language) is used for complex queries, allowing for efficient data retrieval and manipulation.</li>
-        </ul>
-        <hr class="thin-line">
-        <b>ACID Properties</b>
-        <p>Relational databases ensure data reliability through the ACID properties:</p>
-        <ul>
-            <li><b>Atomicity:</b> Transactions are all-or-nothing; if one part fails, the entire transaction is rolled back.</li>
-            <li><b>Consistency:</b> Transactions bring the database from one valid state to another, maintaining database rules and constraints.</li>
-            <li><b>Isolation:</b> Concurrent transactions do not interfere with each other, ensuring data integrity.</li>
-            <li><b>Durability:</b> Once a transaction is committed, it remains permanent, even in case of system failures.</li>
-        </ul>
-        <hr class="thin-line">
-        <b>Examples</b>
-        <ul>
-            <li><b>MySQL:</b> A popular open-source relational database used for web applications.</li>
-            <li><b>PostgreSQL:</b> An open-source database known for its advanced features and standards compliance.</li>
-            <li><b>Oracle Database:</b> A commercial database offering robust features for enterprise environments.</li>
-        </ul>
-        <hr class="thin-line">
-        <b>Drawbacks</b>
-        <ul>
-            <li><b>Scalability Issues:</b> Relational databases can struggle with very large datasets or high transaction volumes, often requiring complex scaling solutions.</li>
-            <li><b>Complex Queries:</b> Handling complex queries across multiple tables can be resource-intensive and impact performance.</li>
-            <li><b>Schema Rigidity:</b> Changes to the database schema (structure) can be challenging and disruptive.</li>
-        </ul>
+<div id="query-lifecycle">
+  <h2>How a query executes</h2>
+  <pre><code class="language-text">Client ── SQL ──▶ Parser ──▶ Rewriter ──▶ Planner / Optimizer ──▶ Executor ──▶ Storage engine
+                  (syntax,   (views,      (cost-based: stats,      (iterators:    (buffer pool,
+                   AST)       rules)       join order, index        scan, join,    WAL, B-tree/heap
+                                           choice, join algo)       sort, agg)     pages, locks/MVCC)</code></pre>
+  <ol>
+    <li><strong>Parse and bind</strong> — check syntax, resolve table/column names and types against the catalog.</li>
+    <li><strong>Rewrite</strong> — expand views, flatten subqueries, push predicates down.</li>
+    <li><strong>Optimize</strong> — enumerate plans and pick the cheapest using statistics (row counts, histograms, distinct values). Decides index vs full scan, join order and join algorithm (nested loop, hash, merge).</li>
+    <li><strong>Execute</strong> — a tree of operators pulls rows (Volcano model) or batches (vectorized engines like DuckDB, Photon, ClickHouse).</li>
+    <li><strong>Storage</strong> — pages are read through the <strong>buffer pool</strong> (cache of fixed-size pages, 8 KB in PostgreSQL, 16 KB in InnoDB). Misses go to disk.</li>
+  </ol>
+  <h3>Logical order of a SELECT</h3>
+  <pre><code class="language-text">FROM / JOIN → WHERE → GROUP BY → HAVING → SELECT (window functions here) → DISTINCT → ORDER BY → LIMIT/OFFSET</code></pre>
+  <p>This is why you cannot use a <code>SELECT</code> alias in <code>WHERE</code>, why <code>HAVING</code> filters aggregates, and why window functions cannot appear in <code>WHERE</code> (wrap them in a CTE or use <code>QUALIFY</code>). Details on the <a href="/databases/sql-essentials/#execution-order">SQL essentials</a> page.</p>
 </div>
+
 <hr>
 
-<div id="Non-Relational">
-    <h2>What is a Non-Relational Database?</h2>
-    <p>A non-relational database, often referred to as NoSQL (Not Only SQL), is a type of database that stores and manages data in formats other than the traditional tabular structure used in relational databases. Non-relational databases are designed to handle large volumes of unstructured, semi-structured, or rapidly changing data, providing more flexibility and scalability compared to traditional relational databases.</p>
-    <hr class="thin-line">
-    <b>Key Characteristics of Non-Relational Databases:</b>
-    <ul>    
-                <li><b>Flexible Schema:</b>
-                    <ul>
-                        <li>Non-relational databases do not require a fixed schema, meaning data structures can be modified without downtime or complex migrations.</li>
-                        <li>This flexibility allows for the storage of data in various formats, such as documents, key-value pairs, graphs, or wide-column stores.</li>
-                    </ul>
-                </li>
-                
-            <li><b>Data Models:</b>
-                <ul>
-                    <li><b>Document Stores:</b> Store data as JSON, BSON, or XML documents. Each document can have a unique structure.
-                        <br><em>Example:</em> MongoDB, CouchDB.</li>
-                    <li><b>Key-Value Stores:</b> Data is stored as a collection of key-value pairs, where each key is unique and used to retrieve its corresponding value.
-                        <br><em>Example:</em> Redis, DynamoDB.</li>
-                    <li><b>Column-Family Stores:</b> Data is stored in columns rather than rows, allowing for efficient retrieval of large datasets.
-                        <br><em>Example:</em> Cassandra, HBase.</li>
-                    <li><b>Graph Databases:</b> Data is stored in nodes and edges, representing entities and their relationships, respectively.
-                        <br><em>Example:</em> Neo4j, ArangoDB.</li>
-                </ul>
-            </li>
-           
-            <li><b>Horizontal Scalability:</b>
-                <ul>
-                    <li>Non-relational databases are designed to scale out horizontally by distributing data across multiple servers or nodes.</li>
-                    <li>This is particularly useful for applications that require handling massive amounts of data or high traffic, as additional nodes can be added to the cluster to manage the load.</li>
-                </ul>
-            </li>
-            
-            <li><b>High Performance and Availability:</b>
-                <ul>
-                    <li>Non-relational databases often prioritize performance and availability, making them suitable for real-time applications.</li>
-                    <li>Many NoSQL databases offer features like replication and sharding to ensure data is highly available and resilient to failures.</li>
-                </ul>
-            </li>
-            
-            <li><b>Handling Unstructured Data:</b>
-                <ul>
-                    <li>These databases excel in managing unstructured or semi-structured data, such as logs, social media posts, IoT data, or multimedia files, which do not fit neatly into a relational table.</li>
-                </ul>
-            </li>
-    </ul>
-    <hr class="thin-line">
-    <b>Examples of Non-Relational Databases:</b>
-    <img src="/images/db1.PNG" alt="Db 1 diagram">
-    
-    <hr class="thin-line">
-    <b>Advantages of Non-Relational Databases:</b>
-    <ul>
-        <li><b>Scalability:</b> Easily scale horizontally by adding more servers to distribute the load.</li>
-        <li><b>Flexibility:</b> No need for a predefined schema, allowing the database to evolve with changing application needs.</li>
-        <li><b>Performance:</b> Optimized for specific data models and use cases, often providing faster data retrieval for particular workloads.</li>
-        <li><b>Handling Large Volumes of Data:</b> Ideal for applications that generate large amounts of unstructured or semi-structured data.</li>
-        <li><b>Cost-Effective:</b> Many NoSQL databases are open-source and can be run on commodity hardware, reducing infrastructure costs.</li>
-    </ul>
-    <hr class="thin-line">
-    <b>Drawbacks of Non-Relational Databases:</b>
-    <ul>
-        <li><b>Lack of ACID Compliance:</b> Many NoSQL databases sacrifice ACID properties (Atomicity, Consistency, Isolation, Durability) for performance and scalability, which might not be suitable for all applications.</li>
-        <li><b>Complexity:</b> The flexibility and scalability of non-relational databases can add complexity in terms of data modeling, consistency management, and query optimization.</li>
-        <li><b>Limited Querying Capabilities:</b> Non-relational databases often lack the sophisticated querying capabilities of SQL, making complex queries more challenging to perform.</li>
-        <li><b>Eventual Consistency:</b> In distributed systems, non-relational databases may offer eventual consistency, meaning that data might not be immediately consistent across all nodes after an update.</li>
-    </ul>
+<div id="storage-engines">
+  <h2>Storage engines: B-tree vs LSM-tree</h2>
+  <h3>B-tree (B+tree)</h3>
+  <ul>
+    <li>Balanced tree of fixed-size pages; internal pages hold keys and child pointers, leaf pages hold keys plus rows (clustered) or row pointers (secondary). Leaves are linked for range scans.</li>
+    <li>Fan-out of hundreds → 3–4 levels address billions of rows, so a point lookup costs 3–4 page reads (usually the top levels are cached).</li>
+    <li>Writes modify pages in place (via the buffer pool + WAL). Random inserts cause <strong>page splits</strong> and fragmentation — why random UUIDv4 primary keys hurt InnoDB; prefer sequential keys (auto-increment, UUIDv7, ULID).</li>
+  </ul>
+  <h3>LSM-tree (log-structured merge)</h3>
+  <ul>
+    <li>Writes go to the WAL and an in-memory sorted <strong>memtable</strong>; when full it is flushed as an immutable sorted <strong>SSTable</strong>.</li>
+    <li>Reads check memtable then SSTables newest → oldest; <strong>Bloom filters</strong> skip SSTables that cannot contain the key.</li>
+    <li>Background <strong>compaction</strong> merges SSTables, drops overwritten values and <strong>tombstones</strong> (deletes are writes).</li>
+    <li>Used by RocksDB, LevelDB, Cassandra, ScyllaDB, HBase, Bigtable, and as MyRocks for MySQL.</li>
+  </ul>
+  <table>
+    <thead><tr><th>Aspect</th><th>B-tree</th><th>LSM-tree</th></tr></thead>
+    <tbody>
+      <tr><td>Write pattern</td><td>Random in-place page writes</td><td>Sequential appends</td></tr>
+      <tr><td>Write throughput</td><td>Good</td><td>Excellent</td></tr>
+      <tr><td>Read latency</td><td>Excellent, predictable</td><td>Good; may touch several SSTables</td></tr>
+      <tr><td>Amplification</td><td>Write amplification from full-page writes</td><td>Write amplification from compaction; read amplification across levels</td></tr>
+      <tr><td>Space</td><td>Fragmentation from splits</td><td>Better compression; temporary space for compaction</td></tr>
+      <tr><td>Pain point</td><td>Random-key inserts, page splits</td><td>Compaction stalls, tombstone buildup, tail latency</td></tr>
+      <tr><td>Fits</td><td>OLTP with mixed reads/writes</td><td>Write-heavy: events, time series, messaging, metrics</td></tr>
+    </tbody>
+  </table>
+  <h3>Row store vs column store</h3>
+  <ul>
+    <li><strong>Row store</strong> (PostgreSQL, MySQL): all columns of a row together → ideal for "fetch/update this order".</li>
+    <li><strong>Column store</strong> (Parquet, ClickHouse, Redshift, Snowflake, BigQuery, Databricks): each column stored contiguously → read only needed columns, high compression (dictionary, RLE), vectorized execution → ideal for "sum revenue by month over 10 billion rows".</li>
+  </ul>
 </div>
+
 <hr>
 
-<div id="Replication">
-    <h2>What is Data Replication?</h2>
-        <b>Replication:</b>
-            <ul>
-                <li>The process of copying data across multiple servers or locations to improve reliability, availability, and performance.</li>
-                <li>Ensures fault tolerance and faster data access for distributed systems.</li>
-            </ul>
-        <hr class="thin-line">
-
-        <b>Synchronous vs Asynchronous Replication</b>
-            <ul>
-                <li>Synchronous Replication: Updates are applied to all replicas simultaneously, ensuring consistency but with higher latency.</li>
-                <li>Asynchronous Replication: Updates are applied to the primary first and propagated to replicas later, allowing lower latency but with potential for temporary inconsistencies.</li>
-            </ul>
-        <hr class="thin-line">
-
-        <b>Data Replication Models</b>
-            Describes how data is copied and maintained in the system. Common models include:
-            <ul>
-                <li>Single Leader (Primary-Secondary) Replication</li>
-                <li>Multi-Leader Replication</li>
-                <li>Leaderless (Peer-to-Peer) Replication</li>
-            </ul>
-        <hr class="thin-line">
-
-        <b>Single Leader (Primary-Secondary) Replication</b>
-            <ol>
-                <li>Primary-Secondary Replication</li>
-                <ul>
-                    <li>A single leader (primary) node handles all write operations, and secondary nodes replicate the data.</li>
-                    <li>Secondary nodes serve read requests but cannot handle writes directly.</li>
-                </ul>
-                <li>Replication Methods</li>
-                <ul>
-                    <li>Statement-Based Replication: SQL statements executed on the leader are replayed on replicas.</li>
-                    <li>Write-Ahead Log (WAL) Shipping: The leader logs changes, and replicas use this log to replicate data.</li>
-                    <li>Logical (Row-Based) Replication: Replicates only the modified rows rather than the entire operation.</li>
-                </ul>
-            </ol>
-        <hr class="thin-line">
-
-        <b>Multi-Leader Replication</b>
-        <ul>
-            <li>Multiple nodes act as leaders and handle both read and write operations.</li>
-            <li>Updates are propagated among all leaders, increasing availability but requiring conflict resolution.</li>
-            <li><b>Last-Write-Wins (LWW):</b> The system resolves conflicts by keeping the most recent write based on a timestamp.</li>
-        </ul>
-        <hr class="thin-line">
-
-        <b>Leaderless (Peer-to-Peer) Replication</b>
-        <ul>
-            <li>No single leader; all nodes are equal and can handle read/write operations.</li>
-            <li>Updates are propagated to a subset or all nodes based on system configuration.</li>
-        </ul>
+<div id="acid">
+  <h2>ACID — and how engines actually implement it</h2>
+  <table>
+    <thead><tr><th>Property</th><th>Meaning</th><th>Mechanism</th></tr></thead>
+    <tbody>
+      <tr><td>Atomicity</td><td>All statements of a transaction apply, or none</td><td>Undo log (InnoDB) or MVCC tuple visibility (PostgreSQL); rollback on error or crash</td></tr>
+      <tr><td>Consistency</td><td>Each commit moves the database between valid states</td><td>Constraints, foreign keys, triggers — plus application invariants (the "C" is partly your job)</td></tr>
+      <tr><td>Isolation</td><td>Concurrent transactions do not see each other's partial work</td><td>Locks, MVCC snapshots, serializable conflict detection (SSI)</td></tr>
+      <tr><td>Durability</td><td>Committed data survives crashes</td><td>WAL / redo log fsynced on commit, crash recovery, replicas, backups</td></tr>
+    </tbody>
+  </table>
+  <h3 id="wal">Write-ahead logging</h3>
+  <ol>
+    <li>Transaction modifies pages in the buffer pool (pages become "dirty").</li>
+    <li>A log record describing the change is appended to the WAL (PostgreSQL WAL, InnoDB redo log).</li>
+    <li>On <code>COMMIT</code>, the WAL is flushed to disk (<code>fsync</code>). Only then does the client get success.</li>
+    <li>Dirty pages are written later by background writers and <strong>checkpoints</strong>.</li>
+    <li>After a crash: start from the last checkpoint, <strong>redo</strong> the log, <strong>undo</strong> uncommitted transactions.</li>
+  </ol>
+  <div class="warn-box"><b>Trade-off knobs interviewers probe:</b> <code>innodb_flush_log_at_trx_commit=2</code> or PostgreSQL <code>synchronous_commit=off</code> make commits faster but can lose the last ~1 second of transactions on OS crash. Group commit batches fsyncs across concurrent transactions to keep durability cheap.</div>
+  <p>Isolation levels, anomalies, MVCC and locking are covered in depth on <a href="/databases/transactions-and-concurrency/">Transactions &amp; concurrency</a>.</p>
 </div>
+
 <hr>
 
-<div id="Partition">
-    <h2>What is Data Partition/Sharding</h2>
-
-    <b>What is Database Sharding</b>
-        <ul>
-            <li>To divide load among multiple nodes, we need to partition the data by a phenomenon known as <b>partitioning or sharding</b>.</li> 
-            <li>The partitioning must be balanced so that each partition receives about the same amount of data.</li>
-            <li>If partitioning is unbalanced, the majority of queries will fall into a few partitions.</li>
-            <li>Partitions that are heavily loaded will create a system bottleneck.</li>
-            <li>The efficacy of partitioning will be harmed because a significant portion of data retrieval queries will be sent to the nodes that carry the highly congested partitions. Such partitions are known as hotspots. </li>
-            <li>Generally, we use the following two ways to shard the data:</li>
-            <ul>
-                <li>Vertical sharding</li>
-                <li>Horizontal sharding</li>
-            </ul>
-            <li>Patitioning enables efficient query execution, load balancing, and fault tolerance in distributed systems.</li>
-            <li>Partitioning splits large datasets into smaller, manageable pieces to improve performance and scalability.</li>
-        </ul>
-    <hr class="thin-line">
-
-    <b>Vertical Sharding</b>
-        <ul>
-            <li>Data is split by columns (fields) where specific tables or fields are assigned to different shards.</li>
-            <li>If there are joins between multiple tables then its good to keep such tables together on one shard.</li>
-            <li>Example: User profiles on one shard, transactions on another.</li>
-            <li>Databases : Salesforce, SAPA HANA</li>
-            <img src="/images/vertical_partition.png" alt="Vertical partition diagram"><br>
-            <li>Primary key <b>EmployeeID</b> of the Employee table is added in both partitioned tables. This makes the data read and write easier, and the reconstruction of the table is performed efficiently.</li>
-        </ul>
-    <hr class="thin-line">
-
-    <b>Horizontal Sharding</b>
-        <ul>
-            <li>Data is split by rows where specific subsets of data are distributed across shards.</li>
-            <li>Example: User IDs 1-1000 on one shard, 1001-2000 on another.</li>
-            <li>Database : MySQL with Sharding, MongoDB, Cassandra, DynamoDB </li>
-            <li>there are two strategies available:</li>
-            <ul>
-                <li><b>Key-range based sharding</b></li>
-                <li><b>Hash based sharding</b></li>
-            </ul>
-        </ul>
-    <hr class="thin-line">
-
-    <b>Key-Range Based Sharding</b>
-        <ul>
-            <li>Data is partitioned based on a specific range of values for a key.</li>
-            <li>Advantages: Simple and intuitive design.</li>
-            <li>Disadvantages: Can lead to uneven load distribution (hotspots).</li><br>
-            <img src="/images/horizontal_partitiong.png" alt="Horizontal partitiong diagram">
-        </ul>
-    <hr class="thin-line">
-  
-    <b>Hash-Based Sharding</b>
-        <ul>
-            <li>Data is distributed based on the hash value of a key.</li>
-            <li>Advantages: Even load distribution and avoids hotspots.</li>
-            <li>Disadvantages: Difficult to handle dynamic scaling or rebalancing.</li><br>
-            <img src="/images/hash_sharding.png" alt="Hash sharding diagram">
-        </ul>
-    <hr class="thin-line">
-  
-    <b>Consistent Hashing</b>
-        <ul>
-            <li>Partitions data using a hash function that maps data to a ring of nodes.</li>
-            <li>Advantages:
-                <ul>
-                <li>Minimizes data movement when nodes are added or removed.</li>
-                <li>Ensures a balanced distribution of data across nodes.</li>
-                </ul>
-            </li>
-            <li>Disadvantages:
-                <ul>
-                <li>Can be complex to implement.</li>
-                <li>May require additional systems like virtual nodes for balancing.</li>
-                </ul>
-            </li>
-        </ul>
-    <hr class="thin-line">
-  
-    <b>Rebalance the Partitions</b>
-        <ul>
-            <li>Redistribute data when nodes are added or removed to ensure balanced load.</li>
-            <li>Strategies:
-                <ul>
-                <li>Avoid hash mod n: Prevents hash function changes with node count changes.</li>
-                <li>Fixed number of partitions: Predefine partitions and map them to nodes.</li>
-                <li>Dynamic partitioning: Adjust partitions dynamically based on load.</li>
-                <li>Partition proportionally to nodes: Scale partitions relative to node capacity.</li>
-                </ul>
-            </li>
-        </ul>
-    <hr class="thin-line">
-  
-    <b>Partitioning and Secondary Indexes</b>
-        <ul>
-            <li>Secondary indexes must be partitioned to align with data partitions.</li>
-            <li>Strategies:
-                <ul>
-                <li>Partition secondary indexes by document: Indexes stored with their associated data.</li>
-                <li>Partition secondary indexes by the term: Indexes stored independently for faster lookups.</li>
-                </ul>
-            </li>
-        </ul>
-    <hr class="thin-line">
-  
-    <b>Request Routing</b>
-        <ul>
-            <li>Routes queries to the correct partition or shard.</li>
-            <li>Tools like ZooKeeper help manage metadata and routing in distributed systems.</li>
-        </ul>
+<div id="cap">
+  <h2>CAP, PACELC and BASE</h2>
+  <ul>
+    <li><strong>CAP</strong>: when a network partition happens, a distributed system must choose between <strong>Consistency</strong> (every read sees the latest write, i.e. linearizability) and <strong>Availability</strong> (every request to a live node gets a response). Partition tolerance is not optional in real networks.</li>
+    <li><strong>PACELC</strong>: if <strong>P</strong>artition → <strong>A</strong> or <strong>C</strong>; <strong>E</strong>lse → <strong>L</strong>atency or <strong>C</strong>onsistency. It captures the everyday trade-off: synchronous replication costs latency even when nothing is broken.</li>
+    <li><strong>BASE</strong>: Basically Available, Soft state, Eventually consistent — the philosophy of many AP NoSQL systems.</li>
+  </ul>
+  <table>
+    <thead><tr><th>System</th><th>PACELC</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td>PostgreSQL / MySQL (single primary)</td><td>PC/EC</td><td>Primary is the source of truth; async replicas may be stale</td></tr>
+      <tr><td>DynamoDB</td><td>PA/EL by default</td><td>Eventually consistent reads; strongly consistent reads and transactions available per request</td></tr>
+      <tr><td>Cassandra</td><td>PA/EL, tunable</td><td>Consistency per query (<code>ONE</code>, <code>QUORUM</code>, <code>ALL</code>)</td></tr>
+      <tr><td>MongoDB</td><td>PC/EC with majority write concern</td><td>Tunable via read/write concern</td></tr>
+      <tr><td>Spanner, CockroachDB</td><td>PC/EC</td><td>Consensus (Paxos/Raft) for linearizable, globally consistent transactions</td></tr>
+      <tr><td>Redis Cluster</td><td>PA/EL</td><td>Async replication; acknowledged writes can be lost on failover</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Staff-level answer:</b> CAP is a statement about one failure mode. In design reviews talk about the <em>consistency model per operation</em>: "payments need linearizable writes on the primary; the product catalog tolerates seconds of staleness; the like counter can be eventually consistent."</div>
 </div>
+
 <hr>
 
-<div id="Clustered">
-    <h2>Clustered and Non-Clustered Indexes</h2>
-    <p>Indexes in relational databases improve the speed of data retrieval. The two most common types of indexes are <b>Clustered Indexes</b> and <b>Non-Clustered Indexes</b>. Let's explore the differences between them with examples.</p>
-
-    <b>1. Clustered Index in Relational Database</b>
-        <ul>
-            <p>A <b>Clustered Index</b> sorts and stores the data rows of the table based on the indexed column(s). Since the data is physically sorted in the order of the index, each table can only have one clustered index.</p>
-    <pre>        CREATE TABLE Employees (
-        EmployeeID INT PRIMARY KEY,
-        Name VARCHAR(100),
-        Department VARCHAR(50)
-        );
-
-        -- Creating a Clustered Index on the EmployeeID column (usually created by default for PRIMARY KEY)
-        CREATE CLUSTERED INDEX idx_EmployeeID ON Employees (EmployeeID);
-    </pre>
-            <p>In this case, the table's data rows will be sorted by the <b><em>EmployeeID</em></b>, and the index itself holds the data. The data is physically reordered to match the index.</p>
-        </ul>
-    <hr class="thin-line">
-
-    <b>2. Clustered Index in Non-Relational Database</b>
-        <ul>
-            <p>
-                A <b>clustered index</b> determines the physical order of the data in the database.
-                In a clustered index, the data is stored directly within the index structure.
-            </p>
-            <p>
-                This type of index ensures that records are physically ordered based on the indexed field, which improves the performance of range queries.<br>
-                In MongoDB, the <b><em>_id</em></b> field is automatically indexed as a clustered index.
-                This ensures that documents are stored in the order of their <b><em>_id</em></b> values.<br>
-                When querying based on <b><em>_id</em></b>, MongoDB can quickly locate and retrieve the relevant document due to the sorted nature of the index.
-            </p>
-        </ul>
-    <hr class="thin-line">
-
-    <b>3. Non-Clustered Index in Relational Database</b>
-        <ul>
-            <p>A <b>Non-Clustered Index</b> does not affect the physical ordering of the data in the table. Instead, it creates a separate structure that holds the index and includes a pointer (reference) to the data rows. You can create multiple non-clustered indexes on a table.</p>
-<pre>    -- Creating a Non-Clustered Index on the Name column
-    CREATE NONCLUSTERED INDEX idx_Name ON Employees (Name);
-</pre>
-        </ul>
-    <hr class="thin-line">
-
-    <b>4. Non-Clustered Index in Non-Relational Database</b>
-        <ul>
-            <p>A <b>non-clustered index</b> is separate from the actual data storage. It contains a sorted list of key values along with pointers (references) to the actual data.<br>
-                 The data itself is not stored in any specific order, but the index helps in quickly locating the data associated with the indexed field.
-            </p>
-
-            <p>
-                In MongoDB, you can create a non-clustered index on any field. For instance, if you create an index on the <b><em>username</em></b> field in a collection, the index stores sorted <b><em>username</em></b> values and pointers to the respective documents.<br>
-                This improves search performance on the <b><em>username</em></b> field without affecting the document's physical storage order.
-            </p>
-        
-            <p>
-                In this example, the <b><em>Name</em></b> column is indexed in a separate structure.<br>
-                The actual data is still stored in the order of the clustered index (or the order in which it was inserted), but this index helps with faster lookups based on the <b><em>Name</em></b>.
-            </p>
-        </ul>
+<div id="replication">
+  <h2>Replication</h2>
+  <p>Copying the same data to multiple nodes for <strong>high availability</strong>, <strong>read scaling</strong>, <strong>geo-locality</strong> and <strong>disaster recovery</strong>. Replication is not a backup — a <code>DROP TABLE</code> replicates instantly.</p>
+  <h3>Synchronous vs asynchronous</h3>
+  <table>
+    <thead><tr><th>Mode</th><th>Commit returns after</th><th>Pros</th><th>Cons</th></tr></thead>
+    <tbody>
+      <tr><td>Synchronous</td><td>All (or a quorum of) replicas confirm</td><td>No data loss on failover (RPO = 0)</td><td>Higher latency; a slow replica blocks writes</td></tr>
+      <tr><td>Semi-synchronous</td><td>At least one replica has received the change</td><td>Bounded loss, modest latency</td><td>Falls back to async on timeout (MySQL)</td></tr>
+      <tr><td>Asynchronous</td><td>Leader's local WAL flush</td><td>Lowest latency</td><td>Replication lag; acknowledged writes can be lost on failover</td></tr>
+    </tbody>
+  </table>
+  <h3>Replication topologies</h3>
+  <table>
+    <thead><tr><th>Model</th><th>How it works</th><th>Used by</th><th>Main challenge</th></tr></thead>
+    <tbody>
+      <tr><td>Single leader</td><td>One primary accepts writes; followers replay its log and serve reads</td><td>PostgreSQL, MySQL, MongoDB replica sets, Redis</td><td>Failover, replication lag, write bottleneck</td></tr>
+      <tr><td>Multi-leader</td><td>Several nodes (often one per region) accept writes and exchange changes</td><td>MySQL Group Replication multi-primary, CouchDB, DynamoDB Global Tables</td><td>Write conflicts: last-write-wins, CRDTs, application merge</td></tr>
+      <tr><td>Leaderless</td><td>Client writes to W of N replicas and reads from R; read repair and anti-entropy fix divergence</td><td>Cassandra, ScyllaDB, Riak, original Dynamo</td><td>Quorum tuning, sloppy quorums, conflict resolution</td></tr>
+    </tbody>
+  </table>
+  <h3>Log shipping methods</h3>
+  <ul>
+    <li><strong>Statement-based</strong> — replay SQL text. Breaks with non-deterministic functions (<code>NOW()</code>, <code>RAND()</code>). Legacy MySQL default.</li>
+    <li><strong>Physical / WAL shipping</strong> — ship byte-level page changes (PostgreSQL streaming replication). Exact copy, but same major version and whole cluster only.</li>
+    <li><strong>Logical / row-based</strong> — ship row changes (MySQL row-based binlog, PostgreSQL logical replication). Version-independent, selective tables, and the foundation of <strong>CDC</strong> (Debezium → Kafka → lakehouse).</li>
+  </ul>
+  <h3 id="quorum">Quorums</h3>
+  <ul>
+    <li>With N replicas, write to W and read from R. If <code>W + R &gt; N</code>, every read set overlaps the latest write set → the reader sees at least one up-to-date copy.</li>
+    <li>Typical: N=3, W=2, R=2. Write-heavy: W=1, R=3. Read-heavy: W=3, R=1.</li>
+    <li>Quorum alone is not linearizability (concurrent writes, sloppy quorums, clock-based LWW can still produce anomalies).</li>
+  </ul>
+  <h3 id="replication-lag">Replication lag anomalies and fixes</h3>
+  <table>
+    <thead><tr><th>Anomaly</th><th>Example</th><th>Fix</th></tr></thead>
+    <tbody>
+      <tr><td>Read-your-writes violated</td><td>User updates profile, refresh shows old value from a lagging replica</td><td>Read own data from the leader for N seconds after a write, or track the write's LSN/GTID and read from a replica that has caught up</td></tr>
+      <tr><td>Monotonic reads violated</td><td>Comment appears, then disappears on next refresh</td><td>Pin a user's session to one replica</td></tr>
+      <tr><td>Consistent prefix violated</td><td>An answer is visible before the question</td><td>Keep causally related writes in the same partition; causal ordering</td></tr>
+    </tbody>
+  </table>
+  <h3>Failover</h3>
+  <ul>
+    <li>Detect leader failure (heartbeats/timeouts), elect the most up-to-date follower, reconfigure clients (VIP, DNS, proxy, or service discovery).</li>
+    <li><strong>Split brain</strong>: two nodes believe they are leader. Prevent with consensus (Raft/Paxos, Patroni + etcd), fencing tokens, or STONITH.</li>
+    <li>Managed services (RDS Multi-AZ, Aurora, Cloud SQL) handle this; Aurora separates storage (6 copies across 3 AZs, quorum 4/6 writes) from compute for fast failover.</li>
+  </ul>
 </div>
+
 <hr>
 
-<div id="diff">
-    <h2>Comparison of Clustered vs. Non-Clustered Index</h2>   
-    <table>
-        <thead>
-            <tr>
-                <th>Feature</th>
-                <th>Clustered Index</th>
-                <th>Non-Clustered Index</th>
-            </tr>
-        </thead>
-        <tbody>
-            <tr>
-                <td>Data Storage</td>
-                <td>Physically reorders the table's rows to match the index.</td>
-                <td>Stores a separate index structure with a pointer to the actual data rows.</td>
-            </tr>
-            <tr>
-                <td>Number of Indexes per Table</td>
-                <td>Only one per table (since the data can only be ordered one way).</td>
-                <td>Multiple non-clustered indexes can exist on a table.</td>
-            </tr>
-            <tr>
-                <td>Performance</td>
-                <td>Faster for range queries (e.g., searching for a range of IDs).</td>
-                <td>Useful for quick lookups based on specific columns.</td>
-            </tr>
-            <tr>
-                <td>Primary Usage</td>
-                <td>Often used for primary keys.</td>
-                <td>Used for frequently queried columns that aren't the primary key.</td>
-            </tr>
-        </tbody>
-    </table>
+<div id="partitioning">
+  <h2>Partitioning and sharding</h2>
+  <ul>
+    <li><strong>Partitioning</strong> splits one table into pieces. Inside one server (PostgreSQL declarative partitioning, MySQL partitions) it helps pruning and maintenance (drop old partitions instead of <code>DELETE</code>).</li>
+    <li><strong>Sharding</strong> spreads partitions across servers to scale writes and storage beyond one machine.</li>
+    <li><strong>Vertical partitioning</strong> splits columns (hot narrow columns vs large rarely read blobs) or splits tables by domain into different databases (users DB, orders DB) — the microservices default.</li>
+    <li><strong>Horizontal partitioning</strong> splits rows by a partition key.</li>
+  </ul>
+  <img src="/images/horizontal_partitiong.png" alt="Horizontal partitioning: rows split by key ranges across shards">
+  <h3>Strategies</h3>
+  <table>
+    <thead><tr><th>Strategy</th><th>How</th><th>Good for</th><th>Watch out</th></tr></thead>
+    <tbody>
+      <tr><td>Range</td><td>Contiguous key ranges per shard (A–F, G–M; Jan, Feb)</td><td>Range scans, time-based retention</td><td>Hot spots on monotonically increasing keys (timestamps, auto-increment)</td></tr>
+      <tr><td>Hash</td><td><code>hash(key) mod N</code> or hash ranges</td><td>Even distribution</td><td>No efficient range scans; <code>mod N</code> reshuffles almost everything when N changes</td></tr>
+      <tr><td>Consistent hashing</td><td>Nodes and keys on a hash ring, with virtual nodes</td><td>Elastic clusters (Cassandra, DynamoDB, caches)</td><td>Needs vnodes for balance</td></tr>
+      <tr><td>Directory / lookup</td><td>Mapping table tenant → shard</td><td>Multi-tenant SaaS, moving big tenants</td><td>Lookup service is critical path; cache it</td></tr>
+      <tr><td>Geo</td><td>Shard by region</td><td>Data residency (GDPR), latency</td><td>Cross-region users and queries</td></tr>
+    </tbody>
+  </table>
+  <img src="/images/hash_sharding.png" alt="Hash-based sharding distributes keys evenly across shards">
+  <h3>Choosing a shard key</h3>
+  <ul>
+    <li><strong>High cardinality</strong> and <strong>uniform access</strong> — <code>user_id</code>, <code>tenant_id</code>, <code>order_id</code>; not <code>country</code> or <code>status</code>.</li>
+    <li><strong>Present in the hot queries</strong> so they hit one shard; otherwise every query becomes scatter-gather.</li>
+    <li><strong>Co-locate data that is transacted together</strong> (all rows of one tenant) to avoid distributed transactions.</li>
+    <li><strong>Hot keys</strong> (a celebrity, a flash-sale SKU): add a random suffix (write sharding) and aggregate on read, cache aggressively, or isolate the tenant on its own shard.</li>
+  </ul>
+  <h3>Rebalancing</h3>
+  <ul>
+    <li><strong>Avoid <code>hash mod N</code></strong> — changing N moves most keys.</li>
+    <li><strong>Fixed number of partitions</strong> (many more than nodes, e.g. 1024 slots) — move whole partitions between nodes. Redis Cluster (16,384 hash slots), Elasticsearch shards, Kafka partitions.</li>
+    <li><strong>Dynamic splitting</strong> — split a range when it grows too large (HBase, MongoDB chunks, DynamoDB partitions, CockroachDB ranges).</li>
+  </ul>
+  <h3>Secondary indexes on sharded data</h3>
+  <table>
+    <thead><tr><th>Type</th><th>How</th><th>Write cost</th><th>Read cost</th><th>Example</th></tr></thead>
+    <tbody>
+      <tr><td>Local (document-partitioned)</td><td>Each shard indexes its own rows</td><td>Cheap, same shard</td><td>Scatter-gather to all shards</td><td>DynamoDB LSI, Elasticsearch, MongoDB</td></tr>
+      <tr><td>Global (term-partitioned)</td><td>Index partitioned by the indexed value</td><td>Write touches another partition, usually async</td><td>Single partition</td><td>DynamoDB GSI</td></tr>
+    </tbody>
+  </table>
+  <h3>What sharding costs you</h3>
+  <ul>
+    <li>Cross-shard joins, transactions (2PC or sagas), global unique constraints and global ordering become hard.</li>
+    <li>Operational complexity: resharding, backups per shard, schema migrations on every shard.</li>
+    <li>Exhaust simpler options first: query tuning and indexes → bigger instance → read replicas → caching → partitioning within one node → functional split → then sharding (or a distributed SQL database such as Vitess, Citus, CockroachDB, Spanner, Aurora Limitless).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="scaling-ladder">
+  <h2>The scaling ladder (how to answer "the database is slow")</h2>
+  <ol>
+    <li><strong>Measure</strong>: slow query log / <code>pg_stat_statements</code>, <code>EXPLAIN ANALYZE</code>, CPU vs IO vs lock waits, connection count.</li>
+    <li><strong>Fix the query</strong>: right index, sargable predicates, no <code>SELECT *</code>, keyset pagination, avoid N+1 from the ORM.</li>
+    <li><strong>Connection pooling</strong>: PgBouncer, HikariCP, RDS Proxy — thousands of connections kill PostgreSQL.</li>
+    <li><strong>Scale up</strong>: more RAM so the working set fits in the buffer pool; faster storage (provisioned IOPS).</li>
+    <li><strong>Read replicas</strong> for read-heavy traffic (accept lag).</li>
+    <li><strong>Cache</strong>: Redis cache-aside for hot reads; materialized views for expensive aggregates.</li>
+    <li><strong>Partition</strong> big tables by time; archive cold data to object storage.</li>
+    <li><strong>CQRS / offload</strong>: search to Elasticsearch, analytics to a warehouse/lakehouse via CDC.</li>
+    <li><strong>Shard</strong> or move to a distributed database when write throughput or size exceeds one primary.</li>
+  </ol>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#query-lifecycle">Walk through what happens when you run a SELECT. What is the logical order of clauses?</a></li>
+    <li><a href="#storage-engines">B-tree vs LSM-tree — when would you pick each? What are write and read amplification?</a></li>
+    <li><a href="#storage-engines">Why do random UUID primary keys hurt InnoDB insert performance?</a></li>
+    <li><a href="#wal">How does a database guarantee durability without flushing every data page on commit?</a></li>
+    <li><a href="#acid">Explain each ACID property and the mechanism behind it.</a></li>
+    <li><a href="#cap">Explain CAP and PACELC. Classify DynamoDB, PostgreSQL and Cassandra.</a></li>
+    <li><a href="#replication">Synchronous vs asynchronous replication — what is RPO in each?</a></li>
+    <li><a href="#replication-lag">A user does not see their own update. Why, and how do you fix it?</a></li>
+    <li><a href="#quorum">What does <code>W + R &gt; N</code> guarantee — and what does it not?</a></li>
+    <li><a href="#replication">What is split brain and how is it prevented?</a></li>
+    <li><a href="#partitioning">How do you choose a shard key? How do you handle a hot key?</a></li>
+    <li><a href="#partitioning">Local vs global secondary indexes in a sharded database.</a></li>
+    <li><a href="#scaling-ladder">Your primary database is at 90% CPU. Walk me through your options in order.</a></li>
+  </ol>
 </div>

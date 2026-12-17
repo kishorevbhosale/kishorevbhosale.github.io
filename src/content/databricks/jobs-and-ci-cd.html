@@ -1,0 +1,275 @@
+---
+title: "Databricks Jobs, Asset Bundles & CI/CD – Orchestration Guide"
+description: "Lakeflow Jobs and CI/CD interview guide: task types, dependencies, parameters and task values, triggers, retries and repair runs, for-each and conditional tasks, Databricks Asset Bundles, Git folders, testing, GitHub Actions and service principals."
+heading: "Lakeflow Jobs, Asset Bundles & CI/CD"
+nav: "Jobs & CI/CD"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Lakeflow Jobs</strong> (formerly Databricks Workflows) orchestrate a DAG of tasks: notebooks, Python scripts/wheels, SQL, pipelines, dbt, JARs, other jobs, if/else conditions, for-each loops.</li>
+    <li>Triggers: cron schedule, <strong>file arrival</strong>, <strong>table update</strong>, continuous, manual/API.</li>
+    <li><strong>Job parameters</strong> are pushed to all tasks; <strong>task values</strong> (<code>dbutils.jobs.taskValues.set/get</code>) pass small results between tasks; dynamic references like <code>{{job.run_id}}</code>, <code>{{job.start_time.iso_date}}</code>.</li>
+    <li>Reliability: per-task retries, timeouts, duration thresholds/alerts, notifications, <strong>repair run</strong> (re-run only failed tasks and their dependents), queueing, max concurrent runs.</li>
+    <li>Compute: job clusters (shared across tasks via <code>job_cluster_key</code>) or serverless jobs. Avoid all-purpose clusters for production.</li>
+    <li><strong>Databricks Asset Bundles</strong> (DABs): YAML (<code>databricks.yml</code>) + code describing jobs, pipelines, models, dashboards; deployed per target (<code>dev</code>, <code>prod</code>) with the Databricks CLI.</li>
+    <li>CI/CD: Git → PR → unit tests (pytest + local Spark / Databricks Connect) → <code>bundle validate</code> → deploy to staging → integration tests → deploy to prod as a service principal (OAuth M2M / workload identity federation).</li>
+    <li><strong>Git folders</strong> for interactive development; production runs code from a bundle deployment or a pinned Git reference, never from someone's personal folder.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="jobs">
+  <h2>Lakeflow Jobs concepts</h2>
+  <pre><code class="language-text">Job: daily_sales (trigger: table update on prod.bronze.orders_raw)
+├── ingest_orders        (pipeline task: bronze+silver pipeline)
+├── ingest_customers     (notebook task)                ← runs in parallel with ingest_orders
+├── check_quality        (SQL task) depends on both
+├── is_month_end?        (if/else condition task: {{job.start_time.day}} == 1)
+│   ├── true  → monthly_close (run job task)
+│   └── false → (skip)
+├── refresh_gold         (for-each over ["us","eu","apac"] → notebook task with {{input}})
+└── notify_downstream    (Python wheel task) run_if: ALL_SUCCESS</code></pre>
+  <table>
+    <thead><tr><th>Task type</th><th>Use for</th></tr></thead>
+    <tbody>
+      <tr><td>Notebook</td><td>Most transformations; parameters via widgets</td></tr>
+      <tr><td>Python script / wheel</td><td>Packaged, tested production code</td></tr>
+      <tr><td>SQL (query, file, alert, dashboard)</td><td>SQL ETL on a SQL warehouse, refresh dashboards</td></tr>
+      <tr><td>Pipeline</td><td>Trigger a Lakeflow Declarative Pipeline update</td></tr>
+      <tr><td>dbt</td><td>Run dbt projects against a SQL warehouse</td></tr>
+      <tr><td>Run job</td><td>Modular jobs calling other jobs</td></tr>
+      <tr><td>If/else condition</td><td>Branching on parameters or task values</td></tr>
+      <tr><td>For each</td><td>Run a nested task for each item in a list, with concurrency limit</td></tr>
+      <tr><td>JAR / Spark submit</td><td>Scala/Java applications</td></tr>
+    </tbody>
+  </table>
+  <h3>Conditional and for-each tasks</h3>
+  <ul>
+    <li><strong>If/else condition task:</strong> compares two operands (literals, job parameters, task values, or dynamic values like <code>{{job.start_time.day}}</code>) with <code>==</code>, <code>!=</code>, <code>&gt;</code>, <code>&lt;</code> etc. Downstream tasks depend on its <code>true</code> or <code>false</code> outcome; the branch not taken is marked <em>excluded</em>, not failed.</li>
+    <li><strong>For-each task:</strong> takes an input list (a JSON array literal, a job parameter, or a task value produced upstream, e.g. a list of tables to backfill) and runs one nested task per item, passing the item as <code>{{input}}</code>. A <code>concurrency</code> setting limits how many iterations run in parallel; each iteration can be retried and repaired individually.</li>
+  </ul>
+  <h3>Run-if conditions</h3>
+  <p><code>ALL_SUCCESS</code> (default), <code>AT_LEAST_ONE_SUCCESS</code>, <code>NONE_FAILED</code>, <code>ALL_DONE</code> (cleanup tasks), <code>AT_LEAST_ONE_FAILED</code>, <code>ALL_FAILED</code> (failure handlers).</p>
+</div>
+
+<hr>
+
+<div id="parameters">
+  <h2>Parameters and passing data between tasks</h2>
+  <pre><code class="language-python"># In a notebook task: job parameters arrive as widgets
+run_date = dbutils.widgets.get("run_date")          # job param default: {{job.start_time.iso_date}}
+
+# Task A: publish a small value
+rows = spark.table("prod.silver.orders").filter(f"order_date = '{run_date}'").count()
+dbutils.jobs.taskValues.set(key="row_count", value=rows)
+
+# Task B: consume it
+rc = dbutils.jobs.taskValues.get(taskKey="load_orders", key="row_count", default=0)
+if rc == 0:
+    raise ValueError(f"No orders loaded for {run_date}")   # fail fast</code></pre>
+  <ul>
+    <li>Task values are for small metadata (counts, flags, lists for for-each), not datasets — pass data through tables.</li>
+    <li>Reference task values in config: <code>{{tasks.load_orders.values.row_count}}</code> (e.g. in an if/else condition).</li>
+    <li>Use parameters for anything environment- or date-specific so reruns and backfills are just new parameter values.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="reliability">
+  <h2>Triggers, retries and repair</h2>
+  <ul>
+    <li><strong>Schedule:</strong> Quartz cron with time zone; pause/unpause.</li>
+    <li><strong>File arrival trigger:</strong> starts the job when new files land in a UC external location or volume.</li>
+    <li><strong>Table update trigger:</strong> starts when upstream tables are updated — enables event-driven, data-aware orchestration across teams.</li>
+    <li><strong>Continuous:</strong> always keeps one run active (for streaming jobs), with automatic restart.</li>
+    <li><strong>Retries:</strong> per task; retry on transient failures (spot loss, throttling). Retries on non-idempotent tasks create duplicates — make tasks idempotent first.</li>
+    <li><strong>Timeouts</strong> and <strong>duration warnings</strong> catch hung jobs; alert to email, Slack, Teams, PagerDuty or webhooks.</li>
+    <li><strong>Repair run:</strong> re-run only failed/skipped tasks (with optionally changed parameters) instead of the whole DAG.</li>
+    <li><strong>Max concurrent runs</strong> (default 1) + <strong>queueing</strong> prevent overlapping runs of the same job.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip — "Airflow or Lakeflow Jobs?":</b> Use Lakeflow Jobs when the workflow is mostly Databricks tasks: native lineage, repair runs, table triggers, no extra infrastructure. Use Airflow (with the Databricks provider to trigger jobs) when orchestrating many non-Databricks systems and the company already runs it. A common hybrid: Airflow triggers coarse-grained Databricks jobs; Databricks handles intra-job DAGs.</div>
+</div>
+
+<hr>
+
+<div id="bundles">
+  <h2>Databricks Asset Bundles</h2>
+  <pre><code class="language-text">sales-etl/
+├── databricks.yml              bundle name, targets, variables, includes
+├── resources/
+│   ├── daily_sales.job.yml
+│   └── sales.pipeline.yml
+├── src/
+│   ├── sales_etl/              python package (transformations)
+│   ├── notebooks/
+│   └── pipelines/
+├── tests/                      pytest unit tests
+└── pyproject.toml</code></pre>
+  <pre><code class="language-yaml"># databricks.yml
+bundle:
+  name: sales-etl
+
+include:
+  - resources/*.yml
+
+variables:
+  catalog:
+    default: dev_sales
+
+targets:
+  dev:
+    mode: development            # prefixes resources with [dev user], pauses schedules
+    default: true
+    workspace:
+      host: https://adb-111.azuredatabricks.net
+  prod:
+    mode: production
+    workspace:
+      host: https://adb-222.azuredatabricks.net
+      root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      catalog: prod_sales
+    run_as:
+      service_principal_name: 6f1c-...-sp-sales-etl</code></pre>
+  <pre><code class="language-yaml"># resources/daily_sales.job.yml
+resources:
+  jobs:
+    daily_sales:
+      name: daily_sales
+      schedule:
+        quartz_cron_expression: "0 0 2 * * ?"
+        timezone_id: UTC
+      parameters:
+        - name: run_date
+          default: "{{job.start_time.iso_date}}"
+        - name: catalog
+          default: ${var.catalog}
+      tasks:
+        - task_key: run_pipeline
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.sales_pipeline.id}
+        - task_key: build_gold
+          depends_on: [{ task_key: run_pipeline }]
+          environment_key: default          # serverless job task
+          python_wheel_task:
+            package_name: sales_etl
+            entry_point: build_gold
+          max_retries: 2
+      environments:
+        - environment_key: default
+          spec:
+            client: "2"
+            dependencies: ["../dist/*.whl"]
+      email_notifications:
+        on_failure: [data-oncall@acme.com]</code></pre>
+  <h3>Key bundle concepts</h3>
+  <ul>
+    <li><strong>Resources:</strong> the Databricks objects the bundle owns — jobs, pipelines, models, experiments, dashboards, apps, schemas. Deploying creates or updates them to match the YAML (declarative, like Terraform).</li>
+    <li><strong>Targets:</strong> named deployment environments (<code>dev</code>, <code>staging</code>, <code>prod</code>), each with its own workspace host, root path, variable values and overrides. <code>mode: development</code> prefixes resource names with the user's name and pauses schedules so developers don't collide; <code>mode: production</code> enforces checks such as a shared root path and an explicit <code>run_as</code>.</li>
+    <li><strong>Variables:</strong> placeholders like <code>${var.catalog}</code> with defaults overridden per target or via the CLI, so the same code writes to <code>dev_sales</code> in dev and <code>prod_sales</code> in prod.</li>
+    <li><strong><code>run_as</code>:</strong> the identity jobs execute as after deployment. In prod it is a service principal, so runs don't depend on the person who deployed and only have the service principal's grants.</li>
+    <li><strong>Substitutions:</strong> references like <code>${resources.pipelines.sales_pipeline.id}</code> wire resources together without hard-coding IDs.</li>
+  </ul>
+  <pre><code class="language-bash">databricks bundle init                      # templates: default-python, dbt-sql, ...
+databricks bundle validate -t dev
+databricks bundle deploy   -t dev           # uploads code, creates/updates jobs & pipelines
+databricks bundle run      -t dev daily_sales
+databricks bundle deploy   -t prod          # from CI only
+databricks bundle destroy  -t dev</code></pre>
+</div>
+
+<hr>
+
+<div id="cicd">
+  <h2>CI/CD pipeline</h2>
+  <ol>
+    <li><strong>Develop</strong> on a feature branch in a Git folder or locally (VS Code extension + Databricks Connect), deploying to your own dev target.</li>
+    <li><strong>Pull request</strong> triggers CI: lint, unit tests, <code>bundle validate</code>.</li>
+    <li><strong>Merge to main</strong>: deploy to staging, run integration tests on representative data.</li>
+    <li><strong>Release</strong> (tag or approval): deploy to prod as a service principal.</li>
+  </ol>
+  <pre><code class="language-yaml"># .github/workflows/deploy.yml
+name: deploy-sales-etl
+on:
+  push:
+    branches: [main]
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions: { id-token: write, contents: read }   # OIDC workload identity federation, no stored tokens
+    steps:
+      - uses: actions/checkout@v4
+      - uses: databricks/setup-cli@main
+      - run: pip install -e ".[test]" && pytest -q
+      - run: databricks bundle deploy -t staging
+        env:
+          DATABRICKS_HOST: ${{ vars.STAGING_HOST }}
+          DATABRICKS_CLIENT_ID: ${{ vars.SP_CLIENT_ID }}
+          DATABRICKS_AUTH_TYPE: github-oidc
+      - run: databricks bundle run -t staging integration_tests</code></pre>
+</div>
+
+<hr>
+
+<div id="testing">
+  <h2>Testing Databricks code</h2>
+  <ul>
+    <li><strong>Structure code for testability:</strong> pure functions <code>DataFrame → DataFrame</code> in a Python package; notebooks are thin entry points.</li>
+    <li><strong>Unit tests:</strong> pytest with a local SparkSession or Databricks Connect; compare DataFrames with <code>pyspark.testing.assertDataFrameEqual</code>.</li>
+    <li><strong>Integration tests:</strong> run the job in staging against a sample catalog; assert row counts, schema, constraints.</li>
+    <li><strong>Data tests:</strong> expectations, Lakehouse Monitoring (data profiling and anomaly detection), dbt tests.</li>
+  </ul>
+  <pre><code class="language-python"># src/sales_etl/transforms.py
+from pyspark.sql import DataFrame, functions as F, Window
+
+def latest_per_key(df: DataFrame, key: str, order_col: str) -> DataFrame:
+    w = Window.partitionBy(key).orderBy(F.col(order_col).desc())
+    return df.withColumn("_rn", F.row_number().over(w)).filter("_rn = 1").drop("_rn")
+
+# tests/test_transforms.py
+from pyspark.testing import assertDataFrameEqual
+from sales_etl.transforms import latest_per_key
+
+def test_latest_per_key(spark):
+    df = spark.createDataFrame([("a", 1, "old"), ("a", 2, "new"), ("b", 1, "only")], ["id", "v", "s"])
+    expected = spark.createDataFrame([("a", 2, "new"), ("b", 1, "only")], ["id", "v", "s"])
+    assertDataFrameEqual(latest_per_key(df, "id", "v"), expected)</code></pre>
+</div>
+
+<hr>
+
+<div id="identity">
+  <h2>Identities and environment isolation</h2>
+  <ul>
+    <li>Production jobs <strong>run as a service principal</strong> with least-privilege grants; job ownership by a group. Why:
+      <ul>
+        <li><strong>Continuity:</strong> a user-owned job breaks when that person leaves or their account is disabled.</li>
+        <li><strong>Least privilege:</strong> the service principal gets exactly the grants the pipeline needs, not the broad access of an engineer.</li>
+        <li><strong>Auditability:</strong> audit logs clearly separate automated actions from human ones.</li>
+        <li><strong>No personal credentials:</strong> no PATs tied to people in CI systems; OAuth secrets or federation can be rotated centrally.</li>
+      </ul>
+    </li>
+    <li>Authenticate automation with <strong>OAuth M2M</strong> or workload identity federation (GitHub/Azure DevOps OIDC) instead of personal access tokens.</li>
+    <li>Isolate environments by catalog (<code>dev_*</code>, <code>prod_*</code>) and bind catalogs to workspaces; parametrize catalog names in bundles.</li>
+    <li>Use cluster/compute policies and budget policies in bundles so deployed jobs inherit cost controls.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#jobs">What task types do Lakeflow Jobs support? How do conditional and for-each tasks work?</a></li>
+    <li><a href="#parameters">How do you pass values between tasks?</a></li>
+    <li><a href="#reliability">What is a repair run? How do retries interact with idempotency?</a></li>
+    <li><a href="#reliability">File arrival vs table update triggers. Airflow vs Lakeflow Jobs?</a></li>
+    <li><a href="#bundles">What is a Databricks Asset Bundle? Explain targets, variables and run_as.</a></li>
+    <li><a href="#cicd">Describe a CI/CD pipeline for Databricks from PR to prod.</a></li>
+    <li><a href="#testing">How do you unit test PySpark transformations?</a></li>
+    <li><a href="#identity">Why should production jobs run as service principals?</a></li>
+  </ol>
+</div>

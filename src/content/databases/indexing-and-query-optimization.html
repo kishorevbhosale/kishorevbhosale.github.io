@@ -1,0 +1,245 @@
+---
+title: "Indexing and Query Optimization – B-tree, Composite Indexes, EXPLAIN"
+description: "Indexing and SQL query optimization for interviews: clustered vs secondary indexes, B-tree internals, composite index leftmost prefix rule, covering and partial indexes, hash, GIN, BRIN, selectivity, reading EXPLAIN ANALYZE, join algorithms, statistics and a production tuning playbook."
+heading: "Indexing & Query Optimization"
+nav: "Indexing & Query Optimization"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>An index is a separate sorted data structure (usually a B+tree) that maps key → row location. It trades <strong>write cost and storage</strong> for <strong>faster reads</strong>.</li>
+    <li><strong>Clustered index</strong> = the table itself is stored in key order (InnoDB primary key, SQL Server clustered index). One per table. <strong>Secondary index</strong> = separate structure pointing to the row.</li>
+    <li>InnoDB secondary indexes store the <strong>primary key</strong> as the pointer → a secondary lookup is two B-tree traversals. PostgreSQL tables are <strong>heaps</strong>; every index stores a TID (physical location).</li>
+    <li><strong>Composite index</strong> <code>(a, b, c)</code> serves <code>a</code>, <code>a,b</code>, <code>a,b,c</code> — the <strong>leftmost prefix rule</strong>. Equality columns first, then the range or sort column.</li>
+    <li><strong>Covering index</strong> contains every column the query needs → index-only scan, no table lookup. <code>INCLUDE (…)</code> in PostgreSQL/SQL Server.</li>
+    <li><strong>Selectivity</strong> matters: an index on a low-cardinality column (<code>gender</code>, <code>status</code>) rarely helps unless the value you query is rare → partial index.</li>
+    <li>Indexes are skipped when the predicate is not <strong>sargable</strong>: functions on the column, implicit casts, leading <code>%</code> wildcards.</li>
+    <li>Read plans with <code>EXPLAIN ANALYZE</code>: compare <strong>estimated vs actual rows</strong>; big mismatches mean stale statistics or correlated columns.</li>
+    <li>Join algorithms: <strong>nested loop</strong> (small outer + indexed inner), <strong>hash join</strong> (large unsorted equi-joins), <strong>merge join</strong> (both inputs sorted).</li>
+    <li>Every index slows <code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code>, uses buffer pool memory and must be maintained — drop unused indexes.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="btree">
+  <h2>How a B+tree index works</h2>
+  <pre><code class="language-text">                         [ 50 | 100 ]                       root (cached)
+                 /             |              \
+        [10 | 30]        [60 | 80]         [120 | 150]      internal pages
+        /   |   \         /  |  \           /   |   \
+     leaf ↔ leaf ↔ leaf ↔ leaf ↔ leaf ↔ leaf ↔ leaf ↔ leaf   sorted keys, linked for range scans
+     (key → row or row pointer)</code></pre>
+  <ul>
+    <li>Point lookup: O(log<sub>fanout</sub> n) page reads — 3–4 levels for billions of rows.</li>
+    <li>Range scan (<code>BETWEEN</code>, <code>&gt;</code>, <code>LIKE 'abc%'</code>, <code>ORDER BY</code>): find the start leaf, then walk sibling pointers.</li>
+    <li>Because keys are sorted, an index can also satisfy <code>ORDER BY … LIMIT</code> and <code>MIN/MAX</code> without sorting.</li>
+  </ul>
+  <h3 id="clustered">Clustered vs secondary (non-clustered)</h3>
+  <table>
+    <thead><tr><th></th><th>Clustered</th><th>Secondary / non-clustered</th></tr></thead>
+    <tbody>
+      <tr><td>Leaf contains</td><td>The full row</td><td>Key + pointer (PK value in InnoDB, TID in PostgreSQL)</td></tr>
+      <tr><td>Per table</td><td>One (data can be physically ordered one way)</td><td>Many</td></tr>
+      <tr><td>Best for</td><td>Range scans on the key, PK lookups</td><td>Lookups on other columns</td></tr>
+      <tr><td>Cost</td><td>Random-key inserts cause page splits</td><td>Extra lookup to fetch non-covered columns</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>InnoDB</strong>: the PK <em>is</em> the clustered index. No PK → first <code>UNIQUE NOT NULL</code> index → hidden 6-byte row id. Keep the PK short — every secondary index carries a copy.</li>
+    <li><strong>PostgreSQL</strong>: no clustered index; <code>CLUSTER</code> reorders once but is not maintained. Updates create new tuple versions; <strong>HOT updates</strong> avoid touching indexes when no indexed column changes and the page has space (tune <code>fillfactor</code>).</li>
+    <li><strong>SQL Server</strong>: <code>CREATE CLUSTERED INDEX</code>; the PK is clustered by default.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="composite">
+  <h2>Composite indexes and the leftmost prefix rule</h2>
+  <pre><code class="language-sql">CREATE INDEX idx_orders_cust_status_date ON orders (customer_id, status, created_at);</code></pre>
+  <table>
+    <thead><tr><th>Query predicate</th><th>Uses index?</th><th>Why</th></tr></thead>
+    <tbody>
+      <tr><td><code>customer_id = 7</code></td><td>Yes</td><td>Leftmost column</td></tr>
+      <tr><td><code>customer_id = 7 AND status = 'PAID'</code></td><td>Yes</td><td>Prefix (a, b)</td></tr>
+      <tr><td><code>customer_id = 7 AND status = 'PAID' AND created_at &gt; '2026-12-01'</code></td><td>Yes, fully</td><td>Equality, equality, range</td></tr>
+      <tr><td><code>customer_id = 7 AND created_at &gt; '2026-12-01'</code></td><td>Partially</td><td>Seeks on customer_id; created_at filtered within (status gap). MySQL 8 may use skip scan</td></tr>
+      <tr><td><code>status = 'PAID'</code></td><td>Usually no</td><td>Not a leftmost prefix (Oracle/MySQL 8 skip scan only if customer_id has few values)</td></tr>
+      <tr><td><code>customer_id = 7 ORDER BY status, created_at</code></td><td>Yes, no sort</td><td>Index order matches</td></tr>
+      <tr><td><code>customer_id &gt; 7 AND status = 'PAID'</code></td><td>Range on first column only</td><td>Columns after a range cannot be used for seeking</td></tr>
+    </tbody>
+  </table>
+  <h3>Column order rules of thumb</h3>
+  <ol>
+    <li><strong>Equality predicates first</strong>, then <strong>one range or sort column</strong> last (ESR: Equality, Sort, Range).</li>
+    <li>Among equality columns, order by how many queries share them (reuse), not purely by cardinality.</li>
+    <li>Match <code>ORDER BY</code> direction for top-N queries: <code>(customer_id, created_at DESC)</code> answers "latest 20 orders of a customer" by reading 20 entries.</li>
+    <li>An index on <code>(a, b)</code> makes a separate index on <code>(a)</code> redundant.</li>
+  </ol>
+  <div class="tip-box"><b>Interview example:</b> "Query: <code>WHERE tenant_id = ? AND status = ? ORDER BY created_at DESC LIMIT 50</code>. I'd create <code>(tenant_id, status, created_at DESC)</code>: two equality seeks, then read the first 50 entries already in order — no sort, no scan, constant cost regardless of table size."</div>
+</div>
+
+<hr>
+
+<div id="index-types">
+  <h2>Index types</h2>
+  <table>
+    <thead><tr><th>Type</th><th>Good for</th><th>Where</th></tr></thead>
+    <tbody>
+      <tr><td>B-tree</td><td>Equality, range, sort, prefix <code>LIKE</code></td><td>Default everywhere</td></tr>
+      <tr><td>Hash</td><td>Equality only</td><td>PostgreSQL hash index, MySQL MEMORY, InnoDB adaptive hash index (internal)</td></tr>
+      <tr><td>Covering (<code>INCLUDE</code>)</td><td>Index-only scans</td><td>PostgreSQL 11+, SQL Server; in MySQL add columns to the key</td></tr>
+      <tr><td>Partial / filtered</td><td>Index only rows matching a predicate (<code>WHERE status = 'PENDING'</code>)</td><td>PostgreSQL, SQL Server, SQLite</td></tr>
+      <tr><td>Expression / functional</td><td><code>LOWER(email)</code>, <code>(data-&gt;&gt;'sku')</code></td><td>PostgreSQL, MySQL 8 (functional key parts)</td></tr>
+      <tr><td>Unique</td><td>Enforce uniqueness, also speeds lookups</td><td>All</td></tr>
+      <tr><td>GIN (inverted)</td><td>JSONB containment, arrays, full-text, trigram <code>LIKE '%x%'</code></td><td>PostgreSQL</td></tr>
+      <tr><td>GiST / SP-GiST</td><td>Geometry, ranges, exclusion constraints, nearest neighbour</td><td>PostgreSQL (PostGIS)</td></tr>
+      <tr><td>BRIN</td><td>Huge append-only tables naturally ordered by time; tiny index storing min/max per block range</td><td>PostgreSQL</td></tr>
+      <tr><td>Bitmap</td><td>Low-cardinality columns in warehouses</td><td>Oracle; PostgreSQL builds bitmaps at query time (Bitmap Heap Scan)</td></tr>
+      <tr><td>Full-text / inverted</td><td>Text search with relevance</td><td>MySQL FULLTEXT, PostgreSQL tsvector, Elasticsearch</td></tr>
+      <tr><td>Vector (HNSW, IVF)</td><td>Approximate nearest-neighbour similarity search</td><td>pgvector, Elasticsearch, Redis, dedicated vector DBs</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-sql">-- Covering index: index-only scan for "orders of a customer with amount"
+CREATE INDEX idx_orders_cust_date_cov ON orders (customer_id, created_at DESC) INCLUDE (amount, status);
+
+-- Partial index: tiny index for the rare, hot value
+CREATE INDEX idx_orders_pending ON orders (created_at) WHERE status = 'PENDING';
+
+-- Expression index
+CREATE UNIQUE INDEX uq_customers_email ON customers (LOWER(email));
+
+-- JSONB
+CREATE INDEX idx_events_payload ON events USING GIN (payload jsonb_path_ops);
+SELECT * FROM events WHERE payload @&gt; '{"type": "checkout"}';
+
+-- Build without blocking writes
+CREATE INDEX CONCURRENTLY idx_orders_created ON orders (created_at);     -- PostgreSQL
+ALTER TABLE orders ADD INDEX idx_created (created_at), ALGORITHM=INPLACE, LOCK=NONE;   -- MySQL</code></pre>
+</div>
+
+<hr>
+
+<div id="when-not">
+  <h2>When an index is not used (or hurts)</h2>
+  <ul>
+    <li><strong>Low selectivity</strong>: if the predicate matches more than roughly 5–20% of rows, a sequential scan is cheaper than many random lookups. The optimizer is usually right.</li>
+    <li><strong>Non-sargable predicates</strong>: <code>WHERE DATE(created_at) = …</code>, <code>WHERE col + 1 = …</code>, <code>WHERE LOWER(col) = …</code> without an expression index, <code>LIKE '%x'</code>.</li>
+    <li><strong>Type mismatch</strong>: comparing a <code>VARCHAR</code> column to a number, or different collations in a join.</li>
+    <li><strong>Leftmost prefix missing</strong> on a composite index.</li>
+    <li><strong>Stale statistics</strong>: the planner thinks the table has 1,000 rows when it has 100 million.</li>
+    <li><strong>Small tables</strong>: a full scan of a few pages beats an index.</li>
+    <li><strong>Over-indexing</strong>: each extra index adds write amplification, WAL volume, replication lag, and memory pressure. Find unused ones via <code>pg_stat_user_indexes.idx_scan = 0</code> or <code>sys.schema_unused_indexes</code> (MySQL).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="explain">
+  <h2>Reading EXPLAIN plans</h2>
+  <pre><code class="language-sql">EXPLAIN (ANALYZE, BUFFERS)
+SELECT c.name, SUM(o.amount)
+FROM customers c
+JOIN orders o ON o.customer_id = c.customer_id
+WHERE o.created_at &gt;= now() - INTERVAL '7 days'
+GROUP BY c.name;</code></pre>
+  <pre><code class="language-text">HashAggregate  (cost=5321..5420 rows=800) (actual time=41.2..42.0 rows=812 loops=1)
+  -&gt;  Hash Join  (cost=310..5100 rows=44000) (actual rows=45210 loops=1)
+        Hash Cond: (o.customer_id = c.customer_id)
+        -&gt;  Index Scan using idx_orders_created on orders o  (actual rows=45210)
+              Index Cond: (created_at &gt;= (now() - '7 days'::interval))
+              Buffers: shared hit=1520 read=210
+        -&gt;  Hash  (actual rows=10000)
+              -&gt;  Seq Scan on customers c  (actual rows=10000)
+Planning Time: 0.4 ms
+Execution Time: 42.6 ms</code></pre>
+  <h3>What to look for</h3>
+  <ul>
+    <li><strong>Read inside-out</strong>: the deepest nodes run first.</li>
+    <li><strong>Estimated vs actual rows</strong>: a 100× mismatch is the #1 cause of bad plans (wrong join order or algorithm). Fix with <code>ANALYZE</code>, higher statistics targets, or extended statistics for correlated columns (<code>CREATE STATISTICS</code>).</li>
+    <li><strong>Seq Scan on a large table with a selective filter</strong> → missing or unusable index.</li>
+    <li><strong>Rows Removed by Filter</strong> is high → the index does not cover the predicate.</li>
+    <li><strong>Sort with "external merge Disk"</strong> → increase <code>work_mem</code> or add an index matching <code>ORDER BY</code>.</li>
+    <li><strong>Nested Loop with a large outer side</strong> → millions of index probes; a hash join may be better.</li>
+    <li><strong>Buffers read vs hit</strong> → disk IO vs cache.</li>
+  </ul>
+  <table>
+    <thead><tr><th>PostgreSQL node</th><th>MySQL <code>EXPLAIN</code> type</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td>Seq Scan</td><td><code>ALL</code></td><td>Full table scan</td></tr>
+      <tr><td>Index Scan</td><td><code>ref</code>, <code>range</code>, <code>eq_ref</code></td><td>Index traversal + table fetch</td></tr>
+      <tr><td>Index Only Scan</td><td><code>Using index</code> in Extra</td><td>Covered; no table access (PostgreSQL needs the visibility map to be current)</td></tr>
+      <tr><td>Bitmap Index/Heap Scan</td><td><code>index_merge</code></td><td>Collect matching row locations, then fetch pages in physical order</td></tr>
+      <tr><td>Sort</td><td><code>Using filesort</code></td><td>Explicit sort step</td></tr>
+      <tr><td>HashAggregate / GroupAggregate</td><td><code>Using temporary</code></td><td>Grouping</td></tr>
+      <tr><td>—</td><td><code>const</code></td><td>At most one row via PK/unique</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>MySQL 8:</b> use <code>EXPLAIN ANALYZE</code> (8.0.18+) or <code>EXPLAIN FORMAT=TREE</code> for actual timings, and <code>performance_schema</code> / the slow query log to find candidates. PostgreSQL: <code>pg_stat_statements</code> ranks queries by total time.</div>
+</div>
+
+<hr>
+
+<div id="joins">
+  <h2>Join algorithms</h2>
+  <table>
+    <thead><tr><th>Algorithm</th><th>How</th><th>Best when</th><th>Cost</th></tr></thead>
+    <tbody>
+      <tr><td>Nested loop</td><td>For each outer row, probe inner (ideally via index)</td><td>Small outer set, indexed inner; OLTP lookups</td><td>O(outer × log inner) with index</td></tr>
+      <tr><td>Hash join</td><td>Build a hash table on the smaller input, probe with the larger</td><td>Large equi-joins without useful order</td><td>O(n + m), needs memory (spills to disk)</td></tr>
+      <tr><td>Merge join</td><td>Walk two sorted inputs together</td><td>Both inputs already sorted (indexes) or large range joins</td><td>O(n + m) + sort if not sorted</td></tr>
+    </tbody>
+  </table>
+  <p>Distributed engines (Spark, Databricks, Snowflake) add <strong>broadcast hash join</strong> (ship the small table to every node) and <strong>shuffle hash / sort-merge join</strong> (repartition both sides by key). See <a href="/databricks/spark-internals/">Spark internals</a>.</p>
+</div>
+
+<hr>
+
+<div id="statistics">
+  <h2>Statistics and the cost-based optimizer</h2>
+  <ul>
+    <li>The optimizer estimates cardinality using table row counts, per-column histograms, most-common values, null fraction and distinct counts.</li>
+    <li>Refreshed by autovacuum/auto-analyze (PostgreSQL) or <code>innodb_stats_auto_recalc</code> (MySQL). Run <code>ANALYZE table</code> after bulk loads.</li>
+    <li>Independence assumption: <code>city = 'Pune' AND state = 'MH'</code> is estimated as the product of selectivities — badly underestimated for correlated columns. Fix with extended statistics.</li>
+    <li><strong>Parameter sniffing / generic plans</strong>: prepared statements may reuse a plan built for a skewed value. PostgreSQL switches to a generic plan after 5 executions (<code>plan_cache_mode</code>).</li>
+    <li>Hints (<code>/*+ INDEX(...) */</code> in MySQL/Oracle, <code>pg_hint_plan</code>) are a last resort; prefer fixing statistics and schema.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="playbook">
+  <h2>Production tuning playbook</h2>
+  <ol>
+    <li><strong>Find the expensive queries</strong> by total time (frequency × latency), not just the slowest single run: <code>pg_stat_statements</code>, MySQL slow log with <code>pt-query-digest</code>, APM traces.</li>
+    <li><strong>Check the plan</strong> with <code>EXPLAIN ANALYZE</code> on production-like data.</li>
+    <li><strong>Fix the query</strong>: select only needed columns, sargable predicates, keyset pagination, remove N+1 from the ORM (use joins or batch <code>IN</code>), avoid <code>DISTINCT</code> as a fan-out band-aid.</li>
+    <li><strong>Fix the index</strong>: composite in the right order, covering for hot paths, partial for skewed values; drop redundant ones.</li>
+    <li><strong>Fix the data layout</strong>: partition large time-series tables; archive cold rows; denormalize or add a summary table/materialized view for heavy aggregates.</li>
+    <li><strong>Fix contention</strong>: long transactions, lock waits, hot rows (counter rows), connection storms (pooling).</li>
+    <li><strong>Fix the hardware/config</strong> last: buffer pool / <code>shared_buffers</code> sized to the working set, <code>work_mem</code>, IOPS.</li>
+    <li><strong>Prevent regressions</strong>: query review in CI, plan regression alerts, slow query dashboards.</li>
+  </ol>
+  <div class="warn-box"><b>N+1 in one sentence:</b> loading 100 orders and then lazily fetching each order's customer issues 101 queries; fix with a join fetch, batch fetching (<code>WHERE id IN (…)</code>), or a DataLoader. It is the most common real-world "the database is slow" root cause in Spring/Hibernate apps.</div>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#btree">How does a B+tree index make lookups fast? Why B+tree and not a binary tree or hash?</a></li>
+    <li><a href="#clustered">Clustered vs non-clustered index. How do InnoDB and PostgreSQL differ?</a></li>
+    <li><a href="#clustered">Why should an InnoDB primary key be short and sequential?</a></li>
+    <li><a href="#composite">Explain the leftmost prefix rule. Which queries use index (a, b, c)?</a></li>
+    <li><a href="#composite">How do you order columns in a composite index?</a></li>
+    <li><a href="#index-types">What is a covering index? A partial index? An expression index?</a></li>
+    <li><a href="#index-types">When would you use GIN, BRIN or a hash index?</a></li>
+    <li><a href="#when-not">Why is my query not using the index?</a></li>
+    <li><a href="#when-not">Why not index every column?</a></li>
+    <li><a href="#explain">How do you read an EXPLAIN ANALYZE plan? What red flags do you look for?</a></li>
+    <li><a href="#joins">Nested loop vs hash vs merge join.</a></li>
+    <li><a href="#statistics">What happens when statistics are stale? What is parameter sniffing?</a></li>
+    <li><a href="#playbook">A query regressed from 50 ms to 5 s after a deploy. Walk through your investigation.</a></li>
+  </ol>
+</div>

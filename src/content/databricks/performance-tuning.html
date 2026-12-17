@@ -1,0 +1,208 @@
+---
+title: "Databricks Performance Tuning – Skew, Spill, Shuffle, File Layout"
+description: "Databricks performance tuning interview guide: a systematic method, reading the Spark UI, the 5 S's (skew, spill, shuffle, storage, serialization), data skipping and layout, join tuning, cluster sizing, Photon, caching and streaming performance."
+heading: "Performance Tuning on Databricks"
+nav: "Performance Tuning"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Method: <strong>measure → find the bottleneck stage → classify → fix the biggest one → re-measure</strong>. Never tune configs blindly.</li>
+    <li>The 5 S's: <strong>Skew</strong>, <strong>Spill</strong>, <strong>Shuffle</strong>, <strong>Storage</strong> (small files, layout), <strong>Serialization</strong> (UDFs).</li>
+    <li><strong>Skew</strong>: one task takes far longer than the median (Spark UI task max ≫ 75th percentile). Fix with AQE skew join, salting, broadcasting, or filtering hot keys.</li>
+    <li><strong>Spill</strong>: "Spill (memory/disk)" columns in the stage view. Fix with more partitions, memory-optimized instances, less skew.</li>
+    <li><strong>Shuffle</strong>: reduce data before shuffles (filter/project early), broadcast small sides, avoid unnecessary <code>repartition</code>/<code>distinct</code>/<code>orderBy</code>.</li>
+    <li><strong>Storage</strong>: compact small files, liquid clustering on filter columns, stats on filter columns, predictive optimization.</li>
+    <li><strong>Serialization</strong>: replace Python UDFs with built-ins or pandas UDFs; avoid <code>collect()</code>/<code>toPandas()</code> on big data.</li>
+    <li>Data skipping only works when similar values are physically together and filters are sargable.</li>
+    <li>Cluster sizing: total cores = parallelism; memory per core matters for joins/aggregations; storage-optimized (local NVMe) instances enable disk cache.</li>
+    <li>Photon accelerates SQL/DataFrame operators; check plans for non-Photon fallbacks.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="method">
+  <h2>A systematic tuning method</h2>
+  <ol>
+    <li><strong>Define the goal:</strong> SLA (finish by 6 AM), cost target, or latency. "Faster" is not a goal.</li>
+    <li><strong>Get a baseline:</strong> duration, DBUs, input size, from job run history and <code>system.lakeflow</code> / <code>system.billing</code>.</li>
+    <li><strong>Find the slow job/stage</strong> in the Spark UI (Jobs → Stages sorted by duration) or the SQL query profile.</li>
+    <li><strong>Classify</strong> the bottleneck with the 5 S's and the cluster metrics (CPU, memory, network, disk).</li>
+    <li><strong>Fix the root cause</strong> (data layout, query logic) before scaling hardware.</li>
+    <li><strong>Re-measure</strong> on the same data volume; keep notes of what changed.</li>
+  </ol>
+  <div class="tip-box"><b>Interview tip:</b> When asked "a job that took 20 minutes now takes 3 hours — what do you do?", walk through: what changed (data volume, code, DBR version, cluster config, upstream file sizes, skewed new key)? Compare the Spark UI of a good and a bad run stage by stage. Interviewers grade the method, not a single magic config.</div>
+</div>
+
+<hr>
+
+<div id="spark-ui">
+  <h2>Reading the Spark UI</h2>
+  <table>
+    <thead><tr><th>Tab</th><th>What to look for</th></tr></thead>
+    <tbody>
+      <tr><td>Jobs</td><td>Which action is slow; number of stages; failed/retried jobs</td></tr>
+      <tr><td>Stages</td><td>Duration; input/shuffle read/write sizes; spill; <strong>task summary metrics</strong> (min/median/max) for skew; GC time</td></tr>
+      <tr><td>SQL / DataFrame</td><td>Visual plan with rows and sizes per operator; files read vs pruned; join types; Photon blocks</td></tr>
+      <tr><td>Executors</td><td>GC time (&gt; 10% is bad), failed tasks, memory usage, uneven work</td></tr>
+      <tr><td>Storage</td><td>Cached DataFrames and their size/fraction cached</td></tr>
+      <tr><td>Structured Streaming</td><td>Input vs processing rate, batch duration, state size</td></tr>
+      <tr><td>Environment</td><td>Effective Spark configs</td></tr>
+    </tbody>
+  </table>
+  <p>Signals and their usual meaning:</p>
+  <ul>
+    <li><strong>Max task time ≫ median</strong> → skew.</li>
+    <li><strong>Thousands of tasks of a few ms</strong> → too many small partitions or small files.</li>
+    <li><strong>Few long tasks with idle executors</strong> → too few partitions (e.g. after <code>coalesce</code>, a gzip file, single JDBC connection).</li>
+    <li><strong>Spill present</strong> → memory pressure per task.</li>
+    <li><strong>High GC time</strong> → too much data per executor JVM, large cached objects, or Python/JVM overhead.</li>
+    <li><strong>Driver busy, executors idle</strong> → driver-side work: <code>collect</code>, Python loops, listing huge directories, planning very complex queries.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="skew">
+  <h2>Skew</h2>
+  <p>Data skew = a few keys hold most of the rows (e.g. <code>customer_id = NULL</code> or a mega-customer). One task processes a huge partition while others finish quickly.</p>
+  <ol>
+    <li><strong>Find it:</strong> <code>df.groupBy("key").count().orderBy(F.desc("count")).show()</code>.</li>
+    <li><strong>Remove junk keys:</strong> NULL or default keys often should be filtered or handled separately.</li>
+    <li><strong>AQE skew join</strong> (on by default) splits skewed partitions in sort-merge joins.</li>
+    <li><strong>Broadcast</strong> the smaller side if it fits — eliminates the shuffle entirely.</li>
+    <li><strong>Skew hint</strong> (Databricks): <code>/*+ SKEW('orders', 'customer_id') */</code>.</li>
+    <li><strong>Salting</strong> for aggregations/joins AQE cannot fix:</li>
+  </ol>
+  <pre><code class="language-python">from pyspark.sql import functions as F
+N = 16
+# Two-phase aggregation with salt
+salted = df.withColumn("salt", (F.rand() * N).cast("int"))
+partial = salted.groupBy("customer_id", "salt").agg(F.sum("amount").alias("s"))
+result  = partial.groupBy("customer_id").agg(F.sum("s").alias("total"))
+
+# Salted join: explode the small side N times
+small_salted = small.withColumn("salt", F.explode(F.array([F.lit(i) for i in range(N)])))
+joined = salted.join(small_salted, ["customer_id", "salt"])</code></pre>
+</div>
+
+<hr>
+
+<div id="spill-shuffle">
+  <h2>Spill and shuffle</h2>
+  <h3>Spill</h3>
+  <ul>
+    <li>Increase partitions so each task holds less data (<code>spark.sql.shuffle.partitions</code> or let AQE/auto decide; for huge shuffles set an explicit higher number).</li>
+    <li>Use memory-optimized workers (more RAM per core) for wide joins/aggregations.</li>
+    <li>Fix skew — spill is often concentrated in a few skewed tasks.</li>
+    <li>Avoid exploding rows before aggregations; aggregate first, then join.</li>
+  </ul>
+  <h3>Shuffle</h3>
+  <ul>
+    <li><strong>Filter and select early</strong> so less data crosses the network (Catalyst usually pushes down, but not through UDFs or some window functions).</li>
+    <li><strong>Broadcast</strong> dimension tables.</li>
+    <li><strong>Avoid redundant shuffles:</strong> a <code>distinct()</code> before a <code>groupBy</code>, global <code>orderBy</code> before writing, repeated <code>repartition</code>.</li>
+    <li><strong>Pre-aggregate</strong> before joins when the join key is the group key.</li>
+    <li>Disk-heavy shuffles benefit from instances with fast local SSDs.</li>
+  </ul>
+  <pre><code class="language-python">spark.conf.set("spark.sql.shuffle.partitions", "auto")      # Databricks auto-optimized shuffle
+# For a known huge shuffle: input shuffle size / ~128-200 MB
+spark.conf.set("spark.sql.shuffle.partitions", 4000)</code></pre>
+</div>
+
+<hr>
+
+<div id="storage">
+  <h2>Storage and data layout</h2>
+  <ul>
+    <li><strong>Small files:</strong> enable optimized writes and auto compaction, run OPTIMIZE (or predictive optimization), use larger trigger intervals for streams.</li>
+    <li><strong>Over-partitioning:</strong> a table partitioned by a high-cardinality column creates millions of tiny files. Migrate to liquid clustering.</li>
+    <li><strong>Clustering keys:</strong> the columns most used in filters and joins; check query history to choose them, or use <code>CLUSTER BY AUTO</code>.</li>
+    <li><strong>Statistics:</strong> ensure filter columns are within the stats-collected columns; run <code>ANALYZE TABLE ... COMPUTE STATISTICS</code> for the cost-based optimizer.</li>
+    <li><strong>Data types:</strong> dates as <code>DATE</code>, not strings; numeric IDs as <code>BIGINT</code>; avoid giant string columns in hot tables.</li>
+    <li><strong>Pruning check:</strong> query profile "files pruned" or <code>DESCRIBE DETAIL</code> numFiles vs files read.</li>
+  </ul>
+  <pre><code class="language-sql">DESCRIBE DETAIL prod.silver.events;           -- numFiles, sizeInBytes → avg file size
+-- avg file size &lt; 32 MB on a big table = small-file problem
+OPTIMIZE prod.silver.events;
+ALTER TABLE prod.silver.events CLUSTER BY (customer_id, event_date);</code></pre>
+</div>
+
+<hr>
+
+<div id="code">
+  <h2>Code-level optimizations</h2>
+  <table>
+    <thead><tr><th>Slow pattern</th><th>Better</th></tr></thead>
+    <tbody>
+      <tr><td>Python UDF for string/date logic</td><td>Built-in functions (<code>regexp_extract</code>, <code>date_trunc</code>, <code>transform</code>)</td></tr>
+      <tr><td>Row-at-a-time UDF that must be Python</td><td><code>pandas_udf</code> (vectorized, Arrow)</td></tr>
+      <tr><td><code>for</code> loop issuing one Spark job per item</td><td>One set-based query; or parallel tasks via for-each in jobs</td></tr>
+      <tr><td><code>withColumn</code> inside a loop for 300 columns</td><td>Single <code>select</code> with a list of expressions (avoids huge plans)</td></tr>
+      <tr><td><code>df.count()</code> just to check emptiness</td><td><code>df.isEmpty()</code> or <code>limit(1)</code></td></tr>
+      <tr><td><code>toPandas()</code> on millions of rows</td><td>Keep in Spark; or pandas API on Spark</td></tr>
+      <tr><td>Re-reading the same expensive DataFrame several times</td><td>Write an intermediate table, or <code>cache()</code> then <code>unpersist()</code></td></tr>
+      <tr><td>Very long lineage in iterative algorithms</td><td><code>checkpoint()</code> / <code>localCheckpoint()</code> or write intermediate tables</td></tr>
+      <tr><td><code>SELECT *</code> from wide tables</td><td>Select needed columns (column pruning on Parquet)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="cluster-sizing">
+  <h2>Cluster sizing and configuration</h2>
+  <ul>
+    <li><strong>Prefer fewer, larger workers</strong> for shuffle-heavy jobs (less network, more memory per executor), but not so large that a single spot loss is painful.</li>
+    <li><strong>Instance families:</strong> compute-optimized for CPU-bound ETL; memory-optimized for big joins/aggregations/caching; storage-optimized for disk cache; GPU for deep learning.</li>
+    <li><strong>Autoscaling</strong> for variable batch workloads; fixed size for predictable jobs and for classic streaming.</li>
+    <li><strong>Driver sizing:</strong> bigger driver for many concurrent notebooks, large broadcasts, <code>collect</code>, or planning very large queries/many files.</li>
+    <li><strong>Serverless:</strong> sizing is automatic; tuning shifts to data layout and query logic. Serverless jobs offer a performance-optimized vs standard (cost-optimized) mode.</li>
+    <li>Use <code>system.compute.node_timeline</code> to check CPU/memory utilization; consistently low CPU = over-provisioned.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="streaming-perf">
+  <h2>Streaming performance</h2>
+  <ul>
+    <li>Right-size micro-batches with <code>maxFilesPerTrigger</code> / <code>maxBytesPerTrigger</code> / <code>maxOffsetsPerTrigger</code>.</li>
+    <li>Use RocksDB state store with changelog checkpointing for large state; bound state with watermarks.</li>
+    <li>Kafka source parallelism = topic partitions; use <code>minPartitions</code> to split further.</li>
+    <li>MERGE in <code>foreachBatch</code>: add clustering-key predicates to prune the target; deletion vectors reduce rewrite cost.</li>
+    <li>Many small streams: run them in one job/cluster with multiple queries, or pipelines, to share compute.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="checklist">
+  <h2>Performance checklist</h2>
+  <ul class="key-points">
+    <li>Are we reading only the columns and files we need (pruning, sargable filters)?</li>
+    <li>Is the table compacted and clustered on filter/join keys, with stats on them?</li>
+    <li>Is any stage skewed or spilling?</li>
+    <li>Are small tables broadcast? Are joins producing duplicates?</li>
+    <li>Any Python UDFs, collects, or driver-side loops?</li>
+    <li>Is Photon in use and covering the heavy operators?</li>
+    <li>Is the compute type and size appropriate, and is it actually utilized?</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#method">A job went from 20 minutes to 3 hours. Walk me through your investigation.</a></li>
+    <li><a href="#spark-ui">Which Spark UI metrics reveal skew, spill and too few partitions?</a></li>
+    <li><a href="#skew">Explain all the ways to fix data skew, including salting.</a></li>
+    <li><a href="#spill-shuffle">What causes spill and how do you reduce shuffle volume?</a></li>
+    <li><a href="#storage">How do you diagnose and fix poor data skipping?</a></li>
+    <li><a href="#code">Why is withColumn in a loop slow? Why are Python UDFs slow?</a></li>
+    <li><a href="#cluster-sizing">How do you choose instance types and cluster size?</a></li>
+    <li><a href="#streaming-perf">How do you tune a streaming MERGE that is falling behind?</a></li>
+  </ol>
+</div>

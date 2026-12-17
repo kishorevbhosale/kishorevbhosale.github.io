@@ -195,12 +195,71 @@ export default [
     short: 'Databases',
     icon: 'database',
     hue: 190,
-    tagline: 'SQL vs NoSQL, indexing, sharding, Redis, Elasticsearch and DynamoDB.',
+    tagline: 'SQL, indexing, transactions, modeling, NoSQL and lakehouse — basics to staff level.',
     description:
-      'Database concepts for system design interviews — SQL vs NoSQL, replication, sharding, indexing, choosing a database, plus deep dives into Redis, Elasticsearch and DynamoDB.',
+      'Database interview preparation from fundamentals to staff level — storage engines, replication and sharding, SQL with 45 most asked interview queries, indexing and query optimization, transactions and MVCC, data modeling, PostgreSQL and MySQL internals, Redis, Elasticsearch, DynamoDB, and warehousing and lakehouse.',
     groups: [
       { title: 'Concepts', items: ['/databases/fundamentals/', '/databases/types-of-databases/', '/databases/choosing-a-database/'] },
-      { title: 'Technologies', items: ['/databases/redis/', '/databases/elasticsearch/', '/databases/dynamodb/'] },
+      {
+        title: 'SQL & relational',
+        items: [
+          '/databases/sql-essentials/',
+          '/databases/sql-interview-queries/',
+          '/databases/indexing-and-query-optimization/',
+          '/databases/transactions-and-concurrency/',
+          '/databases/data-modeling/',
+          '/databases/postgresql-and-mysql/',
+        ],
+      },
+      { title: 'NoSQL & search', items: ['/databases/redis/', '/databases/elasticsearch/', '/databases/dynamodb/'] },
+      { title: 'Analytics', items: ['/databases/warehousing-and-lakehouse/'] },
+      { title: 'Interview prep', items: ['/databases/interview-questions/'] },
+    ],
+  },
+  {
+    id: 'databricks',
+    title: 'Databricks',
+    short: 'Databricks',
+    icon: 'layers',
+    hue: 8,
+    tagline: 'Lakehouse, Spark, Delta, Unity Catalog, pipelines and agents — basics to staff level.',
+    description:
+      'Databricks interview preparation from fundamentals to staff level — lakehouse architecture, Spark internals, Delta Lake, Unity Catalog, Auto Loader, Structured Streaming, Lakeflow pipelines and jobs, performance tuning, debugging, MLflow and agentic AI.',
+    groups: [
+      {
+        title: 'Foundations',
+        items: ['/databricks/platform-architecture/', '/databricks/spark-internals/'],
+      },
+      {
+        title: 'Lakehouse storage & governance',
+        items: ['/databricks/delta-lake/', '/databricks/unity-catalog/'],
+      },
+      {
+        title: 'Ingestion & pipelines',
+        items: [
+          '/databricks/data-ingestion/',
+          '/databricks/structured-streaming/',
+          '/databricks/lakeflow-declarative-pipelines/',
+          '/databricks/medallion-architecture/',
+        ],
+      },
+      {
+        title: 'Operations',
+        items: [
+          '/databricks/jobs-and-ci-cd/',
+          '/databricks/databricks-sql/',
+          '/databricks/performance-tuning/',
+          '/databricks/debugging-troubleshooting/',
+        ],
+      },
+      {
+        title: 'ML & agentic AI',
+        items: ['/databricks/mlflow-and-machine-learning/', '/databricks/agentic-ai/'],
+      },
+      {
+        title: 'Interview prep',
+        items: ['/databricks/system-design-scenarios/', '/databricks/interview-questions/', '/databricks/cheat-sheet/'],
+      },
     ],
   },
   {

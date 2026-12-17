@@ -1,0 +1,265 @@
+---
+title: "Databricks Cheat Sheet – SQL, PySpark, Delta, CLI & Certifications"
+description: "Databricks revision cheat sheet: Delta and Unity Catalog SQL commands, PySpark snippets, Auto Loader and streaming templates, key Spark configs, CLI and bundle commands, product renames, certification map and a 30-day study plan."
+heading: "Databricks Cheat Sheet & Study Plan"
+nav: "Cheat Sheet"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Use this page the night before an interview: commands, configs, renamed products, and the certification map.</li>
+    <li>For concepts, follow the links to the deep-dive guides in this section.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="delta-sql">
+  <h2>Delta Lake SQL</h2>
+  <pre><code class="language-sql">CREATE TABLE t (id BIGINT, ts TIMESTAMP, v STRING) CLUSTER BY (ts);
+CREATE TABLE t2 AS SELECT * FROM t;                         -- CTAS
+CREATE TABLE t3 DEEP CLONE t;  CREATE TABLE t4 SHALLOW CLONE t;
+
+INSERT INTO t VALUES (1, current_timestamp(), 'a');
+INSERT OVERWRITE t SELECT ...;
+INSERT INTO t REPLACE WHERE ts >= '2026-12-01' SELECT ...;
+UPDATE t SET v = 'b' WHERE id = 1;
+DELETE FROM t WHERE id = 1;
+MERGE INTO t USING s ON t.id = s.id
+  WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *
+  WHEN NOT MATCHED BY SOURCE THEN DELETE;
+
+DESCRIBE HISTORY t;   DESCRIBE DETAIL t;   DESCRIBE EXTENDED t;   SHOW TBLPROPERTIES t;
+SELECT * FROM t VERSION AS OF 5;   SELECT * FROM t TIMESTAMP AS OF '2026-12-01';
+RESTORE TABLE t TO VERSION AS OF 5;
+
+OPTIMIZE t;   OPTIMIZE t FULL;   OPTIMIZE t ZORDER BY (id);      -- ZORDER only for non-clustered tables
+ALTER TABLE t CLUSTER BY (id, ts);   ALTER TABLE t CLUSTER BY AUTO;   ALTER TABLE t CLUSTER BY NONE;
+VACUUM t;   VACUUM t DRY RUN;   VACUUM t RETAIN 168 HOURS;
+ANALYZE TABLE t COMPUTE STATISTICS FOR ALL COLUMNS;
+REORG TABLE t APPLY (PURGE);
+CONVERT TO DELTA parquet.`s3://bucket/path`;
+
+ALTER TABLE t SET TBLPROPERTIES (
+  'delta.enableChangeDataFeed' = 'true',
+  'delta.enableDeletionVectors' = 'true',
+  'delta.columnMapping.mode'   = 'name',
+  'delta.autoOptimize.optimizeWrite' = 'true',
+  'delta.autoOptimize.autoCompact'   = 'true',
+  'delta.logRetentionDuration'        = 'interval 30 days',
+  'delta.deletedFileRetentionDuration'= 'interval 7 days'
+);
+SELECT * FROM table_changes('t', 10);
+ALTER TABLE t ADD CONSTRAINT pos CHECK (v IS NOT NULL);</code></pre>
+</div>
+
+<hr>
+
+<div id="uc-sql">
+  <h2>Unity Catalog SQL</h2>
+  <pre><code class="language-sql">CREATE CATALOG c;  CREATE SCHEMA c.s;  CREATE VOLUME c.s.v;  USE CATALOG c;  USE SCHEMA s;
+SHOW CATALOGS;  SHOW SCHEMAS IN c;  SHOW TABLES IN c.s;  SHOW VOLUMES IN c.s;
+
+GRANT USE CATALOG ON CATALOG c TO `grp`;
+GRANT USE SCHEMA, SELECT ON SCHEMA c.s TO `grp`;
+GRANT MODIFY ON TABLE c.s.t TO `etl-sp`;
+GRANT READ VOLUME ON VOLUME c.s.v TO `grp`;
+GRANT READ FILES ON EXTERNAL LOCATION loc TO `grp`;
+REVOKE SELECT ON TABLE c.s.t FROM `grp`;
+SHOW GRANTS ON TABLE c.s.t;
+ALTER TABLE c.s.t OWNER TO `owners-grp`;
+
+ALTER TABLE c.s.t SET ROW FILTER c.sec.f ON (region);
+ALTER TABLE c.s.t ALTER COLUMN email SET MASK c.sec.mask_email;
+ALTER TABLE c.s.t ALTER COLUMN email SET TAGS ('pii' = 'email');
+COMMENT ON TABLE c.s.t IS 'One row per order';
+UNDROP TABLE c.s.t;
+
+SELECT current_user(), current_catalog(), current_schema(), is_account_group_member('grp');
+LIST '/Volumes/c/s/v/';
+SELECT * FROM read_files('/Volumes/c/s/v/data/', format => 'csv', header => true);</code></pre>
+</div>
+
+<hr>
+
+<div id="pyspark">
+  <h2>PySpark essentials</h2>
+  <pre><code class="language-python">from pyspark.sql import functions as F, Window, types as T
+
+df = spark.read.table("c.s.t")
+df = spark.read.format("json").option("multiLine", True).load("/Volumes/c/s/v/raw/")
+df.printSchema(); df.explain("formatted"); display(df.limit(100))
+
+df = (df.select("id", "ts", F.col("amount").cast("decimal(18,2)").alias("amount"))
+        .filter(F.col("ts") >= "2026-01-01")
+        .withColumn("dt", F.to_date("ts"))
+        .withColumnRenamed("id", "order_id")
+        .dropDuplicates(["order_id"])
+        .na.fill({"amount": 0}))
+
+agg = df.groupBy("dt").agg(F.sum("amount").alias("rev"), F.countDistinct("order_id").alias("n"))
+j   = df.join(F.broadcast(dim), "customer_id", "left")
+w   = Window.partitionBy("customer_id").orderBy(F.desc("ts"))
+top = df.withColumn("rn", F.row_number().over(w)).filter("rn = 1")
+
+df.write.mode("overwrite").option("replaceWhere", "dt = '2026-12-16'").saveAsTable("c.s.daily")
+df.write.mode("append").option("mergeSchema", "true").saveAsTable("c.s.events")
+
+import pandas as pd
+
+@F.pandas_udf("double")
+def zscore(v: pd.Series) -> pd.Series:
+    return (v - v.mean()) / v.std()</code></pre>
+</div>
+
+<hr>
+
+<div id="streaming-templates">
+  <h2>Auto Loader and streaming templates</h2>
+  <pre><code class="language-python">ckpt = "/Volumes/c/bronze/checkpoints/orders"
+(spark.readStream.format("cloudFiles")
+   .option("cloudFiles.format", "json")
+   .option("cloudFiles.schemaLocation", ckpt)
+   .option("cloudFiles.inferColumnTypes", "true")
+   .load("/Volumes/c/bronze/landing/orders/")
+   .withColumn("_ingest_ts", F.current_timestamp())
+   .withColumn("_file", F.col("_metadata.file_path"))
+ .writeStream
+   .option("checkpointLocation", ckpt)
+   .trigger(availableNow=True)
+   .toTable("c.bronze.orders"))
+
+# Windowed aggregation with watermark
+(spark.readStream.table("c.silver.events")
+   .withWatermark("event_ts", "10 minutes")
+   .groupBy(F.window("event_ts", "5 minutes"), "device_id").count()
+ .writeStream.outputMode("append").option("checkpointLocation", ckpt2).toTable("c.gold.counts"))
+
+# Read CDF as a stream
+spark.readStream.option("readChangeFeed", "true").table("c.silver.orders")</code></pre>
+</div>
+
+<hr>
+
+<div id="configs">
+  <h2>Spark and Delta configs worth knowing</h2>
+  <table>
+    <thead><tr><th>Config</th><th>Default</th><th>Purpose</th></tr></thead>
+    <tbody>
+      <tr><td><code>spark.sql.shuffle.partitions</code></td><td>200</td><td>Post-shuffle partitions (<code>auto</code> on Databricks)</td></tr>
+      <tr><td><code>spark.sql.adaptive.enabled</code></td><td>true</td><td>AQE</td></tr>
+      <tr><td><code>spark.sql.adaptive.skewJoin.enabled</code></td><td>true</td><td>Split skewed partitions</td></tr>
+      <tr><td><code>spark.sql.autoBroadcastJoinThreshold</code></td><td>10 MB</td><td>Static broadcast threshold (−1 disables)</td></tr>
+      <tr><td><code>spark.sql.files.maxPartitionBytes</code></td><td>128 MB</td><td>Read split size</td></tr>
+      <tr><td><code>spark.sql.session.timeZone</code></td><td>UTC on Databricks</td><td>Timestamp interpretation</td></tr>
+      <tr><td><code>spark.sql.ansi.enabled</code></td><td>true (recent DBR / serverless)</td><td>Errors on invalid casts/overflow instead of NULL</td></tr>
+      <tr><td><code>spark.databricks.delta.optimizeWrite.enabled</code></td><td>varies</td><td>Optimized writes (session level)</td></tr>
+      <tr><td><code>spark.databricks.delta.retentionDurationCheck.enabled</code></td><td>true</td><td>Blocks VACUUM below 7 days — keep on</td></tr>
+      <tr><td><code>spark.sql.streaming.stateStore.providerClass</code></td><td>HDFS-backed</td><td>Set to RocksDB provider for large state</td></tr>
+      <tr><td><code>spark.sql.execution.arrow.pyspark.enabled</code></td><td>true</td><td>Fast <code>toPandas</code>/<code>createDataFrame</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="cli">
+  <h2>CLI, bundles and dbutils</h2>
+  <pre><code class="language-bash">databricks auth login --host https://adb-123.azuredatabricks.net
+databricks clusters list
+databricks jobs list
+databricks jobs run-now 123 --json '{"job_parameters": {"run_date": "2026-12-16"}}'
+databricks fs ls dbfs:/Volumes/c/s/v/
+databricks secrets create-scope prod-kv
+databricks secrets put-secret prod-kv api-key
+
+databricks bundle init
+databricks bundle validate -t dev
+databricks bundle deploy -t dev
+databricks bundle run -t dev my_job
+databricks bundle destroy -t dev</code></pre>
+  <pre><code class="language-python">dbutils.fs.ls("/Volumes/c/s/v/")
+dbutils.fs.cp(src, dst, recurse=True)
+dbutils.secrets.get("prod-kv", "api-key")
+dbutils.widgets.text("run_date", ""); dbutils.widgets.get("run_date")
+dbutils.jobs.taskValues.set("rows", 100); dbutils.jobs.taskValues.get("task_a", "rows", default=0)
+dbutils.notebook.run("./child", 600, {"run_date": "2026-12-16"})
+dbutils.notebook.exit("done")</code></pre>
+</div>
+
+<hr>
+
+<div id="renames">
+  <h2>Product names: old and new</h2>
+  <p>Interviewers may use either name. Knowing both signals you follow the platform.</p>
+  <table>
+    <thead><tr><th>Older name</th><th>Current name</th></tr></thead>
+    <tbody>
+      <tr><td>Delta Live Tables (DLT)</td><td>Lakeflow Declarative Pipelines (core open-sourced as Spark Declarative Pipelines)</td></tr>
+      <tr><td><code>APPLY CHANGES INTO</code> / <code>dlt.apply_changes</code></td><td><code>AUTO CDC</code> / <code>create_auto_cdc_flow</code></td></tr>
+      <tr><td>Databricks Workflows / Jobs</td><td>Lakeflow Jobs</td></tr>
+      <tr><td>Data plane</td><td>Compute plane</td></tr>
+      <tr><td>Shared / single-user access mode</td><td>Standard / dedicated access mode</td></tr>
+      <tr><td>Repos</td><td>Git folders</td></tr>
+      <tr><td>Model Registry stages (Staging/Production)</td><td>Models in Unity Catalog with aliases</td></tr>
+      <tr><td>DBFS mounts</td><td>Unity Catalog volumes and external locations</td></tr>
+      <tr><td>Hive metastore (per workspace)</td><td>Unity Catalog (<code>hive_metastore</code> catalog for legacy)</td></tr>
+      <tr><td>Lakeview dashboards</td><td>AI/BI dashboards</td></tr>
+      <tr><td>Lakehouse Monitoring</td><td>Data quality monitoring</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="certifications">
+  <h2>Certification map</h2>
+  <table>
+    <thead><tr><th>Certification</th><th>Focus</th><th>Guides to study</th></tr></thead>
+    <tbody>
+      <tr><td>Data Engineer Associate</td><td>Lakehouse basics, Spark SQL/PySpark ETL, Delta, Auto Loader, pipelines, jobs, Unity Catalog basics</td><td><a href="/databricks/platform-architecture/">Architecture</a>, <a href="/databricks/delta-lake/">Delta</a>, <a href="/databricks/data-ingestion/">Ingestion</a>, <a href="/databricks/lakeflow-declarative-pipelines/">Pipelines</a>, <a href="/databricks/jobs-and-ci-cd/">Jobs</a></td></tr>
+      <tr><td>Data Engineer Professional</td><td>Advanced Delta, streaming, CDC, performance, security, testing, deployment, monitoring</td><td><a href="/databricks/structured-streaming/">Streaming</a>, <a href="/databricks/performance-tuning/">Performance</a>, <a href="/databricks/unity-catalog/">Unity Catalog</a>, <a href="/databricks/debugging-troubleshooting/">Debugging</a></td></tr>
+      <tr><td>Spark Developer Associate</td><td>DataFrame API, Spark architecture, AQE, joins, partitions</td><td><a href="/databricks/spark-internals/">Spark internals</a></td></tr>
+      <tr><td>Data Analyst Associate</td><td>Databricks SQL, warehouses, dashboards, data management</td><td><a href="/databricks/databricks-sql/">Databricks SQL</a></td></tr>
+      <tr><td>Machine Learning Associate / Professional</td><td>MLflow, feature engineering, model serving, monitoring</td><td><a href="/databricks/mlflow-and-machine-learning/">MLflow &amp; ML</a></td></tr>
+      <tr><td>Generative AI Engineer Associate</td><td>RAG, Vector Search, agents, evaluation, deployment, governance</td><td><a href="/databricks/agentic-ai/">Agentic AI</a></td></tr>
+    </tbody>
+  </table>
+  <div class="note-box"><b>Note:</b> Exam guides are refreshed regularly. Always download the current exam guide from Databricks Academy and check the listed objectives against these pages.</div>
+</div>
+
+<hr>
+
+<div id="study-plan">
+  <h2>A 30-day study plan</h2>
+  <table>
+    <thead><tr><th>Days</th><th>Theory</th><th>Hands-on (Databricks Free Edition or a trial workspace)</th></tr></thead>
+    <tbody>
+      <tr><td>1–4</td><td>Platform architecture, compute, Spark internals</td><td>Run a notebook, read the Spark UI for a join and an aggregation, compare <code>explain()</code> plans</td></tr>
+      <tr><td>5–9</td><td>Delta Lake</td><td>MERGE, time travel, OPTIMIZE, liquid clustering, CDF, inspect <code>_delta_log</code> JSON</td></tr>
+      <tr><td>10–12</td><td>Unity Catalog</td><td>Catalogs, grants, volumes, row filter + mask, query lineage and audit system tables</td></tr>
+      <tr><td>13–17</td><td>Ingestion and streaming</td><td>Auto Loader with schema evolution, Kafka-like stream with watermark, foreachBatch MERGE</td></tr>
+      <tr><td>18–21</td><td>Declarative pipelines and medallion</td><td>Build bronze/silver/gold with expectations and AUTO CDC SCD2</td></tr>
+      <tr><td>22–24</td><td>Jobs, bundles, CI/CD</td><td>Bundle with a job + pipeline, deploy to dev, add a pytest</td></tr>
+      <tr><td>25–27</td><td>Performance and debugging</td><td>Create skew and fix it; create small files and compact; reproduce a ConcurrentAppendException</td></tr>
+      <tr><td>28–29</td><td>ML and agents</td><td>Log a model to UC, build a small RAG agent with Vector Search, evaluate it</td></tr>
+      <tr><td>30</td><td>Mock interviews</td><td><a href="/databricks/interview-questions/">Interview Q&amp;A</a> and <a href="/databricks/system-design-scenarios/">system design scenarios</a> out loud</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Last-minute checklist</h2>
+  <ul class="key-points">
+    <li>Explain the lakehouse and control/compute planes in 60 seconds.</li>
+    <li>Draw the Delta transaction log and explain optimistic concurrency.</li>
+    <li>Choose between partitioning, Z-order and liquid clustering, with reasons.</li>
+    <li>Write MERGE with dedup, SCD2, and a streaming foreachBatch upsert from memory.</li>
+    <li>Explain watermarks, checkpoints and exactly-once.</li>
+    <li>Walk through debugging a slow job with the Spark UI (skew, spill, shuffle, small files, UDFs).</li>
+    <li>Describe UC grants, row filters, masks and lineage.</li>
+    <li>Design a CDC pipeline and a RAG agent end to end, including evaluation and cost.</li>
+  </ul>
+</div>

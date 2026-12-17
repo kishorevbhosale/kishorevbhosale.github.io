@@ -1,0 +1,166 @@
+---
+title: "Databricks System Design Interview – Staff-Level Lakehouse Scenarios"
+description: "Staff-level Databricks system design scenarios: a framework for answering, CDC from OLTP to lakehouse, real-time fraud detection, multi-tenant platform, Hadoop and warehouse migration, GDPR deletion, cost reduction and an enterprise RAG assistant."
+heading: "Lakehouse System Design Scenarios (Staff Level)"
+nav: "System Design Scenarios"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Framework: <strong>requirements → data characteristics → architecture → storage &amp; layout → processing → governance → reliability → cost → evolution</strong>.</li>
+    <li>Always quantify: volume per day, events per second, latency SLA, retention, number of consumers, concurrency.</li>
+    <li>Default building blocks: Auto Loader / Lakeflow Connect / Kafka → bronze streaming tables → silver with AUTO CDC/MERGE + expectations → gold MVs → SQL warehouses / serving / agents; orchestrated by Lakeflow Jobs, deployed with bundles, governed by Unity Catalog.</li>
+    <li>Staff signal: discuss trade-offs and failure modes, not just boxes — exactly-once, late data, backfills, schema evolution, blast radius, cost ownership, migration risk.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="framework">
+  <h2>How to answer a lakehouse design question</h2>
+  <ol>
+    <li><strong>Clarify requirements:</strong> consumers (BI, ML, apps), latency (seconds vs hourly), correctness (financial-grade?), retention, compliance (PII, residency), scale now and in 2 years.</li>
+    <li><strong>Data characteristics:</strong> sources, formats, change patterns (append vs updates/deletes), ordering guarantees, skew, schema volatility.</li>
+    <li><strong>High-level architecture:</strong> ingestion → medallion layers → serving; draw it.</li>
+    <li><strong>Storage design:</strong> managed tables, clustering keys, CDF where needed, retention.</li>
+    <li><strong>Processing:</strong> streaming vs batch per layer, triggers, idempotency, late data.</li>
+    <li><strong>Governance:</strong> catalogs per env/domain, grants to groups, PII masking, lineage, audit.</li>
+    <li><strong>Reliability:</strong> retries, checkpoints, data-quality gates, monitoring and alerting, DR.</li>
+    <li><strong>Cost:</strong> compute choices, autoscaling, serverless, layout to reduce scans, chargeback.</li>
+    <li><strong>Evolution:</strong> schema changes, backfills, adding sources, migration path.</li>
+  </ol>
+  <div class="tip-box"><b>What separates staff from senior:</b> naming the two or three decisions that matter most, explaining what you would <em>not</em> build, identifying organizational concerns (ownership, data contracts, platform vs domain teams), and proposing how to measure success.</div>
+</div>
+
+<hr>
+
+<div id="cdc-oltp">
+  <h2>Scenario 1: CDC from 200 OLTP tables into the lakehouse</h2>
+  <p><strong>Prompt:</strong> Replicate a Postgres/SQL Server estate (200 tables, 2 TB, 50M changes/day) into Databricks with &lt; 15 minute freshness, full history for audit, and current-state tables for analytics.</p>
+  <h3>Design</h3>
+  <pre><code class="language-text">Postgres/SQL Server ──(log-based CDC)──► Lakeflow Connect gateway  ─┐
+         or  Debezium ──► Kafka ─────────────────────────────────────┤
+                                                                     ▼
+            bronze.&lt;table&gt;_cdc  (append-only change events: op, lsn, before/after, ts)
+                                                                     │  AUTO CDC (SEQUENCE BY lsn)
+                     ┌───────────────────────────────────────────────┴─────────────┐
+                     ▼                                                             ▼
+         silver.&lt;table&gt;  (SCD1 current state)                 silver.&lt;table&gt;_history (SCD2)
+                     │
+                     ▼
+         gold marts (MVs), served by serverless SQL warehouse</code></pre>
+  <ul>
+    <li><strong>Metadata-driven:</strong> one config table (table name, keys, sequence column, SCD type) drives a generated pipeline — never 200 hand-written notebooks.</li>
+    <li><strong>Ordering:</strong> sequence by log position (LSN/SCN), not wall-clock timestamps.</li>
+    <li><strong>Deletes:</strong> log-based CDC captures hard deletes; AUTO CDC applies them.</li>
+    <li><strong>Initial snapshot + streaming changes:</strong> connector handles snapshot then switches to log; or snapshot via once-flow and changes via append flow.</li>
+    <li><strong>Schema changes:</strong> additive columns evolve automatically; breaking changes alert and pause that table only.</li>
+    <li><strong>Freshness SLA:</strong> triggered pipeline every 10 minutes or continuous for hot tables; monitor lag per table.</li>
+    <li><strong>Source protection:</strong> read the log (not queries) to avoid load on OLTP.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="fraud">
+  <h2>Scenario 2: Real-time fraud detection</h2>
+  <p><strong>Prompt:</strong> Score card transactions (20k events/sec peak) within 1 second using features like "transactions by this card in the last 10 minutes".</p>
+  <ul>
+    <li><strong>Ingest:</strong> Kafka → Structured Streaming in real-time mode (or a very short trigger) on dedicated/serverless compute.</li>
+    <li><strong>Features:</strong> streaming windowed aggregates per card (watermark 2 minutes) written to an online feature store; batch features (90-day spend profile) computed daily and published online.</li>
+    <li><strong>Scoring:</strong> Model Serving endpoint with feature lookup by card id; or in-stream scoring with <code>spark_udf</code> if the decision can be made inside the stream.</li>
+    <li><strong>Decision output:</strong> write decisions back to Kafka for the authorization system; persist everything to Delta for audit and retraining.</li>
+    <li><strong>Feedback loop:</strong> chargeback labels arrive weeks later; join to inference tables for monitoring and retraining.</li>
+    <li><strong>Failure mode:</strong> if the scoring path is down, fail open with rules-based fallback — decide this with the business.</li>
+  </ul>
+  <div class="warn-box"><b>Trade-off to call out:</b> the lakehouse is excellent for features, training, audit and near-real-time scoring. For hard sub-100 ms authorization paths, the hot path often lives in an online system that calls the serving endpoint or an online store; Databricks feeds and governs it.</div>
+</div>
+
+<hr>
+
+<div id="multi-tenant">
+  <h2>Scenario 3: A multi-tenant data platform for 30 business units</h2>
+  <ul>
+    <li><strong>Topology:</strong> one account, one metastore per region; workspaces per BU/environment or shared workspaces with strong UC isolation — decide based on blast radius, admin autonomy and network needs.</li>
+    <li><strong>Catalog strategy:</strong> catalog per domain per environment (<code>prod_finance</code>, <code>dev_finance</code>), schemas per layer (<code>bronze</code>, <code>silver</code>, <code>gold</code>); workspace-catalog bindings.</li>
+    <li><strong>Data mesh:</strong> domains own their gold "data products" with documented contracts; a platform team owns shared ingestion frameworks, policies, templates (bundle templates), and observability.</li>
+    <li><strong>Access:</strong> SCIM-synced groups; ABAC policies on tags (PII, confidential); row filters for regional data.</li>
+    <li><strong>Sharing:</strong> cross-domain via UC grants; external partners via Delta Sharing.</li>
+    <li><strong>Cost:</strong> compute and budget policies per BU, mandatory tags, chargeback dashboards from system tables.</li>
+    <li><strong>Guardrails:</strong> cluster policies, serverless by default, no personal access tokens for automation, audit log monitoring.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="migration">
+  <h2>Scenario 4: Migrating from Hadoop/Hive or a legacy warehouse</h2>
+  <ol>
+    <li><strong>Assess:</strong> inventory jobs, tables, consumers, SLAs; use lineage and query logs to find unused assets (often 30–50% can be retired).</li>
+    <li><strong>Land data first:</strong> copy historical data to cloud storage, convert to Delta (<code>CONVERT TO DELTA</code> for Parquet, CTAS for others), register in UC.</li>
+    <li><strong>Migrate code by pattern:</strong> HiveQL/Spark jobs often port with minimal changes; stored procedures/BTEQ need rewriting (SQL scripting, PySpark) — use code converters but review output.</li>
+    <li><strong>Run in parallel:</strong> dual-run old and new pipelines; automated reconciliation (row counts, checksums, aggregates per partition).</li>
+    <li><strong>Cut over by domain:</strong> repoint consumers via views; keep rollback path until stable.</li>
+    <li><strong>Optimize after parity:</strong> don't re-architect and migrate at the same time unless the old design is the problem.</li>
+  </ol>
+  <ul>
+    <li>Common gotchas: case sensitivity, timestamp/timezone semantics, NULL ordering, implicit casts (ANSI mode), small-file explosion from Hive-style over-partitioning.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="gdpr">
+  <h2>Scenario 5: GDPR / right-to-be-forgotten</h2>
+  <ul>
+    <li><strong>Find the data:</strong> tag PII columns (data classification), use lineage to find all downstream copies.</li>
+    <li><strong>Design for deletion:</strong> isolate PII in a few tables keyed by a pseudonymous id; analytics tables carry only the pseudonym. Deleting the mapping row "forgets" the person across facts (crypto-shredding with per-user keys is a stronger variant).</li>
+    <li><strong>Process:</strong> deletion requests table → daily job runs <code>DELETE</code>/MERGE across PII tables → <code>REORG TABLE ... APPLY (PURGE)</code> if deletion vectors are enabled → <code>VACUUM</code> after retention → audit record.</li>
+    <li><strong>Streams:</strong> downstream streaming readers must handle deletes (<code>skipChangeCommits</code> or CDF).</li>
+    <li><strong>Bronze raw files:</strong> raw JSON in volumes also contains PII — apply retention or rewrite; keep bronze retention policy explicit.</li>
+    <li><strong>Time travel:</strong> deleted data remains readable via old versions until VACUUM — that is why the retention window must be part of the legal SLA (e.g. 30 days).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="cost-reduction">
+  <h2>Scenario 6: Cut platform cost by 40% without breaking SLAs</h2>
+  <ol>
+    <li><strong>Measure:</strong> cost by workload, team, job and warehouse from <code>system.billing.usage</code>; find the top 20 jobs (usually 80% of spend).</li>
+    <li><strong>Quick wins:</strong> move interactive workloads off oversized all-purpose clusters; auto-termination; job clusters/serverless for production; spot workers; kill zombie jobs and unused warehouses.</li>
+    <li><strong>Efficiency:</strong> fix small files and layout (scans drop sharply), replace full recomputes with incremental (streaming/MV/CDF), remove Python UDFs, right-size via utilization metrics.</li>
+    <li><strong>Scheduling:</strong> relax SLAs where business allows (hourly → daily), consolidate small jobs.</li>
+    <li><strong>Governance:</strong> compute policies, budgets and alerts, chargeback dashboards so teams own cost.</li>
+  </ol>
+</div>
+
+<hr>
+
+<div id="rag-assistant">
+  <h2>Scenario 7: Enterprise knowledge assistant over 2M documents</h2>
+  <ul>
+    <li><strong>Ingestion:</strong> documents from SharePoint/Confluence/S3 into UC volumes; incremental parsing (<code>ai_parse_document</code>) and chunking into a Delta table with CDF.</li>
+    <li><strong>Retrieval:</strong> Delta Sync Vector Search index with hybrid search, metadata filters for ACLs (department, confidentiality), reranking.</li>
+    <li><strong>Agent:</strong> RAG agent with citations; tools for structured questions (Genie space) and actions (ticket creation with approval).</li>
+    <li><strong>Security:</strong> on-behalf-of-user access so users only retrieve documents they're entitled to; AI Gateway guardrails and PII filters.</li>
+    <li><strong>Quality:</strong> evaluation set from SMEs, LLM judges for groundedness/correctness, Review App feedback, regression gate in CI.</li>
+    <li><strong>Operations:</strong> tracing, inference tables, cost per query dashboards, model fallback; consider Agent Bricks Knowledge Assistant as a baseline before custom building.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#framework">What framework do you use to answer a data platform design question?</a></li>
+    <li><a href="#cdc-oltp">Design CDC replication for 200 OLTP tables with history.</a></li>
+    <li><a href="#fraud">Design real-time fraud scoring. Where does the lakehouse fit, and where not?</a></li>
+    <li><a href="#multi-tenant">How would you organize workspaces, catalogs and ownership for 30 BUs?</a></li>
+    <li><a href="#migration">Plan a Hadoop or warehouse migration with minimal risk.</a></li>
+    <li><a href="#gdpr">Implement right-to-be-forgotten on Delta tables.</a></li>
+    <li><a href="#cost-reduction">Cut platform cost by 40%.</a></li>
+    <li><a href="#rag-assistant">Design an enterprise knowledge assistant with access control.</a></li>
+  </ol>
+</div>

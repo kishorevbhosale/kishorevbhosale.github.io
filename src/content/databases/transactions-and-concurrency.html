@@ -1,0 +1,238 @@
+---
+title: "Transactions, Isolation Levels, MVCC and Locking – Interview Guide"
+description: "Transactions and concurrency control for interviews: isolation levels and anomalies (dirty read, non-repeatable read, phantom, lost update, write skew), MVCC in PostgreSQL and InnoDB, row, gap and next-key locks, optimistic vs pessimistic locking, deadlocks, and distributed transactions with 2PC, sagas and the outbox pattern."
+heading: "Transactions & Concurrency Control"
+nav: "Transactions & Concurrency"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Anomalies, weakest to strongest protection: <strong>dirty read</strong> → <strong>non-repeatable read</strong> → <strong>phantom read</strong>; plus <strong>lost update</strong> and <strong>write skew</strong>, which interviewers love.</li>
+    <li>SQL levels: <code>READ UNCOMMITTED</code> → <code>READ COMMITTED</code> → <code>REPEATABLE READ</code> → <code>SERIALIZABLE</code>.</li>
+    <li>Defaults: <strong>PostgreSQL, Oracle, SQL Server = READ COMMITTED</strong>; <strong>MySQL InnoDB = REPEATABLE READ</strong>.</li>
+    <li><strong>MVCC</strong>: writers create new row versions; readers read a snapshot → readers never block writers and writers never block readers.</li>
+    <li>PostgreSQL stores old versions in the table (dead tuples → <strong>VACUUM</strong>); InnoDB stores them in the <strong>undo log</strong> (purge thread).</li>
+    <li>InnoDB REPEATABLE READ prevents most phantoms with <strong>next-key locks</strong> (record + gap) for locking reads; PostgreSQL REPEATABLE READ is snapshot isolation and aborts conflicting updates.</li>
+    <li><strong>Write skew</strong> (two doctors both go off call) is allowed by snapshot isolation; prevent with <code>SERIALIZABLE</code>, <code>SELECT … FOR UPDATE</code> on the rows that the decision depends on, or a constraint.</li>
+    <li><strong>Pessimistic locking</strong>: <code>SELECT … FOR UPDATE</code>. <strong>Optimistic locking</strong>: <code>version</code> column, <code>UPDATE … WHERE version = ?</code>, retry on 0 rows.</li>
+    <li><strong>Deadlock</strong>: cycle of lock waits; the database kills one victim. Prevent by locking in a consistent order and keeping transactions short; always retry.</li>
+    <li>Across services: avoid 2PC; use <strong>sagas</strong> with compensations, the <strong>transactional outbox</strong>, and <strong>idempotent</strong> consumers.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="anomalies">
+  <h2>Concurrency anomalies</h2>
+  <table>
+    <thead><tr><th>Anomaly</th><th>What happens</th><th>Example</th></tr></thead>
+    <tbody>
+      <tr><td>Dirty write</td><td>Overwrite another transaction's uncommitted write</td><td>Prevented by every real database via row locks</td></tr>
+      <tr><td>Dirty read</td><td>Read data another transaction has not committed (and may roll back)</td><td>Report shows a transfer that was later rolled back</td></tr>
+      <tr><td>Non-repeatable read</td><td>Same row read twice returns different values</td><td>Balance read at start and end of a report differs</td></tr>
+      <tr><td>Phantom read</td><td>Same <em>range</em> query returns new or missing rows</td><td><code>COUNT(*) WHERE status='OPEN'</code> changes inside one transaction</td></tr>
+      <tr><td>Lost update</td><td>Two read-modify-write cycles; the second overwrites the first</td><td>Two clerks read stock = 10, both write 9; one sale lost</td></tr>
+      <tr><td>Read skew</td><td>Seeing parts of the database at different points in time</td><td>Transfer A→B: read A after, B before → money "disappears"</td></tr>
+      <tr><td>Write skew</td><td>Two transactions read the same data, then write <em>different</em> rows, together breaking an invariant</td><td>Two doctors both see "2 on call" and both go off call → 0 on call</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="isolation-levels">
+  <h2>Isolation levels</h2>
+  <table>
+    <thead><tr><th>Level</th><th>Dirty read</th><th>Non-repeatable</th><th>Phantom</th><th>Lost update</th><th>Write skew</th></tr></thead>
+    <tbody>
+      <tr><td><code>READ UNCOMMITTED</code></td><td>Possible</td><td>Possible</td><td>Possible</td><td>Possible</td><td>Possible</td></tr>
+      <tr><td><code>READ COMMITTED</code></td><td>No</td><td>Possible</td><td>Possible</td><td>Possible</td><td>Possible</td></tr>
+      <tr><td><code>REPEATABLE READ</code> (PostgreSQL = snapshot isolation)</td><td>No</td><td>No</td><td>No in PostgreSQL</td><td>No (aborts with serialization error)</td><td>Possible</td></tr>
+      <tr><td><code>REPEATABLE READ</code> (MySQL InnoDB)</td><td>No</td><td>No (consistent snapshot)</td><td>No for locking reads (next-key locks); plain reads use snapshot</td><td>Possible for plain read-then-write; use <code>FOR UPDATE</code></td><td>Possible</td></tr>
+      <tr><td><code>SERIALIZABLE</code></td><td>No</td><td>No</td><td>No</td><td>No</td><td>No</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-sql">SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;              -- PostgreSQL: inside BEGIN
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;     -- MySQL: for the session</code></pre>
+  <ul>
+    <li><strong>READ COMMITTED</strong>: each <em>statement</em> sees a fresh snapshot of committed data.</li>
+    <li><strong>REPEATABLE READ / snapshot isolation</strong>: the whole <em>transaction</em> sees the snapshot taken at its first query.</li>
+    <li><strong>SERIALIZABLE</strong>: PostgreSQL uses <strong>Serializable Snapshot Isolation</strong> (SSI) — tracks read/write dependencies and aborts one transaction (<code>SQLSTATE 40001</code>); applications must retry. InnoDB SERIALIZABLE turns plain <code>SELECT</code> into <code>SELECT … FOR SHARE</code> (locking).</li>
+  </ul>
+  <div class="tip-box"><b>Why do many teams run MySQL at READ COMMITTED?</b> InnoDB REPEATABLE READ takes gap locks on locking reads, which increases deadlocks under concurrent inserts; READ COMMITTED reduces gap locking and matches PostgreSQL semantics. Correctness then relies on explicit <code>FOR UPDATE</code> or optimistic locking where it matters.</div>
+</div>
+
+<hr>
+
+<div id="mvcc">
+  <h2>MVCC (multi-version concurrency control)</h2>
+  <h3>PostgreSQL</h3>
+  <ul>
+    <li>Every row version (tuple) has <code>xmin</code> (creating transaction) and <code>xmax</code> (deleting/updating transaction).</li>
+    <li><code>UPDATE</code> = mark old tuple dead (<code>xmax</code>) + insert new tuple. A snapshot decides which versions are visible.</li>
+    <li>Dead tuples accumulate → <strong>bloat</strong>. <strong>Autovacuum</strong> reclaims space, updates the visibility map (needed for index-only scans) and freezes old transaction ids to prevent <strong>transaction ID wraparound</strong> (32-bit xids).</li>
+    <li>Long-running transactions (or forgotten idle-in-transaction sessions, or stale replication slots) prevent vacuum from cleaning → bloat and slowdowns. Monitor <code>pg_stat_activity</code> and set <code>idle_in_transaction_session_timeout</code>.</li>
+  </ul>
+  <h3>MySQL InnoDB</h3>
+  <ul>
+    <li>Rows are updated in place in the clustered index; the previous version goes to the <strong>undo log</strong>, linked by a roll pointer.</li>
+    <li>A <strong>read view</strong> (snapshot) reconstructs older versions by walking undo records.</li>
+    <li>The purge thread removes undo records no longer needed; long transactions make the history list grow and slow every read.</li>
+  </ul>
+  <table>
+    <thead><tr><th></th><th>PostgreSQL</th><th>InnoDB</th></tr></thead>
+    <tbody>
+      <tr><td>Old versions stored</td><td>In the table heap</td><td>In undo log segments</td></tr>
+      <tr><td>Cleanup</td><td>VACUUM / autovacuum</td><td>Purge thread</td></tr>
+      <tr><td>UPDATE cost</td><td>New tuple + index entries (unless HOT)</td><td>In-place + undo record; secondary indexes updated only if their columns change</td></tr>
+      <tr><td>Main risk</td><td>Table/index bloat, xid wraparound</td><td>History list length growth</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="locking">
+  <h2>Locking</h2>
+  <h3>Lock types</h3>
+  <table>
+    <thead><tr><th>Lock</th><th>Purpose</th><th>Taken by</th></tr></thead>
+    <tbody>
+      <tr><td>Shared (S)</td><td>Many readers, no writers</td><td><code>SELECT … FOR SHARE</code></td></tr>
+      <tr><td>Exclusive (X)</td><td>One writer</td><td><code>UPDATE</code>, <code>DELETE</code>, <code>SELECT … FOR UPDATE</code></td></tr>
+      <tr><td>Intention (IS/IX)</td><td>Table-level marker that row locks exist below</td><td>Automatic</td></tr>
+      <tr><td>Record lock (InnoDB)</td><td>Lock one index record</td><td>Equality on unique index</td></tr>
+      <tr><td>Gap lock (InnoDB)</td><td>Lock the gap between index records → block inserts</td><td>Range locking reads in REPEATABLE READ</td></tr>
+      <tr><td>Next-key lock (InnoDB)</td><td>Record + gap before it → prevents phantoms</td><td>Default for locking reads/updates in RR</td></tr>
+      <tr><td>Table / metadata lock</td><td>DDL vs DML coordination</td><td><code>ALTER TABLE</code>, <code>LOCK TABLE</code></td></tr>
+      <tr><td>Advisory lock</td><td>Application-defined mutex</td><td><code>pg_advisory_lock(id)</code>, MySQL <code>GET_LOCK()</code></td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Index matters for locking:</b> In InnoDB, <code>UPDATE orders SET … WHERE status = 'NEW'</code> without an index on <code>status</code> scans and locks <em>every</em> row it examines. Unindexed locking predicates behave like a table lock.</div>
+  <h3>Lock-related clauses every engineer should know</h3>
+  <pre><code class="language-sql">-- Job queue: multiple workers each grab a different pending job without blocking
+SELECT job_id FROM jobs
+WHERE status = 'PENDING'
+ORDER BY created_at
+LIMIT 10
+FOR UPDATE SKIP LOCKED;          -- PostgreSQL 9.5+, MySQL 8
+
+SELECT * FROM accounts WHERE id = 1 FOR UPDATE NOWAIT;   -- fail fast instead of waiting
+
+-- DDL safety: don't queue behind a long query and block all traffic
+SET lock_timeout = '3s';         -- PostgreSQL</code></pre>
+</div>
+
+<hr>
+
+<div id="lost-update">
+  <h2>Preventing lost updates</h2>
+  <table>
+    <thead><tr><th>Technique</th><th>How</th><th>Use when</th></tr></thead>
+    <tbody>
+      <tr><td>Atomic update</td><td><code>UPDATE stock SET qty = qty - 1 WHERE sku = ? AND qty &gt; 0</code></td><td>Counter / simple arithmetic — best option</td></tr>
+      <tr><td>Pessimistic lock</td><td><code>SELECT … FOR UPDATE</code>, then update in the same transaction</td><td>High contention, complex read-modify-write</td></tr>
+      <tr><td>Optimistic lock</td><td><code>version</code> column; <code>UPDATE … SET version = version + 1 WHERE id = ? AND version = ?</code>; 0 rows → retry</td><td>Low contention, user "edit form" flows, long think time (JPA <code>@Version</code>)</td></tr>
+      <tr><td>Compare-and-set</td><td><code>UPDATE … WHERE status = 'NEW'</code> (expected old value)</td><td>State machines</td></tr>
+      <tr><td>Serializable isolation</td><td>Database detects conflict and aborts</td><td>Complex invariants; requires retry logic</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-sql">-- Optimistic locking
+UPDATE products
+SET    price = 499, version = version + 1
+WHERE  product_id = 42 AND version = 7;
+-- affected rows = 0  → someone else updated first → reload and retry / show conflict</code></pre>
+  <h3 id="write-skew">Write skew: the doctors on-call example</h3>
+  <pre><code class="language-sql">-- Both transactions run concurrently under snapshot isolation:
+BEGIN;
+SELECT COUNT(*) FROM doctors WHERE on_call AND shift_id = 7;   -- both see 2
+UPDATE doctors SET on_call = false WHERE doctor_id = :me AND shift_id = 7;
+COMMIT;                                                         -- both succeed → 0 doctors on call
+
+-- Fix 1: lock the rows the decision is based on
+SELECT * FROM doctors WHERE on_call AND shift_id = 7 FOR UPDATE;
+-- Fix 2: SERIALIZABLE isolation (PostgreSQL SSI aborts one)
+-- Fix 3: materialize the conflict — lock a single "shift" row both must update</code></pre>
+</div>
+
+<hr>
+
+<div id="deadlocks">
+  <h2>Deadlocks</h2>
+  <pre><code class="language-text">T1: lock account A ───────────▶ wants account B (held by T2) ──┐
+T2: lock account B ───────────▶ wants account A (held by T1) ──┘  cycle → DB aborts one (victim)</code></pre>
+  <ul>
+    <li>Databases detect cycles in the wait-for graph (InnoDB immediately; PostgreSQL after <code>deadlock_timeout</code>, default 1s) and roll back one transaction.</li>
+    <li><strong>Prevention</strong>: acquire locks in a consistent order (e.g. always lower account id first), keep transactions short, avoid user interaction inside a transaction, index the columns used in locking predicates, use <code>READ COMMITTED</code> in MySQL to avoid gap-lock deadlocks.</li>
+    <li><strong>Handling</strong>: deadlocks are normal under load — catch the error (MySQL 1213, PostgreSQL 40P01) and retry with backoff.</li>
+    <li><strong>Diagnose</strong>: <code>SHOW ENGINE INNODB STATUS</code> (latest deadlock section), <code>performance_schema.data_locks</code>; PostgreSQL logs with <code>log_lock_waits</code> and <code>pg_locks</code> joined to <code>pg_stat_activity</code>.</li>
+  </ul>
+  <pre><code class="language-sql">-- Money transfer without deadlocks: lock both rows in id order, then update
+BEGIN;
+SELECT id FROM accounts WHERE id IN (:from, :to) ORDER BY id FOR UPDATE;
+UPDATE accounts SET balance = balance - :amt WHERE id = :from AND balance &gt;= :amt;   -- check 1 row affected
+UPDATE accounts SET balance = balance + :amt WHERE id = :to;
+COMMIT;</code></pre>
+</div>
+
+<hr>
+
+<div id="distributed">
+  <h2>Distributed transactions</h2>
+  <table>
+    <thead><tr><th>Approach</th><th>How</th><th>Trade-off</th></tr></thead>
+    <tbody>
+      <tr><td>Two-phase commit (2PC / XA)</td><td>Coordinator asks all participants to prepare, then commit</td><td>Atomic but blocking: a coordinator crash leaves participants holding locks; poor availability and latency</td></tr>
+      <tr><td>Consensus-based (Spanner, CockroachDB, YugabyteDB)</td><td>Raft/Paxos replicated ranges + 2PC inside the database</td><td>Correct and highly available; higher write latency, especially cross-region</td></tr>
+      <tr><td>Saga</td><td>Sequence of local transactions; on failure run compensating actions (refund, release stock)</td><td>No isolation between steps; compensations must be designed; orchestration or choreography</td></tr>
+      <tr><td>Transactional outbox</td><td>Write business row + event row in one local transaction; a relay (or CDC/Debezium) publishes events</td><td>Solves the dual-write problem (DB + Kafka); at-least-once delivery → consumers must be idempotent</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-sql">BEGIN;
+INSERT INTO orders (order_id, customer_id, amount, status) VALUES (:id, :cust, :amt, 'CREATED');
+INSERT INTO outbox (event_id, aggregate_id, type, payload)
+VALUES (gen_random_uuid(), :id, 'OrderCreated', :json);
+COMMIT;
+-- Debezium tails the WAL/binlog and publishes outbox rows to Kafka</code></pre>
+  <h3 id="idempotency">Idempotency</h3>
+  <ul>
+    <li>Store an <strong>idempotency key</strong> with a unique constraint; a retried request inserts the same key and fails or returns the stored result.</li>
+    <li>Consumers keep a <code>processed_events(event_id PK)</code> table and insert into it in the same transaction as the side effect.</li>
+    <li>Upserts (<code>ON CONFLICT DO NOTHING</code>) make replays harmless.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="best-practices">
+  <h2>Transaction best practices</h2>
+  <ul>
+    <li>Keep transactions <strong>short</strong>: no HTTP calls, file uploads or user think time inside a transaction.</li>
+    <li>Choose the <strong>weakest isolation that is correct</strong>, and protect specific invariants with constraints, atomic updates or explicit locks.</li>
+    <li>Implement <strong>retry with backoff</strong> for serialization failures and deadlocks — make the transaction body idempotent.</li>
+    <li>Watch for <strong>idle in transaction</strong> sessions; they hold locks and block vacuum/purge.</li>
+    <li>In Spring, <code>@Transactional</code> on a method called from the same class is ignored (proxy); read-only transactions can route to replicas. See <a href="/spring-boot/transactions/">Spring transactions</a>.</li>
+    <li>Use <strong>constraints</strong> as the last line of defence — <code>UNIQUE</code>, <code>CHECK (balance &gt;= 0)</code>, exclusion constraints — they work under any concurrency.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#anomalies">Explain dirty read, non-repeatable read and phantom read with examples.</a></li>
+    <li><a href="#isolation-levels">What are the four isolation levels? What are the defaults in PostgreSQL and MySQL?</a></li>
+    <li><a href="#isolation-levels">Snapshot isolation vs serializable — what anomaly separates them?</a></li>
+    <li><a href="#write-skew">What is write skew? Give an example and three fixes.</a></li>
+    <li><a href="#mvcc">How does MVCC work in PostgreSQL vs InnoDB? Why does PostgreSQL need VACUUM?</a></li>
+    <li><a href="#mvcc">Why are long-running transactions dangerous?</a></li>
+    <li><a href="#locking">What are gap locks and next-key locks? Why do they cause deadlocks?</a></li>
+    <li><a href="#locking">How would you build a job queue in SQL with multiple workers?</a></li>
+    <li><a href="#lost-update">Optimistic vs pessimistic locking — when would you use each?</a></li>
+    <li><a href="#lost-update">Prevent overselling the last item in stock.</a></li>
+    <li><a href="#deadlocks">What is a deadlock? How do you prevent, detect and handle one?</a></li>
+    <li><a href="#distributed">Why avoid 2PC across microservices? Explain sagas and the outbox pattern.</a></li>
+    <li><a href="#idempotency">How do you make a payment API idempotent?</a></li>
+  </ol>
+</div>

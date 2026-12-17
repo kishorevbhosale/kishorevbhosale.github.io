@@ -1,0 +1,246 @@
+---
+title: "Databricks Architecture Explained – Lakehouse, Compute & Workspace"
+description: "Databricks platform architecture for interviews: lakehouse vs warehouse vs lake, control plane vs compute plane, workspaces, classic vs serverless compute, access modes, Databricks Runtime, Photon, DBUs and cost."
+heading: "Databricks Platform Architecture & the Lakehouse"
+nav: "Platform Architecture"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Lakehouse</strong> = open files in cheap object storage (Parquet) + a transactional table format (Delta Lake) + unified governance (Unity Catalog) + engines for SQL, ETL, streaming, ML and AI.</li>
+    <li><strong>Control plane</strong> (Databricks-managed): web app, notebooks, job scheduler, cluster manager, Unity Catalog service, query history.</li>
+    <li><strong>Compute plane</strong>: where data is processed. <em>Classic</em> compute runs in <em>your</em> cloud account/VNet; <em>serverless</em> compute runs in Databricks' account inside a secure, isolated network boundary.</li>
+    <li>Your data lives in <strong>your</strong> cloud storage (S3, ADLS Gen2, GCS); Databricks stores only metadata, notebooks and logs in the control plane.</li>
+    <li><strong>Account</strong> → many <strong>workspaces</strong>; one Unity Catalog <strong>metastore per region</strong> attached to workspaces in that region.</li>
+    <li>Compute types: all-purpose clusters (interactive), job clusters (ephemeral, cheaper), SQL warehouses (BI/SQL), serverless for notebooks, jobs and pipelines.</li>
+    <li>Access modes: <strong>Standard</strong> (formerly <em>shared</em>, multi-user, UC-isolated) and <strong>Dedicated</strong> (formerly <em>single user</em>, needed for some ML/RDD/low-level APIs).</li>
+    <li><strong>Databricks Runtime (DBR)</strong> = Apache Spark + Delta + optimizations + libraries; pick an <strong>LTS</strong> version for production. ML runtimes add ML libraries and GPU support.</li>
+    <li><strong>Photon</strong> = native C++ vectorized engine compatible with Spark APIs; big wins for SQL/DataFrame scans, joins, aggregations; no benefit for Python UDFs or RDD code.</li>
+    <li><strong>DBU</strong> (Databricks Unit) = billing unit per hour of compute, multiplied by a SKU rate (jobs &lt; all-purpose; serverless includes the VM cost).</li>
+    <li>Cost levers: job clusters over all-purpose, autoscaling, auto-termination, spot instances for workers, cluster policies, serverless, and the <code>system.billing</code> tables.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="why-lakehouse">
+  <h2>Why the lakehouse exists</h2>
+  <p>
+    Before the lakehouse, most companies ran a <strong>two-tier architecture</strong>: raw data landed in a
+    <strong>data lake</strong> (HDFS or S3) for data science, and a curated subset was copied into a
+    <strong>data warehouse</strong> (Teradata, Redshift, Snowflake) for BI. That meant two copies of data,
+    two security models, stale warehouse data, and expensive ETL just to move bytes between systems.
+  </p>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>Data warehouse</th><th>Data lake</th><th>Lakehouse</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Storage</td><td>Proprietary, coupled to compute</td><td>Open files on object storage</td><td>Open files (Parquet) + open table format (Delta / Iceberg)</td></tr>
+      <tr><td>Data types</td><td>Structured</td><td>Any (structured, semi, unstructured)</td><td>Any</td></tr>
+      <tr><td>ACID transactions</td><td>Yes</td><td>No (partial writes, no isolation)</td><td>Yes, via the transaction log</td></tr>
+      <tr><td>Schema</td><td>Schema-on-write, enforced</td><td>Schema-on-read, often a "data swamp"</td><td>Enforced with controlled evolution</td></tr>
+      <tr><td>Workloads</td><td>SQL / BI</td><td>Data science, batch ETL</td><td>BI, ETL, streaming, ML and AI on one copy</td></tr>
+      <tr><td>Governance</td><td>Fine-grained, table-level</td><td>File/bucket-level IAM</td><td>Fine-grained across tables, files, models (Unity Catalog)</td></tr>
+      <tr><td>Cost</td><td>High</td><td>Low</td><td>Low storage, elastic compute</td></tr>
+    </tbody>
+  </table>
+  <p>The lakehouse keeps the cheap, open storage of a lake and adds warehouse properties on top. The three pillars on Databricks:</p>
+  <ul class="key-points">
+    <li><strong>Delta Lake:</strong> ACID transactions, time travel, schema enforcement and DML (<code>MERGE</code>, <code>UPDATE</code>, <code>DELETE</code>) on Parquet files. See <a href="/databricks/delta-lake/">Delta Lake</a>.</li>
+    <li><strong>Unity Catalog:</strong> one governance layer for tables, views, volumes, functions, models and AI assets, with lineage and auditing. See <a href="/databricks/unity-catalog/">Unity Catalog</a>.</li>
+    <li><strong>Engines:</strong> Spark + Photon for ETL, Databricks SQL warehouses for BI, Structured Streaming for real time, MLflow and Mosaic AI for ML and agents.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> When asked "why Databricks over a warehouse?", do not say "it's faster". Say: one copy of data in an open format, one governance model, and every workload (SQL, streaming, ML, GenAI) on the same tables without exporting data. Then mention the trade-off: you must own file layout and table maintenance, although predictive optimization and liquid clustering now automate much of it.</div>
+</div>
+
+<hr>
+
+<div id="control-compute-plane">
+  <h2>Control plane vs compute plane</h2>
+  <pre><code class="language-text">                    ┌──────────────── Databricks account (control plane) ────────────────┐
+  Users / BI tools  │  Web UI · Notebooks · REST API · Jobs scheduler · Cluster manager    │
+  ───────────────▶  │  Unity Catalog metastore service · Query history · Secrets · Audit   │
+                    └───────────────┬──────────────────────────────────┬─────────────────┘
+                                    │ launch / control                  │ launch / control
+                ┌───────────────────▼───────────────┐   ┌───────────────▼────────────────────┐
+                │ Classic compute plane             │   │ Serverless compute plane            │
+                │ (YOUR cloud account / VNet / VPC) │   │ (Databricks' cloud account,         │
+                │ Driver + worker VMs               │   │  isolated per workspace)            │
+                └───────────────────┬───────────────┘   └───────────────┬────────────────────┘
+                                    │ read/write (IAM role, managed identity)
+                          ┌─────────▼──────────────────────────────────▼─────────┐
+                          │  YOUR cloud object storage: S3 / ADLS Gen2 / GCS      │
+                          │  Delta tables · volumes · checkpoints                 │
+                          └───────────────────────────────────────────────────────┘</code></pre>
+  <ul>
+    <li><strong>Control plane:</strong> hosted by Databricks. Stores notebooks, job definitions, cluster configs, Unity Catalog metadata, query history and audit logs. It does not process your table data.</li>
+    <li><strong>Classic compute plane:</strong> VMs launched in your cloud subscription, optionally in a customer-managed VNet/VPC with <strong>secure cluster connectivity</strong> (no public IPs; clusters open an outbound relay tunnel to the control plane) and <strong>Private Link</strong>.</li>
+    <li><strong>Serverless compute plane:</strong> Databricks keeps a warm pool of compute in its own account; startup is seconds, there is no VM management, and you pay a single serverless DBU rate. Network access to your resources is configured with <strong>network connectivity configurations (NCC)</strong> and serverless egress controls.</li>
+    <li><strong>Workspace storage:</strong> each workspace has a root storage bucket (DBFS root) for system data. Never store production data there; DBFS root and mounts are legacy patterns replaced by Unity Catalog volumes and external locations.</li>
+  </ul>
+  <h3 id="serverless-vs-classic">Serverless vs classic compute</h3>
+  <table>
+    <thead><tr><th>Aspect</th><th>Classic</th><th>Serverless</th></tr></thead>
+    <tbody>
+      <tr><td>Where VMs run</td><td>Your cloud account, your VNet/VPC</td><td>Databricks' cloud account, isolated per workspace</td></tr>
+      <tr><td>Startup</td><td>Minutes (faster with pools)</td><td>Seconds</td></tr>
+      <tr><td>Networking to your resources</td><td>Native: VNet injection, peering, Private Link, your firewall rules</td><td>Network connectivity configurations (private endpoints/stable egress IPs) and serverless egress policies</td></tr>
+      <tr><td>Billing</td><td>DBUs to Databricks <em>plus</em> VM, disk and network cost to your cloud provider</td><td>One serverless DBU rate that includes infrastructure; no separate VM bill</td></tr>
+      <tr><td>Idle cost</td><td>You pay while the cluster is up, until auto-termination</td><td>Scales down quickly; you pay mostly for actual work</td></tr>
+      <tr><td>Control</td><td>Instance types, Spark configs, init scripts, Docker images, GPUs</td><td>Limited configuration; Databricks manages sizing, runtime upgrades and Photon</td></tr>
+      <tr><td>Choose when</td><td>Custom runtimes, special hardware, strict network requirements</td><td>Default for new notebooks, jobs, pipelines and SQL</td></tr>
+    </tbody>
+  </table>
+  <div class="note-box"><b>Note:</b> "Data plane" is the older name for the compute plane. Interviewers still use both.</div>
+</div>
+
+<hr>
+
+<div id="account-workspace">
+  <h2>Account, workspaces and metastores</h2>
+  <table>
+    <thead>
+      <tr><th>Level</th><th>What lives here</th><th>Admin role</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Account</td><td>Workspaces, users/groups/service principals (identity federation via SCIM), metastores, billing, network configs</td><td>Account admin</td></tr>
+      <tr><td>Metastore (one per region)</td><td>Catalogs, schemas, tables, views, volumes, functions, models, storage credentials, external locations</td><td>Metastore admin</td></tr>
+      <tr><td>Workspace</td><td>Notebooks, Git folders, jobs, clusters, SQL warehouses, dashboards, secrets scopes</td><td>Workspace admin</td></tr>
+    </tbody>
+  </table>
+  <p>Typical enterprise layout:</p>
+  <ul>
+    <li>Separate workspaces per environment (<code>dev</code>, <code>staging</code>, <code>prod</code>) or per business unit, all attached to the same regional metastore.</li>
+    <li>Catalogs per environment or domain (<code>dev_sales</code>, <code>prod_sales</code>), bound to specific workspaces with <strong>workspace-catalog binding</strong> so dev compute cannot write to prod data.</li>
+    <li>Identities created once at the account level (synced from Entra ID / Okta) and assigned to workspaces.</li>
+    <li>Production jobs run as a <strong>service principal</strong>, never as a human user.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="compute-types">
+  <h2>Compute types</h2>
+  <table>
+    <thead>
+      <tr><th>Compute</th><th>Use for</th><th>Lifecycle</th><th>Notes</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>All-purpose cluster</td><td>Interactive notebooks, exploration, development</td><td>Manually started; auto-terminates when idle</td><td>Highest DBU rate; shared by a team</td></tr>
+      <tr><td>Job cluster</td><td>Scheduled production jobs</td><td>Created for a job run, terminated after</td><td>Cheaper DBU rate, isolated, reproducible</td></tr>
+      <tr><td>Serverless (notebooks, jobs, pipelines)</td><td>Most new workloads</td><td>Seconds to start, fully managed</td><td>No cluster config; Photon on; limited Spark config tuning</td></tr>
+      <tr><td>SQL warehouse (classic, pro, serverless)</td><td>BI, dashboards, SQL ETL, dbt</td><td>Auto-stop, autoscale by clusters</td><td>Photon by default; serverless recommended</td></tr>
+      <tr><td>Instance pool</td><td>Reduce classic startup time</td><td>Keeps idle VMs warm</td><td>You pay cloud VM cost for idle instances, no DBUs</td></tr>
+      <tr><td>Model Serving / Vector Search endpoints</td><td>Real-time inference, agents, RAG</td><td>Managed, scale-to-zero option</td><td>See <a href="/databricks/agentic-ai/">Agentic AI</a></td></tr>
+    </tbody>
+  </table>
+
+  <h3>Cluster anatomy</h3>
+  <ul>
+    <li><strong>Driver node:</strong> runs your notebook / <code>main</code>, the SparkContext/SparkSession, builds plans and schedules tasks. A single point of failure for the job.</li>
+    <li><strong>Worker nodes:</strong> each runs one executor JVM (on Databricks) with N cores = N parallel task slots.</li>
+    <li><strong>Autoscaling:</strong> adds/removes workers between min and max based on pending tasks. Optimized autoscaling scales down aggressively for jobs. Not ideal for Structured Streaming on classic compute (use serverless or enhanced autoscaling in pipelines).</li>
+    <li><strong>Single node:</strong> driver only, for small data, pandas or single-machine ML.</li>
+    <li><strong>Spot instances:</strong> use for workers with "fall back to on-demand"; keep the driver on-demand because losing it fails the job.</li>
+  </ul>
+
+  <h3 id="access-modes">Access modes</h3>
+  <table>
+    <thead>
+      <tr><th>Mode</th><th>Old name</th><th>Who can use</th><th>Language / API support</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Standard</td><td>Shared</td><td>Many users, isolated from each other</td><td>Python, SQL, Scala (recent DBR); no RDD API, no direct <code>sparkContext</code>, restricted local file access</td></tr>
+      <tr><td>Dedicated</td><td>Single user (or assigned group)</td><td>One user or one group</td><td>Full API including RDDs, GPU, ML runtime, R</td></tr>
+      <tr><td>No isolation shared</td><td>—</td><td>Legacy</td><td>Not Unity Catalog compatible; avoid</td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Pitfall:</b> Code that uses <code>sc.parallelize</code>, <code>df.rdd</code>, <code>spark.sparkContext.setLocalProperty</code> or JVM internals fails on standard access mode and on serverless. Prefer the DataFrame API; if you truly need RDDs, use dedicated compute.</div>
+</div>
+
+<hr>
+
+<div id="runtime-photon">
+  <h2>Databricks Runtime and Photon</h2>
+  <p>The Databricks Runtime (DBR) is a curated image: a specific Apache Spark version, Delta Lake, Python, Java/Scala, pre-installed libraries and Databricks-only optimizations.</p>
+  <ul>
+    <li><strong>LTS releases</strong> are supported for about three years; use them for production and upgrade deliberately.</li>
+    <li><strong>ML runtime</strong> adds scikit-learn, XGBoost, PyTorch, MLflow and GPU drivers.</li>
+    <li><strong>Serverless</strong> uses a versionless environment that Databricks upgrades automatically; pin an <em>environment version</em> for dependencies.</li>
+  </ul>
+  <h3>Photon</h3>
+  <p>Photon is a vectorized query engine written in C++ that replaces parts of Spark's JVM execution while keeping the same APIs and plans.</p>
+  <ul>
+    <li><strong>Accelerates:</strong> scans of Parquet/Delta, filters, hash joins, aggregations, sorts, window functions, <code>MERGE</code>/<code>UPDATE</code>/<code>DELETE</code>, writes.</li>
+    <li><strong>Does not accelerate:</strong> Python/Scala UDFs, RDD code, operators it does not support (these fall back to Spark; check the query plan or Spark UI for non-Photon operators).</li>
+    <li><strong>Cost trade-off:</strong> Photon has a higher DBU multiplier; it pays off when queries are scan/join/aggregate heavy and finish proportionally faster.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="cost">
+  <h2>Pricing, DBUs and cost control</h2>
+  <p>Total cost = cloud VM cost (classic only) + DBUs consumed × SKU price. Serverless bundles infrastructure into the DBU price.</p>
+  <ul>
+    <li><strong>SKUs:</strong> Jobs compute is cheaper than all-purpose compute; SQL, DLT/pipelines, serverless and model serving have their own rates.</li>
+    <li><strong>Cluster policies:</strong> restrict instance types, max workers, enforce auto-termination, tags and spot usage; make policies the only way users create clusters.</li>
+    <li><strong>Tags:</strong> custom tags propagate to cloud VMs and to billing for chargeback by team or project.</li>
+    <li><strong>System tables:</strong> <code>system.billing.usage</code> and <code>system.billing.list_prices</code> give DBU usage per job, warehouse, user and tag.</li>
+    <li><strong>Budgets</strong> and budget policies alert on spend and attribute serverless usage.</li>
+  </ul>
+  <pre><code class="language-sql">-- Top 10 most expensive jobs in the last 30 days
+SELECT u.usage_metadata.job_id,
+       SUM(u.usage_quantity * p.pricing.default) AS est_cost_usd
+FROM system.billing.usage u
+JOIN system.billing.list_prices p
+  ON u.sku_name = p.sku_name
+ AND u.usage_start_time >= p.price_start_time
+ AND (p.price_end_time IS NULL OR u.usage_start_time &lt; p.price_end_time)
+WHERE u.usage_date >= current_date() - INTERVAL 30 DAYS
+  AND u.usage_metadata.job_id IS NOT NULL
+GROUP BY 1
+ORDER BY est_cost_usd DESC
+LIMIT 10;</code></pre>
+  <div class="tip-box"><b>Staff-level answer:</b> Cost is an architecture concern. Move interactive work off big all-purpose clusters, run production on job or serverless compute, right-size with the Spark UI (look for idle cores and spill), fix file layout so queries scan less data, and publish a cost dashboard from system tables so each team owns its spend.</div>
+</div>
+
+<hr>
+
+<div id="workspace-features">
+  <h2>Workspace building blocks a data engineer uses daily</h2>
+  <ul>
+    <li><strong>Notebooks:</strong> multi-language (<code>%python</code>, <code>%sql</code>, <code>%scala</code>, <code>%md</code>, <code>%sh</code>, <code>%pip</code>, <code>%run</code>); attach to compute; widgets for parameters.</li>
+    <li><strong>Git folders</strong> (formerly Repos): clone a Git repo into the workspace, branch, commit, pull.</li>
+    <li><strong>Workspace files:</strong> import plain <code>.py</code> modules from notebooks for reusable code.</li>
+    <li><strong>Secrets:</strong> secret scopes (Databricks-backed or Azure Key Vault-backed); read with <code>dbutils.secrets.get(scope, key)</code>; values are redacted in output.</li>
+    <li><strong><code>dbutils</code>:</strong> <code>fs</code>, <code>secrets</code>, <code>widgets</code>, <code>notebook.run</code>, <code>jobs.taskValues</code>.</li>
+    <li><strong>Databricks Connect / CLI / SDK / VS Code extension:</strong> develop locally against remote compute.</li>
+    <li><strong>Databricks Assistant:</strong> AI help for code, SQL and error diagnosis inside the workspace.</li>
+  </ul>
+  <pre><code class="language-python">dbutils.widgets.text("run_date", "2026-01-01")
+run_date = dbutils.widgets.get("run_date")
+
+api_key = dbutils.secrets.get(scope="prod-kv", key="vendor-api-key")   # shown as [REDACTED]
+
+dbutils.fs.ls("/Volumes/main/raw/landing/orders/")</code></pre>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#why-lakehouse">What is a lakehouse and how does it differ from a data lake and a warehouse?</a></li>
+    <li><a href="#control-compute-plane">Explain the control plane and compute plane. Where does customer data live?</a></li>
+    <li><a href="#serverless-vs-classic">How does serverless compute differ from classic compute in networking and billing?</a></li>
+    <li><a href="#account-workspace">How would you lay out workspaces and catalogs for dev, staging and prod?</a></li>
+    <li><a href="#compute-types">All-purpose vs job cluster vs SQL warehouse vs serverless — when do you use each?</a></li>
+    <li><a href="#compute-types">Why keep the driver on-demand when using spot instances?</a></li>
+    <li><a href="#access-modes">What is the difference between standard and dedicated access mode?</a></li>
+    <li><a href="#runtime-photon">What is Photon and when does it not help?</a></li>
+    <li><a href="#cost">What is a DBU? How do you find and reduce the most expensive workloads?</a></li>
+    <li><a href="#workspace-features">How do you manage secrets in Databricks?</a></li>
+  </ol>
+</div>

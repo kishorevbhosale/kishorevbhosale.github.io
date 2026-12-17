@@ -1,0 +1,293 @@
+---
+title: "PostgreSQL vs MySQL Internals – Architecture, Replication, Tuning"
+description: "PostgreSQL and MySQL (InnoDB) internals for senior interviews: process vs thread model, buffer pool, WAL, redo/undo and binlog, doublewrite, VACUUM and bloat, replication and HA, partitioning, JSON, connection pooling, key configuration, backups and PITR, Aurora and RDS, and production troubleshooting queries."
+heading: "PostgreSQL & MySQL Internals"
+nav: "PostgreSQL & MySQL"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>PostgreSQL</strong>: process per connection, heap tables + separate indexes, MVCC with tuple versions in the table, VACUUM, WAL, rich types (JSONB, arrays, ranges), extensions (PostGIS, pgvector, TimescaleDB, Citus).</li>
+    <li><strong>MySQL InnoDB</strong>: thread per connection, clustered index on PK, undo-log MVCC, redo log + binlog (two-phase commit between them), doublewrite buffer.</li>
+    <li>PostgreSQL connections are expensive (a process each, ~5–10 MB) → always use <strong>PgBouncer</strong> or a pool; MySQL handles more connections but still needs pooling.</li>
+    <li>PostgreSQL replication: physical <strong>streaming replication</strong> (WAL) + <strong>logical replication</strong> (publications/subscriptions). MySQL: <strong>binlog</strong> replication (row-based), <strong>GTID</strong>, semi-sync, Group Replication / InnoDB Cluster.</li>
+    <li>Choose PostgreSQL for complex queries, strict SQL, advanced types and extensions; MySQL for simple high-throughput OLTP, mature replication tooling and huge existing ecosystems (Vitess for sharding).</li>
+    <li>Key memory settings: PostgreSQL <code>shared_buffers</code> (~25% RAM) + OS cache, <code>work_mem</code> per sort/hash; MySQL <code>innodb_buffer_pool_size</code> (~60–75% RAM on a dedicated server).</li>
+    <li>Backups: logical (<code>pg_dump</code>, <code>mysqldump</code>) for small/portable; physical (<code>pg_basebackup</code>/pgBackRest, Percona XtraBackup) + WAL/binlog archiving for <strong>point-in-time recovery</strong>.</li>
+    <li>Aurora separates compute from a distributed storage layer (6 copies across 3 AZs); replicas share storage → low lag and fast failover.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="comparison">
+  <h2>Side-by-side comparison</h2>
+  <table>
+    <thead><tr><th>Area</th><th>PostgreSQL</th><th>MySQL (InnoDB)</th></tr></thead>
+    <tbody>
+      <tr><td>Connection model</td><td>Process per connection (postmaster forks backends)</td><td>Thread per connection (thread pool in enterprise/Percona)</td></tr>
+      <tr><td>Table storage</td><td>Heap (unordered) + indexes with TIDs</td><td>Clustered B+tree on PK; secondary indexes store PK</td></tr>
+      <tr><td>MVCC old versions</td><td>In the table (dead tuples)</td><td>Undo log</td></tr>
+      <tr><td>Cleanup</td><td>VACUUM / autovacuum</td><td>Purge threads</td></tr>
+      <tr><td>Default isolation</td><td>READ COMMITTED</td><td>REPEATABLE READ</td></tr>
+      <tr><td>Crash log</td><td>WAL</td><td>Redo log (+ binlog for replication/PITR)</td></tr>
+      <tr><td>Transactional DDL</td><td>Yes</td><td>No (implicit commit; atomic DDL since 8.0)</td></tr>
+      <tr><td>Index types</td><td>B-tree, hash, GIN, GiST, SP-GiST, BRIN, partial, expression, INCLUDE</td><td>B-tree, full-text, spatial (R-tree), functional (8.0.13+), invisible indexes</td></tr>
+      <tr><td>Data types</td><td>JSONB, arrays, ranges, hstore, UUID, inet, custom types, enums</td><td>JSON (binary), spatial, enums</td></tr>
+      <tr><td>Advanced SQL</td><td>CTEs, window functions, <code>LATERAL</code>, <code>MERGE</code> (15+), <code>FILTER</code>, <code>DISTINCT ON</code>, exclusion constraints</td><td>CTEs and window functions (8.0+), <code>LATERAL</code> (8.0.14+), no <code>MERGE</code></td></tr>
+      <tr><td>Replication</td><td>Streaming (physical), logical</td><td>Binlog (row/statement/mixed), GTID, Group Replication</td></tr>
+      <tr><td>Sharding ecosystem</td><td>Citus, partitioning + FDW</td><td>Vitess (YouTube, Slack, PlanetScale)</td></tr>
+      <tr><td>Extensions</td><td>Huge ecosystem (PostGIS, pgvector, TimescaleDB, pg_stat_statements, pg_cron)</td><td>Plugins, limited</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="postgres-architecture">
+  <h2>PostgreSQL architecture</h2>
+  <pre><code class="language-text">client ─▶ postmaster ─fork─▶ backend process (one per connection)
+                                │
+               ┌────────────────┼─────────────────────────┐
+               ▼                ▼                         ▼
+        shared_buffers      WAL buffers               lock tables
+               │                │
+   background writer      WAL writer ─▶ pg_wal/ (16 MB segments) ─▶ archive / replicas (walsender)
+   checkpointer           autovacuum launcher + workers
+   stats / logical replication workers</code></pre>
+  <ul>
+    <li><strong>Pages</strong> are 8 KB. Tables and indexes are files under <code>base/</code>; large values move to <strong>TOAST</strong> tables (compressed, out-of-line &gt; ~2 KB).</li>
+    <li><strong>Checkpoints</strong> flush dirty pages; after a checkpoint, the first change to each page writes a <strong>full page image</strong> into the WAL (protects against torn pages). Frequent checkpoints → WAL volume spikes; tune <code>max_wal_size</code>, <code>checkpoint_timeout</code>.</li>
+    <li><strong>HOT updates</strong> (heap-only tuples): if no indexed column changes and the page has room, the new version stays on the same page without new index entries. Lower <code>fillfactor</code> on update-heavy tables.</li>
+  </ul>
+  <h3 id="vacuum">VACUUM, bloat and wraparound</h3>
+  <ul>
+    <li><code>VACUUM</code> marks dead tuples' space reusable, updates the free space map and visibility map; does not shrink files.</li>
+    <li><code>VACUUM FULL</code> rewrites the table (exclusive lock) — use <code>pg_repack</code> online instead.</li>
+    <li><strong>Autovacuum</strong> triggers at <code>autovacuum_vacuum_threshold + scale_factor × rows</code> dead tuples (default 20%) — far too lazy for big tables; lower the scale factor per table.</li>
+    <li><strong>Transaction ID wraparound</strong>: xids are 32-bit; tuples must be <strong>frozen</strong> before ~2 billion transactions pass, or PostgreSQL stops accepting writes to protect data. Monitor <code>age(datfrozenxid)</code>.</li>
+    <li>Blockers of cleanup: long transactions, idle-in-transaction sessions, abandoned replication slots, <code>hot_standby_feedback</code> from slow replica queries.</li>
+  </ul>
+  <pre><code class="language-sql">-- Tables with most dead tuples and last autovacuum
+SELECT relname, n_live_tup, n_dead_tup, last_autovacuum
+FROM pg_stat_user_tables ORDER BY n_dead_tup DESC LIMIT 10;
+
+-- Per-table autovacuum tuning for a hot table
+ALTER TABLE orders SET (autovacuum_vacuum_scale_factor = 0.02, autovacuum_analyze_scale_factor = 0.01);
+
+-- Wraparound risk
+SELECT datname, age(datfrozenxid) FROM pg_database ORDER BY 2 DESC;</code></pre>
+</div>
+
+<hr>
+
+<div id="innodb-architecture">
+  <h2>MySQL InnoDB architecture</h2>
+  <pre><code class="language-text">                     ┌──────────── Buffer pool (data + index pages, 16 KB, LRU with young/old sublists)
+ SQL layer ─▶ InnoDB ┤             change buffer · adaptive hash index
+ (parser, optimizer, └──────────── Log buffer ─▶ redo log (ib_redo*, circular, crash recovery)
+  binlog)                          undo tablespaces (MVCC + rollback)
+                                   doublewrite buffer ─▶ data files (.ibd per table)</code></pre>
+  <ul>
+    <li><strong>Redo log</strong>: physical changes for crash recovery (InnoDB-level). <strong>Binlog</strong>: logical changes for replication and PITR (server-level).</li>
+    <li><strong>Commit = internal two-phase commit</strong>: prepare in redo → write binlog → commit in redo. Guarantees the binlog and data agree after a crash. With <code>sync_binlog=1</code> and <code>innodb_flush_log_at_trx_commit=1</code> you get full durability.</li>
+    <li><strong>Doublewrite buffer</strong>: pages are written to a doublewrite area first, then to their location — protects against torn (partially written) 16 KB pages.</li>
+    <li><strong>Change buffer</strong>: caches changes to non-unique secondary index pages not in memory and merges later → fewer random reads on write-heavy workloads.</li>
+    <li><strong>Adaptive hash index</strong>: auto-built hash on hot B-tree pages; can become a contention point — sometimes disabled.</li>
+  </ul>
+  <table>
+    <thead><tr><th>Setting</th><th>Safe value</th><th>Fast but risky</th></tr></thead>
+    <tbody>
+      <tr><td><code>innodb_flush_log_at_trx_commit</code></td><td><code>1</code> — fsync redo on every commit</td><td><code>2</code> (write to OS, fsync ~1 s) or <code>0</code></td></tr>
+      <tr><td><code>sync_binlog</code></td><td><code>1</code></td><td><code>0</code> or N</td></tr>
+      <tr><td><code>innodb_buffer_pool_size</code></td><td>60–75% of RAM</td><td>—</td></tr>
+      <tr><td><code>binlog_format</code></td><td><code>ROW</code></td><td><code>STATEMENT</code> (non-deterministic functions break replicas)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="replication-ha">
+  <h2>Replication and high availability</h2>
+  <h3>PostgreSQL</h3>
+  <ul>
+    <li><strong>Streaming replication</strong>: replicas connect to the primary and stream WAL (physical). Hot standbys serve read-only queries. <code>synchronous_standby_names</code> + <code>synchronous_commit</code> control sync behaviour (<code>remote_apply</code> for read-your-writes on replicas).</li>
+    <li><strong>Replication slots</strong> keep WAL until a consumer has received it — an abandoned slot fills the disk. Monitor <code>pg_replication_slots</code>.</li>
+    <li><strong>Logical replication</strong> (<code>CREATE PUBLICATION</code> / <code>SUBSCRIPTION</code>) replicates selected tables across major versions — used for zero-downtime upgrades and CDC (Debezium uses <code>pgoutput</code>).</li>
+    <li><strong>HA</strong>: Patroni + etcd/Consul (leader election, fencing), or managed (RDS Multi-AZ, Aurora, Cloud SQL, Azure Flexible Server).</li>
+  </ul>
+  <h3>MySQL</h3>
+  <ul>
+    <li><strong>Async binlog replication</strong>: replica's IO thread pulls binlog into a relay log; SQL threads apply it (parallel apply by logical clock/writeset in 8.0).</li>
+    <li><strong>GTID</strong> (global transaction ids) make failover and re-pointing replicas simple — no binlog file/position bookkeeping.</li>
+    <li><strong>Semi-synchronous</strong>: commit waits until one replica has the event in its relay log (<code>AFTER_SYNC</code> = lossless).</li>
+    <li><strong>Group Replication / InnoDB Cluster</strong>: Paxos-based, single-primary (recommended) or multi-primary with certification-based conflict detection; MySQL Router for routing.</li>
+    <li>Orchestrator / MHA for topology management; ProxySQL for read/write splitting.</li>
+  </ul>
+  <h3 id="aurora">Amazon Aurora (PostgreSQL and MySQL compatible)</h3>
+  <ul>
+    <li>Compute nodes send only redo/log records to a distributed storage layer; storage materializes pages itself ("the log is the database").</li>
+    <li>6 copies across 3 AZs; write quorum 4/6, read quorum 3/6 → survives losing an AZ plus one more node for reads.</li>
+    <li>Up to 15 replicas sharing the same storage → replica lag typically &lt; 100 ms; failover in ~30 s or less.</li>
+    <li>Global Database for cross-region DR (&lt; 1 s replication), Serverless v2 for autoscaling capacity.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="partitioning">
+  <h2>Table partitioning</h2>
+  <pre><code class="language-sql">-- PostgreSQL declarative partitioning by month
+CREATE TABLE events (
+  event_id   BIGINT,
+  user_id    BIGINT,
+  event_ts   TIMESTAMPTZ NOT NULL,
+  payload    JSONB,
+  PRIMARY KEY (event_id, event_ts)            -- PK must include the partition key
+) PARTITION BY RANGE (event_ts);
+
+CREATE TABLE events_2026_12 PARTITION OF events
+  FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+
+-- Retention: instant, no bloat (vs DELETE of 100M rows)
+ALTER TABLE events DETACH PARTITION events_2026_01 CONCURRENTLY;
+DROP TABLE events_2026_01;
+
+-- MySQL
+CREATE TABLE events (
+  event_id BIGINT NOT NULL, event_ts DATETIME NOT NULL, user_id BIGINT,
+  PRIMARY KEY (event_id, event_ts)
+) PARTITION BY RANGE COLUMNS (event_ts) (
+  PARTITION p2026_11 VALUES LESS THAN ('2026-12-01'),
+  PARTITION p2026_12 VALUES LESS THAN ('2027-01-01')
+);</code></pre>
+  <ul>
+    <li>Benefits: <strong>partition pruning</strong>, cheap retention, smaller indexes per partition, maintenance per partition.</li>
+    <li>Pitfalls: queries without the partition key scan every partition; unique constraints must include the partition key; too many partitions (thousands) slow planning. Automate creation with <code>pg_partman</code> or a scheduled job.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="json">
+  <h2>JSON in relational databases</h2>
+  <pre><code class="language-sql">-- PostgreSQL JSONB
+SELECT payload-&gt;&gt;'sku' AS sku, (payload-&gt;'price')::numeric AS price
+FROM events
+WHERE payload @&gt; '{"type":"purchase"}';              -- GIN index supports @&gt;
+CREATE INDEX idx_events_sku ON events ((payload-&gt;&gt;'sku'));   -- expression index for one key
+
+-- MySQL JSON
+SELECT payload-&gt;&gt;'$.sku' FROM events WHERE payload-&gt;&gt;'$.type' = 'purchase';
+ALTER TABLE events ADD COLUMN sku VARCHAR(40) GENERATED ALWAYS AS (payload-&gt;&gt;'$.sku') STORED,
+                   ADD INDEX idx_sku (sku);</code></pre>
+  <p>Rule: JSON for sparse/variable attributes; real columns for anything filtered, joined, aggregated or constrained frequently.</p>
+</div>
+
+<hr>
+
+<div id="pooling">
+  <h2>Connection pooling</h2>
+  <ul>
+    <li>Application pools (HikariCP) bound connections per instance; with 50 pods × 20 connections = 1,000 PostgreSQL backends → memory and context-switch pressure.</li>
+    <li><strong>PgBouncer</strong> modes: <em>session</em> (1:1, safe), <em>transaction</em> (connection returned after each transaction — best density; breaks session state such as <code>SET</code>, advisory locks, and historically prepared statements), <em>statement</em>.</li>
+    <li>Sizing rule of thumb: active connections ≈ <code>cores × 2</code> + effective spindles; more connections beyond that increase latency, not throughput.</li>
+    <li>Managed: RDS Proxy, Cloud SQL Auth Proxy; MySQL: ProxySQL.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="backup">
+  <h2>Backups and point-in-time recovery</h2>
+  <table>
+    <thead><tr><th>Type</th><th>PostgreSQL</th><th>MySQL</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td>Logical</td><td><code>pg_dump</code> / <code>pg_dumpall</code></td><td><code>mysqldump</code>, <code>mysqlpump</code>, MySQL Shell dump</td><td>Portable, slow restore for large DBs</td></tr>
+      <tr><td>Physical</td><td><code>pg_basebackup</code>, pgBackRest, Barman</td><td>Percona XtraBackup, MySQL Enterprise Backup</td><td>Fast, same major version</td></tr>
+      <tr><td>PITR</td><td>Base backup + archived WAL; <code>recovery_target_time</code></td><td>Full backup + binlogs replayed to a position/time</td><td>Recover to just before the bad <code>DELETE</code></td></tr>
+      <tr><td>Managed</td><td colspan="2">Automated snapshots + log retention (RDS: PITR to any second within retention)</td><td>Test restores regularly</td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Say this in interviews:</b> "A backup you have never restored is not a backup." Define <strong>RPO</strong> (max data loss) and <strong>RTO</strong> (max downtime), and run scheduled restore drills.</div>
+</div>
+
+<hr>
+
+<div id="troubleshooting">
+  <h2>Production troubleshooting queries</h2>
+  <pre><code class="language-sql">-- PostgreSQL: what is running now, and who is blocking whom
+SELECT pid, now() - query_start AS runtime, state, wait_event_type, wait_event, left(query, 80)
+FROM pg_stat_activity
+WHERE state &lt;&gt; 'idle'
+ORDER BY runtime DESC;
+
+SELECT blocked.pid AS blocked_pid, blocking.pid AS blocking_pid, left(blocking.query, 80) AS blocking_query
+FROM pg_stat_activity blocked
+JOIN pg_stat_activity blocking ON blocking.pid = ANY (pg_blocking_pids(blocked.pid));
+
+-- Top queries by total time (needs pg_stat_statements)
+SELECT left(query, 80), calls, round(total_exec_time) AS total_ms, round(mean_exec_time, 1) AS mean_ms
+FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 10;
+
+-- Unused indexes
+SELECT relname, indexrelname, idx_scan, pg_size_pretty(pg_relation_size(indexrelid))
+FROM pg_stat_user_indexes WHERE idx_scan = 0 ORDER BY pg_relation_size(indexrelid) DESC;
+
+-- Cache hit ratio (aim &gt; 99% for OLTP)
+SELECT sum(blks_hit) * 100.0 / NULLIF(sum(blks_hit) + sum(blks_read), 0) FROM pg_stat_database;
+
+SELECT pg_cancel_backend(12345);     -- cancel query
+SELECT pg_terminate_backend(12345);  -- kill connection</code></pre>
+  <pre><code class="language-sql">-- MySQL
+SHOW FULL PROCESSLIST;
+SHOW ENGINE INNODB STATUS\G                                   -- latest deadlock, history list length
+SELECT * FROM performance_schema.data_lock_waits;              -- 8.0 lock waits
+SELECT * FROM sys.statement_analysis ORDER BY total_latency DESC LIMIT 10;
+SELECT * FROM sys.schema_unused_indexes;
+SHOW REPLICA STATUS\G                                          -- Seconds_Behind_Source
+KILL QUERY 12345;</code></pre>
+  <table>
+    <thead><tr><th>Symptom</th><th>Likely cause</th><th>Action</th></tr></thead>
+    <tbody>
+      <tr><td>Sudden CPU spike</td><td>Plan change, missing index, new deploy query</td><td><code>pg_stat_statements</code> diff, <code>EXPLAIN</code>, <code>ANALYZE</code></td></tr>
+      <tr><td>Many queries waiting on locks</td><td>Long transaction or DDL waiting on a lock queue</td><td>Find the blocking pid; set <code>lock_timeout</code> for DDL</td></tr>
+      <tr><td>Disk filling quickly (PostgreSQL)</td><td>Inactive replication slot, WAL archiving failing, bloat</td><td>Check <code>pg_replication_slots</code>, archiver status</td></tr>
+      <tr><td>Replica lag growing</td><td>Heavy write burst, long replica queries, single-threaded apply</td><td>Batch writes, parallel apply, bigger replica</td></tr>
+      <tr><td>"Too many connections"</td><td>No pooling, connection leak</td><td>PgBouncer/RDS Proxy, fix leaks, timeouts</td></tr>
+      <tr><td>Queries slow down over weeks</td><td>Bloat, stale stats, growing data beyond memory</td><td>Autovacuum tuning, partitioning, archive</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="choose">
+  <h2>PostgreSQL or MySQL?</h2>
+  <ul>
+    <li><strong>PostgreSQL</strong> when you need complex analytics-style SQL, strict correctness, JSONB with indexing, geospatial (PostGIS), vector search (pgvector), range/exclusion constraints, or extensibility. It is the default choice for most new projects.</li>
+    <li><strong>MySQL</strong> when the workload is simple high-volume OLTP, the team has MySQL expertise, you need Vitess-style horizontal sharding, or the ecosystem (WordPress, legacy apps) requires it.</li>
+    <li>Either works for most applications — the deciding factors are team skills, managed service availability, extensions and operational tooling.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#comparison">Key architectural differences between PostgreSQL and MySQL?</a></li>
+    <li><a href="#postgres-architecture">Why does PostgreSQL need a connection pooler?</a></li>
+    <li><a href="#vacuum">What is VACUUM? What is bloat? What is transaction ID wraparound?</a></li>
+    <li><a href="#postgres-architecture">What is a HOT update and how does fillfactor help?</a></li>
+    <li><a href="#innodb-architecture">Redo log vs undo log vs binlog. Why does MySQL use two-phase commit internally?</a></li>
+    <li><a href="#innodb-architecture">What is the doublewrite buffer?</a></li>
+    <li><a href="#replication-ha">Streaming vs logical replication in PostgreSQL. What is a replication slot risk?</a></li>
+    <li><a href="#replication-ha">What is GTID? Semi-sync replication?</a></li>
+    <li><a href="#aurora">How is Aurora different from RDS PostgreSQL/MySQL?</a></li>
+    <li><a href="#partitioning">When would you partition a table? What are the pitfalls?</a></li>
+    <li><a href="#backup">How do you do point-in-time recovery? Define RPO and RTO.</a></li>
+    <li><a href="#troubleshooting">Production is slow — which system views do you check first?</a></li>
+  </ol>
+</div>

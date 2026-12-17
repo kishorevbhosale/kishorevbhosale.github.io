@@ -1,0 +1,235 @@
+---
+title: "Structured Streaming on Databricks – Checkpoints, Watermarks, State"
+description: "Structured Streaming interview guide: micro-batch model, triggers, checkpoints and exactly-once, output modes, watermarks and late data, stateful aggregations, stream-stream joins, foreachBatch upserts, RocksDB state, real-time mode and monitoring."
+heading: "Structured Streaming on Databricks"
+nav: "Structured Streaming"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>A stream is an <strong>unbounded table</strong>; each trigger runs an incremental query over new data (micro-batch).</li>
+    <li>Triggers: default (next batch as soon as previous finishes), <code>processingTime="1 minute"</code>, <code>availableNow=True</code> (process everything available, then stop), continuous / real-time mode for sub-second latency.</li>
+    <li><strong>Checkpoint</strong> stores source offsets, commit log and state. Exactly-once = replayable source + checkpoint + idempotent sink (Delta).</li>
+    <li>Output modes: <strong>append</strong> (only new final rows), <strong>update</strong> (changed rows), <strong>complete</strong> (whole result each batch).</li>
+    <li><strong>Watermark</strong> = max event time seen − threshold; bounds state and decides when windows are final and late data is dropped.</li>
+    <li>Stateful ops: windowed aggregations, <code>dropDuplicatesWithinWatermark</code>, stream-stream joins, <code>transformWithState</code> (arbitrary state).</li>
+    <li><strong>RocksDB state store</strong> keeps large state on local disk instead of JVM heap; enable changelog checkpointing.</li>
+    <li><code>foreachBatch</code> gives a normal DataFrame per micro-batch → MERGE upserts, multiple sinks. Make it idempotent.</li>
+    <li>Streaming from a Delta table supports appends only; use <code>skipChangeCommits</code> or Change Data Feed for upstream updates/deletes.</li>
+    <li>Changing a query (new aggregation keys, new stateful operator) may be incompatible with the existing checkpoint → new checkpoint + backfill.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="model">
+  <h2>The programming model</h2>
+  <pre><code class="language-python">events = (spark.readStream.table("prod.bronze.clicks")          # source
+            .filter("event_type = 'click'"))                       # same DataFrame API as batch
+
+(events.writeStream
+   .format("delta")
+   .outputMode("append")
+   .option("checkpointLocation", "/Volumes/prod/silver/checkpoints/clicks")
+   .trigger(processingTime="1 minute")
+   .toTable("prod.silver.clicks"))                                 # sink</code></pre>
+  <p>Each micro-batch: (1) ask the source for the latest available offset, (2) write the planned offset range to the <strong>offsets log</strong> (write-ahead), (3) process the range, (4) commit the sink write, (5) write the batch id to the <strong>commits log</strong>. On restart Spark compares the logs and re-runs the last uncommitted batch with the same offsets.</p>
+  <pre><code class="language-text">checkpoint/
+├── metadata          query id
+├── offsets/          batch N → planned source offsets (write-ahead log)
+├── commits/          batch N completed
+├── sources/          source-specific metadata (e.g. Auto Loader file state)
+└── state/            state store files per operator / partition</code></pre>
+  <h3 id="exactly-once">Exactly-once = three ingredients</h3>
+  <ul>
+    <li><strong>Replayable source:</strong> Kafka offsets, Delta table versions, or Auto Loader's tracked file list let Spark re-read exactly the same data for a batch.</li>
+    <li><strong>Checkpoint (write-ahead log):</strong> offsets are recorded <em>before</em> processing and the commit <em>after</em>, so on restart Spark knows which batch to redo and with which offsets.</li>
+    <li><strong>Idempotent or transactional sink:</strong> Delta commits a batch atomically and records the query id and batch id, so a replayed batch is not written twice.</li>
+  </ul>
+  <p>Remove any one ingredient and you get at-least-once (duplicates) or at-most-once (loss). Custom sinks in <code>foreachBatch</code> must provide idempotency themselves (see <a href="#foreachbatch">foreachBatch</a>).</p>
+  <div class="warn-box"><b>Pitfall:</b> Deleting the checkpoint to "fix" a stream re-processes from the starting offsets (duplicates) or skips data. Treat checkpoints as production state: keep them on durable storage (a UC volume), one per query, never shared.</div>
+</div>
+
+<hr>
+
+<div id="triggers">
+  <h2>Triggers and latency vs cost</h2>
+  <table>
+    <thead><tr><th>Trigger</th><th>Behavior</th><th>Use case</th></tr></thead>
+    <tbody>
+      <tr><td>Default (unspecified)</td><td>Back-to-back micro-batches</td><td>Lowest micro-batch latency, always-on compute</td></tr>
+      <tr><td><code>processingTime="5 minutes"</code></td><td>Fixed interval</td><td>Bound file sizes and cost on always-on streams</td></tr>
+      <tr><td><code>availableNow=True</code></td><td>Processes all available data in multiple batches (respects rate limits), then stops</td><td>Scheduled incremental ETL — the most common production pattern</td></tr>
+      <tr><td><code>once=True</code></td><td>One batch then stop</td><td>Deprecated; use availableNow</td></tr>
+      <tr><td>Real-time mode</td><td>Long-running tasks, record-at-a-time, millisecond latency</td><td>Fraud detection, personalization, operational alerting</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Staff-level framing:</b> Most "real-time" business requirements are actually 5–15 minutes. A streaming query with <code>availableNow</code> scheduled every 10 minutes on a job cluster gives incremental, exactly-once processing at batch cost. Switch the trigger to continuous only when the SLA truly requires it — the code stays the same.</div>
+</div>
+
+<hr>
+
+<div id="output-modes">
+  <h2>Output modes</h2>
+  <table>
+    <thead><tr><th>Mode</th><th>Emits</th><th>Allowed with</th></tr></thead>
+    <tbody>
+      <tr><td>Append</td><td>Only rows that will never change</td><td>Stateless queries; aggregations only with a watermark (emitted when the window closes)</td></tr>
+      <tr><td>Update</td><td>Rows changed since the last trigger</td><td>Aggregations; sink must support upserts (use foreachBatch + MERGE for Delta)</td></tr>
+      <tr><td>Complete</td><td>Entire result table each trigger</td><td>Aggregations only; small result sets (dashboards)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="watermarks">
+  <h2>Event time, windows and watermarks</h2>
+  <pre><code class="language-python">from pyspark.sql import functions as F
+
+agg = (spark.readStream.table("prod.silver.sensor_readings")
+         .withWatermark("event_ts", "10 minutes")                     # tolerate 10 min lateness
+         .groupBy(F.window("event_ts", "5 minutes"), "device_id")     # tumbling window
+         .agg(F.avg("temp").alias("avg_temp"), F.count("*").alias("n")))
+
+(agg.writeStream.outputMode("append")
+    .option("checkpointLocation", ckpt)
+    .toTable("prod.gold.device_5min"))</code></pre>
+  <ul>
+    <li><strong>Watermark</strong> = <code>max(event_ts seen) − 10 minutes</code>. A window [12:00, 12:05) is finalized and emitted (append mode) once the watermark passes 12:05.</li>
+    <li>Records older than the watermark may be dropped; state for closed windows is purged — this is what keeps state bounded.</li>
+    <li>Window types: tumbling (<code>window(ts, "5 min")</code>), sliding (<code>window(ts, "10 min", "5 min")</code>), session (<code>session_window(ts, "30 min")</code>).</li>
+    <li>With multiple input streams, the global watermark uses the minimum by default (<code>spark.sql.streaming.multipleWatermarkPolicy</code>).</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> An aggregation <em>without</em> a watermark keeps state forever and eventually slows down or OOMs. A watermark that is too short drops legitimate late events silently; send late data to a side table if completeness matters.</div>
+</div>
+
+<hr>
+
+<div id="stateful">
+  <h2>Stateful processing</h2>
+  <h3>Deduplication</h3>
+  <pre><code class="language-python">deduped = (stream.withWatermark("event_ts", "1 hour")
+                 .dropDuplicatesWithinWatermark(["event_id"]))   # bounded state</code></pre>
+  <h3>Stream-stream joins</h3>
+  <pre><code class="language-python">impressions = spark.readStream.table("prod.silver.impressions").withWatermark("imp_ts", "2 hours")
+clicks      = spark.readStream.table("prod.silver.clicks").withWatermark("click_ts", "3 hours")
+
+joined = impressions.join(
+    clicks,
+    F.expr("""
+      clicks.ad_id = impressions.ad_id AND
+      click_ts BETWEEN imp_ts AND imp_ts + INTERVAL 1 HOUR
+    """),
+    "leftOuter")       # outer joins REQUIRE watermarks + time-range condition</code></pre>
+  <p>Requirements and rules for stream-stream joins:</p>
+  <ul>
+    <li><strong>Inner joins</strong> work without watermarks, but then state for both sides is kept forever; add watermarks and a time constraint to bound it.</li>
+    <li><strong>Outer joins (left/right/full) require</strong> a watermark on the side(s) whose unmatched rows must be emitted, typically both, <em>and</em> an event-time range condition in the join (e.g. <code>click_ts BETWEEN imp_ts AND imp_ts + INTERVAL 1 HOUR</code>). Without them Spark cannot know when a row will never match, so the query is rejected.</li>
+    <li><strong>Unmatched rows are emitted late:</strong> a NULL-padded outer result appears only after the watermark passes the end of the time range, so output latency ≈ watermark delay + join window.</li>
+    <li>Joins are supported in <strong>append</strong> output mode only.</li>
+  </ul>
+  <ul>
+    <li><strong>Stream-static joins</strong> (stream joined with a Delta table) are stateless; the static side is re-read each micro-batch, so dimension updates are picked up.</li>
+    <li><strong>Arbitrary state:</strong> <code>transformWithState</code> / <code>transformWithStateInPandas</code> (newer API with timers, TTL, multiple state variables) replaces <code>flatMapGroupsWithState</code> / <code>applyInPandasWithState</code>.</li>
+  </ul>
+  <h3>State store</h3>
+  <pre><code class="language-python">spark.conf.set("spark.sql.streaming.stateStore.providerClass",
+               "com.databricks.sql.streaming.state.RocksDBStateStoreProvider")
+spark.conf.set("spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled", "true")</code></pre>
+  <p>The default HDFS-backed store keeps state in executor memory (GC pressure, OOM). RocksDB keeps it on local disk with an in-memory cache, and changelog checkpointing uploads only deltas each batch. Shuffle partition count is fixed in the checkpoint for stateful queries — choose it before first run.</p>
+</div>
+
+<hr>
+
+<div id="foreachbatch">
+  <h2>foreachBatch: upserts and multiple sinks</h2>
+  <pre><code class="language-python">from delta.tables import DeltaTable
+
+def upsert_to_silver(batch_df, batch_id):
+    latest = (batch_df
+              .withColumn("rn", F.row_number().over(
+                  Window.partitionBy("order_id").orderBy(F.col("updated_at").desc())))
+              .filter("rn = 1").drop("rn"))                  # dedupe within the micro-batch
+
+    (DeltaTable.forName(batch_df.sparkSession, "prod.silver.orders").alias("t")
+       .merge(latest.alias("s"), "t.order_id = s.order_id")
+       .whenMatchedUpdateAll(condition="s.updated_at > t.updated_at")
+       .whenNotMatchedInsertAll()
+       .execute())
+
+(spark.readStream.table("prod.bronze.orders_cdc")
+   .writeStream
+   .foreachBatch(upsert_to_silver)
+   .option("checkpointLocation", "/Volumes/prod/silver/checkpoints/orders_upsert")
+   .trigger(availableNow=True)
+   .start())</code></pre>
+  <ul>
+    <li>foreachBatch is <strong>at-least-once</strong>: a failed batch is re-run with the same <code>batch_id</code>. MERGE with an ordering guard is naturally idempotent.</li>
+    <li>For appends to multiple tables, use Delta idempotent writes: <code>.option("txnAppId", query_id).option("txnVersion", batch_id)</code> so a replayed batch is skipped.</li>
+    <li>Use <code>batch_df.sparkSession</code>, not the global <code>spark</code>, inside the function (required on Spark Connect / serverless).</li>
+    <li>Cache <code>batch_df</code> if you write it to several sinks, and unpersist at the end.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="delta-source">
+  <h2>Delta as a streaming source</h2>
+  <ul>
+    <li>Reads new <code>add</code> files committed since the last processed version.</li>
+    <li>Rate limits: <code>maxFilesPerTrigger</code> (default 1000), <code>maxBytesPerTrigger</code>.</li>
+    <li>Start position: <code>startingVersion</code> or <code>startingTimestamp</code> (first run only).</li>
+    <li>Upstream UPDATE/DELETE/MERGE/OVERWRITE breaks an append-only stream. Options: <code>skipChangeCommits=true</code> (ignore them), read the <strong>Change Data Feed</strong> (<code>readChangeFeed=true</code>), or use materialized views that handle changes.</li>
+    <li>Upstream OPTIMIZE commits are <code>dataChange=false</code> and are ignored by the stream.</li>
+    <li>Schema changes upstream (column rename/drop with column mapping) require <code>schemaTrackingLocation</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="monitoring">
+  <h2>Monitoring and operating streams</h2>
+  <pre><code class="language-python">q = spark.streams.active[0]
+q.status            # isDataAvailable, isTriggerActive, message
+q.lastProgress      # batchId, numInputRows, inputRowsPerSecond, processedRowsPerSecond,
+                    # durationMs (addBatch, latestOffset, queryPlanning), stateOperators, sources
+
+from pyspark.sql.streaming import StreamingQueryListener   # push metrics to Datadog/Prometheus</code></pre>
+  <ul>
+    <li><strong>Healthy stream:</strong> <code>processedRowsPerSecond</code> ≥ <code>inputRowsPerSecond</code>; batch duration below the trigger interval.</li>
+    <li><strong>Falling behind:</strong> growing Kafka lag / <code>numFilesOutstanding</code> / <code>numBytesOutstanding</code> backlog metrics.</li>
+    <li><strong>State growth:</strong> <code>stateOperators.numRowsTotal</code> and memory used increasing without bound → missing or too-long watermark.</li>
+    <li>The Spark UI "Structured Streaming" tab shows per-batch charts.</li>
+    <li>Run production streams as jobs with retries (unlimited retries for continuous streams) and alerts on failures and duration.</li>
+  </ul>
+  <h3>Query changes and checkpoint compatibility</h3>
+  <table>
+    <thead><tr><th>Change</th><th>Compatible with existing checkpoint?</th></tr></thead>
+    <tbody>
+      <tr><td>Add/remove filters, projections (stateless)</td><td>Yes</td></tr>
+      <tr><td>Change trigger interval, rate limits</td><td>Yes</td></tr>
+      <tr><td>Change source (different topic/table)</td><td>No</td></tr>
+      <tr><td>Change grouping keys, add/remove stateful operators, change watermark column</td><td>No — new checkpoint and backfill</td></tr>
+      <tr><td>Change shuffle partitions for a stateful query</td><td>No (fixed in checkpoint)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#exactly-once">How does Structured Streaming achieve exactly-once? What is in the checkpoint?</a></li>
+    <li><a href="#triggers">Compare the trigger types. Why is availableNow popular?</a></li>
+    <li><a href="#output-modes">Append vs update vs complete output modes.</a></li>
+    <li><a href="#watermarks">What is a watermark? What happens to late data?</a></li>
+    <li><a href="#stateful">How do you deduplicate a stream without unbounded state?</a></li>
+    <li><a href="#stateful">What are the requirements for a stream-stream outer join?</a></li>
+    <li><a href="#stateful">Why use the RocksDB state store?</a></li>
+    <li><a href="#foreachbatch">How do you upsert a stream into Delta idempotently?</a></li>
+    <li><a href="#delta-source">My stream from a Delta table failed after someone ran a DELETE upstream — why and how to fix?</a></li>
+    <li><a href="#monitoring">How do you detect that a stream is falling behind? Which query changes need a new checkpoint?</a></li>
+  </ol>
+</div>

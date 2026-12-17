@@ -1,0 +1,262 @@
+---
+title: "Databricks Data Ingestion – Auto Loader, COPY INTO, Kafka, JDBC"
+description: "Databricks data ingestion interview guide: Auto Loader directory listing vs file notifications, schema inference and evolution, rescued data, COPY INTO, read_files, Lakeflow Connect, Kafka, JDBC parallel reads, CDC sources and idempotent ingestion."
+heading: "Data Ingestion on Databricks"
+nav: "Data Ingestion"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Auto Loader</strong> (<code>cloudFiles</code>) incrementally ingests new files from cloud storage with exactly-once guarantees, tracking processed files in RocksDB inside the checkpoint.</li>
+    <li>File discovery: <strong>directory listing</strong> (default, simple) or <strong>file notifications / file events</strong> (queue-based, scales to millions of files).</li>
+    <li>Schema: inferred from a sample, stored in <code>cloudFiles.schemaLocation</code>; evolution modes <code>addNewColumns</code> (default), <code>rescue</code>, <code>failOnNewColumns</code>, <code>none</code>.</li>
+    <li><code>_rescued_data</code> captures fields that do not match the schema (type mismatch, case mismatch, new columns in rescue mode) instead of dropping them.</li>
+    <li><strong>COPY INTO</strong>: idempotent SQL batch load; skips already-loaded files; good for thousands of files, not millions.</li>
+    <li><code>read_files()</code>: SQL table-valued function to query files directly; combined with streaming tables it uses Auto Loader.</li>
+    <li><strong>Lakeflow Connect</strong>: managed connectors for SaaS (Salesforce, Workday, ServiceNow, Google Analytics) and databases (SQL Server, Postgres, MySQL, Oracle) with incremental CDC.</li>
+    <li><strong>Kafka / Event Hubs / Kinesis / Pub/Sub</strong>: Structured Streaming sources; land raw bytes in bronze, parse downstream.</li>
+    <li><strong>JDBC</strong>: parallelize with <code>partitionColumn</code>, <code>lowerBound</code>, <code>upperBound</code>, <code>numPartitions</code>; push queries down; never one giant single-threaded read.</li>
+    <li>Bronze should be append-only, raw and replayable, with ingestion metadata (<code>_metadata.file_path</code>, <code>_ingest_ts</code>).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="options">
+  <h2>Choosing an ingestion method</h2>
+  <table>
+    <thead><tr><th>Source</th><th>Recommended tool</th><th>Why</th></tr></thead>
+    <tbody>
+      <tr><td>Files arriving continuously in S3/ADLS/GCS</td><td>Auto Loader (in a pipeline or job)</td><td>Incremental, scalable, schema evolution, exactly-once</td></tr>
+      <tr><td>Occasional batch file drops (thousands of files)</td><td>COPY INTO or Auto Loader with <code>availableNow</code></td><td>Simple, idempotent SQL</td></tr>
+      <tr><td>SaaS apps (Salesforce, Workday)</td><td>Lakeflow Connect managed connector</td><td>No code, handles APIs, incremental sync, schema changes</td></tr>
+      <tr><td>OLTP database CDC</td><td>Lakeflow Connect database connector, or Debezium → Kafka → streaming</td><td>Log-based CDC, low source impact</td></tr>
+      <tr><td>Event streams</td><td>Structured Streaming Kafka/Kinesis/Event Hubs source</td><td>Low latency, offsets in checkpoint</td></tr>
+      <tr><td>One-off / small reference data</td><td>UI upload to a table or volume, <code>CREATE TABLE AS SELECT * FROM read_files(...)</code></td><td>Fast</td></tr>
+      <tr><td>Query in place, no copy</td><td>Lakehouse Federation</td><td>Ad-hoc access to external DBs</td></tr>
+      <tr><td>Partner tools (Fivetran, Airbyte, Informatica)</td><td>Partner Connect</td><td>When the org already standardized on them</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="auto-loader">
+  <h2>Auto Loader</h2>
+  <pre><code class="language-python">checkpoint = "/Volumes/prod/bronze/checkpoints/orders"
+
+(spark.readStream
+   .format("cloudFiles")
+   .option("cloudFiles.format", "json")
+   .option("cloudFiles.schemaLocation", checkpoint)          # where inferred schema versions are stored
+   .option("cloudFiles.inferColumnTypes", "true")            # otherwise JSON/CSV columns become strings
+   .option("cloudFiles.schemaHints", "amount DECIMAL(18,2), order_ts TIMESTAMP")
+   .option("cloudFiles.schemaEvolutionMode", "addNewColumns")
+   .option("cloudFiles.maxFilesPerTrigger", 1000)            # rate limiting
+   .load("/Volumes/prod/bronze/landing/orders/")
+   .selectExpr("*",
+               "_metadata.file_path AS _source_file",
+               "_metadata.file_modification_time AS _file_mtime",
+               "current_timestamp() AS _ingest_ts")
+ .writeStream
+   .option("checkpointLocation", checkpoint)
+   .option("mergeSchema", "true")
+   .trigger(availableNow=True)                               # process backlog then stop (cheap "incremental batch")
+   .toTable("prod.bronze.orders_raw"))</code></pre>
+
+  <h3 id="exactly-once">How Auto Loader guarantees exactly-once</h3>
+  <ol>
+    <li>Each discovered file path is recorded in a <strong>RocksDB key-value store inside the checkpoint</strong> (<code>sources/</code> directory), so a file is never picked up twice, even if it is listed again or a notification is duplicated.</li>
+    <li>Like every Structured Streaming source, the file set for each micro-batch is written to the <strong>offsets log</strong> before processing; after a crash the same batch is replayed with the same files.</li>
+    <li>The Delta sink commits each batch atomically and records the batch id, so a replayed batch does not write twice.</li>
+  </ol>
+  <p>Together: deduplicated file tracking + replayable batches + transactional sink = each file's data lands exactly once. Consequences: keep one checkpoint per stream, never copy or delete it, and remember that overwriting a file with the same name is not treated as new unless <code>cloudFiles.allowOverwrites</code> is set.</p>
+
+  <h3>File discovery modes</h3>
+  <table>
+    <thead><tr><th>Mode</th><th>How</th><th>When</th></tr></thead>
+    <tbody>
+      <tr><td>Directory listing</td><td>Lists the input path each micro-batch (incremental listing for lexically ordered paths)</td><td>Default; small-to-medium directories; no extra cloud setup</td></tr>
+      <tr><td>File notification (<code>cloudFiles.useNotifications</code>)</td><td>Auto Loader sets up SNS+SQS / Event Grid+Queue / Pub/Sub and reads events</td><td>Very large directories, high file arrival rate</td></tr>
+      <tr><td>Managed file events (<code>cloudFiles.useManagedFileEvents</code>)</td><td>File events configured once on the UC external location and shared by all streams</td><td>Recommended modern option at scale; fewer cloud resources per stream</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="schema-evolution">Schema inference and evolution</h3>
+  <table>
+    <thead><tr><th><code>schemaEvolutionMode</code></th><th>Behavior when a new column appears</th></tr></thead>
+    <tbody>
+      <tr><td><code>addNewColumns</code> (default)</td><td>Stream fails with <code>UnknownFieldException</code>, schema is updated in schemaLocation; on restart the new column is included. Run under a job with retries.</td></tr>
+      <tr><td><code>rescue</code></td><td>Schema never changes; new fields go into <code>_rescued_data</code>; stream does not fail.</td></tr>
+      <tr><td><code>failOnNewColumns</code></td><td>Stream fails until you update schema manually.</td></tr>
+      <tr><td><code>none</code></td><td>New columns ignored (unless rescued data column is set).</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Type changes are never evolved automatically</strong>; mismatched values land in <code>_rescued_data</code> as JSON. Monitor it: a non-null rescued column is an early warning of upstream contract changes.</li>
+    <li>Schema hints pin the types you care about while letting the rest be inferred.</li>
+    <li>For CSV/JSON without <code>inferColumnTypes</code>, everything is inferred as <code>STRING</code> — a safe bronze choice; cast in silver.</li>
+  </ul>
+  <div class="tip-box"><b>Interview tip:</b> "Why does my Auto Loader stream fail every time a new column arrives?" — that is the designed behavior of <code>addNewColumns</code>. The fix is to run the stream in a job with automatic retries (or in Lakeflow pipelines, which restart automatically), not to switch off evolution.</div>
+
+  <h3>Other important options</h3>
+  <ul>
+    <li><code>cloudFiles.includeExistingFiles</code> (default true): whether to backfill files already present at first start.</li>
+    <li><code>cloudFiles.backfillInterval</code>: periodic full listing to catch files missed by notifications.</li>
+    <li><code>cloudFiles.maxBytesPerTrigger</code>: soft limit on data per micro-batch.</li>
+    <li><code>cloudFiles.cleanSource</code>: move or delete processed source files after a retention period.</li>
+    <li><code>pathGlobFilter</code>, <code>recursiveFileLookup</code>, and <code>modifiedAfter</code> for selecting files.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="copy-into">
+  <h2>COPY INTO and read_files</h2>
+  <pre><code class="language-sql">CREATE TABLE IF NOT EXISTS prod.bronze.customers_raw;     -- schemaless placeholder
+
+COPY INTO prod.bronze.customers_raw
+FROM (
+  SELECT *, _metadata.file_path AS _source_file, current_timestamp() AS _ingest_ts
+  FROM '/Volumes/prod/bronze/landing/customers/'
+)
+FILEFORMAT = CSV
+PATTERN = '*.csv'
+FORMAT_OPTIONS ('header' = 'true', 'inferSchema' = 'true')
+COPY_OPTIONS ('mergeSchema' = 'true');
+-- Re-running loads only new files; use COPY_OPTIONS ('force' = 'true') to reload.
+
+-- Ad-hoc exploration
+SELECT * FROM read_files('/Volumes/prod/bronze/landing/customers/', format => 'csv', header => true) LIMIT 100;
+
+-- Streaming table in SQL (Auto Loader under the hood)
+CREATE OR REFRESH STREAMING TABLE prod.bronze.events_raw
+AS SELECT * FROM STREAM read_files('/Volumes/prod/bronze/landing/events/', format => 'json');</code></pre>
+  <table>
+    <thead><tr><th>Aspect</th><th>COPY INTO</th><th>Auto Loader</th></tr></thead>
+    <tbody>
+      <tr><td>Interface</td><td>SQL command</td><td>Structured Streaming / pipelines / <code>read_files</code></td></tr>
+      <tr><td>Scale</td><td>Thousands of files per run</td><td>Millions of files, continuous</td></tr>
+      <tr><td>State tracking</td><td>Loaded-file metadata in the target table</td><td>RocksDB in checkpoint</td></tr>
+      <tr><td>Schema evolution</td><td>mergeSchema</td><td>Rich evolution modes + rescued data</td></tr>
+      <tr><td>Latency</td><td>Scheduled batch</td><td>Seconds to scheduled</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="kafka">
+  <h2>Streaming sources: Kafka, Event Hubs, Kinesis</h2>
+  <pre><code class="language-python">raw = (spark.readStream.format("kafka")
+         .option("kafka.bootstrap.servers", dbutils.secrets.get("kv", "kafka-brokers"))
+         .option("subscribe", "orders")
+         .option("startingOffsets", "earliest")
+         .option("maxOffsetsPerTrigger", 500_000)
+         .option("kafka.security.protocol", "SASL_SSL")
+         .option("kafka.sasl.mechanism", "PLAIN")
+         .option("kafka.sasl.jaas.config", jaas_config)
+         .load())
+
+bronze = raw.selectExpr("CAST(key AS STRING) AS key",
+                        "CAST(value AS STRING) AS value",    # keep raw payload in bronze
+                        "topic", "partition", "offset", "timestamp AS kafka_ts",
+                        "current_timestamp() AS _ingest_ts")
+
+(bronze.writeStream
+   .option("checkpointLocation", "/Volumes/prod/bronze/checkpoints/orders_kafka")
+   .trigger(processingTime="30 seconds")
+   .toTable("prod.bronze.orders_kafka"))</code></pre>
+  <ul>
+    <li>Offsets are tracked in the Spark checkpoint, not in Kafka consumer groups.</li>
+    <li>Kafka message keys give per-key ordering only within a Kafka partition.</li>
+    <li>Parse Avro/Protobuf with <code>from_avro</code>/<code>from_protobuf</code> and a schema registry.</li>
+    <li>Azure Event Hubs exposes a Kafka-compatible endpoint, so the same Kafka source works.</li>
+    <li>If the topic's retention expires before the stream catches up, the stream fails with offsets out of range (<code>failOnDataLoss</code>).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="jdbc">
+  <h2>JDBC and database sources</h2>
+  <pre><code class="language-python">df = (spark.read.format("jdbc")
+        .option("url", "jdbc:postgresql://orders-db:5432/orders")
+        .option("dbtable", "(SELECT * FROM orders WHERE updated_at >= '2026-12-16') q")   # pushdown
+        .option("user", dbutils.secrets.get("kv", "pg-user"))
+        .option("password", dbutils.secrets.get("kv", "pg-pwd"))
+        .option("partitionColumn", "order_id")       # numeric/date column, evenly distributed
+        .option("lowerBound", 1).option("upperBound", 50_000_000)
+        .option("numPartitions", 16)                # 16 parallel connections — mind source DB limits
+        .option("fetchsize", 10_000)
+        .load())</code></pre>
+  <ul>
+    <li>Without partition options, the read uses <strong>one connection and one task</strong> — the most common reason for slow JDBC ingestion.</li>
+    <li><code>lowerBound</code>/<code>upperBound</code> only define stride; they do not filter rows.</li>
+    <li>Prefer reading from a replica; incremental loads with a high-watermark column (<code>updated_at</code>) stored in a control table.</li>
+    <li>For true CDC (including deletes), use log-based CDC (Lakeflow Connect, Debezium) rather than timestamp polling, which misses hard deletes.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="lakeflow-connect">
+  <h2>Lakeflow Connect</h2>
+  <ul>
+    <li><strong>Managed connectors</strong> for SaaS and databases, created from the UI, API or bundles, governed by Unity Catalog connections.</li>
+    <li>Database connectors use an <strong>ingestion gateway</strong> (runs near the source, reads change logs/CDC) plus a serverless <strong>ingestion pipeline</strong> that applies changes into streaming tables.</li>
+    <li>Produce SCD Type 1 or Type 2 targets; handle schema changes and incremental syncs.</li>
+    <li><strong>Zerobus Ingest</strong> lets applications push events directly into Delta tables over an API, without running a message bus.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> Databricks product names change often (Delta Live Tables → Lakeflow Declarative Pipelines; Workflows → Lakeflow Jobs). In interviews, name the capability first ("managed CDC connector") and the product second.</div>
+</div>
+
+<hr>
+
+<div id="formats">
+  <h2>File formats and their quirks</h2>
+  <table>
+    <thead><tr><th>Format</th><th>Pros</th><th>Watch out for</th></tr></thead>
+    <tbody>
+      <tr><td>Parquet / Delta</td><td>Columnar, compressed, stats, splittable</td><td>Schema merging across files is costly</td></tr>
+      <tr><td>JSON</td><td>Flexible, nested</td><td>Slow parsing; <code>multiLine</code> files are not splittable; inference scans data</td></tr>
+      <tr><td>CSV</td><td>Ubiquitous</td><td>Quotes, embedded newlines, encodings, headers; use <code>mode</code> = PERMISSIVE / DROPMALFORMED / FAILFAST and <code>badRecordsPath</code></td></tr>
+      <tr><td>Avro</td><td>Row-based, schema evolution, good for streaming</td><td>Needs schema registry for Kafka</td></tr>
+      <tr><td>XML</td><td>Native support (DBR 14.3+) with <code>rowTag</code></td><td>Deep nesting</td></tr>
+      <tr><td>Binary / images / PDFs</td><td><code>binaryFile</code> format, volumes</td><td>Large files; for RAG use <code>ai_parse_document</code> or parsing libraries</td></tr>
+      <tr><td>gzip CSV/JSON</td><td>Small transfer size</td><td>Not splittable: one task per file</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="best-practices">
+  <h2>Ingestion best practices</h2>
+  <ul class="key-points">
+    <li><strong>Land raw, append-only:</strong> bronze keeps original payloads so you can replay after a bug.</li>
+    <li><strong>Add lineage columns:</strong> source file, Kafka offset, ingest timestamp, batch id.</li>
+    <li><strong>One checkpoint per stream</strong>; never share or copy checkpoints between queries.</li>
+    <li><strong>Idempotency:</strong> Auto Loader and COPY INTO track files; for custom batch loads use MERGE or <code>replaceWhere</code>; for <code>foreachBatch</code> use <code>txnAppId</code>/<code>txnVersion</code>.</li>
+    <li><strong>Prefer <code>availableNow</code></strong> triggers on a schedule when latency of minutes is acceptable — you pay only while processing.</li>
+    <li><strong>Monitor:</strong> backlog (<code>numFilesOutstanding</code>, Kafka lag), rescued data rate, schema change events.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#options">How would you ingest from S3, Salesforce, Postgres and Kafka?</a></li>
+    <li><a href="#exactly-once">How does Auto Loader guarantee exactly-once file processing?</a></li>
+    <li><a href="#auto-loader">Directory listing vs file notifications vs managed file events.</a></li>
+    <li><a href="#schema-evolution">Explain schema evolution modes and <code>_rescued_data</code>.</a></li>
+    <li><a href="#copy-into">COPY INTO vs Auto Loader.</a></li>
+    <li><a href="#kafka">Where are Kafka offsets stored in Structured Streaming?</a></li>
+    <li><a href="#jdbc">Why is my JDBC read slow and how do I parallelize it?</a></li>
+    <li><a href="#jdbc">Why does timestamp-based incremental extraction miss deletes?</a></li>
+    <li><a href="#formats">Why is a single large gzip file slow to read?</a></li>
+    <li><a href="#best-practices">What makes an ingestion pipeline idempotent and replayable?</a></li>
+  </ol>
+</div>

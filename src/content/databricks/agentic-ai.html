@@ -1,0 +1,299 @@
+---
+title: "Agentic AI on Databricks – Agent Framework, Vector Search, MCP, Eval"
+description: "Building agents on Databricks for interviews: RAG vs tool-calling vs multi-agent patterns, Vector Search indexes, Unity Catalog functions as tools, MCP, authoring with ResponsesAgent and LangGraph, MLflow tracing and evaluation, deployment, Agent Bricks and guardrails."
+heading: "Agentic AI on Databricks"
+nav: "Agentic AI"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>An <strong>agent</strong> = LLM + instructions + tools + memory/state, looping "reason → call tool → observe" until it can answer.</li>
+    <li>Patterns: <strong>RAG</strong> (retrieve then generate), <strong>tool-calling agent</strong> (ReAct), <strong>multi-agent supervisor</strong> (router delegating to specialist agents/Genie spaces), <strong>deterministic chains</strong> when control flow is known.</li>
+    <li><strong>Mosaic AI Vector Search</strong>: Delta Sync index (auto-synced from a Delta table with CDF; managed or self-managed embeddings) or Direct Vector Access index; hybrid keyword + vector search; reranking.</li>
+    <li><strong>Tools</strong>: Unity Catalog functions (SQL/Python), Vector Search retriever tools, Genie spaces, external APIs via UC connections, <strong>MCP</strong> servers (managed MCP for UC functions, Vector Search, Genie; custom MCP on Databricks Apps).</li>
+    <li><strong>Authoring</strong>: any framework (LangGraph, OpenAI Agents SDK, DSPy, plain Python) wrapped in MLflow <code>ResponsesAgent</code>; logged as code with declared <code>resources</code> for automatic auth passthrough.</li>
+    <li><strong>MLflow Tracing</strong> records every LLM call, tool call, retrieval and latency/token cost — essential for debugging.</li>
+    <li><strong>Evaluation</strong>: <code>mlflow.genai.evaluate</code> with LLM-judge scorers (correctness, groundedness, relevance, safety, custom guidelines) + human feedback from a Review App.</li>
+    <li><strong>Deploy</strong>: register in UC → <code>agents.deploy()</code> → serving endpoint + review app + inference tables; governance through AI Gateway (rate limits, guardrails, PII filters).</li>
+    <li><strong>Agent Bricks</strong>: declarative, auto-optimized agents (knowledge assistant, information extraction, multi-agent supervisor) built from your data and evaluated automatically.</li>
+    <li><strong>Lakebase</strong> (managed Postgres) for agent memory/state and low-latency operational data; <strong>Databricks Apps</strong> for agent UIs.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="patterns">
+  <h2>Choosing an agent pattern</h2>
+  <table>
+    <thead><tr><th>Pattern</th><th>How it works</th><th>Use when</th><th>Risk</th></tr></thead>
+    <tbody>
+      <tr><td>Prompt + LLM</td><td>Single call, maybe with structured output</td><td>Classification, extraction, summarization (<code>ai_query</code> in batch)</td><td>Hallucinated facts</td></tr>
+      <tr><td>RAG chain</td><td>Retrieve top-k chunks → stuff into prompt → answer with citations</td><td>Q&amp;A over documents/policies</td><td>Bad retrieval = bad answer</td></tr>
+      <tr><td>Tool-calling agent (ReAct)</td><td>LLM decides which tool to call, iterates</td><td>Questions needing live data/actions (order status, SQL, tickets)</td><td>Loops, wrong tool, cost/latency</td></tr>
+      <tr><td>Multi-agent supervisor</td><td>Router agent delegates to specialist agents/Genie spaces</td><td>Many domains/tools; separate ownership per domain</td><td>Complexity, harder evaluation</td></tr>
+      <tr><td>Deterministic workflow with LLM steps</td><td>Code controls flow; LLM fills specific steps</td><td>Known business process (claims triage)</td><td>Less flexible, more reliable</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Staff-level answer:</b> Start with the simplest thing that meets the quality bar — usually RAG or a deterministic chain — and add autonomy only where evaluation shows it helps. Every added tool and loop increases latency, cost and failure modes. The work that actually determines quality is data preparation (chunking, metadata), evaluation sets, and tool descriptions.</div>
+</div>
+
+<hr>
+
+<div id="architecture">
+  <h2>Reference architecture</h2>
+  <pre><code class="language-text">           ┌─────────── Databricks App / Slack / API client ───────────┐
+           └──────────────────────────┬────────────────────────────────┘
+                                      ▼
+                       AI Gateway (auth, rate limit, guardrails, usage logs)
+                                      ▼
+                  Agent serving endpoint (ResponsesAgent, MLflow model in UC)
+                     │            │                 │               │
+          LLM endpoint      Vector Search      UC functions     Genie space / MCP
+   (Foundation Model API     index (docs)      (SQL / Python      servers (managed
+    or external model)           ▲              tools, governed)  or custom)
+                                 │                   │
+                  Delta table of chunks       Silver/Gold tables
+                  (CDF on) ◄── parsing pipeline (ai_parse_document) ◄── PDFs in UC volume
+                                      │
+            MLflow traces + inference tables ──► evaluation & monitoring ──► improvements</code></pre>
+  <p>Everything — documents, chunk tables, indexes, tools, models, endpoints — is a Unity Catalog asset with grants and lineage, which is Databricks' main argument for building agents next to the data.</p>
+</div>
+
+<hr>
+
+<div id="data-prep">
+  <h2>Data preparation for RAG</h2>
+  <pre><code class="language-sql">-- 1. Parse documents stored in a volume
+CREATE OR REPLACE TABLE prod.agents.docs_parsed AS
+SELECT path, ai_parse_document(content) AS parsed
+FROM read_files('/Volumes/prod/agents/raw_docs/', format => 'binaryFile');
+
+-- 2. Chunk (here in SQL for brevity; often done in Python with a text splitter)
+CREATE OR REPLACE TABLE prod.agents.docs_chunks
+TBLPROPERTIES (delta.enableChangeDataFeed = true)       -- required for Delta Sync index
+AS SELECT uuid() AS chunk_id, path, chunk AS chunk_text
+FROM prod.agents.docs_parsed
+LATERAL VIEW explode(split(parsed:document::string, '\n\n')) t AS chunk
+WHERE length(chunk) > 50;</code></pre>
+  <ul>
+    <li><strong>Chunking:</strong> semantic boundaries (headings, paragraphs), 300–1000 tokens with overlap; keep titles/section headers in each chunk.</li>
+    <li><strong>Metadata:</strong> source path, document type, date, access group — enables filters and citations.</li>
+    <li><strong>Why Change Data Feed is required:</strong> a Delta Sync index keeps itself in sync with the source table incrementally. It reads the table's CDF to learn which chunks were inserted, updated or deleted since the last sync and re-embeds only those rows. Without CDF it would have to re-scan and re-embed the whole table each time, which is slow and expensive.</li>
+    <li><strong>Freshness:</strong> build chunking as an incremental pipeline (Auto Loader on the volume) so the index stays in sync.</li>
+    <li><strong>Access control:</strong> filter retrieval by user entitlements (metadata filters) or keep separate indexes per audience.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="vector-search">
+  <h2>Mosaic AI Vector Search</h2>
+  <pre><code class="language-python">from databricks.vector_search.client import VectorSearchClient
+vsc = VectorSearchClient()
+
+vsc.create_endpoint(name="vs-prod", endpoint_type="STANDARD")
+
+index = vsc.create_delta_sync_index(
+    endpoint_name="vs-prod",
+    index_name="prod.agents.docs_index",
+    source_table_name="prod.agents.docs_chunks",
+    pipeline_type="TRIGGERED",                          # or CONTINUOUS
+    primary_key="chunk_id",
+    embedding_source_column="chunk_text",               # managed embeddings
+    embedding_model_endpoint_name="databricks-gte-large-en",
+)
+
+results = index.similarity_search(
+    query_text="What is the refund window for enterprise customers?",
+    columns=["chunk_id", "path", "chunk_text"],
+    filters={"doc_type": "policy"},
+    num_results=5,
+    query_type="HYBRID",                                # vector + keyword (BM25)
+)</code></pre>
+  <table>
+    <thead><tr><th>Index type</th><th>Sync</th><th>Use</th></tr></thead>
+    <tbody>
+      <tr><td>Delta Sync, managed embeddings</td><td>Automatic from Delta table; Databricks computes embeddings</td><td>Default; simplest</td></tr>
+      <tr><td>Delta Sync, self-managed embeddings</td><td>Automatic; you supply an embedding column</td><td>Custom/fine-tuned embedding models</td></tr>
+      <tr><td>Direct Vector Access</td><td>You upsert/delete vectors via API</td><td>Real-time updates from apps</td></tr>
+    </tbody>
+  </table>
+  <p>Retrieval quality levers: hybrid search, metadata filters, reranking, query rewriting, smaller chunks with parent-document expansion, and an evaluation set to measure recall.</p>
+</div>
+
+<hr>
+
+<div id="tools">
+  <h2>Tools: Unity Catalog functions and MCP</h2>
+  <pre><code class="language-sql">CREATE OR REPLACE FUNCTION prod.agents.get_order_status(
+  order_id STRING COMMENT 'Order identifier, e.g. O-10023'
+)
+RETURNS STRING
+COMMENT 'Returns the current fulfilment status of a single order. Use when a customer asks where their order is.'
+RETURN SELECT status FROM prod.silver.orders WHERE order_id = get_order_status.order_id LIMIT 1;
+
+GRANT EXECUTE ON FUNCTION prod.agents.get_order_status TO `support-agent-sp`;</code></pre>
+  <ul>
+    <li>The function <strong>COMMENT</strong> and parameter comments are the tool description the LLM sees — write them like API docs for a junior engineer.</li>
+    <li>Tools inherit UC governance: the agent can only call what its identity is granted; row filters and masks still apply.</li>
+    <li>Python UC functions run in a sandbox and can call external APIs through UC connections.</li>
+    <li><strong>MCP (Model Context Protocol):</strong> Databricks hosts managed MCP servers exposing UC functions, Vector Search indexes and Genie spaces to any MCP-capable agent (inside or outside Databricks); custom MCP servers can be hosted on Databricks Apps.</li>
+    <li><strong>Genie as a tool:</strong> let the agent delegate structured-data questions to a curated Genie space instead of writing raw SQL.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="authoring">
+  <h2>Authoring an agent</h2>
+  <pre><code class="language-python"># agent.py — logged "as code" so the exact source is versioned with the model
+import mlflow
+from uuid import uuid4
+from mlflow.pyfunc import ResponsesAgent
+from mlflow.types.responses import ResponsesAgentRequest, ResponsesAgentResponse
+from databricks_langchain import ChatDatabricks, UCFunctionToolkit, VectorSearchRetrieverTool
+from langgraph.prebuilt import create_react_agent
+
+LLM_ENDPOINT = "databricks-claude-sonnet-4"
+SYSTEM_PROMPT = ("You are a customer support agent. Use tools for facts; cite policy documents; "
+                 "if you are not sure, say so and offer to escalate.")
+
+tools = UCFunctionToolkit(function_names=["prod.agents.get_order_status"]).tools + [
+    VectorSearchRetrieverTool(index_name="prod.agents.docs_index", num_results=5,
+                              tool_description="Search company policy documents.")
+]
+graph = create_react_agent(ChatDatabricks(endpoint=LLM_ENDPOINT, temperature=0), tools, prompt=SYSTEM_PROMPT)
+
+class SupportAgent(ResponsesAgent):
+    def predict(self, request: ResponsesAgentRequest) -> ResponsesAgentResponse:
+        messages = [{"role": m.role, "content": m.content} for m in request.input]
+        result = graph.invoke({"messages": messages})
+        answer = result["messages"][-1].content
+        return ResponsesAgentResponse(output=[self.create_text_output_item(text=answer, id=str(uuid4()))])
+
+mlflow.langchain.autolog()          # tracing for every LLM / tool call
+mlflow.models.set_model(SupportAgent())</code></pre>
+  <pre><code class="language-python"># driver notebook: log, register, deploy
+import mlflow
+from mlflow.models.resources import DatabricksServingEndpoint, DatabricksVectorSearchIndex, DatabricksFunction
+from databricks import agents
+
+mlflow.set_registry_uri("databricks-uc")
+with mlflow.start_run():
+    info = mlflow.pyfunc.log_model(
+        name="agent",
+        python_model="agent.py",
+        resources=[                                   # enables automatic credential passthrough at serving time
+            DatabricksServingEndpoint(endpoint_name="databricks-claude-sonnet-4"),
+            DatabricksVectorSearchIndex(index_name="prod.agents.docs_index"),
+            DatabricksFunction(function_name="prod.agents.get_order_status"),
+        ],
+        registered_model_name="prod.agents.support_agent",
+    )
+
+agents.deploy("prod.agents.support_agent", info.registered_model_version)
+# → serving endpoint + Review App for SMEs + inference tables + tracing</code></pre>
+  <h3>Log, register, deploy — and why declare resources</h3>
+  <ol>
+    <li><strong>Log as code:</strong> <code>log_model(python_model="agent.py")</code> stores the agent's source file, dependencies and signature in an MLflow run, so the exact version can be reproduced.</li>
+    <li><strong>Register:</strong> <code>registered_model_name</code> creates a new version in Unity Catalog, governed by grants and linked to lineage.</li>
+    <li><strong>Deploy:</strong> <code>agents.deploy()</code> creates or updates a Model Serving endpoint, turns on inference tables and tracing, and creates a Review App for expert feedback.</li>
+  </ol>
+  <p>
+    <strong>Why declare <code>resources</code>:</strong> at serving time the agent runs in a separate container
+    without your notebook credentials. Declaring the LLM endpoints, Vector Search indexes, UC functions,
+    Genie spaces and tables it uses lets Databricks provision short-lived credentials for exactly those
+    resources (automatic authentication passthrough), checks at deployment that the deployer can access them,
+    and records the dependencies for lineage. Without it you would have to embed a long-lived token in the
+    endpoint, which is insecure and breaks when the token expires.
+  </p>
+  <div class="note-box"><b>Note:</b> The agent SDKs evolve quickly (<code>ChatAgent</code> was the earlier interface; <code>ResponsesAgent</code> follows the OpenAI Responses schema and is recommended in MLflow 3). In interviews, explain the concepts — wrap any framework in a standard MLflow interface, declare resources, trace, evaluate, deploy — rather than memorizing signatures.</div>
+</div>
+
+<hr>
+
+<div id="evaluation">
+  <h2>Evaluation and tracing</h2>
+  <pre><code class="language-python">import mlflow
+from mlflow.genai.scorers import Correctness, RelevanceToQuery, RetrievalGroundedness, Safety, Guidelines
+
+eval_data = [
+    {"inputs": {"question": "What is the refund window for enterprise plans?"},
+     "expectations": {"expected_response": "Enterprise customers can request refunds within 60 days."}},
+    {"inputs": {"question": "Where is order O-10023?"},
+     "expectations": {"expected_facts": ["shipped"]}},
+]
+
+def predict_fn(question: str) -> str:
+    return support_agent_client.ask(question)       # call the agent locally or the endpoint
+
+results = mlflow.genai.evaluate(
+    data=eval_data,
+    predict_fn=predict_fn,
+    scorers=[Correctness(), RelevanceToQuery(), RetrievalGroundedness(), Safety(),
+             Guidelines(name="tone", guidelines="Must be polite and must not promise compensation.")],
+)</code></pre>
+  <ul>
+    <li><strong>Build an evaluation set first</strong> — 50–200 representative questions with expected answers/facts, curated with domain experts; grow it from production traces where the agent failed.</li>
+    <li><strong>LLM judges</strong> score at scale; <strong>human feedback</strong> from the Review App calibrates them.</li>
+    <li><strong>Trace analysis:</strong> find whether a failure was retrieval (wrong chunks), reasoning (wrong tool), or generation (ignored context).</li>
+    <li><strong>Production monitoring:</strong> run the same scorers on a sample of live traffic; alert on quality drops.</li>
+    <li>Treat eval like unit tests in CI: a prompt or model change must not regress the scores.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="production">
+  <h2>Production concerns: guardrails, cost, security</h2>
+  <ul>
+    <li><strong>AI Gateway:</strong> per-user/endpoint rate limits, PII detection and redaction, safety filters, usage tracking into system tables, fallback models.</li>
+    <li><strong>Identity:</strong> agents run with a service principal or on-behalf-of-user auth so data access respects the end user's grants.</li>
+    <li><strong>Prompt injection:</strong> treat retrieved content and tool output as untrusted; restrict tools to least privilege; require confirmation for side-effecting actions (human-in-the-loop).</li>
+    <li><strong>Cost/latency:</strong> cap iterations, cache frequent answers, use smaller models for routing/classification and larger ones only for hard steps, provisioned throughput for steady high volume.</li>
+    <li><strong>Memory/state:</strong> short-term conversation state in the request or a checkpointer (e.g. Lakebase Postgres); long-term memory as governed tables.</li>
+    <li><strong>Agent Bricks:</strong> for common use cases (document Q&amp;A, extraction, multi-agent routing), describe the task and data; Databricks builds, evaluates and optimizes the agent — a strong "buy before build" answer.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="agentic-data-engineering">
+  <h2>Agentic flows for data engineering</h2>
+  <p>Interviewers increasingly ask how you would apply agents to the data platform itself. A practical example: an on-call triage agent.</p>
+  <pre><code class="language-text">Trigger: job failure (webhook / table update on system.lakeflow.job_run_timeline)
+   │
+   ▼
+Triage agent (ResponsesAgent on serving endpoint)
+   tools:
+   ├── get_run_error(run_id)           UC function over system tables + Jobs API
+   ├── get_recent_changes(job_id)      Git / bundle deployment history
+   ├── table_history(table)            DESCRIBE HISTORY wrapper
+   ├── search_runbook(query)           Vector Search over internal runbooks
+   └── open_ticket(summary)            UC Python function → Jira (side effect, needs approval)
+   │
+   ▼
+Output: classified root cause (schema change / OOM / permissions / upstream delay),
+        suggested fix, linked runbook, draft ticket for human approval</code></pre>
+  <ul>
+    <li>Other uses: generating data-quality expectations from profiling, documenting tables (AI-generated comments in UC), natural-language analytics (Genie), and the Databricks Assistant agent modes for writing and fixing pipelines.</li>
+    <li>Keep humans in the loop for anything that writes to production or spends money.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#patterns">RAG vs tool-calling agent vs multi-agent — how do you choose?</a></li>
+    <li><a href="#architecture">Draw the architecture of a governed agent on Databricks.</a></li>
+    <li><a href="#data-prep">How do you parse and chunk documents for retrieval? Why is CDF required?</a></li>
+    <li><a href="#vector-search">Delta Sync vs Direct Vector Access indexes. How do you improve retrieval quality?</a></li>
+    <li><a href="#tools">How do UC functions become agent tools? What is MCP?</a></li>
+    <li><a href="#authoring">How do you log, register and deploy an agent? Why declare resources?</a></li>
+    <li><a href="#evaluation">How do you evaluate an agent before and after release?</a></li>
+    <li><a href="#production">How do you defend against prompt injection and control cost?</a></li>
+    <li><a href="#agentic-data-engineering">Design an agent that triages failed data pipelines.</a></li>
+  </ol>
+</div>

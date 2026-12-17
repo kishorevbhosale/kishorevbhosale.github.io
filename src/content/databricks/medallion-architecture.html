@@ -1,0 +1,186 @@
+---
+title: "Medallion Architecture & Lakehouse Data Modeling on Databricks"
+description: "Medallion architecture interview guide: bronze, silver and gold responsibilities, idempotent and incremental patterns, late data, deduplication, star schema vs data vault vs one big table, SCD types, backfills and data contracts."
+heading: "Medallion Architecture & Lakehouse Data Modeling"
+nav: "Medallion & Modeling"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Bronze</strong>: raw, append-only, full fidelity, with ingestion metadata. Replayable source of truth.</li>
+    <li><strong>Silver</strong>: cleaned, typed, deduplicated, conformed, joined to reference data; entity-level (customers, orders). Often SCD1/SCD2.</li>
+    <li><strong>Gold</strong>: business-level, consumption-ready aggregates, star schemas, feature tables, metric views.</li>
+    <li>Layers are a <em>quality contract</em>, not a fixed number of hops. Some sources need two silver steps; some gold tables come straight from silver CDC.</li>
+    <li>Every step must be <strong>idempotent</strong> (safe to re-run) and preferably <strong>incremental</strong> (process only new/changed data).</li>
+    <li>Modeling choices: <strong>star schema</strong> (BI), <strong>data vault</strong> (auditable integration of many sources), <strong>one big table</strong> (wide denormalized for ML/simple BI).</li>
+    <li>Keys: use business keys + surrogate keys (identity columns or hashes); enforce uniqueness yourself — Delta primary/foreign key constraints are <strong>informational</strong> (not enforced) but help the optimizer.</li>
+    <li>Late and out-of-order data: sequence columns, watermarks, MERGE with ordering guards, AUTO CDC.</li>
+    <li>Backfills: <code>replaceWhere</code> to overwrite a date range atomically; re-run streams from bronze with a new checkpoint.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="layers">
+  <h2>Layer responsibilities</h2>
+  <table>
+    <thead><tr><th>Aspect</th><th>Bronze</th><th>Silver</th><th>Gold</th></tr></thead>
+    <tbody>
+      <tr><td>Purpose</td><td>Capture everything as received</td><td>Trusted, clean entities</td><td>Business answers</td></tr>
+      <tr><td>Schema</td><td>Source schema, often strings/VARIANT</td><td>Strong types, conformed names</td><td>Dimensional / aggregate models</td></tr>
+      <tr><td>Operations</td><td>Append only</td><td>Dedup, MERGE/CDC, validation, standardization</td><td>Aggregations, joins, KPIs</td></tr>
+      <tr><td>Data quality</td><td>None (except parse failures captured)</td><td>Expectations, quarantine</td><td>Reconciliation, business rules</td></tr>
+      <tr><td>Consumers</td><td>Data engineers</td><td>Data engineers, data scientists, analysts</td><td>BI, analysts, ML, apps, agents</td></tr>
+      <tr><td>Retention</td><td>Long (replay), may move to cold storage</td><td>Long</td><td>As needed</td></tr>
+      <tr><td>Typical object</td><td>Streaming table</td><td>Streaming table / AUTO CDC target</td><td>Materialized view / table / metric view</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-text">Sources                Bronze                    Silver                      Gold
+───────                ──────                    ──────                      ────
+Kafka orders   ──▶  orders_raw (json)   ──▶  orders (typed, dedup)  ──┐
+Postgres CDC   ──▶  customers_cdc       ──▶  dim_customer (SCD2)    ──┼──▶ fct_sales / daily_revenue
+S3 product CSV ──▶  products_raw        ──▶  dim_product (SCD1)     ──┘      customer_360 / ML features
+                         ▲
+              quarantine tables for rejected rows</code></pre>
+  <div class="tip-box"><b>Interview tip:</b> If asked "why not transform directly from source to gold?", answer with replayability and isolation: bronze lets you reprocess after a logic bug without re-extracting from sources (which may have rotated the data), and silver gives one reusable, trusted entity layer instead of every gold table re-implementing cleansing.</div>
+</div>
+
+<hr>
+
+<div id="idempotency">
+  <h2>Idempotent and incremental patterns</h2>
+  <table>
+    <thead><tr><th>Pattern</th><th>How</th><th>Use when</th></tr></thead>
+    <tbody>
+      <tr><td>Streaming with checkpoint</td><td>Auto Loader / Delta source + <code>availableNow</code></td><td>Default for incremental processing</td></tr>
+      <tr><td>MERGE upsert</td><td>Key-based upsert with ordering guard</td><td>Entity tables, CDC</td></tr>
+      <tr><td><code>replaceWhere</code></td><td>Atomic overwrite of a predicate range</td><td>Daily/partitioned batch recompute, backfills</td></tr>
+      <tr><td>Dynamic partition overwrite</td><td><code>partitionOverwriteMode=dynamic</code></td><td>Partitioned tables, overwrite only touched partitions</td></tr>
+      <tr><td>Idempotent append</td><td><code>txnAppId</code> + <code>txnVersion</code></td><td>foreachBatch writing to several tables</td></tr>
+      <tr><td>Materialized view</td><td>Engine decides incremental vs full</td><td>Aggregations</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-python"># Recompute one day atomically; re-running produces the same result
+(daily_df.write.format("delta")
+   .mode("overwrite")
+   .option("replaceWhere", f"order_date = '{run_date}'")
+   .saveAsTable("prod.gold.daily_sales"))</code></pre>
+  <pre><code class="language-sql">INSERT INTO prod.gold.daily_sales
+REPLACE WHERE order_date = :run_date
+SELECT order_date, store_id, SUM(amount) AS revenue
+FROM prod.silver.orders WHERE order_date = :run_date
+GROUP BY ALL;</code></pre>
+  <div class="warn-box"><b>Anti-pattern:</b> <code>mode("append")</code> in a batch job without dedup. A retry after a partial failure — or an operator re-running yesterday's job — duplicates data. Every batch write should be overwrite-by-range or MERGE.</div>
+</div>
+
+<hr>
+
+<div id="dedup-late">
+  <h2>Deduplication and late data</h2>
+  <ul>
+    <li><strong>Exact duplicates</strong> (producer retries): dedupe on an event id — <code>dropDuplicatesWithinWatermark</code> in streams; <code>row_number()</code> in batch.</li>
+    <li><strong>Multiple versions of an entity:</strong> keep the latest by a sequence column (<code>updated_at</code>, LSN) — never by ingestion time.</li>
+    <li><strong>Late events for aggregates:</strong> either a watermark with an accepted lateness bound, or materialized views / <code>replaceWhere</code> recompute of a sliding window of recent days (e.g. always recompute last 3 days).</li>
+    <li><strong>Reconciliation:</strong> compare row counts and sums between layers and with the source, and alert on drift.</li>
+  </ul>
+  <pre><code class="language-sql">-- Recompute a 3-day trailing window every run to absorb late arrivals
+INSERT INTO prod.gold.daily_sales
+REPLACE WHERE order_date >= date_sub(:run_date, 2)
+SELECT order_date, store_id, SUM(amount) AS revenue
+FROM prod.silver.orders
+WHERE order_date >= date_sub(:run_date, 2)
+GROUP BY ALL;</code></pre>
+</div>
+
+<hr>
+
+<div id="modeling">
+  <h2>Data modeling approaches</h2>
+  <table>
+    <thead><tr><th>Approach</th><th>Shape</th><th>Strengths</th><th>Weaknesses</th></tr></thead>
+    <tbody>
+      <tr><td>Star schema (Kimball)</td><td>Facts + conformed dimensions</td><td>Intuitive for BI, fast with Photon, works with metric layers</td><td>Upfront design; changes need care</td></tr>
+      <tr><td>Data vault</td><td>Hubs (keys), links (relationships), satellites (attributes over time)</td><td>Auditable, parallel loading from many sources, absorbs change</td><td>Many joins; needs a star/gold layer on top</td></tr>
+      <tr><td>One big table (OBT)</td><td>Wide denormalized table</td><td>Simple queries, ML-friendly</td><td>Duplication, harder updates of dimension attributes</td></tr>
+      <tr><td>3NF / normalized</td><td>Entity tables</td><td>Mirrors OLTP, minimal redundancy</td><td>Join-heavy analytics</td></tr>
+    </tbody>
+  </table>
+  <p>A common Databricks pattern: silver in normalized or vault-like entity form, gold as star schemas for BI plus OBT/feature tables for ML.</p>
+  <h3>Star schema DDL on Databricks</h3>
+  <pre><code class="language-sql">CREATE TABLE prod.gold.dim_customer (
+  customer_sk  BIGINT GENERATED ALWAYS AS IDENTITY,
+  customer_id  STRING NOT NULL,
+  segment      STRING,
+  country      STRING,
+  valid_from   TIMESTAMP,
+  valid_to     TIMESTAMP,
+  is_current   BOOLEAN,
+  CONSTRAINT dim_customer_pk PRIMARY KEY (customer_sk)            -- informational
+);
+
+CREATE TABLE prod.gold.fct_sales (
+  order_id     STRING NOT NULL,
+  customer_sk  BIGINT,
+  product_sk   BIGINT,
+  order_date   DATE,
+  quantity     INT,
+  net_amount   DECIMAL(18,2),
+  CONSTRAINT fct_sales_customer_fk FOREIGN KEY (customer_sk) REFERENCES prod.gold.dim_customer
+) CLUSTER BY (order_date, customer_sk);</code></pre>
+  <ul>
+    <li>Primary/foreign keys are not enforced but enable optimizations (with <code>RELY</code>) and are shown in Catalog Explorer for BI tools.</li>
+    <li>Enforce what matters with <code>NOT NULL</code>, <code>CHECK</code>, expectations and dedup logic.</li>
+    <li><strong>Metric views</strong> in Unity Catalog define measures and dimensions once (YAML/SQL) so dashboards, Genie and BI tools compute KPIs consistently.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="scd">
+  <h2>Slowly changing dimensions</h2>
+  <table>
+    <thead><tr><th>Type</th><th>Behavior</th><th>Implementation on Databricks</th></tr></thead>
+    <tbody>
+      <tr><td>SCD 0</td><td>Never change</td><td>Insert only</td></tr>
+      <tr><td>SCD 1</td><td>Overwrite, no history</td><td>MERGE update / <code>AUTO CDC ... STORED AS SCD TYPE 1</code></td></tr>
+      <tr><td>SCD 2</td><td>New row per change with validity range</td><td>MERGE with union trick / <code>AUTO CDC ... SCD TYPE 2</code></td></tr>
+      <tr><td>SCD 3</td><td>Previous value in extra column</td><td>MERGE setting <code>prev_x = x, x = new</code></td></tr>
+      <tr><td>SCD 4</td><td>Current table + history table</td><td>SCD1 table + CDF / append history</td></tr>
+      <tr><td>SCD 6</td><td>Hybrid 1+2+3</td><td>SCD2 rows plus current-value columns</td></tr>
+    </tbody>
+  </table>
+  <p>Point-in-time joins for facts against an SCD2 dimension:</p>
+  <pre><code class="language-sql">SELECT f.order_id, d.segment
+FROM fct_orders f
+JOIN dim_customer d
+  ON f.customer_id = d.customer_id
+ AND f.order_ts >= d.valid_from
+ AND (f.order_ts &lt; d.valid_to OR d.valid_to IS NULL);</code></pre>
+</div>
+
+<hr>
+
+<div id="backfills">
+  <h2>Backfills, reprocessing and schema change</h2>
+  <ul>
+    <li><strong>Logic bug in silver:</strong> fix code, then reprocess from bronze — for streams, start a new checkpoint (or full refresh in pipelines) and rebuild; for batch, <code>replaceWhere</code> the affected range.</li>
+    <li><strong>Large backfills:</strong> process in chunks (month by month) using a for-each task in Lakeflow Jobs; throttle to protect concurrent workloads.</li>
+    <li><strong>Blue/green tables:</strong> build <code>orders_v2</code> in parallel, validate, then swap consumers via a view (<code>CREATE OR REPLACE VIEW orders AS SELECT * FROM orders_v2</code>).</li>
+    <li><strong>Data contracts:</strong> agree schema, semantics and SLAs with producers; detect breaking changes early via rescued data and schema-change alerts.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#layers">What belongs in bronze, silver and gold? Why keep bronze raw?</a></li>
+    <li><a href="#idempotency">How do you make a batch job idempotent? Explain replaceWhere.</a></li>
+    <li><a href="#dedup-late">How do you deduplicate and handle late data in batch and streaming?</a></li>
+    <li><a href="#modeling">Star schema vs data vault vs one big table on a lakehouse.</a></li>
+    <li><a href="#modeling">Are primary keys enforced in Delta? How do you guarantee uniqueness?</a></li>
+    <li><a href="#scd">Explain SCD types and write a point-in-time join.</a></li>
+    <li><a href="#backfills">How do you backfill two years of data after a logic bug without downtime?</a></li>
+  </ol>
+</div>

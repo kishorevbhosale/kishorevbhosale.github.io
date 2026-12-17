@@ -1,0 +1,219 @@
+---
+title: "MLflow & Machine Learning on Databricks – Registry, Features, Serving"
+description: "Databricks ML interview guide: MLflow tracking, models and MLflow 3, Unity Catalog model registry with aliases, feature engineering and online features, batch and real-time inference, Model Serving, monitoring, AutoML and distributed training."
+heading: "MLflow & Machine Learning on Databricks"
+nav: "MLflow & ML"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>MLflow</strong> components: Tracking (runs, params, metrics, artifacts), Models (flavors, signatures), Model Registry (in Unity Catalog), Evaluation, Tracing (GenAI).</li>
+    <li><code>mlflow.autolog()</code> captures params/metrics/models for common libraries automatically.</li>
+    <li><strong>Models in UC</strong>: <code>catalog.schema.model</code>, versions, <strong>aliases</strong> (<code>@champion</code>, <code>@challenger</code>) replace the old stages (Staging/Production).</li>
+    <li><strong>Model signature</strong> + input example are required for UC registration and enable serving validation.</li>
+    <li><strong>Feature engineering in UC</strong>: any Delta table with a primary key is a feature table; <code>FeatureLookup</code> + training sets give point-in-time correct joins and automatic lookup at inference.</li>
+    <li>Inference: <strong>batch</strong> (<code>mlflow.pyfunc.spark_udf</code>, <code>ai_query</code>), <strong>streaming</strong>, <strong>real-time</strong> (Model Serving endpoints).</li>
+    <li><strong>Model Serving</strong>: serverless REST endpoints, autoscaling incl. scale-to-zero, traffic splitting for A/B, inference tables, AI Gateway (rate limits, guardrails, usage tracking).</li>
+    <li><strong>Monitoring</strong>: data quality / Lakehouse Monitoring on inference tables for drift and model quality.</li>
+    <li>Distributed training: Spark ML, TorchDistributor, Ray on Databricks, GPU clusters/serverless GPU; hyperparameter tuning with Optuna.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="lifecycle">
+  <h2>The ML lifecycle on Databricks</h2>
+  <pre><code class="language-text">Delta tables (silver/gold)
+      │  feature pipelines (jobs / declarative pipelines)
+      ▼
+Feature tables in UC ──────────────► Online feature store (low-latency lookup)
+      │  training set (point-in-time join)                  │
+      ▼                                                     │
+Training (notebook / job) ── MLflow tracking (runs, metrics)│
+      │                                                     │
+      ▼                                                     │
+UC Model Registry: prod.ml.churn  v7 @challenger, v6 @champion
+      │  validation job → move alias
+      ▼                                                     ▼
+Batch scoring job (spark_udf)           Model Serving endpoint (REST) ──► inference table
+                                                                              │
+                                                     Monitoring (drift, quality) ◄┘</code></pre>
+  <h3 id="deploy-code-vs-models">Deploy code vs deploy models</h3>
+  <table>
+    <thead><tr><th>Aspect</th><th>Deploy models</th><th>Deploy code (recommended default)</th></tr></thead>
+    <tbody>
+      <tr><td>What moves between environments</td><td>The trained model artifact, trained in dev and copied/promoted to prod</td><td>The training and inference code; the model is retrained in each environment</td></tr>
+      <tr><td>Training data</td><td>Dev must have access to production-like data</td><td>Prod trains on prod data; dev uses samples</td></tr>
+      <tr><td>Reproducibility in prod</td><td>Retraining requires going back to dev</td><td>Automated retraining jobs already live in prod</td></tr>
+      <tr><td>Review</td><td>Review the artifact and its metrics</td><td>Review code through normal CI/CD; validate the trained model in prod before moving the alias</td></tr>
+      <tr><td>Good fit</td><td>Very expensive one-off training (large deep learning models, fine-tuned LLMs)</td><td>Regularly retrained tabular models, feature pipelines</td></tr>
+    </tbody>
+  </table>
+  <p>With Unity Catalog, both work across workspaces because the registry is shared. The model can also be copied between catalogs (<code>copy_model_version</code>) when you do deploy models.</p>
+</div>
+
+<hr>
+
+<div id="tracking">
+  <h2>MLflow tracking</h2>
+  <pre><code class="language-python">import mlflow
+from sklearn.ensemble import GradientBoostingClassifier
+from sklearn.metrics import roc_auc_score
+from mlflow.models import infer_signature
+
+mlflow.set_registry_uri("databricks-uc")
+mlflow.set_experiment("/Shared/churn")
+
+with mlflow.start_run(run_name="gbt_v3") as run:
+    params = {"n_estimators": 300, "max_depth": 4, "learning_rate": 0.05}
+    model = GradientBoostingClassifier(**params).fit(X_train, y_train)
+
+    auc = roc_auc_score(y_val, model.predict_proba(X_val)[:, 1])
+    mlflow.log_params(params)
+    mlflow.log_metric("val_auc", auc)
+
+    mlflow.sklearn.log_model(
+        model,
+        name="model",
+        signature=infer_signature(X_val, model.predict(X_val)),
+        input_example=X_val.head(5),
+        registered_model_name="prod.ml.churn",       # registers a new version in UC
+    )</code></pre>
+  <ul>
+    <li><strong>Experiment</strong> → many <strong>runs</strong>; each run stores params, metrics (with history), tags, artifacts and logged models.</li>
+    <li><strong>Flavors</strong> (sklearn, xgboost, pytorch, transformers, langchain, pyfunc) define how to save/load; every model can load as generic <code>pyfunc</code>.</li>
+    <li><strong>Custom pyfunc</strong> wraps preprocessing + model + postprocessing in one deployable unit.</li>
+    <li>MLflow 3 introduces <strong>LoggedModel</strong> as a first-class entity linking models to runs, evaluations and traces — especially for GenAI apps.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="registry">
+  <h2>Model registry in Unity Catalog</h2>
+  <pre><code class="language-python">from mlflow import MlflowClient
+client = MlflowClient()
+
+# Promote after validation: aliases are mutable pointers to versions
+client.set_registered_model_alias("prod.ml.churn", "champion", version=7)
+
+# Load by alias in batch scoring — no code change when champion moves
+model_uri = "models:/prod.ml.churn@champion"
+score_udf = mlflow.pyfunc.spark_udf(spark, model_uri, result_type="double")
+scored = spark.table("prod.gold.customer_features").withColumn("churn_score", score_udf(*feature_cols))</code></pre>
+  <ul>
+    <li>Governed by UC grants: <code>EXECUTE</code> to load, <code>CREATE MODEL</code> on schema to register; lineage from model to training tables.</li>
+    <li>Cross-workspace access because the registry lives in the metastore.</li>
+    <li>Common aliases: <code>champion</code> (serving), <code>challenger</code> (A/B or shadow), <code>baseline</code>.</li>
+    <li>Automate promotion with a validation job: compare challenger vs champion on a holdout, check bias/latency, then move the alias.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="features">
+  <h2>Feature engineering</h2>
+  <pre><code class="language-python">from databricks.feature_engineering import FeatureEngineeringClient, FeatureLookup
+fe = FeatureEngineeringClient()
+
+fe.create_table(
+    name="prod.ml.customer_features",
+    primary_keys=["customer_id"],
+    timeseries_column="as_of_ts",            # enables point-in-time lookups
+    df=customer_features_df,
+)
+
+training_set = fe.create_training_set(
+    df=labels_df,                            # customer_id, as_of_ts, churned
+    feature_lookups=[FeatureLookup(table_name="prod.ml.customer_features",
+                                   lookup_key="customer_id",
+                                   timestamp_lookup_key="as_of_ts")],
+    label="churned",
+)
+train_df = training_set.load_df()
+
+# Log with feature metadata → serving looks up features automatically by key
+fe.log_model(model=model, artifact_path="model", flavor=mlflow.sklearn,
+             training_set=training_set, registered_model_name="prod.ml.churn")</code></pre>
+  <ul>
+    <li><strong>Point-in-time correctness</strong> prevents label leakage: features are joined as of the label timestamp, not the latest value.</li>
+    <li><strong>Online features:</strong> publish feature tables to an online store (Lakebase-backed / online tables) for millisecond lookups by serving endpoints.</li>
+    <li><strong>On-demand features:</strong> Python UDFs in UC computed at request time (e.g. distance from current location).</li>
+    <li><strong>Training-serving skew</strong> is avoided because the same feature definitions are used for training and serving.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="serving">
+  <h2>Model Serving and inference</h2>
+  <table>
+    <thead><tr><th>Mode</th><th>How</th><th>When</th></tr></thead>
+    <tbody>
+      <tr><td>Batch</td><td><code>spark_udf</code> in a job; <code>ai_query</code> in SQL</td><td>Daily scores for millions of rows; cheapest</td></tr>
+      <tr><td>Streaming</td><td><code>spark_udf</code> in Structured Streaming</td><td>Near-real-time scoring of events</td></tr>
+      <tr><td>Real-time</td><td>Model Serving endpoint (REST)</td><td>Online apps needing ms–s latency per request</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Endpoint types:</strong> custom models (any MLflow pyfunc), Foundation Model APIs (pay-per-token or provisioned throughput), external models (OpenAI, Anthropic, etc. behind one governed interface).</li>
+    <li><strong>Traffic splitting</strong> across model versions for A/B tests and canaries.</li>
+    <li><strong>Inference tables</strong> log requests/responses to Delta for monitoring, debugging and retraining.</li>
+    <li><strong>AI Gateway:</strong> rate limits, PII and safety guardrails, usage tracking, fallbacks across providers.</li>
+    <li><strong>Scale to zero</strong> saves cost but adds cold-start latency — not for latency-critical production endpoints.</li>
+  </ul>
+  <pre><code class="language-bash">curl -X POST "$DATABRICKS_HOST/serving-endpoints/churn/invocations" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"dataframe_records": [{"customer_id": "C-123"}]}'</code></pre>
+</div>
+
+<hr>
+
+<div id="monitoring">
+  <h2>Monitoring and retraining</h2>
+  <ul>
+    <li><strong>Data drift:</strong> input feature distributions change (profile and drift metrics on inference tables).</li>
+    <li><strong>Concept drift:</strong> relationship between features and label changes — needs ground-truth labels joined back to predictions.</li>
+    <li><strong>Operational:</strong> latency, error rate, throughput from serving metrics.</li>
+    <li>Retrain on a schedule or when monitors cross thresholds; validate challenger; move alias.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="training-scale">
+  <h2>AutoML and distributed training</h2>
+  <ul>
+    <li><strong>AutoML</strong> generates baseline models and editable notebooks for classification, regression and forecasting — good for quick baselines.</li>
+    <li><strong>Spark ML</strong> for distributed classical ML on very large tabular data.</li>
+    <li><strong>Single-node + pandas</strong> is often best when data fits in memory; parallelize many small models with <code>applyInPandas</code> (one model per store/SKU).</li>
+    <li><strong>Deep learning:</strong> TorchDistributor (DDP on Spark clusters), Ray on Databricks, serverless GPU compute; stream data with Mosaic Streaming.</li>
+    <li><strong>Hyperparameter tuning:</strong> Optuna (with MLflow callbacks) or Ray Tune.</li>
+  </ul>
+  <pre><code class="language-python"># Train one model per store in parallel
+def train_store(pdf):
+    import pandas as pd
+    from sklearn.linear_model import LinearRegression
+    m = LinearRegression().fit(pdf[["price", "promo"]], pdf["units"])
+    return pd.DataFrame({"store_id": [pdf.store_id.iloc[0]], "coef_price": [m.coef_[0]]})
+
+coefs = sales.groupBy("store_id").applyInPandas(train_store, "store_id string, coef_price double")</code></pre>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#lifecycle">Describe an end-to-end ML lifecycle on Databricks.</a></li>
+    <li><a href="#deploy-code-vs-models">"Deploy code" vs "deploy models" — which and when?</a></li>
+    <li><a href="#tracking">What does MLflow tracking record? What is a flavor and a pyfunc?</a></li>
+    <li><a href="#registry">How do aliases in the UC registry replace stages? How do you promote a model?</a></li>
+    <li><a href="#features">What is point-in-time correctness and why does it matter?</a></li>
+    <li><a href="#features">How do you avoid training-serving skew?</a></li>
+    <li><a href="#serving">Batch vs streaming vs real-time inference — trade-offs.</a></li>
+    <li><a href="#serving">What are inference tables and AI Gateway?</a></li>
+    <li><a href="#monitoring">Data drift vs concept drift.</a></li>
+    <li><a href="#training-scale">How do you train thousands of small models in parallel?</a></li>
+  </ol>
+</div>

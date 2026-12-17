@@ -1,0 +1,376 @@
+---
+title: "SQL Essentials for Interviews – Joins, NULLs, Window Functions & CTEs"
+description: "Everything an engineer must know about SQL for interviews: execution order, every join type, NULL three-valued logic, GROUP BY and HAVING, subqueries vs CTEs, EXISTS vs IN, window functions and frames, recursive CTEs, upserts, and PostgreSQL/MySQL/Spark dialect differences."
+heading: "SQL Essentials"
+nav: "SQL Essentials"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Logical order: <code>FROM → JOIN → WHERE → GROUP BY → HAVING → SELECT → window functions → DISTINCT → ORDER BY → LIMIT</code>.</li>
+    <li><code>WHERE</code> filters rows before grouping; <code>HAVING</code> filters groups after aggregation; <code>QUALIFY</code> (Snowflake, Databricks, BigQuery, DuckDB) filters on window function results.</li>
+    <li>Any comparison with <code>NULL</code> is <code>UNKNOWN</code>, and <code>WHERE</code> keeps only <code>TRUE</code>. Use <code>IS NULL</code>, <code>IS DISTINCT FROM</code>, <code>COALESCE</code>.</li>
+    <li><code>NOT IN (subquery)</code> returns <strong>no rows</strong> if the subquery contains a <code>NULL</code>. Prefer <code>NOT EXISTS</code> or <code>LEFT JOIN … IS NULL</code>.</li>
+    <li><code>COUNT(*)</code> counts rows; <code>COUNT(col)</code> skips NULLs; <code>COUNT(DISTINCT col)</code> skips NULLs and duplicates. <code>SUM</code> of no rows is <code>NULL</code>, not 0.</li>
+    <li>A filter on the right table of a <code>LEFT JOIN</code> placed in <code>WHERE</code> turns it into an inner join. Put it in <code>ON</code>.</li>
+    <li>Ranking: <code>ROW_NUMBER</code> (1,2,3,4), <code>RANK</code> (1,2,2,4), <code>DENSE_RANK</code> (1,2,2,3).</li>
+    <li>Default window frame with <code>ORDER BY</code> is <code>RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW</code> — ties are included together. Use <code>ROWS</code> for a true row-by-row running total.</li>
+    <li><code>UNION</code> deduplicates (sort/hash cost); <code>UNION ALL</code> does not — use it unless you need dedupe.</li>
+    <li><code>DELETE</code> = DML, row by row, logged, rollback-able, fires triggers. <code>TRUNCATE</code> = DDL-ish, deallocates pages, resets identity, fast. <code>DROP</code> removes the table.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="sublanguages">
+  <h2>SQL sublanguages and core objects</h2>
+  <table>
+    <thead><tr><th>Category</th><th>Statements</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td>DDL — definition</td><td><code>CREATE</code>, <code>ALTER</code>, <code>DROP</code>, <code>TRUNCATE</code>, <code>RENAME</code></td><td>Implicit commit in MySQL/Oracle; transactional in PostgreSQL</td></tr>
+      <tr><td>DML — manipulation</td><td><code>SELECT</code>, <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, <code>MERGE</code></td><td>Runs inside transactions</td></tr>
+      <tr><td>DCL — control</td><td><code>GRANT</code>, <code>REVOKE</code></td><td>Least privilege; roles over users</td></tr>
+      <tr><td>TCL — transactions</td><td><code>BEGIN</code>, <code>COMMIT</code>, <code>ROLLBACK</code>, <code>SAVEPOINT</code></td><td>See <a href="/databases/transactions-and-concurrency/">transactions</a></td></tr>
+    </tbody>
+  </table>
+  <h3>Constraints</h3>
+  <pre><code class="language-sql">CREATE TABLE orders (
+  order_id     BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,   -- PK = UNIQUE + NOT NULL
+  customer_id  BIGINT NOT NULL REFERENCES customers(customer_id) ON DELETE RESTRICT,
+  order_no     VARCHAR(20) NOT NULL UNIQUE,
+  status       VARCHAR(16) NOT NULL DEFAULT 'NEW'
+               CHECK (status IN ('NEW','PAID','SHIPPED','CANCELLED')),
+  amount       NUMERIC(12,2) NOT NULL CHECK (amount &gt;= 0),
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_orders_customer_created ON orders (customer_id, created_at DESC);</code></pre>
+  <ul>
+    <li>Use <code>NUMERIC/DECIMAL</code> for money, never <code>FLOAT</code>.</li>
+    <li>Store timestamps in UTC (<code>TIMESTAMPTZ</code> in PostgreSQL).</li>
+    <li>Foreign keys are not automatically indexed in PostgreSQL or SQL Server (InnoDB does create one). Unindexed FKs make parent deletes and joins slow.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="execution-order">
+  <h2>Logical execution order</h2>
+  <table>
+    <thead><tr><th>Step</th><th>Clause</th><th>Consequence</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td><code>FROM</code>, <code>JOIN … ON</code></td><td>Builds the working row set</td></tr>
+      <tr><td>2</td><td><code>WHERE</code></td><td>Cannot reference aggregates, window functions, or <code>SELECT</code> aliases</td></tr>
+      <tr><td>3</td><td><code>GROUP BY</code></td><td>One row per group from here on</td></tr>
+      <tr><td>4</td><td><code>HAVING</code></td><td>Filters groups; can use aggregates</td></tr>
+      <tr><td>5</td><td><code>SELECT</code> + window functions</td><td>Aliases are created here; windows see the post-<code>GROUP BY</code> rows</td></tr>
+      <tr><td>6</td><td><code>DISTINCT</code></td><td>Applied after windows (so <code>DISTINCT</code> + <code>ROW_NUMBER</code> does not dedupe)</td></tr>
+      <tr><td>7</td><td><code>ORDER BY</code></td><td>Can use aliases</td></tr>
+      <tr><td>8</td><td><code>LIMIT / OFFSET / FETCH</code></td><td>Without <code>ORDER BY</code> the result is non-deterministic</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Physical ≠ logical:</b> The optimizer may push <code>WHERE</code> below joins, reorder joins, or use an index to avoid the sort. Logical order defines semantics (what is legal and what the result is); the plan defines cost.</div>
+</div>
+
+<hr>
+
+<div id="joins">
+  <h2>Joins</h2>
+  <table>
+    <thead><tr><th>Join</th><th>Returns</th><th>Typical use</th></tr></thead>
+    <tbody>
+      <tr><td><code>INNER JOIN</code></td><td>Only matching rows from both sides</td><td>Orders with their customers</td></tr>
+      <tr><td><code>LEFT [OUTER] JOIN</code></td><td>All left rows; right columns NULL when no match</td><td>Customers and their orders, including those with none</td></tr>
+      <tr><td><code>RIGHT JOIN</code></td><td>Mirror of left join</td><td>Rarely used — rewrite as a left join</td></tr>
+      <tr><td><code>FULL OUTER JOIN</code></td><td>All rows from both, NULL-filled where unmatched</td><td>Reconciliation between two systems (not in MySQL — emulate with <code>UNION</code>)</td></tr>
+      <tr><td><code>CROSS JOIN</code></td><td>Cartesian product (m × n)</td><td>Generate a date × store grid, then left join facts</td></tr>
+      <tr><td>Self join</td><td>Table joined to itself</td><td>Employee → manager, consecutive events</td></tr>
+      <tr><td>Semi join (<code>EXISTS</code>/<code>IN</code>)</td><td>Left rows that have a match, without duplicating</td><td>Customers who ordered</td></tr>
+      <tr><td>Anti join (<code>NOT EXISTS</code>)</td><td>Left rows with no match</td><td>Customers who never ordered</td></tr>
+      <tr><td><code>LATERAL</code> / <code>CROSS APPLY</code></td><td>Right side can reference the current left row</td><td>Top-3 orders per customer with an index</td></tr>
+    </tbody>
+  </table>
+  <h3 id="left-join-trap">The LEFT JOIN filter trap</h3>
+  <pre><code class="language-sql">-- WRONG: customers with no 2026 orders disappear (o.created_at is NULL → WHERE drops them)
+SELECT c.customer_id, COUNT(o.order_id) AS orders_2026
+FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.customer_id
+WHERE o.created_at &gt;= DATE '2026-01-01'
+GROUP BY c.customer_id;
+
+-- RIGHT: filter the right table inside ON
+SELECT c.customer_id, COUNT(o.order_id) AS orders_2026
+FROM customers c
+LEFT JOIN orders o
+       ON o.customer_id = c.customer_id
+      AND o.created_at &gt;= DATE '2026-01-01'
+GROUP BY c.customer_id;</code></pre>
+  <h3>Join row-count questions</h3>
+  <p>Table A has values <code>1, 1, 2, NULL</code>; table B has <code>1, 1, 1, 3, NULL</code>.</p>
+  <ul>
+    <li><strong>INNER</strong>: 2 × 3 = <strong>6</strong> rows (NULL never equals NULL).</li>
+    <li><strong>LEFT</strong>: 6 + unmatched left (2, NULL) = <strong>8</strong>.</li>
+    <li><strong>RIGHT</strong>: 6 + unmatched right (3, NULL) = <strong>8</strong>.</li>
+    <li><strong>FULL</strong>: 6 + 2 + 2 = <strong>10</strong>.</li>
+    <li><strong>CROSS</strong>: 4 × 5 = <strong>20</strong>.</li>
+  </ul>
+  <div class="warn-box"><b>Fan-out bug:</b> Joining orders to order_items and then to payments multiplies rows (items × payments) and inflates <code>SUM(amount)</code>. Aggregate each child table to the parent grain in a CTE first, then join.</div>
+</div>
+
+<hr>
+
+<div id="nulls">
+  <h2>NULL and three-valued logic</h2>
+  <table>
+    <thead><tr><th>Expression</th><th>Result</th></tr></thead>
+    <tbody>
+      <tr><td><code>NULL = NULL</code>, <code>NULL &lt;&gt; 1</code>, <code>NULL + 1</code></td><td><code>NULL</code> / UNKNOWN</td></tr>
+      <tr><td><code>TRUE AND NULL</code></td><td>UNKNOWN</td></tr>
+      <tr><td><code>FALSE AND NULL</code></td><td>FALSE</td></tr>
+      <tr><td><code>TRUE OR NULL</code></td><td>TRUE</td></tr>
+      <tr><td><code>NOT NULL</code> (the boolean)</td><td>UNKNOWN</td></tr>
+      <tr><td><code>NULL IS NULL</code></td><td>TRUE</td></tr>
+      <tr><td><code>NULL IS DISTINCT FROM NULL</code> (MySQL: <code>NOT (a &lt;=&gt; b)</code>)</td><td>FALSE</td></tr>
+    </tbody>
+  </table>
+  <h3 id="not-in-trap">The NOT IN trap</h3>
+  <pre><code class="language-sql">-- If any orders.customer_id is NULL, this returns ZERO rows:
+-- c.id NOT IN (1, 2, NULL)  ≡  c.id &lt;&gt; 1 AND c.id &lt;&gt; 2 AND c.id &lt;&gt; NULL  →  UNKNOWN
+SELECT * FROM customers c
+WHERE c.customer_id NOT IN (SELECT customer_id FROM orders);
+
+-- Safe anti-join
+SELECT * FROM customers c
+WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.customer_id);</code></pre>
+  <h3>NULL behaviour in common operations</h3>
+  <ul>
+    <li><strong>Aggregates</strong> ignore NULLs (<code>AVG</code> divides by non-null count). <code>AVG(COALESCE(x, 0))</code> gives a different answer.</li>
+    <li><strong>GROUP BY</strong> and <strong>DISTINCT</strong> treat all NULLs as one group.</li>
+    <li><strong>UNIQUE</strong> constraints allow multiple NULLs in PostgreSQL/MySQL (PostgreSQL 15+: <code>NULLS NOT DISTINCT</code> to forbid).</li>
+    <li><strong>ORDER BY</strong>: NULLs are largest in PostgreSQL/Oracle (last in ASC), smallest in MySQL/SQL Server. Be explicit: <code>ORDER BY x DESC NULLS LAST</code>.</li>
+    <li><code>COALESCE(a, b, c)</code> returns the first non-null; <code>NULLIF(a, b)</code> returns NULL if equal — the classic divide-by-zero guard: <code>x / NULLIF(y, 0)</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="aggregation">
+  <h2>Aggregation, GROUP BY and HAVING</h2>
+  <pre><code class="language-sql">SELECT customer_id,
+       COUNT(*)                                        AS orders,
+       SUM(amount)                                     AS revenue,
+       SUM(CASE WHEN status = 'CANCELLED' THEN 1 ELSE 0 END) AS cancelled,   -- conditional aggregation
+       COUNT(*) FILTER (WHERE status = 'PAID')         AS paid,               -- PostgreSQL / Spark
+       ROUND(100.0 * AVG(CASE WHEN status = 'CANCELLED' THEN 1 ELSE 0 END), 2) AS cancel_pct
+FROM orders
+WHERE created_at &gt;= DATE '2026-01-01'        -- row filter: before grouping, can use an index
+GROUP BY customer_id
+HAVING SUM(amount) &gt; 1000                     -- group filter
+ORDER BY revenue DESC;</code></pre>
+  <ul>
+    <li>Every non-aggregated column in <code>SELECT</code> must be in <code>GROUP BY</code> (MySQL with <code>ONLY_FULL_GROUP_BY</code> disabled silently returns an arbitrary value — a classic bug).</li>
+    <li>Multiply by <code>100.0</code> or cast before dividing — <code>integer / integer</code> truncates in PostgreSQL and SQL Server.</li>
+    <li><code>GROUPING SETS</code>, <code>ROLLUP</code>, <code>CUBE</code> produce subtotals in one pass: <code>GROUP BY ROLLUP (region, city)</code> gives (region, city), (region), ().</li>
+    <li>Put filters in <code>WHERE</code> whenever they do not depend on aggregates — <code>HAVING region = 'EU'</code> works but filters later.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="subqueries">
+  <h2>Subqueries, CTEs, EXISTS vs IN</h2>
+  <table>
+    <thead><tr><th>Form</th><th>Example</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td>Scalar subquery</td><td><code>WHERE salary &gt; (SELECT AVG(salary) FROM emp)</code></td><td>Must return one row, one column</td></tr>
+      <tr><td>Correlated subquery</td><td><code>WHERE salary &gt; (SELECT AVG(salary) FROM emp e2 WHERE e2.dept = e.dept)</code></td><td>Logically runs per outer row; optimizers often decorrelate into a join. Window functions are usually clearer</td></tr>
+      <tr><td>Derived table</td><td><code>FROM (SELECT …) t</code></td><td>Needs an alias</td></tr>
+      <tr><td>CTE</td><td><code>WITH t AS (SELECT …) SELECT … FROM t</code></td><td>Readability; can be referenced multiple times</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>EXISTS vs IN</strong>: modern optimizers turn both into semi-joins and perform the same. Differences: <code>EXISTS</code> stops at the first match and is NULL-safe in its negated form; <code>NOT IN</code> is not.</li>
+    <li><strong>CTE materialization</strong>: PostgreSQL ≤ 11 always materialized CTEs (an optimization fence); 12+ inlines them unless referenced multiple times or marked <code>MATERIALIZED</code>. MySQL 8 supports CTEs; 5.7 does not.</li>
+    <li><strong>JOIN vs subquery</strong>: prefer what states intent. Use <code>EXISTS</code> when you only need to know "is there a match" — a join can duplicate rows.</li>
+  </ul>
+  <h3 id="recursive-cte">Recursive CTE</h3>
+  <pre><code class="language-sql">-- Org chart: everyone under manager 1, with depth and path
+WITH RECURSIVE chain AS (
+  SELECT emp_id, name, manager_id, 1 AS depth, CAST(name AS VARCHAR(1000)) AS path
+  FROM employees
+  WHERE emp_id = 1                                   -- anchor
+  UNION ALL
+  SELECT e.emp_id, e.name, e.manager_id, c.depth + 1, CONCAT(c.path, ' &gt; ', e.name)
+  FROM employees e
+  JOIN chain c ON e.manager_id = c.emp_id            -- recursive step
+  WHERE c.depth &lt; 20                                 -- guard against cycles
+)
+SELECT * FROM chain ORDER BY path;
+
+-- Generate a date series (MySQL 8 / ANSI); PostgreSQL also has generate_series()
+WITH RECURSIVE d AS (
+  SELECT DATE '2026-12-01' AS dt
+  UNION ALL
+  SELECT dt + INTERVAL '1' DAY FROM d WHERE dt &lt; DATE '2026-12-31'
+)
+SELECT dt FROM d;</code></pre>
+</div>
+
+<hr>
+
+<div id="window-functions">
+  <h2>Window functions</h2>
+  <p>A window function computes over a set of rows related to the current row <em>without collapsing them</em> (unlike <code>GROUP BY</code>).</p>
+  <pre><code class="language-sql">function(...) OVER (
+  PARTITION BY col          -- restart per group
+  ORDER BY col              -- order inside the partition
+  ROWS | RANGE BETWEEN … AND …   -- frame (for aggregates and FIRST/LAST_VALUE)
+)</code></pre>
+  <table>
+    <thead><tr><th>Family</th><th>Functions</th><th>Used for</th></tr></thead>
+    <tbody>
+      <tr><td>Ranking</td><td><code>ROW_NUMBER</code>, <code>RANK</code>, <code>DENSE_RANK</code>, <code>NTILE(n)</code>, <code>PERCENT_RANK</code>, <code>CUME_DIST</code></td><td>Top-N per group, dedupe, quartiles</td></tr>
+      <tr><td>Offset</td><td><code>LAG(col, n, default)</code>, <code>LEAD</code>, <code>FIRST_VALUE</code>, <code>LAST_VALUE</code>, <code>NTH_VALUE</code></td><td>Previous/next row, day-over-day change, gaps</td></tr>
+      <tr><td>Aggregate</td><td><code>SUM</code>, <code>AVG</code>, <code>COUNT</code>, <code>MIN</code>, <code>MAX</code> with <code>OVER</code></td><td>Running totals, moving averages, share of total</td></tr>
+    </tbody>
+  </table>
+  <h3>Ranking on ties</h3>
+  <table>
+    <thead><tr><th>salary</th><th>ROW_NUMBER</th><th>RANK</th><th>DENSE_RANK</th></tr></thead>
+    <tbody>
+      <tr><td>900</td><td>1</td><td>1</td><td>1</td></tr>
+      <tr><td>800</td><td>2</td><td>2</td><td>2</td></tr>
+      <tr><td>800</td><td>3</td><td>2</td><td>2</td></tr>
+      <tr><td>700</td><td>4</td><td>4</td><td>3</td></tr>
+    </tbody>
+  </table>
+  <h3 id="frames">Frames: ROWS vs RANGE</h3>
+  <pre><code class="language-sql">SELECT dt, amount,
+  SUM(amount) OVER (ORDER BY dt)                                              AS running_range,  -- default RANGE: ties summed together
+  SUM(amount) OVER (ORDER BY dt ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_rows,
+  AVG(amount) OVER (ORDER BY dt ROWS BETWEEN 6 PRECEDING AND CURRENT ROW)     AS moving_avg_7,   -- 7 rows, not 7 days
+  SUM(amount) OVER ()                                                         AS grand_total,
+  amount * 100.0 / SUM(amount) OVER ()                                        AS pct_of_total,
+  LAST_VALUE(amount) OVER (ORDER BY dt
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)             AS last_amount     -- default frame would return current row
+FROM daily_sales;</code></pre>
+  <ul>
+    <li><code>ROWS</code> counts physical rows; <code>RANGE</code> uses value distance (<code>RANGE BETWEEN INTERVAL '6' DAY PRECEDING AND CURRENT ROW</code> = true 7-day window even with missing days — PostgreSQL 11+, MySQL 8).</li>
+    <li><code>LAST_VALUE</code> with the default frame returns the current row — always specify the full frame or use <code>FIRST_VALUE … ORDER BY … DESC</code>.</li>
+    <li>Window results cannot be filtered in <code>WHERE</code>; wrap in a CTE or use <code>QUALIFY</code> where supported.</li>
+    <li>Performance: one sort per distinct <code>PARTITION BY/ORDER BY</code>; reuse the same window (<code>WINDOW w AS (…)</code>) and an index on <code>(partition_col, order_col)</code> can remove the sort.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="set-ops">
+  <h2>Set operations and CASE</h2>
+  <ul>
+    <li><code>UNION</code> (dedupe), <code>UNION ALL</code> (keep all), <code>INTERSECT</code>, <code>EXCEPT</code> (<code>MINUS</code> in Oracle). Columns are matched by position; count and types must be compatible.</li>
+    <li><code>INTERSECT</code>/<code>EXCEPT</code> arrived in MySQL 8.0.31.</li>
+    <li><code>CASE</code> is evaluated top to bottom; the first true branch wins; missing <code>ELSE</code> means <code>NULL</code>.</li>
+  </ul>
+  <pre><code class="language-sql">SELECT order_id,
+       CASE WHEN amount &gt;= 1000 THEN 'HIGH'
+            WHEN amount &gt;= 100  THEN 'MEDIUM'
+            ELSE 'LOW' END AS bucket
+FROM orders
+ORDER BY CASE status WHEN 'NEW' THEN 1 WHEN 'PAID' THEN 2 ELSE 3 END;   -- custom sort order</code></pre>
+</div>
+
+<hr>
+
+<div id="dml">
+  <h2>DML patterns: upsert, update-join, delete duplicates</h2>
+  <pre><code class="language-sql">-- PostgreSQL upsert
+INSERT INTO inventory (sku, qty) VALUES ('A1', 5)
+ON CONFLICT (sku) DO UPDATE SET qty = inventory.qty + EXCLUDED.qty;
+
+-- MySQL upsert
+INSERT INTO inventory (sku, qty) VALUES ('A1', 5) AS new
+ON DUPLICATE KEY UPDATE qty = inventory.qty + new.qty;
+
+-- ANSI MERGE (PostgreSQL 15+, SQL Server, Oracle, Snowflake, Databricks)
+MERGE INTO inventory t
+USING staging s ON t.sku = s.sku
+WHEN MATCHED THEN UPDATE SET qty = s.qty
+WHEN NOT MATCHED THEN INSERT (sku, qty) VALUES (s.sku, s.qty);
+
+-- Update with a join
+UPDATE orders o SET status = 'VIP'                       -- PostgreSQL
+FROM customers c
+WHERE c.customer_id = o.customer_id AND c.tier = 'GOLD';
+
+UPDATE orders o JOIN customers c ON c.customer_id = o.customer_id   -- MySQL
+SET o.status = 'VIP' WHERE c.tier = 'GOLD';</code></pre>
+  <table>
+    <thead><tr><th></th><th><code>DELETE</code></th><th><code>TRUNCATE</code></th><th><code>DROP</code></th></tr></thead>
+    <tbody>
+      <tr><td>Removes</td><td>Rows matching <code>WHERE</code></td><td>All rows</td><td>Table + data + indexes + grants</td></tr>
+      <tr><td>Speed</td><td>Slow on large tables (row by row, logged)</td><td>Fast (deallocate pages)</td><td>Fast</td></tr>
+      <tr><td>Rollback</td><td>Yes</td><td>PostgreSQL yes; MySQL/Oracle no (implicit commit)</td><td>PostgreSQL yes; MySQL no</td></tr>
+      <tr><td>Triggers</td><td>Fire</td><td>Do not fire</td><td>—</td></tr>
+      <tr><td>Identity</td><td>Kept</td><td>Reset</td><td>—</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Large deletes in production:</b> delete in batches (<code>DELETE … WHERE id IN (SELECT id … LIMIT 5000)</code>) to keep transactions short, avoid replication lag and lock escalation — or, better, partition by time and drop old partitions.</div>
+</div>
+
+<hr>
+
+<div id="views">
+  <h2>Views, materialized views, stored procedures, triggers</h2>
+  <table>
+    <thead><tr><th>Object</th><th>What it is</th><th>Use / caveat</th></tr></thead>
+    <tbody>
+      <tr><td>View</td><td>Saved query, computed at read time</td><td>Abstraction and security (expose a subset of columns). No performance gain by itself</td></tr>
+      <tr><td>Materialized view</td><td>Stored query result</td><td>Fast reads of expensive aggregates; stale until <code>REFRESH MATERIALIZED VIEW [CONCURRENTLY]</code>. MySQL has none (use summary tables)</td></tr>
+      <tr><td>Stored procedure / function</td><td>Code inside the database</td><td>Fewer round trips; harder to version, test and scale — keep business logic in the service layer</td></tr>
+      <tr><td>Trigger</td><td>Code fired on DML</td><td>Auditing, derived columns. Hidden side effects and slower writes — use sparingly</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="dialects">
+  <h2>Dialect cheat sheet</h2>
+  <table>
+    <thead><tr><th>Task</th><th>PostgreSQL</th><th>MySQL 8</th><th>Spark / Databricks SQL</th></tr></thead>
+    <tbody>
+      <tr><td>Limit</td><td><code>LIMIT 10 OFFSET 20</code></td><td><code>LIMIT 20, 10</code> or same as PG</td><td><code>LIMIT 10 OFFSET 20</code></td></tr>
+      <tr><td>Current time</td><td><code>now()</code></td><td><code>NOW()</code></td><td><code>current_timestamp()</code></td></tr>
+      <tr><td>Truncate to month</td><td><code>date_trunc('month', ts)</code></td><td><code>DATE_FORMAT(ts, '%Y-%m-01')</code></td><td><code>date_trunc('MONTH', ts)</code></td></tr>
+      <tr><td>Add days</td><td><code>d + INTERVAL '7 days'</code></td><td><code>DATE_ADD(d, INTERVAL 7 DAY)</code></td><td><code>date_add(d, 7)</code></td></tr>
+      <tr><td>Difference in days</td><td><code>d2 - d1</code></td><td><code>DATEDIFF(d2, d1)</code></td><td><code>datediff(d2, d1)</code></td></tr>
+      <tr><td>String concat</td><td><code>a || b</code></td><td><code>CONCAT(a, b)</code></td><td><code>concat(a, b)</code> or <code>||</code></td></tr>
+      <tr><td>Group concat</td><td><code>string_agg(x, ',' ORDER BY x)</code></td><td><code>GROUP_CONCAT(x ORDER BY x)</code></td><td><code>array_join(collect_list(x), ',')</code></td></tr>
+      <tr><td>Filter on window</td><td>CTE + <code>WHERE</code></td><td>CTE + <code>WHERE</code></td><td><code>QUALIFY</code></td></tr>
+      <tr><td>Null-safe equal</td><td><code>IS NOT DISTINCT FROM</code></td><td><code>&lt;=&gt;</code></td><td><code>&lt;=&gt;</code></td></tr>
+      <tr><td>JSON field</td><td><code>doc-&gt;&gt;'name'</code></td><td><code>doc-&gt;&gt;'$.name'</code></td><td><code>doc:name</code> (VARIANT) / <code>get_json_object</code></td></tr>
+      <tr><td>Auto id</td><td><code>GENERATED ALWAYS AS IDENTITY</code></td><td><code>AUTO_INCREMENT</code></td><td><code>GENERATED ALWAYS AS IDENTITY</code></td></tr>
+    </tbody>
+  </table>
+  <p>Ready for practice? Go to <a href="/databases/sql-interview-queries/">SQL interview queries</a> — 40+ problems with solutions.</p>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#execution-order">What is the logical execution order of a SELECT? Why can't you use an alias in WHERE?</a></li>
+    <li><a href="#aggregation">WHERE vs HAVING?</a></li>
+    <li><a href="#joins">Explain every join type. How many rows does each join return for given inputs?</a></li>
+    <li><a href="#left-join-trap">Why did my LEFT JOIN behave like an INNER JOIN?</a></li>
+    <li><a href="#not-in-trap">Why does NOT IN return nothing? What should you use instead?</a></li>
+    <li><a href="#nulls">COUNT(*) vs COUNT(col) vs COUNT(DISTINCT col)?</a></li>
+    <li><a href="#window-functions">ROW_NUMBER vs RANK vs DENSE_RANK.</a></li>
+    <li><a href="#frames">ROWS vs RANGE frames. Why does LAST_VALUE return the current row?</a></li>
+    <li><a href="#subqueries">EXISTS vs IN; correlated subquery vs join; CTE vs subquery.</a></li>
+    <li><a href="#recursive-cte">Write a recursive CTE for a hierarchy.</a></li>
+    <li><a href="#set-ops">UNION vs UNION ALL.</a></li>
+    <li><a href="#dml">DELETE vs TRUNCATE vs DROP. How do you upsert in PostgreSQL and MySQL?</a></li>
+    <li><a href="#views">View vs materialized view.</a></li>
+  </ol>
+</div>

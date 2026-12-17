@@ -1,0 +1,213 @@
+---
+title: "Debugging Databricks – OOM, Concurrency, Streaming & Access Errors"
+description: "Databricks troubleshooting runbook for interviews and on-call: driver vs executor OOM, Delta concurrency conflicts, schema mismatches, stuck or failing streams, permission errors, cluster start failures, library conflicts, slow jobs and incident response."
+heading: "Debugging & Troubleshooting Databricks"
+nav: "Debugging & Troubleshooting"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Read the <strong>root error</strong>, not the last line: scroll to the first <code>Caused by</code> / error class (e.g. <code>DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE</code>).</li>
+    <li>Where to look: notebook/job output → Spark UI (failed stage, task errors) → driver logs (stdout, stderr, log4j) → executor logs → cluster event log → system tables.</li>
+    <li><strong>Driver OOM</strong>: <code>collect</code>, <code>toPandas</code>, large broadcasts, too many files to list, huge plans. <strong>Executor OOM</strong>: skew, too-large partitions, Python UDF memory, big state.</li>
+    <li><strong>"Spark driver has stopped unexpectedly and is restarting"</strong> = driver crashed (usually OOM or native memory); check driver logs and GC.</li>
+    <li><strong>Concurrency</strong>: <code>ConcurrentAppendException</code> → disjoint predicates, row-level concurrency, serialize writers.</li>
+    <li><strong>Schema</strong>: <code>DELTA_FAILED_TO_MERGE_FIELDS</code>/schema mismatch → explicit casts, <code>mergeSchema</code>, or fix upstream contract.</li>
+    <li><strong>Streaming</strong>: failures after upstream DELETE/UPDATE, checkpoint incompatibility, Kafka offsets out of range, Auto Loader new-column restarts.</li>
+    <li><strong>Permissions</strong>: <code>PERMISSION_DENIED</code> / <code>INSUFFICIENT_PERMISSIONS</code> → check USE CATALOG/USE SCHEMA/SELECT chain, external location grants, compute access mode.</li>
+    <li>Use <strong>Databricks Assistant "Diagnose error"</strong> and the job run's "repair" for fast iteration, but always confirm the root cause.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="approach">
+  <h2>A debugging approach that works</h2>
+  <ol>
+    <li><strong>Reproduce and scope:</strong> one job or all jobs? Since when? Only on one cluster or warehouse?</li>
+    <li><strong>What changed:</strong> code deploy, DBR version, library versions, upstream schema, data volume, permissions, network/firewall, cloud quotas.</li>
+    <li><strong>Find the failing unit:</strong> task → Spark job → stage → task attempt; read its exception and logs.</li>
+    <li><strong>Form a hypothesis and test it on a small sample</strong> (a single partition or day).</li>
+    <li><strong>Fix, then prevent:</strong> add an expectation, an alert, a test, or a runbook entry.</li>
+  </ol>
+  <h3>Where logs live</h3>
+  <table>
+    <thead><tr><th>Source</th><th>Contains</th></tr></thead>
+    <tbody>
+      <tr><td>Job run page / notebook output</td><td>Python traceback, error class, task status</td></tr>
+      <tr><td>Spark UI → failed stage → task details</td><td>Executor-side exception, which host, attempt number</td></tr>
+      <tr><td>Driver logs (stdout / stderr / log4j)</td><td>Driver exceptions, GC logs, OOM, library loading</td></tr>
+      <tr><td>Executor logs</td><td>Task failures, Python worker crashes</td></tr>
+      <tr><td>Compute event log</td><td>Start/terminate, resize, spot loss, driver unresponsive, init script failures</td></tr>
+      <tr><td>Cluster log delivery</td><td>Persisted logs to a volume/storage for post-mortems</td></tr>
+      <tr><td>System tables</td><td>Job run history, query history, audit, node utilization</td></tr>
+      <tr><td>Pipeline event log</td><td>Flow errors, expectations, backlog</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="oom">
+  <h2>Out-of-memory errors</h2>
+  <table>
+    <thead><tr><th>Symptom</th><th>Likely cause</th><th>Fix</th></tr></thead>
+    <tbody>
+      <tr><td>Driver restarts; "driver is temporarily unavailable"; <code>java.lang.OutOfMemoryError</code> in driver log</td><td><code>collect()</code>, <code>toPandas()</code>, big broadcast, <code>display</code> of huge results, Python objects in driver, listing millions of files</td><td>Keep data distributed; write to tables; limit results; bigger driver only as a last resort; Auto Loader instead of listing</td></tr>
+      <tr><td><code>SparkOutOfMemoryError</code> / executor lost / "Container killed ... exceeding memory limits"</td><td>Skewed partition, too few shuffle partitions, explode before aggregation, large Python UDF memory</td><td>Fix skew, increase partitions, memory-optimized nodes, pandas UDF with batching</td></tr>
+      <tr><td><code>BroadcastTimeout</code> or OOM in BroadcastExchange</td><td>Broadcasting a table bigger than expected (stale stats, forced hint)</td><td>Remove hint, update stats, lower threshold</td></tr>
+      <tr><td>Python worker crashed / exit code 137</td><td>OS killed the Python process (native memory)</td><td>Reduce batch size (<code>spark.sql.execution.arrow.maxRecordsPerBatch</code>), avoid holding big objects in UDFs</td></tr>
+      <tr><td>Streaming query slows then OOMs over days</td><td>Unbounded state (no watermark), HDFS state store</td><td>Watermarks, RocksDB state store</td></tr>
+      <tr><td>Very slow planning, driver OOM on wide transformations</td><td>Huge logical plans (<code>withColumn</code> loops, deep unions, long iterative lineage)</td><td>Single <code>select</code>, checkpoint/intermediate tables</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="delta-errors">
+  <h2>Delta Lake errors</h2>
+  <table>
+    <thead><tr><th>Error</th><th>Meaning</th><th>Fix</th></tr></thead>
+    <tbody>
+      <tr><td><code>ConcurrentAppendException</code></td><td>Concurrent writer added files in the region your operation read</td><td>Add partition/cluster predicates to make operations disjoint; enable deletion vectors + liquid clustering for row-level concurrency; serialize via job dependencies; retry with backoff</td></tr>
+      <tr><td><code>DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE</code></td><td>Duplicate keys in MERGE source</td><td>Deduplicate source with <code>row_number()</code></td></tr>
+      <tr><td><code>DELTA_SCHEMA_CHANGED</code> / schema mismatch on write</td><td>DataFrame columns/types differ from table</td><td>Explicit casts/select; <code>mergeSchema</code> for additive changes; fix producer</td></tr>
+      <tr><td><code>DELTA_FAILED_TO_MERGE_FIELDS</code></td><td>Incompatible type change (e.g. STRING → INT)</td><td>Cast in transformation; type widening only for supported widenings</td></tr>
+      <tr><td><code>FileNotFoundException</code> / <code>DELTA_FILE_NOT_FOUND_DETAILED</code></td><td>Files removed by VACUUM while a long query/stream was reading, or manual deletion</td><td>Increase retention; never delete files manually; <code>FSCK REPAIR TABLE</code> as last resort</td></tr>
+      <tr><td><code>DELTA_TABLE_NOT_FOUND</code> / <code>TABLE_OR_VIEW_NOT_FOUND</code></td><td>Wrong catalog/schema context or missing USE privilege</td><td>Use three-level names; check grants</td></tr>
+      <tr><td>Reader/writer protocol version error</td><td>Table uses a feature your runtime/client doesn't support</td><td>Upgrade DBR/client; avoid enabling features before all consumers support them</td></tr>
+      <tr><td>Time travel: "cannot time travel beyond..."</td><td>Version older than log/file retention</td><td>Retention settings; deep clones for long-term snapshots</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="streaming-errors">
+  <h2>Streaming issues</h2>
+  <table>
+    <thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead>
+    <tbody>
+      <tr><td>Stream from Delta fails: "detected a data update/delete in the source table"</td><td>Upstream UPDATE/DELETE/MERGE/overwrite</td><td><code>skipChangeCommits</code>, read CDF, or make the upstream append-only</td></tr>
+      <tr><td>Auto Loader fails with <code>UnknownFieldException</code></td><td>New column + <code>addNewColumns</code> mode (by design)</td><td>Run with retries; it continues after restart</td></tr>
+      <tr><td>Stream fails after code change: state schema incompatible</td><td>Changed stateful operators/keys with same checkpoint</td><td>New checkpoint + backfill strategy</td></tr>
+      <tr><td>Kafka "offsets out of range" / data loss</td><td>Topic retention expired before consumption</td><td>Increase retention, scale consumers; <code>failOnDataLoss=false</code> only if loss is acceptable</td></tr>
+      <tr><td>Duplicates in sink after restart</td><td>Non-idempotent <code>foreachBatch</code> or non-Delta sink</td><td>MERGE with keys or <code>txnAppId</code>/<code>txnVersion</code></td></tr>
+      <tr><td>Stream running but no new data</td><td>Wrong path/glob, files written before stream start with <code>includeExistingFiles=false</code>, notifications misconfigured, checkpoint reused from another source</td><td>Check <code>lastProgress</code> sources, Auto Loader <code>cloud_files_state</code>, recreate with correct checkpoint</td></tr>
+      <tr><td>Batch duration keeps growing</td><td>State growth, small files in sink, target MERGE scanning whole table</td><td>Watermarks, compaction, MERGE pruning predicates</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-sql">-- Which files has Auto Loader processed?
+SELECT * FROM cloud_files_state('/Volumes/prod/bronze/checkpoints/orders');</code></pre>
+</div>
+
+<hr>
+
+<div id="access-errors">
+  <h2>Permission and access errors</h2>
+  <ul>
+    <li><strong><code>PERMISSION_DENIED: User does not have USE SCHEMA on Schema 'prod.silver'</code></strong> → grant traversal privileges, not just SELECT.</li>
+    <li><strong>Can query table in SQL warehouse but not on a cluster</strong> → cluster is not UC-enabled (no isolation shared / legacy access mode) or dedicated to another user.</li>
+    <li><strong>Access denied (403) to S3/ADLS path</strong> → missing external location grant (<code>READ FILES</code>), storage credential's IAM role lacks permission or trust policy, or path not covered by any external location.</li>
+    <li><strong>Job works for me but fails in production</strong> → job runs as a service principal that lacks grants; or secrets scope ACL missing.</li>
+    <li><strong>Row filter/mask makes results empty</strong> → group membership functions evaluate the <em>executing</em> identity.</li>
+  </ul>
+  <pre><code class="language-sql">SHOW GRANTS ON SCHEMA prod.silver;
+SHOW GRANTS `etl-sp` ON TABLE prod.silver.orders;
+SELECT current_user(), is_account_group_member('data-engineers');</code></pre>
+</div>
+
+<hr>
+
+<div id="cluster-errors">
+  <h2>Compute, library and environment issues</h2>
+  <table>
+    <thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead>
+    <tbody>
+      <tr><td>Cluster fails to start: cloud provider launch failure</td><td>Quota limits, instance type unavailable in zone, subnet IP exhaustion, spot capacity</td><td>Request quota, use fallback instance types/zones, larger subnets, on-demand fallback</td></tr>
+      <tr><td>Init script failure</td><td>Script error, unreachable package repo (firewall)</td><td>Check init script logs; prefer cluster libraries / environments over init scripts</td></tr>
+      <tr><td><code>ModuleNotFoundError</code> on executors but not driver</td><td>Library installed only on driver (<code>%pip</code> after Spark started, or local install)</td><td>Notebook-scoped <code>%pip install</code> at top of notebook, cluster libraries, or job environment dependencies</td></tr>
+      <tr><td>Dependency conflicts after upgrade</td><td>Library version clash with DBR-provided packages</td><td>Pin versions; test on new DBR in staging; check DBR release notes</td></tr>
+      <tr><td><code>[JVM_ATTRIBUTE_NOT_SUPPORTED]</code> / RDD not supported</td><td>Code uses <code>sparkContext</code>/RDDs on standard mode or serverless (Spark Connect)</td><td>Rewrite with DataFrame API or use dedicated compute</td></tr>
+      <tr><td>Can't reach external API/database from serverless</td><td>Serverless egress controls / missing NCC private endpoint</td><td>Configure network connectivity config and allowlist</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="data-issues">
+  <h2>Data correctness issues</h2>
+  <ul>
+    <li><strong>Duplicates:</strong> join on non-unique keys (row explosion), append retries, missing dedup in streams. Check with <code>GROUP BY key HAVING count(*) &gt; 1</code>.</li>
+    <li><strong>Missing rows:</strong> inner join dropping unmatched keys, filters on NULLs (<code>col != 'x'</code> excludes NULLs), watermarks dropping late data, expectations dropping rows.</li>
+    <li><strong>Wrong numbers:</strong> timezone issues (<code>spark.sql.session.timeZone</code>), integer division, floating point vs <code>DECIMAL</code>, implicit casts returning NULL in ANSI-off mode.</li>
+    <li><strong>Find when it broke:</strong> <code>DESCRIBE HISTORY</code> + time travel to compare versions; lineage to find the upstream culprit.</li>
+  </ul>
+  <pre><code class="language-sql">-- Which commit introduced the bad rows?
+SELECT version, timestamp, operation, operationParameters, userName
+FROM (DESCRIBE HISTORY prod.silver.orders) ORDER BY version DESC LIMIT 20;
+
+SELECT count(*) FROM prod.silver.orders VERSION AS OF 311 WHERE amount &lt; 0;
+SELECT count(*) FROM prod.silver.orders VERSION AS OF 312 WHERE amount &lt; 0;
+
+RESTORE TABLE prod.silver.orders TO VERSION AS OF 311;     -- roll back, then fix and replay</code></pre>
+</div>
+
+<hr>
+
+<div id="scenarios">
+  <h2>Scenario drills</h2>
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">A nightly job fails at 3 AM with executor lost errors only on the first day of each month.</span></summary><div class="qa-answer">
+    <ul>
+      <li>Month-start data is larger or skewed (monthly batch files, billing runs). Compare stage metrics of a normal day and the 1st.</li>
+      <li>Executor lost often means OOM-killed or spot reclamation; check the compute event log for spot loss and executor logs for memory.</li>
+      <li>Fixes: handle skewed keys, increase partitions, autoscaling max workers, on-demand for this run, or split the month-start batch.</li>
+    </ul>
+  </div></details>
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Two jobs MERGE into the same table and one fails randomly with ConcurrentAppendException.</span></summary><div class="qa-answer">
+    <ul>
+      <li>Both read overlapping files; one commits first, the other detects the conflict.</li>
+      <li>If they write disjoint data (different regions/dates), add that column to the MERGE condition so Delta sees disjoint predicates.</li>
+      <li>Enable deletion vectors and liquid clustering for row-level concurrency.</li>
+      <li>Otherwise serialize: make one a dependency of the other, or funnel updates through one stream.</li>
+    </ul>
+  </div></details>
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">Dashboard queries became slow after a streaming job was added to populate the table.</span></summary><div class="qa-answer">
+    <ul>
+      <li>Streaming appends create many small files and break clustering.</li>
+      <li>Check <code>DESCRIBE DETAIL</code> numFiles; enable optimized writes/auto compaction, longer trigger interval, liquid clustering, predictive optimization.</li>
+      <li>Serve dashboards from a materialized view instead of the raw streaming table.</li>
+    </ul>
+  </div></details>
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">After migrating to Unity Catalog, a notebook fails with "RDD is not supported".</span></summary><div class="qa-answer">
+    <ul>
+      <li>The notebook runs on standard access mode or serverless (Spark Connect), which blocks RDD and SparkContext APIs.</li>
+      <li>Rewrite with DataFrames (most common: <code>sc.parallelize</code> → <code>spark.createDataFrame</code>, <code>df.rdd.map</code> → built-in functions or pandas UDFs).</li>
+      <li>If unavoidable (legacy ML library), run on dedicated access mode.</li>
+    </ul>
+  </div></details>
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Row counts in gold are 2x what finance expects for yesterday.</span></summary><div class="qa-answer">
+    <ul>
+      <li>Check job run history: was the job retried or re-run manually? If writes used append, data was duplicated.</li>
+      <li>Check joins for duplicate keys in a dimension (e.g. SCD2 dimension joined without <code>is_current</code> or point-in-time conditions).</li>
+      <li>Use time travel to compare versions, restore, then fix the write to <code>replaceWhere</code>/MERGE.</li>
+    </ul>
+  </div></details>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#approach">How do you approach a failing Databricks job? Where are the logs?</a></li>
+    <li><a href="#oom">Driver OOM vs executor OOM — causes and fixes.</a></li>
+    <li><a href="#delta-errors">How do you fix ConcurrentAppendException and duplicate-key MERGE failures?</a></li>
+    <li><a href="#streaming-errors">A streaming job fails after an upstream delete. What are your options?</a></li>
+    <li><a href="#access-errors">A query works in SQL warehouse but not on a cluster — why?</a></li>
+    <li><a href="#cluster-errors">ModuleNotFoundError on executors — why?</a></li>
+    <li><a href="#data-issues">How do you find which commit introduced bad data and roll it back?</a></li>
+  </ol>
+</div>

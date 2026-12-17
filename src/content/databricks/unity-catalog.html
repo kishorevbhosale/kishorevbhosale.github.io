@@ -1,0 +1,274 @@
+---
+title: "Unity Catalog Explained – Governance, Grants, Lineage, Sharing"
+description: "Unity Catalog interview guide: metastore and three-level namespace, managed vs external tables, storage credentials, external locations, volumes, privileges and inheritance, row filters, column masks, ABAC, lineage, system tables and Delta Sharing."
+heading: "Unity Catalog: Governance for the Lakehouse"
+nav: "Unity Catalog"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Unity Catalog (UC) is the account-level governance layer: one <strong>metastore per region</strong>, shared by all workspaces in that region.</li>
+    <li>Namespace: <code>catalog.schema.object</code>. Objects: tables, views, materialized views, streaming tables, volumes, functions, registered models, connections.</li>
+    <li><strong>Managed tables</strong>: UC owns the lifecycle and storage location; <code>DROP</code> deletes data (recoverable for 7 days with <code>UNDROP</code>); eligible for predictive optimization. <strong>External tables</strong>: data at a path you manage; <code>DROP</code> removes only metadata.</li>
+    <li><strong>Storage credential</strong> (IAM role / managed identity) + <strong>external location</strong> (credential + path) govern access to cloud storage. Users never get raw cloud keys.</li>
+    <li><strong>Volumes</strong> govern non-tabular files: <code>/Volumes/catalog/schema/volume/path</code>. Replace DBFS mounts.</li>
+    <li>Privileges inherit downward. To read a table you need <code>USE CATALOG</code> + <code>USE SCHEMA</code> + <code>SELECT</code>.</li>
+    <li>Grant to <strong>groups</strong>, not users. Object <strong>owners</strong> have all privileges and can grant.</li>
+    <li>Fine-grained: <strong>row filters</strong> and <strong>column masks</strong> (SQL UDFs attached to tables), dynamic views, and tag-based <strong>ABAC</strong> policies.</li>
+    <li>Automatic <strong>column-level lineage</strong> across notebooks, jobs, pipelines and dashboards.</li>
+    <li><strong>System tables</strong> (<code>system.access.audit</code>, <code>system.billing.usage</code>, <code>system.access.table_lineage</code>, <code>system.query.history</code>, <code>system.lakeflow.*</code>) are queryable operational data.</li>
+    <li><strong>Delta Sharing</strong>: share live data with recipients; <strong>Lakehouse Federation</strong>: query external databases (Postgres, Snowflake, SQL Server) through UC without copying.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="why-uc">
+  <h2>Why Unity Catalog replaced the Hive metastore</h2>
+  <table>
+    <thead><tr><th>Aspect</th><th>Legacy Hive metastore (per workspace)</th><th>Unity Catalog</th></tr></thead>
+    <tbody>
+      <tr><td>Scope</td><td>One workspace</td><td>Whole account / region; many workspaces</td></tr>
+      <tr><td>Namespace</td><td><code>schema.table</code></td><td><code>catalog.schema.table</code></td></tr>
+      <tr><td>Access control</td><td>Table ACLs on specific clusters; storage open via mounts/keys</td><td>Centralized ANSI SQL grants enforced on all compute</td></tr>
+      <tr><td>File access</td><td>DBFS mounts shared by everyone</td><td>External locations and volumes with grants</td></tr>
+      <tr><td>Lineage &amp; audit</td><td>None built in</td><td>Automatic lineage, audit logs, system tables</td></tr>
+      <tr><td>Assets</td><td>Tables and views</td><td>Tables, views, volumes, functions, ML models, AI agents/tools, connections</td></tr>
+    </tbody>
+  </table>
+  <p>Legacy tables still appear under the special catalog <code>hive_metastore</code>. Migrate with <code>SYNC</code> (external tables), <code>CREATE TABLE ... DEEP CLONE</code> or <code>CTAS</code> (to managed), or the UCX migration toolkit for large estates.</p>
+</div>
+
+<hr>
+
+<div id="object-model">
+  <h2>Object model</h2>
+  <p>
+    Unity Catalog has <strong>one metastore per cloud region</strong> per account. Every workspace in that
+    region attaches to the same metastore, which is why a table created in one workspace is visible
+    (subject to grants and catalog bindings) in all the others. Workspaces in a different region use that
+    region's metastore and see remote data through Delta Sharing.
+  </p>
+  <pre><code class="language-text">Metastore (region)
+├── Storage credentials ── External locations (s3://..., abfss://...)
+├── Connections (Lakehouse Federation: postgres, snowflake, ...)
+├── Shares / Recipients / Providers (Delta Sharing)
+└── Catalog  (e.g. prod_sales)          ← managed storage location (optional)
+    └── Schema (e.g. silver)            ← managed storage location (optional)
+        ├── Table (managed | external | foreign)
+        ├── View / Materialized view / Metric view
+        ├── Streaming table
+        ├── Volume (managed | external)
+        ├── Function (SQL / Python UDF, also used as agent tools)
+        └── Registered model (MLflow, with versions and aliases)</code></pre>
+  <pre><code class="language-sql">CREATE CATALOG IF NOT EXISTS prod_sales MANAGED LOCATION 's3://acme-prod-sales/uc';
+CREATE SCHEMA  IF NOT EXISTS prod_sales.silver COMMENT 'Cleaned, conformed sales data';
+USE CATALOG prod_sales; USE SCHEMA silver;
+
+CREATE TABLE orders (order_id STRING, amount DECIMAL(18,2), order_ts TIMESTAMP)
+CLUSTER BY (order_ts)
+COMMENT 'One row per order'
+TBLPROPERTIES ('quality' = 'silver');</code></pre>
+</div>
+
+<hr>
+
+<div id="managed-external">
+  <h2>Managed vs external tables</h2>
+  <table>
+    <thead><tr><th>Aspect</th><th>Managed</th><th>External</th></tr></thead>
+    <tbody>
+      <tr><td>Location</td><td>UC-managed path under the metastore/catalog/schema storage</td><td>A path you specify inside an external location</td></tr>
+      <tr><td>DROP TABLE</td><td>Deletes metadata and data (after 7-day UNDROP window)</td><td>Deletes metadata only</td></tr>
+      <tr><td>Formats</td><td>Delta (and managed Iceberg)</td><td>Delta, Parquet, CSV, JSON, Avro, ORC, text</td></tr>
+      <tr><td>Optimizations</td><td>Predictive optimization, automatic liquid clustering, faster metadata caching</td><td>Manual maintenance</td></tr>
+      <tr><td>Access from outside Databricks</td><td>Through UC APIs / credential vending, Delta Sharing, Iceberg REST</td><td>Direct path access possible (but bypasses UC governance)</td></tr>
+      <tr><td>Use when</td><td>Default for everything</td><td>Data must be written by other tools at a fixed path, or registered from an existing lake</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview tip:</b> Databricks recommends managed tables by default. Choose external only for a concrete reason, such as another system writing the files directly. Never let two tables point at overlapping paths.</div>
+</div>
+
+<hr>
+
+<div id="storage-access">
+  <h2>Storage credentials, external locations and volumes</h2>
+  <table>
+    <thead><tr><th>Object</th><th>What it is</th><th>Who uses it</th></tr></thead>
+    <tbody>
+      <tr><td>Storage credential</td><td>A wrapper around a cloud identity: an AWS IAM role, an Azure managed identity (access connector) or a GCP service account. It holds no path.</td><td>Admins create it once; users never see the underlying keys.</td></tr>
+      <tr><td>External location</td><td>A storage credential plus a cloud path prefix (<code>s3://bucket/prefix</code>). Grants such as <code>READ FILES</code>, <code>WRITE FILES</code> and <code>CREATE EXTERNAL TABLE</code> are given on it.</td><td>Data engineers registering external tables or reading raw files.</td></tr>
+      <tr><td>Volume</td><td>A governed folder inside a schema for non-tabular files (CSV drops, images, PDFs, checkpoints, libraries). Managed volumes live in UC-managed storage; external volumes point into an external location.</td><td>Anyone working with files, through <code>/Volumes/catalog/schema/volume/</code> paths.</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-sql">-- Admin: wrap a cloud identity (AWS IAM role / Azure access connector / GCP service account)
+CREATE STORAGE CREDENTIAL acme_raw_cred ...;    -- usually created in Catalog Explorer
+
+CREATE EXTERNAL LOCATION raw_landing
+  URL 's3://acme-raw/landing/'
+  WITH (STORAGE CREDENTIAL acme_raw_cred);
+
+GRANT READ FILES ON EXTERNAL LOCATION raw_landing TO `data-engineers`;
+
+-- Volumes: governed file storage
+CREATE EXTERNAL VOLUME prod_sales.bronze.landing LOCATION 's3://acme-raw/landing/sales/';
+CREATE VOLUME prod_sales.bronze.checkpoints;               -- managed volume
+GRANT READ VOLUME, WRITE VOLUME ON VOLUME prod_sales.bronze.landing TO `ingest-sp`;
+
+LIST '/Volumes/prod_sales/bronze/landing/orders/';
+SELECT * FROM read_files('/Volumes/prod_sales/bronze/landing/orders/', format => 'json');</code></pre>
+  <ul>
+    <li>Use volumes for landing files, checkpoints, libraries, ML artifacts, images and PDFs for RAG.</li>
+    <li>Cloud storage is accessed through <strong>credential vending</strong>: UC issues short-lived, scoped credentials to the compute only for paths the user is allowed to use.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="privileges">
+  <h2>Privileges and inheritance</h2>
+  <p>
+    Privileges granted on a catalog or schema <strong>inherit</strong> to every current and future object
+    inside it. Reading a table needs a complete chain: <code>USE CATALOG</code> on the catalog, plus
+    <code>USE SCHEMA</code> on the schema, plus <code>SELECT</code> on the table (granted directly or inherited).
+    Missing any link gives <code>PERMISSION_DENIED</code>, even if <code>SELECT</code> was granted. Writing also
+    needs <code>MODIFY</code>; creating objects needs the relevant <code>CREATE</code> privilege on the parent.
+  </p>
+  <table>
+    <thead><tr><th>Privilege</th><th>On</th><th>Allows</th></tr></thead>
+    <tbody>
+      <tr><td><code>USE CATALOG</code> / <code>USE SCHEMA</code></td><td>Catalog / schema</td><td>Traverse into the container (required, grants no data access by itself)</td></tr>
+      <tr><td><code>SELECT</code></td><td>Table, view, or container (inherited)</td><td>Read data</td></tr>
+      <tr><td><code>MODIFY</code></td><td>Table</td><td>INSERT, UPDATE, DELETE, MERGE</td></tr>
+      <tr><td><code>CREATE TABLE</code> / <code>CREATE SCHEMA</code> / <code>CREATE VOLUME</code> / <code>CREATE FUNCTION</code></td><td>Schema / catalog</td><td>Create objects</td></tr>
+      <tr><td><code>READ VOLUME</code> / <code>WRITE VOLUME</code></td><td>Volume</td><td>File access</td></tr>
+      <tr><td><code>EXECUTE</code></td><td>Function, model</td><td>Call UDFs, load models</td></tr>
+      <tr><td><code>BROWSE</code></td><td>Catalog</td><td>See metadata without data access (discovery)</td></tr>
+      <tr><td><code>MANAGE</code></td><td>Any object</td><td>Grant/revoke and manage without owning</td></tr>
+      <tr><td><code>ALL PRIVILEGES</code></td><td>Any</td><td>Everything except ownership transfer</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-sql">GRANT USE CATALOG ON CATALOG prod_sales TO `analysts`;
+GRANT USE SCHEMA, SELECT ON SCHEMA prod_sales.gold TO `analysts`;    -- inherits to current and future tables
+GRANT MODIFY ON TABLE prod_sales.silver.orders TO `etl-sp`;
+ALTER TABLE prod_sales.silver.orders OWNER TO `sales-data-owners`;
+SHOW GRANTS ON TABLE prod_sales.silver.orders;
+REVOKE SELECT ON SCHEMA prod_sales.gold FROM `analysts`;</code></pre>
+  <ul>
+    <li><strong>Grant to groups, not users:</strong> access is then managed in the identity provider (joining or leaving a team updates access everywhere), grants stay few and auditable, and no orphaned per-user grants are left behind.</li>
+    <li><strong>Make groups (or service principals) owners:</strong> the owner has full control and can grant others. If a person owns a table and leaves, nobody can manage it until an admin transfers ownership; a group owner survives staff changes.</li>
+    <li>Views run with the <strong>owner's</strong> rights on underlying tables, so you can grant a view without granting the base table.</li>
+    <li>Workspace-catalog binding restricts which workspaces can see a catalog (e.g. prod catalog only in prod workspace).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="fine-grained">
+  <h2>Row filters, column masks and ABAC</h2>
+  <pre><code class="language-sql">-- Row filter: users only see rows for their region unless they are admins
+CREATE FUNCTION prod_sales.sec.region_filter(region STRING)
+RETURN is_account_group_member('sales-admins') OR is_account_group_member(concat('sales-', region));
+
+ALTER TABLE prod_sales.silver.orders SET ROW FILTER prod_sales.sec.region_filter ON (region);
+
+-- Column mask: show only last 4 digits unless in pii-readers
+CREATE FUNCTION prod_sales.sec.mask_phone(phone STRING)
+RETURN CASE WHEN is_account_group_member('pii-readers') THEN phone
+            ELSE concat('***-***-', right(phone, 4)) END;
+
+ALTER TABLE prod_sales.silver.customers ALTER COLUMN phone SET MASK prod_sales.sec.mask_phone;
+
+-- Governed tags + ABAC: one policy applies to every column tagged pii=phone across the catalog
+ALTER TABLE prod_sales.silver.customers ALTER COLUMN phone SET TAGS ('pii' = 'phone');</code></pre>
+  <ul>
+    <li><strong>Dynamic views</strong> (<code>CASE WHEN is_account_group_member(...)</code> inside a view) were the older pattern; row filters and masks apply to the table itself, so every access path is protected.</li>
+    <li><strong>ABAC</strong> scales governance: tag data once (manually or via data classification), define policies on tags at catalog/schema level, and new tables are protected automatically.</li>
+    <li>Fine-grained controls require UC-compatible compute (standard access mode, serverless, SQL warehouses; dedicated compute delegates filtering to serverless).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="lineage-audit">
+  <h2>Lineage, audit and system tables</h2>
+  <ul>
+    <li>Lineage is captured automatically at <strong>table and column level</strong> for queries run on UC compute, visible in Catalog Explorer and in <code>system.access.table_lineage</code> / <code>column_lineage</code>.</li>
+    <li>Use lineage for impact analysis ("which dashboards break if I drop this column?") and root-cause analysis.</li>
+  </ul>
+  <pre><code class="language-sql">-- Who read the customers table in the last 7 days?
+SELECT event_time, user_identity.email, action_name, request_params.full_name_arg
+FROM system.access.audit
+WHERE action_name IN ('getTable', 'commandSubmit')
+  AND request_params.full_name_arg = 'prod_sales.silver.customers'
+  AND event_date >= current_date() - 7;
+
+-- Downstream consumers of a table
+SELECT DISTINCT target_table_full_name, entity_type
+FROM system.access.table_lineage
+WHERE source_table_full_name = 'prod_sales.silver.orders';</code></pre>
+  <table>
+    <thead><tr><th>System table</th><th>Use</th></tr></thead>
+    <tbody>
+      <tr><td><code>system.access.audit</code></td><td>Security investigations, compliance</td></tr>
+      <tr><td><code>system.billing.usage</code></td><td>Cost attribution</td></tr>
+      <tr><td><code>system.query.history</code></td><td>Slow / expensive SQL queries</td></tr>
+      <tr><td><code>system.lakeflow.jobs</code>, <code>job_run_timeline</code></td><td>Job reliability and duration trends</td></tr>
+      <tr><td><code>system.compute.clusters</code>, <code>node_timeline</code></td><td>Utilization and right-sizing</td></tr>
+      <tr><td><code>system.information_schema</code></td><td>Metadata across all catalogs</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="delta-sharing">
+  <h2>Delta Sharing and Lakehouse Federation</h2>
+  <h3>Delta Sharing</h3>
+  <pre><code class="language-sql">CREATE SHARE partner_sales;
+ALTER SHARE partner_sales ADD TABLE prod_sales.gold.daily_sales
+  PARTITION (region = 'EU')                       -- share a subset
+  WITH HISTORY;                                    -- allow time travel / CDF / streaming for recipient
+CREATE RECIPIENT acme_partner USING ID 'aws:us-east-1:...';   -- Databricks-to-Databricks
+GRANT SELECT ON SHARE partner_sales TO RECIPIENT acme_partner;</code></pre>
+  <ul>
+    <li><strong>Open sharing</strong> (token/OIDC) lets pandas, Spark, Power BI and others read via the open protocol; <strong>Databricks-to-Databricks</strong> sharing also supports views, notebooks, models and volumes.</li>
+    <li>No copies: recipients read the provider's files through short-lived pre-signed URLs; the provider controls and audits access.</li>
+    <li><strong>Clean rooms</strong> build on sharing for privacy-safe joint analysis.</li>
+  </ul>
+  <h3>Lakehouse Federation</h3>
+  <pre><code class="language-sql">CREATE CONNECTION pg_orders TYPE postgresql
+  OPTIONS (host 'orders-db.internal', port '5432', user secret('kv','pg_user'), password secret('kv','pg_pwd'));
+CREATE FOREIGN CATALOG orders_pg USING CONNECTION pg_orders OPTIONS (database 'orders');
+SELECT * FROM orders_pg.public.orders WHERE created_at > current_date() - 1;</code></pre>
+  <p>Federation is ideal for ad-hoc queries and PoCs; for heavy, repeated analytics, ingest into Delta (Lakeflow Connect) to avoid hammering the source.</p>
+  <h3>Delta Sharing vs Lakehouse Federation</h3>
+  <table>
+    <thead><tr><th>Aspect</th><th>Delta Sharing</th><th>Lakehouse Federation</th></tr></thead>
+    <tbody>
+      <tr><td>Direction</td><td>Outbound: you expose <em>your</em> lakehouse data to others</td><td>Inbound: you query <em>someone else's</em> database from Databricks</td></tr>
+      <tr><td>Data location</td><td>Stays in your storage; recipients read files directly</td><td>Stays in the external database; queries are pushed down to it</td></tr>
+      <tr><td>Consumers</td><td>Other organizations, other clouds/regions, non-Databricks tools</td><td>Your own analysts and jobs</td></tr>
+      <tr><td>Performance</td><td>Scales like reading Delta files</td><td>Limited by the source database; can load it heavily</td></tr>
+      <tr><td>Typical use</td><td>Partner data products, cross-region access, data monetization</td><td>Ad-hoc access, PoCs, migration, joining small operational data</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-checklist">
+  <h2>Interview question checklist</h2>
+  <ol>
+    <li><a href="#why-uc">Why did Databricks introduce Unity Catalog? What problems of the Hive metastore does it solve?</a></li>
+    <li><a href="#object-model">Describe the UC object hierarchy. How many metastores per region?</a></li>
+    <li><a href="#managed-external">Managed vs external tables — what happens on DROP? Which do you recommend?</a></li>
+    <li><a href="#storage-access">What are storage credentials, external locations and volumes?</a></li>
+    <li><a href="#privileges">What minimum grants does a user need to read a table?</a></li>
+    <li><a href="#privileges">Why grant to groups and make groups owners?</a></li>
+    <li><a href="#fine-grained">Implement row-level security and PII masking.</a></li>
+    <li><a href="#fine-grained">What is ABAC and how does it scale governance?</a></li>
+    <li><a href="#lineage-audit">How would you find who accessed a sensitive table and what depends on it?</a></li>
+    <li><a href="#delta-sharing">Delta Sharing vs Lakehouse Federation — when do you use each?</a></li>
+  </ol>
+</div>
