@@ -92,6 +92,54 @@ nav: "AWS Integration"
       <tr><td>Developer laptop</td><td><code>aws sso login</code> + a named profile, or LocalStack</td></tr>
     </tbody>
   </table>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 524" style="--fig-max: 520px" role="img" aria-labelledby="aws-cred-t">
+        <title id="aws-cred-t">The AWS SDK v2 default credentials chain tries six sources in order and stops at the first that returns credentials: system properties, environment variables (used by Lambda), web identity token (EKS IRSA), profile files (developer laptop), container credentials (ECS task role, EKS Pod Identity) and the EC2 instance profile. If none works, the client fails with Unable to load credentials.</title>
+        <defs>
+          <marker id="aws-cred-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="20" y="10" width="420" height="48" rx="10" class="f-box t-warn"/>
+          <text x="230" y="30" class="f-title">1 · System properties</text>
+          <text x="230" y="49" class="f-sub">aws.accessKeyId: avoid in AWS</text>
+          <line x1="230" y1="58" x2="230" y2="82" class="f-line" marker-end="url(#aws-cred-a)"/>
+          <text x="238" y="75" text-anchor="start" class="f-sub">not found: try next</text>
+
+          <rect x="20" y="84" width="420" height="48" rx="10" class="f-box t-warn"/>
+          <text x="230" y="104" class="f-title">2 · Environment variables</text>
+          <text x="230" y="123" class="f-sub">AWS_ACCESS_KEY_ID · Lambda execution role</text>
+          <line x1="230" y1="132" x2="230" y2="156" class="f-line" marker-end="url(#aws-cred-a)"/>
+
+          <rect x="20" y="158" width="420" height="48" rx="10" class="f-box t-tip"/>
+          <text x="230" y="178" class="f-title">3 · Web identity token</text>
+          <text x="230" y="197" class="f-sub">EKS IRSA</text>
+          <line x1="230" y1="206" x2="230" y2="230" class="f-line" marker-end="url(#aws-cred-a)"/>
+
+          <rect x="20" y="232" width="420" height="48" rx="10" class="f-box"/>
+          <text x="230" y="252" class="f-title">4 · Profile files</text>
+          <text x="230" y="271" class="f-sub">~/.aws, SSO: developer laptop</text>
+          <line x1="230" y1="280" x2="230" y2="304" class="f-line" marker-end="url(#aws-cred-a)"/>
+
+          <rect x="20" y="306" width="420" height="48" rx="10" class="f-box t-tip"/>
+          <text x="230" y="326" class="f-title">5 · Container credentials</text>
+          <text x="230" y="345" class="f-sub">ECS task role · EKS Pod Identity</text>
+          <line x1="230" y1="354" x2="230" y2="378" class="f-line" marker-end="url(#aws-cred-a)"/>
+
+          <rect x="20" y="380" width="420" height="48" rx="10" class="f-box t-tip"/>
+          <text x="230" y="400" class="f-title">6 · EC2 instance profile</text>
+          <text x="230" y="419" class="f-sub">instance metadata service (IMDS)</text>
+          <line x1="230" y1="428" x2="230" y2="462" class="f-line s-danger" marker-end="url(#aws-cred-a)"/>
+          <text x="238" y="450" text-anchor="start" class="f-sub c-danger">nothing found</text>
+
+          <rect x="20" y="464" width="420" height="48" rx="10" class="f-box t-danger"/>
+          <text x="230" y="484" class="f-title">Unable to load credentials</text>
+          <text x="230" y="503" class="f-sub">no role attached, or a hard-coded provider</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>First match wins.</b> The SDK walks the chain top to bottom and uses the first source that returns credentials. Green boxes are IAM roles (temporary, auto-refreshed): that is what you want in AWS. Amber boxes are where long-lived access keys sneak in; keep them out of config, task definitions and images.</figcaption>
+  </figure>
 
   <h3>Rules</h3>
   <ul>
@@ -164,6 +212,57 @@ nav: "AWS Integration"
       <tr><td>Retention</td><td>1 minute to 14 days (default 4 days)</td></tr>
     </tbody>
   </table>
+  <p>The life of one message, from send to delete or DLQ:</p>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 388" style="--fig-max: 520px" role="img" aria-labelledby="aws-sqs-t">
+        <title id="aws-sqs-t">A producer sends a message to an SQS queue. A listener receives it, and the message is hidden for the visibility timeout. If the listener returns normally the message is deleted. If it throws or is too slow, the message becomes visible again and its receive count goes up. After maxReceiveCount receives it moves to the dead-letter queue.</title>
+        <defs>
+          <marker id="aws-sqs-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="130" y="10" width="200" height="40" rx="10" class="f-box"/>
+          <text x="230" y="35" class="f-mono">SqsTemplate.send()</text>
+
+          <line x1="230" y1="50" x2="230" y2="78" class="f-line" marker-end="url(#aws-sqs-a)"/>
+
+          <rect x="20" y="80" width="420" height="52" rx="10" class="f-box t-info"/>
+          <text x="230" y="102" class="f-title">1 · SQS queue</text>
+          <text x="230" y="122" class="f-sub">message waits, visible to consumers</text>
+
+          <line x1="230" y1="132" x2="230" y2="160" class="f-line" marker-end="url(#aws-sqs-a)"/>
+          <text x="238" y="151" text-anchor="start" class="f-sub">receive</text>
+
+          <rect x="20" y="162" width="420" height="52" rx="10" class="f-box t-primary"/>
+          <text x="230" y="184" class="f-title">2 · @SqsListener processing</text>
+          <text x="230" y="204" class="f-sub">message hidden for the visibility timeout</text>
+
+          <line x1="120" y1="214" x2="120" y2="242" class="f-line s-tip" marker-end="url(#aws-sqs-a)"/>
+          <line x1="340" y1="214" x2="340" y2="242" class="f-line s-danger" marker-end="url(#aws-sqs-a)"/>
+
+          <rect x="20" y="244" width="200" height="52" rx="10" class="f-box t-tip"/>
+          <text x="120" y="266" class="f-title">3a · Returns OK</text>
+          <text x="120" y="286" class="f-sub">message deleted</text>
+          <rect x="240" y="244" width="200" height="52" rx="10" class="f-box t-warn"/>
+          <text x="340" y="266" class="f-title">3b · Fails or slow</text>
+          <text x="340" y="286" class="f-sub">visible again, count +1</text>
+
+          <path d="M440,270 H452 V106 H444" class="f-line f-dash" marker-end="url(#aws-sqs-a)"/>
+
+          <line x1="340" y1="296" x2="340" y2="324" class="f-line s-danger" marker-end="url(#aws-sqs-a)"/>
+          <text x="348" y="315" text-anchor="start" class="f-sub c-danger">too many tries</text>
+
+          <rect x="240" y="326" width="200" height="52" rx="10" class="f-box t-danger"/>
+          <text x="340" y="348" class="f-title">4 · DLQ</text>
+          <text x="340" y="368" class="f-sub">after maxReceiveCount</text>
+
+          <text x="120" y="348" class="f-sub">Set the timeout above</text>
+          <text x="120" y="368" class="f-sub">worst-case processing</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>The visibility timeout is a lease.</b> A received message is only hidden, not removed. If processing outlives the timeout, another consumer gets the same message (a duplicate), and every extra receive counts toward <code>maxReceiveCount</code>, so slow but valid messages can end up in the DLQ. Interview fix: timeout above worst-case time (or <code>Visibility.changeTo</code>), plus an idempotent consumer.</figcaption>
+  </figure>
 
   <h3 id="sqs-producer">Producer: SqsTemplate</h3>
   <pre>@Service
@@ -470,13 +569,62 @@ JwtAuthenticationConverter jwtAuthenticationConverter() {
   </table>
 
   <h3 id="ecs-reference">ECS Fargate reference architecture</h3>
-  <pre>Route 53 -&gt; CloudFront/WAF -&gt; ALB (ACM TLS) --&gt; ECS service (Fargate tasks, private subnets, &gt;= 2 AZs)
-                                                 |  task role -&gt; S3, SQS, SNS, Secrets Manager
-                                                 +--&gt; Aurora (private) via RDS Proxy
-                                                 +--&gt; ElastiCache (Valkey/Redis)
-                                                 +--&gt; SQS / SNS
-Logs -&gt; CloudWatch Logs    Metrics -&gt; CloudWatch / AMP    Traces -&gt; ADOT -&gt; X-Ray
-Images -&gt; ECR (scan on push)    Deploy -&gt; pipeline, rolling or blue/green (CodeDeploy)</pre>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 554" style="--fig-max: 520px" role="img" aria-labelledby="aws-arch-t">
+        <title id="aws-arch-t">Requests go through Route 53 and CloudFront with WAF to an ALB that terminates TLS and health-checks the readiness endpoint. The ALB sends traffic to Fargate tasks of an ECS service in private subnets across two availability zones. The tasks use their task role to reach Aurora through RDS Proxy, SQS and SNS, S3 and Secrets Manager. Logs, metrics and traces go to CloudWatch and X-Ray.</title>
+        <defs>
+          <marker id="aws-arch-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="20" y="10" width="420" height="40" rx="10" class="f-box t-info"/>
+          <text x="230" y="35" class="f-title">1 · Route 53 + CloudFront / WAF</text>
+
+          <line x1="230" y1="50" x2="230" y2="76" class="f-line" marker-end="url(#aws-arch-a)"/>
+
+          <rect x="20" y="78" width="420" height="52" rx="10" class="f-box t-info"/>
+          <text x="230" y="100" class="f-title">2 · ALB (TLS via ACM)</text>
+          <text x="230" y="120" class="f-sub">health check: /actuator/health/readiness</text>
+
+          <rect x="20" y="160" width="420" height="108" rx="12" class="f-group"/>
+          <line x1="130" y1="130" x2="130" y2="174" class="f-line" marker-end="url(#aws-arch-a)"/>
+          <line x1="330" y1="130" x2="330" y2="174" class="f-line" marker-end="url(#aws-arch-a)"/>
+          <path d="M440,214 H452 V508 H442" class="f-line f-dash" marker-end="url(#aws-arch-a)"/>
+          <rect x="40" y="176" width="180" height="52" rx="8" class="f-box t-primary"/>
+          <text x="130" y="198" class="f-title">Fargate task</text>
+          <text x="130" y="218" class="f-sub">AZ a</text>
+          <rect x="240" y="176" width="180" height="52" rx="8" class="f-box t-primary"/>
+          <text x="330" y="198" class="f-title">Fargate task</text>
+          <text x="330" y="218" class="f-sub">AZ b</text>
+          <text x="36" y="254" text-anchor="start" class="f-label">3 · ECS service, private</text>
+          <text x="424" y="254" text-anchor="end" class="f-sub">2+ AZs</text>
+
+          <line x1="230" y1="268" x2="230" y2="294" class="f-line" marker-end="url(#aws-arch-a)"/>
+          <text x="238" y="286" text-anchor="start" class="f-sub c-primary">task role (IAM), no keys</text>
+
+          <rect x="20" y="296" width="420" height="166" rx="12" class="f-group"/>
+          <text x="36" y="318" text-anchor="start" class="f-label">4 · AWS services</text>
+          <rect x="36" y="330" width="186" height="52" rx="8" class="f-box t-tip"/>
+          <text x="129" y="352" class="f-title">Aurora (RDS)</text>
+          <text x="129" y="372" class="f-sub">via RDS Proxy</text>
+          <rect x="238" y="330" width="186" height="52" rx="8" class="f-box t-violet"/>
+          <text x="331" y="352" class="f-title">SQS / SNS</text>
+          <text x="331" y="372" class="f-sub">queues + fan-out</text>
+          <rect x="36" y="394" width="186" height="52" rx="8" class="f-box t-tip"/>
+          <text x="129" y="416" class="f-title">S3</text>
+          <text x="129" y="436" class="f-sub">files, presigned URLs</text>
+          <rect x="238" y="394" width="186" height="52" rx="8" class="f-box t-warn"/>
+          <text x="331" y="416" class="f-title">Secrets Manager</text>
+          <text x="331" y="436" class="f-sub">DB creds, rotation</text>
+
+          <rect x="20" y="482" width="420" height="52" rx="10" class="f-box"/>
+          <text x="230" y="504" class="f-title">CloudWatch + X-Ray</text>
+          <text x="230" y="524" class="f-sub">logs, metrics, alarms · traces via ADOT</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Spring Boot on ECS Fargate.</b> Only the ALB is public; tasks run in private subnets in at least two AZs and reach AWS services with the <strong>task role</strong>, never with access keys. Point the ALB health check at the readiness endpoint; the dashed line is telemetry from every task. Not shown: ECR images (scan on push), ElastiCache (Valkey/Redis) and the deploy pipeline (rolling or blue/green with CodeDeploy).</figcaption>
+  </figure>
 
   <h3>Checklist for Spring Boot on ECS</h3>
   <ol>

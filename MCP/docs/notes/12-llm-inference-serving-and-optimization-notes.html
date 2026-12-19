@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Module 12: LLM Inference, Serving &amp; Optimization – Interview Notes</title>
+<style>
+  @page { size: A4; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font: 10.5pt/1.4 -apple-system, "Segoe UI", Arial, sans-serif; color: #111; max-width: 190mm; margin: 0 auto; padding: 10mm; }
+  h1 { font-size: 18pt; margin: 0 0 2px; border-bottom: 3px solid #1d4ed8; padding-bottom: 4px; }
+  .sub { color: #555; font-size: 9pt; margin-bottom: 10px; }
+  h2 { font-size: 12.5pt; background: #1d4ed8; color: #fff; padding: 3px 8px; margin: 14px 0 6px; border-radius: 3px; break-after: avoid; }
+  .q { border: 1px solid #cbd5e1; border-left: 4px solid #1d4ed8; border-radius: 3px; padding: 4px 8px; margin: 6px 0; break-inside: avoid; }
+  .q h3 { font-size: 10.5pt; margin: 0 0 2px; color: #1e3a8a; }
+  .q h3 span { font-size: 8pt; color: #fff; background: #64748b; padding: 0 5px; border-radius: 8px; margin-left: 4px; font-weight: normal; }
+  ul { margin: 2px 0 2px 16px; padding: 0; }
+  li { margin: 1px 0; }
+  .fu { font-size: 9.5pt; color: #7c2d12; background: #fff7ed; padding: 2px 6px; border-radius: 3px; margin-top: 3px; }
+  code { background: #f1f5f9; padding: 0 3px; border-radius: 2px; font-size: 9.5pt; }
+  table { border-collapse: collapse; width: 100%; font-size: 9.5pt; margin: 4px 0; }
+  th, td { border: 1px solid #94a3b8; padding: 2px 6px; text-align: left; vertical-align: top; }
+  th { background: #e2e8f0; }
+  .cheat { page-break-before: always; }
+  .cols { columns: 2; column-gap: 14px; }
+  .cols li { break-inside: avoid; }
+  .box { border: 2px dashed #1d4ed8; padding: 6px 10px; border-radius: 4px; }
+  @media print { body { padding: 0; } h2 { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
+</style>
+</head>
+<body>
+
+<h1>Module 12: LLM Inference, Serving &amp; Optimization — Interview Notes</h1>
+<div class="sub">27 Q&amp;As grouped by topic · each answer = key points + one follow-up · cheat sheet on last page</div>
+
+<h2>A. Inference fundamentals &amp; metrics</h2>
+
+<div class="q"><h3>Q1. Prefill vs decode phases <span>Basic</span></h3>
+<table>
+<tr><th></th><th>Prefill</th><th>Decode</th></tr>
+<tr><td>Work</td><td>Whole prompt in one parallel pass → first token</td><td>One token per step, sequential</td></tr>
+<tr><td>Bound by</td><td>Compute (many tokens share each weight read)</td><td>Memory bandwidth (reads all weights per step)</td></tr>
+<tr><td>Metric</td><td>TTFT</td><td>TPOT</td></tr>
+<tr><td>KV cache</td><td>Writes it for the prompt</td><td>Appends 1 entry per step</td></tr>
+</table>
+<ul><li>E.g. 3,000-token prompt + 300-token answer = 1 prefill + 300 decode passes.</li></ul>
+<div class="fu">Follow-up: Which phase do output tokens affect? Decode – why output tokens are slower and priced higher.</div></div>
+
+<div class="q"><h3>Q2. TTFT vs TPOT – which matters more? <span>Basic</span></h3>
+<ul>
+  <li><b>TTFT</b> = queueing + prefill + network; grows with prompt length and load. <b>TPOT</b> = avg gap between later tokens; depends on model size, batch, context.</li>
+  <li><code>E2E ≈ TTFT + TPOT × (tokens − 1)</code>.</li>
+  <li>Streaming chat → TTFT; agents/batch pipelines → E2E and throughput.</li>
+</ul>
+<div class="fu">Follow-up: ITL? Inter-token latency distribution; p99 reveals stutters averages hide.</div></div>
+
+<div class="q"><h3>Q13. Why is decode memory-bandwidth-bound? (numbers) <span>Intermediate</span></h3>
+<ul>
+  <li>Each step reads all weights from HBM but does ~2 FLOPs/weight/sequence → ~1 FLOP/byte at batch 1 (FP16). H100 ridge ≈ 300 FLOPs/byte (~989 TFLOPS / 3.35 TB/s) → compute idles.</li>
+  <li>Step time ≈ bytes / bandwidth. 8B FP16: 16 GB / 3.35 TB/s ≈ 4.8 ms → ~210 tok/s per sequence ceiling.</li>
+  <li>Batch B reuses each weight read B times → throughput rises ~linearly until compute or KV memory limits.</li>
+</ul>
+<div class="fu">Follow-up: Key GPU spec for decode? Memory bandwidth and capacity, then compute.</div></div>
+
+<div class="q"><h3>Q11. Goodput vs throughput for capacity planning <span>Intermediate</span></h3>
+<ul>
+  <li><b>Goodput</b> = requests/tokens completed within SLOs (e.g. TTFT &lt; 1 s, TPOT &lt; 50 ms). Raw throughput keeps rising with concurrency while TTFT gets terrible.</li>
+  <li>E.g. 12 req/s @ conc. 64, 70% in SLO → 8.4 goodput; 8.8 req/s @ conc. 32, 99% in SLO → 8.7. Lower concurrency wins.</li>
+</ul>
+<div class="fu">Follow-up: Find operating point? Sweep concurrency with realistic prompt/output mix; pick highest load meeting SLOs.</div></div>
+
+<h2>B. GPU memory &amp; KV cache</h2>
+
+<div class="q"><h3>Q3. GPU memory for 7B and 70B <span>Basic</span></h3>
+<ul>
+  <li>Weights = params × bytes: 7B FP16 ≈ <b>14 GB</b>; 70B ≈ <b>140 GB</b>. FP8 halves, INT4 ≈ quarter.</li>
+  <li>Add KV cache (concurrency × context) + 10–20% activations/overhead.</li>
+  <li>7B FP16 fits one 24 GB GPU (light use); 70B FP16 needs ≥2×80 GB, realistically 4; or 1–2 in FP8.</li>
+</ul>
+<div class="fu">Follow-up: KV cache? <code>2 × layers × kv_heads × head_dim × seq × batch × bytes</code>.</div></div>
+
+<div class="q"><h3>Q4. How the KV cache speeds up inference <span>Basic</span></h3>
+<ul>
+  <li>Stores K/V of earlier tokens; in a causal model they never change → compute once, reuse.</li>
+  <li>Each decode step computes K/V only for the new token and attends over the cache.</li>
+  <li>E.g. 500 tokens after a 2,000-token prompt: ~2,500 positions processed vs ~1.1M without cache.</li>
+  <li>Trade-off: memory grows with context × concurrency → limits batch size.</li>
+</ul>
+<div class="fu">Follow-up: Managing that memory? PagedAttention – fixed blocks + block table, allocated on demand.</div></div>
+
+<div class="q"><h3>Q7. KV cache: Llama 3.1 70B, 32K context, batch 16 <span>Intermediate</span></h3>
+<ul>
+  <li>Config: 80 layers, 8 KV heads (GQA), head_dim 128, FP16.</li>
+  <li>Per token: 2×80×8×128×2 = 327,680 B ≈ <b>320 KB</b>. Per 32K seq ≈ <b>10 GiB</b>. Batch 16 ≈ <b>160 GiB</b> (&gt; weights). FP8 KV ≈ 80 GiB.</li>
+  <li>Total FP16 ≈ 140 + 160 + overhead ≈ 320+ GB → 8×80 GB, or quantize weights + KV to fit 4.</li>
+  <li>Use KV heads, not attention heads.</li>
+</ul>
+<div class="fu">Follow-up: Without GQA (64 KV heads)? 8× larger ≈ 1.25 TiB.</div></div>
+
+<div class="q"><h3>Q8. What PagedAttention solves <span>Intermediate</span></h3>
+<ul>
+  <li>KV fragmentation: stores KV in fixed blocks (e.g. 16 tokens) via per-request block table (like OS pages).</li>
+  <li>Before: contiguous max-length reservations → internal + external fragmentation. Now: on-demand blocks, waste ≤ 1 partial block/sequence.</li>
+  <li>Copy-on-write block sharing → prefix caching, parallel sampling without copies.</li>
+  <li>Result: more concurrent sequences per GPU → higher throughput.</li>
+</ul>
+<div class="fu">Follow-up: Blocks run out? Scheduler preempts (swap to CPU / recompute) → latency spikes.</div></div>
+
+<div class="q"><h3>Q21. GQA / MQA and serving cost <span>Advanced</span></h3>
+<table>
+<tr><th>Variant</th><th>KV heads</th><th>Effect</th></tr>
+<tr><td>MHA</td><td>1 per query head</td><td>Largest KV</td></tr>
+<tr><td>GQA</td><td>1 per group (e.g. 8 vs 64 → 8× less KV)</td><td>Near-MHA quality; common choice</td></tr>
+<tr><td>MQA</td><td>1 total</td><td>Smallest KV; may lose some quality</td></tr>
+</table>
+<ul>
+  <li>Less KV → more concurrent sequences, less KV read per step → higher throughput, lower cost.</li>
+  <li>E.g. Llama 2 7B (MHA) 512 KB/token vs Llama 3.1 8B (GQA) 128 KB/token. Training-time choice; factor into model selection.</li>
+</ul></div>
+
+<div class="q"><h3>Q24. 128K context on 70B with 4×80 GB; vLLM fails to start <span>Scenario</span></h3>
+<ul>
+  <li><b>Math:</b> 140 GB weights on 320 GB → ~150 GB for KV. One 128K seq = 320 KB × 131,072 ≈ 40 GiB → only ~3–4 fit; startup checks may refuse.</li>
+  <li><b>Options:</b> FP8 weights (70 GB) + FP8 KV (~20 GiB/seq) → 10+ seqs; lower <code>max_model_len</code> + small dedicated long-context pool (H200-class); tune <code>--max-num-seqs</code>, <code>--gpu-memory-utilization</code>.</li>
+  <li><b>Challenge the requirement:</b> RAG with 8–16K may be better and cheaper. Decide on concurrency, cost/request, long-context evals.</li>
+</ul>
+<div class="fu">Follow-up: FP8 KV risk? Long-context retrieval drift – validate with needle-in-haystack + real evals.</div></div>
+
+<h2>C. Batching, caching &amp; streaming behaviour</h2>
+
+<div class="q"><h3>Q9. Static vs dynamic vs continuous batching <span>Intermediate</span></h3>
+<table>
+<tr><th>Type</th><th>How</th><th>Verdict</th></tr>
+<tr><td>Static</td><td>Fixed batch runs until longest finishes</td><td>Short requests waste slots</td></tr>
+<tr><td>Dynamic</td><td>Batch what arrives in a window, run to completion</td><td>Good for embeddings/classifiers; wasteful for generation</td></tr>
+<tr><td>Continuous</td><td>Re-formed every decode step; finished leave, new join</td><td>Standard in LLM engines, often + chunked prefill</td></tr>
+</table>
+<ul><li>E.g. outputs 20–500 tokens, static batch of 8 → ~22% slot use.</li></ul>
+<div class="fu">Follow-up: Cost? Complex scheduling/memory mgmt; new prefills disturb decode unless chunked.</div></div>
+
+<div class="q"><h3>Q10. Prefix caching and prompt design <span>Intermediate</span></h3>
+<ul>
+  <li>Reuses KV of an identical token prefix → only new suffix is prefilled. vLLM: hashed KV blocks; SGLang: RadixAttention (radix tree).</li>
+  <li><b>Exact match from first token</b>; an early change invalidates the rest.</li>
+  <li>Order: system prompt, tool defs, few-shots, shared docs first; user/time-varying last.</li>
+  <li>E.g. 6,000-token preamble + 300-token question → ~95% less prefill. Cluster: prefix-aware routing to same replica.</li>
+</ul>
+<div class="fu">Follow-up: API providers? Yes – prompt caching, discounted cached input; min length/TTL vary.</div></div>
+
+<div class="q"><h3>Q20. Streaming "freezes" ~1 s at random times <span>Advanced</span></h3>
+<ul>
+  <li><b>Likely:</b> a big prefill from another request runs in one iteration, blocking everyone's next decode (ITL spike); or KV preemption.</li>
+  <li><b>Check:</b> ITL p99, prompt-length distribution, preemption counters, KV usage. Rule out proxy/gateway buffering of SSE.</li>
+  <li><b>Fix:</b> tune chunked prefill (smaller token budget/step), cap <code>max_model_len</code>, separate pool for long docs, add replicas or FP8 KV.</li>
+</ul>
+<div class="fu">Follow-up: Smaller chunks? Smoother decode, slightly longer TTFT for long prompts.</div></div>
+
+<h2>D. Quantization</h2>
+
+<div class="q"><h3>Q5. Quantization and why for serving <span>Basic</span></h3>
+<ul>
+  <li>Store weights (optionally activations/KV) in fewer bits: FP8/INT8/INT4 vs FP16.</li>
+  <li>Less memory (bigger models on fewer GPUs, more KV room) + faster memory-bound decode (fewer bytes/token).</li>
+  <li>E.g. 70B: 140 GB → 70 GB (FP8) → ~35–40 GB (INT4). Cost: task-dependent quality loss → validate with own evals.</li>
+</ul>
+<div class="fu">Follow-up: FP8 vs INT4? FP8 on supporting GPUs (near-lossless); INT4 (AWQ/GPTQ) when memory is the hard limit.</div></div>
+
+<div class="q"><h3>Q12. GPTQ vs AWQ vs GGUF <span>Intermediate</span></h3>
+<table>
+<tr><th>Format</th><th>What</th><th>Use</th></tr>
+<tr><td>GPTQ</td><td>Post-training, layer-by-layer with calibration set, compensates rounding error; 4-bit</td><td>GPU serving</td></tr>
+<tr><td>AWQ</td><td>Activation-aware; scales salient channels before quantizing; 4-bit, good quality</td><td>vLLM / TensorRT-LLM</td></tr>
+<tr><td>GGUF</td><td>File format for llama.cpp/Ollama (Q4_K_M, Q8_0…)</td><td>CPU, Apple Silicon, consumer GPUs, edge</td></tr>
+</table>
+<ul><li>Data-center GPUs: FP8 first; INT4 AWQ/GPTQ if memory tight.</li></ul>
+<div class="fu">Follow-up: Validate? Task evals, JSON-validity rate, human side-by-side before rollout.</div></div>
+
+<div class="q"><h3>Q26. INT4 AWQ raised JSON failures 1% → 6% <span>Scenario</span></h3>
+<ul>
+  <li><b>Confirm:</b> same eval set on FP16 vs INT4 (same prompts, sampling, engine version); classify failures (invalid JSON / missing fields / wrong values).</li>
+  <li><b>Mitigate:</b> schema-constrained (guided) decoding in vLLM/SGLang; retry on validation failure.</li>
+  <li><b>Better precision:</b> FP8, different INT4 checkpoint/group size, keep sensitive layers high-precision.</li>
+  <li><b>Decide on cost per successful task</b> (INT4 + 6% retries may cost more than FP8). Gate rollouts on quantized-variant evals.</li>
+</ul>
+<div class="fu">Follow-up: Why JSON specifically? Small probability shifts on rare format tokens compound over long structured output.</div></div>
+
+<h2>E. Decoding &amp; kernel optimizations, MoE</h2>
+
+<div class="q"><h3>Q15. Speculative decoding – help vs hurt <span>Advanced</span></h3>
+<ul>
+  <li>Cheap draft (small model, Medusa/EAGLE head, n-gram lookup) proposes k tokens; target verifies all k in one pass. Rejection sampling keeps longest consistent prefix → <b>output distribution identical</b> (lossless).</li>
+  <li>Decode is memory-bound → verifying k ≈ cost of 1; accepted tokens nearly free.</li>
+  <li><b>Helps:</b> low/moderate batch, predictable text (code, templated, extractive). <b>Hurts:</b> high batch (compute-busy), low acceptance (creative, high temp), expensive draft.</li>
+</ul>
+<div class="fu">Follow-up: Medusa vs EAGLE? Medusa = parallel future-position heads; EAGLE drafts from target's hidden features, usually higher acceptance.</div></div>
+
+<div class="q"><h3>Q16. FlashAttention – approximation? <span>Advanced</span></h3>
+<ul>
+  <li><b>Exact</b> attention computed in SRAM tiles with online softmax; N×N score matrix never written to HBM.</li>
+  <li>Attention memory linear in sequence length; far less HBM traffic → much faster long-context prefill.</li>
+  <li>v2 better parallelism; v3 Hopper features + FP8. Engines pick kernels automatically (matters for GPU/CUDA choice).</li>
+</ul>
+<div class="fu">Follow-up: Reduces KV cache size? No – cuts attention memory traffic, not stored KV.</div></div>
+
+<div class="q"><h3>Q18. Serving Mixture-of-Experts models <span>Advanced</span></h3>
+<ul>
+  <li>Memory ∝ <b>total</b> params; compute/token ∝ <b>active</b> params (Mixtral 8x7B: ~47B total, ~13B active).</li>
+  <li>Efficient at high batch (many experts busy); poor at batch 1.</li>
+  <li>Expert parallelism spreads experts across GPUs → all-to-all comms + hot-expert load balancing.</li>
+  <li>Quantization very attractive (memory is the bottleneck).</li>
+</ul>
+<div class="fu">Follow-up: Sizing? Weights by total params, throughput by active params, then benchmark.</div></div>
+
+<h2>F. Parallelism &amp; serving engines</h2>
+
+<div class="q"><h3>Q17. 70B on one 8×H100 node: TP / PP / DP <span>Advanced</span></h3>
+<ul>
+  <li><b>Rule:</b> smallest TP that fits weights + healthy KV pool, then replicate with DP.</li>
+  <li>FP16 (140 GB): TP=4 (320 GB, ~150+ GB KV) × DP=2. FP8 (70 GB): TP=2 (160 GB) × DP=4 → more total throughput.</li>
+  <li>TP=8 single replica = lowest per-token latency but worse throughput/GPU (all-reduce).</li>
+  <li>PP only if spanning nodes / weak NVLink (bubbles; no latency gain). Benchmark goodput per layout.</li>
+</ul>
+<div class="fu">Follow-up: TP constraint? Must divide attention/KV heads; stay within NVLink domain.</div></div>
+
+<div class="q"><h3>Q19. Disaggregated prefill/decode <span>Advanced</span></h3>
+<ul>
+  <li>Separate GPU pools for prefill (compute-bound, bursty) and decode (memory-bound, steady); KV transferred over fast interconnect (RDMA/NVLink). Removes interference (decode stutter, TTFT variance); scale/tune each independently.</li>
+  <li>Worth it: large scale, long prompts, strict SLOs. Costs: KV transfer bandwidth, 2 pools, more failure modes.</li>
+  <li>Impl: NVIDIA Dynamo, llm-d, vLLM/SGLang features. Chunked prefill = simpler first step.</li>
+</ul>
+<div class="fu">Follow-up: Main challenge? Moving big KV fast enough without eating the latency saved.</div></div>
+
+<div class="q"><h3>Q6. Why not wrap HF <code>generate()</code> in Flask/FastAPI? <span>Basic</span></h3>
+<ul>
+  <li>Lose continuous batching, paged KV, prefix caching, optimized/quantized kernels, scalable streaming, metrics.</li>
+  <li>Naive server = batch 1 or static batches → GPU mostly idle during bandwidth-bound decode.</li>
+  <li>vLLM / SGLang / TensorRT-LLM / TGI give many × throughput on same GPU + OpenAI-compatible API + Prometheus metrics.</li>
+</ul>
+<div class="fu">Follow-up: Simple server OK when? Prototypes, very low traffic, small non-generative models.</div></div>
+
+<h2>G. Autoscaling &amp; production operations</h2>
+
+<div class="q"><h3>Q14. Autoscaling metrics for LLM serving <span>Intermediate</span></h3>
+<ul>
+  <li><b>Use:</b> waiting-queue depth, KV-cache utilization, running reqs/replica vs benchmarked sweet spot; p95 TTFT as SLO guard. <b>Not:</b> CPU, raw GPU util %.</li>
+  <li>Engine Prometheus metrics → KEDA scaler / HPA custom metrics (KServe for platform).</li>
+  <li>Long scale-down cooldown (slow scale-up). Min replicas ≥2 for user-facing; overflow to API if lag.</li>
+</ul>
+<div class="fu">Follow-up: Scale to zero? Cold start = minutes; only for internal/rare models.</div></div>
+
+<div class="q"><h3>Q22. p95 TTFT 0.6 s → 5 s every weekday at 11 AM <span>Scenario</span></h3>
+<ul>
+  <li><b>Hypothesis:</b> load &gt; replica goodput → engine queueing. <b>Check:</b> waiting gauge, KV usage/preemptions, prompt-length mix at 11, replica count + autoscaler events, scheduled batch jobs.</li>
+  <li><b>Typical findings:</b> queue &gt;0 for minutes; CPU-based autoscaler never fires or pods take 8 min; reporting job sends long prompts.</li>
+  <li><b>Fix:</b> KEDA on waiting reqs/KV + scheduled pre-scale; headroom; local weight cache; batch jobs to separate pool/off-peak; per-tenant token limits; prefix caching + shorter prompts + chunked prefill; overflow to managed API.</li>
+  <li><b>Verify:</b> hourly p95 TTFT, goodput at SLO.</li>
+</ul>
+<div class="fu">Follow-up: Size headroom? Benchmarked per-replica goodput × peak-to-average ratio + cold-start time.</div></div>
+
+<div class="q"><h3>Q25. Spikes last 5–10 min; replicas take 9 min to be ready <span>Scenario</span></h3>
+<ul>
+  <li><b>Break down cold start:</b> node provisioning, image pull, weight download, GPU load, warmup – measure each.</li>
+  <li><b>Cut it:</b> warm node pool/placeholder pods, pre-pulled images, local NVMe weights, FP8 (half bytes), faster loaders.</li>
+  <li><b>Absorb spikes:</b> min replicas at peak level, predictive/scheduled scaling, priority queues (interactive &gt; batch), degrade (shorter <code>max_tokens</code>, smaller model).</li>
+  <li><b>Overflow</b> to managed API via gateway. Startup probe long enough; readiness only after real test inference.</li>
+</ul>
+<div class="fu">Follow-up: Cost of headroom? Idle GPU-hours vs SLO-breach cost – often cheaper than lost users.</div></div>
+
+<h2>H. Cost &amp; application-level latency</h2>
+
+<div class="q"><h3>Q23. CFO: stop paying API, self-host? <span>Scenario</span></h3>
+<ul>
+  <li><b>Frame:</b> cost + quality, compliance, latency, team capacity. <b>Data:</b> tokens/day per use case, peak vs avg, API bill, open-model evals on our tasks.</li>
+  <li><b>Break-even tokens/day</b> = GPU cost/day ÷ blended API price; include N+1 redundancy, realistic utilization, engineer time.</li>
+  <li>E.g. 50M in / 10M out per day: API ≈ $40/day vs 2 GPUs ≈ $144/day → keep API. 24×7 extraction at 100s of M tokens/day → self-host saves 100Ks/yr.</li>
+  <li><b>Recommend hybrid:</b> self-host high-volume steady loads passing evals; API for low-volume, spiky, frontier-quality; batch APIs for offline. Revisit quarterly.</li>
+</ul>
+<div class="fu">Follow-up: What changes your mind? Data-residency rules, big traffic growth, API price changes.</div></div>
+
+<div class="q"><h3>Q27. Agent feature 20 s → &lt;5 s <span>Scenario</span></h3>
+<ul>
+  <li><b>Measure first:</b> trace every LLM call (TTFT/tokens), tool, retrieval. Typical: 5–6 sequential LLM calls, bloated prompts, verbose outputs.</li>
+  <li><b>Levers:</b> fewer hops (merge steps, code instead of LLM, cap iterations); parallel tool calls; small models for routing/classification, big only for final; fewer tokens (trim tool lists, concise output, <code>max_tokens</code>); caching (prompt, tool results, semantic); stream + progress events; same-region, warm connections; spec. decoding at low batch.</li>
+  <li><b>Budget e.g.:</b> 2 small calls @ 0.6 s + parallel tools 0.8 s + final TTFT 1 s streamed.</li>
+</ul>
+<div class="fu">Follow-up: Quality drops with small model? Cascade – small first, escalate on low confidence; track with evals.</div></div>
+
+<div class="cheat">
+<h2>Cheat sheet</h2>
+<div class="box cols">
+<ul>
+  <li><b>Prefill</b> = parallel over prompt, compute-bound, drives TTFT. <b>Decode</b> = 1 token/step, bandwidth-bound, drives TPOT.</li>
+  <li><code>E2E ≈ TTFT + TPOT × (out_tokens − 1)</code>; output length usually dominates. ITL p99 shows stutter.</li>
+  <li><b>Goodput</b> = throughput meeting SLO; plan capacity on it, not peak throughput.</li>
+  <li>Weights = params × bytes: 7B FP16 ≈ 14 GB, 70B ≈ 140 GB; FP8 ½, INT4 ¼. Add 10–20% overhead.</li>
+  <li><b>KV</b> = <code>2 × layers × kv_heads × head_dim × seq × batch × bytes</code>. 8B ≈ 128 KB/tok, 70B ≈ 320 KB/tok, Llama 2 7B (MHA) ≈ 512 KB/tok.</li>
+  <li>KV cache, not weights, limits concurrency at long context. GQA (8 vs 64 heads) → 8× less KV.</li>
+  <li>Decode step time ≈ weight bytes / HBM bandwidth (8B FP16 ≈ 4.8 ms on H100); batching amortizes reads.</li>
+  <li><b>PagedAttention</b> = fixed KV blocks + block table; near-zero fragmentation; CoW sharing. Out of blocks → preemption → spikes.</li>
+  <li><b>Continuous batching</b> = re-form batch each step; <b>chunked prefill</b> keeps decode smooth (smaller chunks: smoother, slightly slower TTFT).</li>
+  <li><b>Prefix caching</b>: exact prefix; static first, dynamic last; prefix-aware routing.</li>
+  <li><b>Quantization:</b> FP8 on Hopper/Blackwell; AWQ/GPTQ INT4 when memory tight; GGUF for llama.cpp/Ollama. Always eval (JSON validity!); judge on cost per successful task.</li>
+  <li><b>Speculative decoding:</b> lossless; best at low batch + predictable text; hurts at high batch / low acceptance.</li>
+  <li><b>FlashAttention:</b> exact, tiled, IO-aware; linear attention memory; doesn't shrink KV.</li>
+  <li><b>Parallelism:</b> smallest TP that fits, then DP replicas; TP divides KV heads, stay in NVLink; PP only across nodes.</li>
+  <li><b>MoE:</b> memory by total params, compute by active; expert parallelism needs all-to-all.</li>
+  <li><b>Disaggregated prefill/decode:</b> for large scale/long prompts/strict SLO; KV transfer is the challenge.</li>
+  <li><b>Engines:</b> vLLM default; SGLang for prefix/structured; TensorRT-LLM max NVIDIA perf; Ollama/llama.cpp local. Not raw HF <code>generate()</code>.</li>
+  <li><b>Autoscale</b> on waiting reqs + KV usage (not CPU); cold starts take minutes → headroom, scheduled scaling, API overflow, min replicas ≥2.</li>
+  <li><b>Break-even tokens/day</b> = GPU cost/day ÷ blended API price; include redundancy + engineer time. Default hybrid.</li>
+  <li><b>Streaming freezes:</b> big prefill / preemption / proxy buffering → chunked prefill, separate long pool.</li>
+  <li><b>App-level first:</b> stream, fewer output tokens, smaller model, shorter prompts, parallel calls, caching.</li>
+</ul>
+</div>
+
+<h2>Quick serving chooser</h2>
+<table>
+<tr><th>Need</th><th>Pick</th></tr>
+<tr><td>General self-hosted serving</td><td>vLLM (continuous batching + PagedAttention)</td></tr>
+<tr><td>Heavy shared prefixes / structured output</td><td>SGLang (RadixAttention)</td></tr>
+<tr><td>Fit more on fewer GPUs</td><td>FP8 (or AWQ/GPTQ INT4) + eval</td></tr>
+<tr><td>Lowest per-token latency</td><td>Higher TP (+ speculative decoding at low batch)</td></tr>
+<tr><td>Max throughput on node</td><td>Min TP + more DP replicas</td></tr>
+<tr><td>Local / edge</td><td>GGUF with llama.cpp / Ollama</td></tr>
+</table>
+</div>
+
+</body>
+</html>

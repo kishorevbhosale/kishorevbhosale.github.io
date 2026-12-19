@@ -1,0 +1,583 @@
+---
+title: "AI Engineer Cheat Sheet – Numbers, Comparisons, Glossary"
+description: "Night-before AI interview revision: one-screen summaries from ML basics to LLMOps, numbers every AI engineer should know, X vs Y tables, decision trees and an A–Z glossary."
+heading: "AI Cheat Sheet and Glossary"
+nav: "Cheat Sheet"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Use this page the night before the interview. It is for recall, not for learning new things.</li>
+    <li>An LLM is a transformer trained to predict the next token, then tuned to follow instructions and be safe.</li>
+    <li>Give the model <b>knowledge</b> with RAG. Change its <b>behaviour</b> with fine-tuning. Try a good prompt first.</li>
+    <li>RAG quality is mostly retrieval quality: hybrid search (BM25 + vectors), RRF fusion, rerank, cite.</li>
+    <li>An agent is an LLM in a loop calling tools. Prefer a fixed workflow when the steps are known.</li>
+    <li>MCP is "USB-C for tools": one protocol so any AI host can use any tool server.</li>
+    <li>Serving: prefill sets time to first token (TTFT); decode sets time per output token (TPOT); the KV cache eats memory.</li>
+    <li>No evals, no launch. Golden set, regression set, LLM judge calibrated against humans.</li>
+    <li>Prompting is not a security boundary. Enforce permissions in code, before retrieval and before tool calls.</li>
+    <li>Cost = tokens × price × volume. Do this sum out loud in every design round.</li>
+    <li>Answer shape: one line → how it works → example with a number → trade-off → "in production we…".</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="big-picture">
+  <h2>The whole course on one diagram</h2>
+  <figure class="diagram">
+    <img src="/images/ai/cheatsheet-big-picture.svg" alt="Stacked layers from bottom to top: foundations, LLMs, knowledge, agents, production, and on top system design plus tech-lead judgement">
+    <figcaption><strong>Each layer builds on the one below.</strong> Read from the bottom up: foundations explain how models learn, the middle layers add your data and tools, and production plus judgement turn it into a real system.</figcaption>
+  </figure>
+  <ul class="key-points">
+    <li>Foundations explain why a model learns at all.</li>
+    <li>Knowledge techniques bring <i>your</i> data (RAG) or <i>your</i> behaviour (fine-tuning) to a general model.</li>
+    <li>Production AI is ordinary distributed systems work plus evals and new security risks.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="ml-basics">
+  <h2>ML basics</h2>
+  <ul class="key-points">
+    <li><b>AI</b> is the goal, <b>ML</b> learns rules from data, <b>deep learning</b> uses many-layer neural networks.</li>
+    <li>Supervised = labelled examples. Unsupervised = find structure. Reinforcement = learn from rewards. Self-supervised = labels come from the data itself (next word).</li>
+    <li>Train / validation / test = fit / tune / one final honest check. Never tune on test.</li>
+    <li><b>Overfitting</b>: great on train, bad on new data. Fix with more data, regularization, early stopping, a simpler model.</li>
+    <li><b>Bias vs variance</b>: too simple underfits; too flexible overfits.</li>
+    <li><b>Data leakage</b>: future or target information sneaks into features, so offline scores lie.</li>
+    <li>Rare positives (fraud, cancer): use precision, recall, F1, PR-AUC. Accuracy hides failure.</li>
+    <li>Moving the decision threshold trades precision for recall. It is a business choice, not a model choice.</li>
+  </ul>
+  <pre><code class="language-text">precision = TP / (TP + FP)     "of what I flagged, how much was right?"
+recall    = TP / (TP + FN)     "of what was really there, how much did I catch?"
+F1        = 2 × P × R / (P + R)</code></pre>
+  <p>Deep dive: <a href="/ai/ml-foundations/">ML foundations</a>.</p>
+</div>
+
+<hr>
+
+<div id="neural-nets">
+  <h2>Neural networks</h2>
+  <ul class="key-points">
+    <li>A neuron computes <code>activation(w · x + b)</code>. The non-linear activation (ReLU, GELU) is what lets stacked layers learn complex shapes.</li>
+    <li>Training loop: forward pass → loss → backpropagation (chain rule) → gradient descent update. Repeat.</li>
+    <li>Learning rate too high = loss explodes. Too low = training crawls.</li>
+    <li>Residual connections and layer normalization keep very deep networks trainable.</li>
+    <li>GPUs win because training is mostly huge matrix multiplies, and GPUs have thousands of cores and high memory bandwidth.</li>
+    <li>Cross-entropy is the standard loss for classification and next-token prediction.</li>
+  </ul>
+  <p>Deep dive: <a href="/ai/neural-networks/">Neural networks</a>.</p>
+</div>
+
+<hr>
+
+<div id="transformers">
+  <h2>Transformers and NLP</h2>
+  <ul class="key-points">
+    <li><b>Tokens</b> are sub-word pieces. English ≈ 4 characters per token. Code and many non-English languages need more tokens.</li>
+    <li><b>Embeddings</b> place similar meanings close together in vector space.</li>
+    <li><b>Attention</b>: every token looks at every other token and mixes in what is relevant. <code>softmax(QKᵀ / √d) · V</code>.</li>
+    <li>Transformers train in parallel and capture long-range links. Cost grows with the <b>square</b> of sequence length.</li>
+    <li>Multi-head attention runs several attention "views" in parallel. Positional encoding (often RoPE) tells the model word order.</li>
+  </ul>
+  <table>
+    <thead><tr><th>Family</th><th>Reads text</th><th>Good for</th><th>Example</th></tr></thead>
+    <tbody>
+      <tr><td>Encoder-only</td><td>Both directions</td><td>Classification, embeddings, reranking</td><td>BERT-style</td></tr>
+      <tr><td>Decoder-only</td><td>Left to right (causal)</td><td>Generation, chat, agents</td><td>GPT-style LLMs</td></tr>
+      <tr><td>Encoder-decoder</td><td>Read all, then write</td><td>Translation, summarization</td><td>T5-style</td></tr>
+    </tbody>
+  </table>
+  <p>Deep dive: <a href="/ai/nlp-and-transformers/">NLP and transformers</a>.</p>
+</div>
+
+<hr>
+
+<div id="llms">
+  <h2>Large language models</h2>
+  <ul class="key-points">
+    <li>Training pipeline: <b>pretraining</b> (next token on huge text) → <b>SFT</b> (instruction examples) → <b>preference tuning</b> (RLHF or DPO).</li>
+    <li>The model outputs logits → softmax gives probabilities → sampling picks the next token → repeat (autoregressive).</li>
+    <li><b>Temperature</b> sharpens (low) or flattens (high) the distribution. <b>Top-k / top-p</b> cut off the unlikely tail. Temperature 0 is not guaranteed deterministic.</li>
+    <li><b>Context window</b> = input + output tokens. Max output is usually much smaller than the window.</li>
+    <li><b>Hallucination</b> = fluent but unsupported text. Reduce with RAG, citations, an "I don't know" path, and verification.</li>
+    <li><b>Reasoning models</b> spend extra "thinking" tokens. Better on hard multi-step tasks; slower and pricier.</li>
+    <li><b>Mixture of experts</b>: a router runs only a few expert blocks per token, so compute per token is far below total parameter count.</li>
+    <li><b>Knowledge cutoff</b>: the model knows nothing after its training data ends. RAG or tools fill the gap.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> Model choice is a portfolio decision, not a one-off. Route easy traffic to a small cheap model, hard traffic to a big or reasoning model, and pin versions so a provider update cannot silently change behaviour.</div>
+  <p>Deep dive: <a href="/ai/large-language-models/">Large language models</a>.</p>
+</div>
+
+<hr>
+
+<div id="prompting">
+  <h2>Prompt and context engineering</h2>
+  <ul class="key-points">
+    <li>A good prompt has: role, task, constraints, a few examples (few-shot), and an exact output format.</li>
+    <li><b>Structured output</b>: use the provider's JSON-schema mode, validate with Pydantic, retry once with the validation error.</li>
+    <li>Wrap untrusted input in tags (<code>&lt;ticket&gt;…&lt;/ticket&gt;</code>) so the model treats it as data, not instructions.</li>
+    <li><b>Context engineering</b>: choose and order what goes in the window under a token budget.</li>
+    <li><b>Lost in the middle</b>: put key facts at the start or end of long contexts.</li>
+    <li>Stable prefix first (system prompt, tools, examples), variable part last, to get prompt-cache hits.</li>
+    <li>Prompts are code: version them, review them, run evals on every change in CI.</li>
+  </ul>
+  <p>Deep dive: <a href="/ai/prompt-engineering/">Prompt engineering</a>.</p>
+</div>
+
+<hr>
+
+<div id="embeddings">
+  <h2>Embeddings and vector databases</h2>
+  <ul class="key-points">
+    <li>Pick the embedding model by testing recall on <i>your</i> queries. Check language, max input length, dimension, cost, hosting.</li>
+    <li>Use the same model for queries and documents. Never mix models in one index; a model change means re-embedding everything.</li>
+    <li>For normalized vectors, cosine similarity = dot product.</li>
+    <li><b>ANN</b> indexes trade a little recall for huge speed. A vector index is to embeddings what a B-tree is to rows.</li>
+    <li><b>HNSW</b>: layered graph, fast and accurate, memory hungry. <b>IVF</b>: search only nearby clusters (<code>nprobe</code>). <b>PQ</b>: compress vectors.</li>
+    <li>Postgres + pgvector or your existing search engine is often enough before you need a dedicated vector DB.</li>
+  </ul>
+  <p>Deep dive: <a href="/ai/embeddings-and-vector-databases/">Embeddings and vector databases</a>.</p>
+</div>
+
+<hr>
+
+<div id="rag">
+  <h2>RAG (retrieval-augmented generation)</h2>
+  <figure class="diagram">
+    <img src="/images/ai/cheatsheet-rag.svg" alt="Two columns: offline indexing loads, parses, chunks, enriches, embeds and indexes documents; online, the query is rewritten, hybrid retrieval reads the index, RRF and rerank pick the top 3 to 8 chunks, and the LLM writes a cited answer">
+    <figcaption><strong>Offline fills the index; online reads it.</strong> The green column runs when documents change. The blue column runs for every question and meets the index at the hybrid-retrieve step.</figcaption>
+  </figure>
+  <ul class="key-points">
+    <li>Chunk by document structure (headings), 200–800 tokens, small overlap. Tune size on recall@k, not by feel.</li>
+    <li><b>Hybrid search</b>: BM25 catches exact terms (error codes, SKUs); dense catches meaning. Fuse with <b>RRF</b>.</li>
+    <li><b>Rerank</b> the top candidates with a cross-encoder. Slow per pair, so only on the shortlist.</li>
+    <li>Permissions are <b>pre-filters in retrieval</b>, never instructions in the prompt.</li>
+    <li>Always have an abstain path: "I could not find this in the documentation."</li>
+    <li>Debug in two halves: retrieval (did the right chunk come back? recall@k) vs generation (did the answer stick to it? faithfulness).</li>
+  </ul>
+  <p>Deep dive: <a href="/ai/rag/">RAG</a>.</p>
+</div>
+
+<hr>
+
+<div id="fine-tuning">
+  <h2>Fine-tuning</h2>
+  <ul class="key-points">
+    <li>Fine-tune for <b>behaviour</b>: format, tone, a narrow task, or making a small model do a big model's job cheaply. Not for fresh facts.</li>
+    <li><b>LoRA</b> freezes the base model and trains tiny low-rank adapters. <b>QLoRA</b> does the same on a 4-bit base so it fits one GPU.</li>
+    <li><b>Distillation</b>: a small "student" learns to copy a big "teacher" on your task.</li>
+    <li>Data quality beats quantity. A few hundred to a few thousand clean examples is typical for SFT with LoRA.</li>
+    <li>Always compare against "base model + good prompt". Watch for catastrophic forgetting of general skills.</li>
+  </ul>
+  <p>Deep dive: <a href="/ai/fine-tuning/">Fine-tuning</a>.</p>
+</div>
+
+<hr>
+
+<div id="agents">
+  <h2>AI agents and agentic patterns</h2>
+  <figure class="diagram is-narrow">
+    <img src="/images/ai/cheatsheet-agent-loop.svg" alt="The user gives a goal to the LLM; the LLM either sends a tool call that your code runs and returns as an observation, or returns the final answer to the user">
+    <figcaption><strong>The LLM asks, your code acts, repeat.</strong> The loop on the right repeats until the model needs no more tools or a step, cost or time limit is hit.</figcaption>
+  </figure>
+  <ul class="key-points">
+    <li><b>Function calling</b>: the model emits a structured request; <i>your</i> code executes it.</li>
+    <li><b>ReAct</b>: reason → act → observe → repeat. <b>Plan-and-execute</b>: plan first, then run the steps.</li>
+    <li>Memory layers: working (the context window), session (log + summaries), long-term (retrieved store).</li>
+    <li>Reliability compounds: <code>p^n</code>. Ten steps at 95% each ≈ 60% end-to-end. Keep steps few.</li>
+    <li>Guards: max steps, token/time/cost budgets, duplicate-call detection, human approval for risky actions.</li>
+    <li>Workflow patterns: chaining, routing, parallelization. Dynamic patterns: orchestrator-worker, evaluator-optimizer.</li>
+    <li>Multi-agent only when sub-tasks are truly separable and evals prove the gain.</li>
+    <li>Tool design is API design for a model: clear names, clear descriptions, small outputs, actionable errors.</li>
+  </ul>
+  <p>Deep dives: <a href="/ai/ai-agents/">AI agents</a>, <a href="/ai/agentic-patterns/">Agentic patterns</a>.</p>
+</div>
+
+<hr>
+
+<div id="mcp">
+  <h2>Model Context Protocol (MCP)</h2>
+  <ul class="key-points">
+    <li>Solves the N×M problem: N AI apps × M tools become N + M integrations.</li>
+    <li><b>Host</b> (Cursor, Claude Desktop, your app) runs one <b>client</b> per <b>server</b>. Messages are JSON-RPC 2.0.</li>
+    <li>Servers expose <b>tools</b> (actions), <b>resources</b> (read-only data), <b>prompts</b> (templates).</li>
+    <li>Transports: <b>stdio</b> for local subprocesses, <b>Streamable HTTP</b> for remote servers.</li>
+    <li>Remote auth is OAuth-based. No token passthrough; allow-list and pin server versions.</li>
+    <li>Hosts still use function calling under the hood to let the model pick MCP tools.</li>
+    <li>A tool failure is a normal result with <code>isError: true</code>; a protocol failure is a JSON-RPC error.</li>
+    <li><b>A2A</b> is agent-to-agent; MCP is agent-to-tool.</li>
+  </ul>
+  <p>Deep dive: <a href="/ai/model-context-protocol/">Model Context Protocol</a>.</p>
+</div>
+
+<hr>
+
+<div id="serving">
+  <h2>Inference and serving</h2>
+  <ul class="key-points">
+    <li><b>Prefill</b> reads the whole prompt in parallel (compute-bound) → sets TTFT. <b>Decode</b> writes one token at a time (memory-bound) → sets TPOT.</li>
+    <li><b>KV cache</b> stores keys/values of past tokens so decode does not recompute them. It grows with sequence length × batch.</li>
+    <li>GQA, PagedAttention and quantization shrink or organize KV memory.</li>
+    <li><b>Continuous batching</b> (vLLM, TGI) adds and removes requests every step, raising GPU utilization.</li>
+    <li><b>Quantization</b> (INT8, FP8, 4-bit) cuts memory and cost; always re-check quality on your evals.</li>
+    <li><b>Speculative decoding</b>: a small draft model proposes tokens, the big model verifies several at once.</li>
+    <li>Streaming improves <i>perceived</i> latency, not total latency.</li>
+  </ul>
+  <p>Deep dive: <a href="/ai/inference-and-serving/">Inference and serving</a>.</p>
+</div>
+
+<hr>
+
+<div id="evals">
+  <h2>Evaluation and observability</h2>
+  <ul class="key-points">
+    <li>Order of checks: code checks first (schema, regex, exact match), then LLM judge, then human review.</li>
+    <li><b>Golden set</b>: curated questions with expected answers. <b>Regression set</b>: every past failure, run on every change.</li>
+    <li><b>LLM-as-judge</b> needs a clear rubric and calibration against human labels (target ≥ 85% agreement).</li>
+    <li>RAG metrics: recall@k, MRR, nDCG (retrieval); faithfulness, answer relevance (generation).</li>
+    <li>Agent metrics: task success, trajectory quality, steps, cost, safety. Run each case several times.</li>
+    <li>Trace every request: prompt version, model, tokens, latency, cost, retrieved IDs, tool calls.</li>
+  </ul>
+  <p>Deep dive: <a href="/ai/evaluation-and-observability/">Evaluation and observability</a>.</p>
+</div>
+
+<hr>
+
+<div id="security">
+  <h2>Security and guardrails</h2>
+  <ul class="key-points">
+    <li><b>Prompt injection</b>: direct (user types it) and indirect (hidden in a web page, PDF, email or tool output).</li>
+    <li>Prompting is not a security boundary. Enforce rules in code.</li>
+    <li><b>Lethal trifecta</b>: private data + untrusted content + a way to send data out. Remove at least one leg.</li>
+    <li>Least privilege for tools, human approval for writes, policy checks on every tool call, audit logs.</li>
+    <li>PII: detect and mask on input and output; never log raw secrets.</li>
+    <li>Tool poisoning: malicious text in MCP tool descriptions. Review and pin servers.</li>
+    <li>Know the OWASP Top 10 for LLM applications by headline.</li>
+  </ul>
+  <p>Deep dive: <a href="/ai/security-and-guardrails/">Security and guardrails</a>.</p>
+</div>
+
+<hr>
+
+<div id="llmops">
+  <h2>LLMOps and production architecture</h2>
+  <ul class="key-points">
+    <li><b>LLM gateway</b>: auth, routing, token rate limits, retries, fallbacks, caching, cost per team. Like an API gateway for models.</li>
+    <li>Caches: exact match first, semantic second. Key on tenant, permissions, prompt version and model version.</li>
+    <li>Release safely: evals in CI, canary or shadow traffic, feature flags, pinned model versions, fast rollback.</li>
+    <li>Watch drift: inputs change, docs change, providers update models.</li>
+    <li>Idempotency keys on agent write actions so retries do not double-create.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> Put fallbacks, budgets and cache keys in the gateway, not in every service. One place to change providers, one place to see spend, one place to enforce limits.</div>
+  <p>Deep dive: <a href="/ai/llmops/">LLMOps</a>.</p>
+</div>
+
+<hr>
+
+<div id="system-design">
+  <h2>AI system design</h2>
+  <ul class="key-points">
+    <li>Order: requirements → success metrics → high-level design → data and model choices → evals → safety → cost → scale → rollout.</li>
+    <li>Start simple (prompt + RAG), measure, add complexity only with evidence.</li>
+    <li>Estimate cost early: tokens per request × requests × price.</li>
+    <li>Set launch gates as measurable rates ("faithfulness ≥ 0.9 on 200 cases"), never "always correct".</li>
+    <li>Graduated autonomy for agents: read-only → suggest → approve → auto for safe cases.</li>
+    <li>Name one trade-off and one failure mode for every box you draw.</li>
+  </ul>
+  <p>Deep dives: <a href="/ai/ai-system-design/">AI system design</a>, <a href="/system-design/interview-framework/">system design interview framework</a>.</p>
+</div>
+
+<hr>
+
+<div id="numbers">
+  <h2>Numbers every AI engineer should know</h2>
+  <p>Say "roughly" and "I would check current docs and price cards". These are rules of thumb for back-of-the-envelope maths, not specs.</p>
+  <table>
+    <thead><tr><th>Thing</th><th>Rule of thumb</th><th>Why it matters</th></tr></thead>
+    <tbody>
+      <tr><td>Token size</td><td>1 token ≈ 4 English characters ≈ 0.75 words; 1,000 tokens ≈ 750 words</td><td>Cost and context budgeting</td></tr>
+      <tr><td>Memory per parameter</td><td>FP32 = 4 B, FP16/BF16 = 2 B, INT8/FP8 = 1 B, 4-bit = 0.5 B</td><td>GPU sizing</td></tr>
+      <tr><td>Model weights</td><td>7B FP16 ≈ 14 GB; 13B ≈ 26 GB; 70B FP16 ≈ 140 GB; 70B 4-bit ≈ 35 GB</td><td>"Does it fit on one GPU?"</td></tr>
+      <tr><td>Full fine-tune memory</td><td>≈ 16 bytes/param with Adam + mixed precision (7B ≈ 110 GB+, before activations)</td><td>Why LoRA/QLoRA exist</td></tr>
+      <tr><td>KV cache</td><td>2 × layers × kv_heads × head_dim × seq_len × batch × bytes</td><td>Can rival weights at long context and high concurrency</td></tr>
+      <tr><td>Embedding dimensions</td><td>384 (MiniLM, bge-small), 768 (BERT-base, bge-base), 1024 (bge-large), 1536 / 3072 (OpenAI small / large)</td><td>Storage and latency</td></tr>
+      <tr><td>Vector storage</td><td>N × dim × 4 B: 1M × 768 ≈ 3 GB; 10M × 1536 ≈ 61 GB (plus index overhead)</td><td>Choosing pgvector vs dedicated DB</td></tr>
+      <tr><td>TTFT (hosted API)</td><td>≈ 0.2–1 s for small/medium models; several seconds or more for reasoning models</td><td>Chat feels slow above ~1–2 s</td></tr>
+      <tr><td>Decode speed</td><td>≈ 30–150 tokens/s per stream (TPOT ≈ 7–35 ms)</td><td>Long answers dominate latency</td></tr>
+      <tr><td>Total latency</td><td>≈ TTFT + output_tokens × TPOT</td><td>Cut output length to cut latency</td></tr>
+      <tr><td>Retrieval step</td><td>Embed query 5–50 ms; ANN search over 1M vectors 1–10 ms; rerank 50 candidates 50–300 ms</td><td>Reranker is usually the slow part</td></tr>
+      <tr><td>Chunk size</td><td>200–800 tokens, 10–20% overlap; retrieve 20–50, rerank to 3–8</td><td>Starting point; tune on recall@k</td></tr>
+      <tr><td>Context windows</td><td>Small open models 8k–128k; frontier models 128k–1M+; max output often 4k–64k</td><td>Long context is not free: cost and lost-in-the-middle</td></tr>
+      <tr><td>Eval set sizes</td><td>Smoke 20–50; golden 100–300; judge calibration 50–100 human labels; hundreds to detect a ~5-point change</td><td>Credible launch gates</td></tr>
+      <tr><td>Agent reliability</td><td>0.99¹⁰ ≈ 0.90; 0.95¹⁰ ≈ 0.60; 0.90¹⁰ ≈ 0.35</td><td>Fewer, better steps</td></tr>
+      <tr><td>RRF constant</td><td>score = Σ 1 / (k + rank), k ≈ 60</td><td>Fuse BM25 and dense without score scaling</td></tr>
+      <tr><td>Semantic cache hit rate</td><td>≈ 20–40% on repetitive FAQ traffic; near 0 on unique queries</td><td>Do not promise savings before measuring</td></tr>
+    </tbody>
+  </table>
+  <h3>Cost maths you should do out loud</h3>
+  <pre><code class="language-text">cost_per_request = input_tokens × input_price + output_tokens × output_price
+monthly_cost     = cost_per_request × requests_per_day × 30
+agent_cost       = Σ over steps (input_tokens_step × in_price + output_tokens_step × out_price)
+
+Example (illustrative prices: $1 per 1M input, $4 per 1M output):
+  10,000 requests/day × 1,500 input tokens  = 15M tokens/day × $1/M = $15/day
+  10,000 requests/day ×   300 output tokens =  3M tokens/day × $4/M = $12/day
+  ≈ $27/day ≈ $810/month  (before caching, retries and agent multi-step overhead)</code></pre>
+  <div class="warn-box"><b>Common mistake:</b> Pricing an agent as one call. Each step resends the growing conversation, so input tokens grow roughly with the square of the step count.</div>
+</div>
+
+<hr>
+
+<div id="x-vs-y">
+  <h2>X vs Y: the most-asked comparisons</h2>
+  <table>
+    <thead><tr><th>Pair</th><th>Pick the first when…</th><th>Pick the second when…</th></tr></thead>
+    <tbody>
+      <tr><td>RAG vs fine-tune</td><td>Facts change, you need citations or per-user access control</td><td>You need a fixed format, tone, narrow skill, or a cheaper small model</td></tr>
+      <tr><td>Prompting vs fine-tune</td><td>Always try first; a good prompt plus examples passes the eval</td><td>Prompt is huge, brittle, or too costly at volume</td></tr>
+      <tr><td>Long context vs RAG</td><td>Small, stable corpus that fits; low volume</td><td>Large or changing corpus, ACLs, cost and latency matter</td></tr>
+      <tr><td>Workflow vs agent</td><td>Steps are known in advance; reliability matters most</td><td>Path depends on what the tools return; value justifies cost</td></tr>
+      <tr><td>Single vs multi-agent</td><td>Default; easier to debug and evaluate</td><td>Separable sub-tasks, separate owners, proven eval gain</td></tr>
+      <tr><td>Function calling vs MCP</td><td>Few tools inside one app</td><td>Same tools reused across many hosts and teams</td></tr>
+      <tr><td>MCP vs A2A</td><td>Agent needs tools and data</td><td>Agents from different teams or vendors must collaborate</td></tr>
+      <tr><td>stdio vs Streamable HTTP</td><td>Local tool on the developer machine</td><td>Shared remote server with auth and scaling</td></tr>
+      <tr><td>HNSW vs IVF</td><td>Need high recall, fast queries, incremental inserts</td><td>Memory is tight, very large scale (often with PQ)</td></tr>
+      <tr><td>BM25 vs dense</td><td>Exact terms: error codes, names, SKUs</td><td>Paraphrases and meaning. In practice: use both (hybrid)</td></tr>
+      <tr><td>Bi-encoder vs cross-encoder</td><td>First-stage search over millions</td><td>Reranking the top 20–50 for precision</td></tr>
+      <tr><td>LoRA vs full fine-tune</td><td>Most adaptations; small adapters, less forgetting</td><td>Big domain shift, lots of data and GPU budget</td></tr>
+      <tr><td>LoRA vs QLoRA</td><td>You have enough GPU memory; slightly simpler</td><td>One GPU, large base model (4-bit base)</td></tr>
+      <tr><td>RLHF vs DPO</td><td>Large lab with reward-model infrastructure</td><td>Simpler preference tuning on chosen/rejected pairs</td></tr>
+      <tr><td>API vs self-host</td><td>Default: fast start, best models, spiky volume</td><td>Data must stay in-house, high steady volume, open model passes evals, team can run GPUs</td></tr>
+      <tr><td>vLLM vs Ollama</td><td>Production GPU serving, high throughput</td><td>Laptop, prototyping, local dev</td></tr>
+      <tr><td>Exact vs semantic cache</td><td>Always first; zero risk of wrong reuse</td><td>Many paraphrased repeats; scope by tenant and version</td></tr>
+      <tr><td>Code check vs LLM judge</td><td>Answer can be checked by rule (schema, number, label)</td><td>Open-ended quality; calibrate with humans</td></tr>
+      <tr><td>Encoder vs decoder model</td><td>Embeddings, classification, reranking</td><td>Generation, chat, agents</td></tr>
+      <tr><td>Prefill vs decode</td><td>Long prompts: optimize with prefix caching</td><td>Long outputs: optimize with batching, quantization, speculative decoding</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="decision-trees">
+  <h2>Which approach should I use?</h2>
+  <figure class="diagram">
+    <img src="/images/ai/cheatsheet-prompt-rag-ft.svg" alt="Decision tree: if a good prompt with 3 to 5 examples passes evals, ship it; otherwise decide whether knowledge or behaviour is missing; knowledge that is large, changing, access-controlled or needs citations leads to RAG, otherwise long context; behaviour such as format, tone, a narrow task or cost leads to a LoRA fine-tune, otherwise a better prompt, tools or model">
+    <figcaption><strong>Prompt first, then RAG for knowledge, fine-tune for behaviour.</strong> Answer the amber questions from the top. Green is yes, red is no. Many real systems end at the bottom box: RAG plus a small tuned model.</figcaption>
+  </figure>
+  <figure class="diagram">
+    <img src="/images/ai/cheatsheet-workflow-agent.svg" alt="Decision tree: known steps lead to a workflow; if the value is not worth the cost and risk, narrow the scope; risky or irreversible actions need an agent with read-only tools and human approval; otherwise a single agent with limits, and multi-agent only if sub-tasks are separable and evals show a gain">
+    <figcaption><strong>Use the least autonomy that works.</strong> Walk down the left column. Each amber question either exits to the right with an answer or moves you one step closer to an agent.</figcaption>
+  </figure>
+  <figure class="diagram">
+    <img src="/images/ai/cheatsheet-api-selfhost.svg" alt="Top: self-host only if data must stay in-house with no acceptable private or regional API, or if volume is high, an open model passes evals and the team has GPU skills; otherwise use a hosted API behind a gateway. Bottom: pgvector on Postgres, a search engine with vectors on Elasticsearch or OpenSearch, a dedicated vector DB at very large scale, a FAISS-style library for prototypes">
+    <figcaption><strong>Hosted API is the default; pick the vector store you already run.</strong> Self-hosting needs a strong reason (policy or steady high volume). For vectors, start from the database your team already operates.</figcaption>
+  </figure>
+</div>
+
+<hr>
+
+<div id="glossary">
+  <h2>A–Z glossary</h2>
+  <table>
+    <thead><tr><th>Term</th><th>Plain-English meaning</th></tr></thead>
+    <tbody>
+      <tr><td>A2A (Agent2Agent)</td><td>A protocol for agents to discover each other and hand off work as peers.</td></tr>
+      <tr><td>Agent</td><td>An LLM in a loop that picks tools until the goal is done or a limit is hit.</td></tr>
+      <tr><td>Agentic RAG</td><td>RAG where an agent decides when, what and how often to retrieve.</td></tr>
+      <tr><td>Alignment</td><td>Training a model to be helpful, honest and safe in line with human intent.</td></tr>
+      <tr><td>ANN</td><td>Approximate nearest neighbour search: finds "probably closest" vectors fast.</td></tr>
+      <tr><td>Attention</td><td>Each token weighs and mixes information from the other tokens.</td></tr>
+      <tr><td>Autoregressive</td><td>Generating one token at a time, each based on the ones before.</td></tr>
+      <tr><td>Backpropagation</td><td>Computing every weight's gradient with the chain rule, from output back to input.</td></tr>
+      <tr><td>Bi-encoder</td><td>Embeds query and document separately so documents can be indexed ahead of time.</td></tr>
+      <tr><td>BM25</td><td>Classic keyword ranking based on how often and how rare a term is.</td></tr>
+      <tr><td>Canary release</td><td>Sending a small slice of traffic to a new version before full rollout.</td></tr>
+      <tr><td>Catastrophic forgetting</td><td>A fine-tuned model losing general skills it had before.</td></tr>
+      <tr><td>Chain-of-thought</td><td>Getting the model to reason step by step before answering.</td></tr>
+      <tr><td>Chunking</td><td>Splitting documents into small pieces for embedding and retrieval.</td></tr>
+      <tr><td>Constrained decoding</td><td>Forcing output to follow a grammar or JSON schema token by token.</td></tr>
+      <tr><td>Context engineering</td><td>Choosing what goes into the context window, in what order, within budget.</td></tr>
+      <tr><td>Context window</td><td>Max tokens a model handles in one request, input plus output.</td></tr>
+      <tr><td>Continuous batching</td><td>Adding and removing requests from a running GPU batch at every step.</td></tr>
+      <tr><td>Cosine similarity</td><td>How similar two vectors are, by the angle between them.</td></tr>
+      <tr><td>Cross-encoder</td><td>Reads query and document together and scores relevance; used to rerank.</td></tr>
+      <tr><td>Data leakage</td><td>Information unavailable at prediction time sneaking into training.</td></tr>
+      <tr><td>Decode phase</td><td>The inference phase that writes output tokens one by one.</td></tr>
+      <tr><td>Dense retrieval</td><td>Search by embedding vectors that capture meaning.</td></tr>
+      <tr><td>Distillation</td><td>Training a small student model to imitate a big teacher.</td></tr>
+      <tr><td>DPO</td><td>Preference tuning directly on "chosen vs rejected" answer pairs, no reward model.</td></tr>
+      <tr><td>Drift</td><td>Quality changing over time as inputs, data or the model change.</td></tr>
+      <tr><td>Embedding</td><td>A vector of numbers that represents meaning.</td></tr>
+      <tr><td>Eval</td><td>A repeatable test that measures model or system quality.</td></tr>
+      <tr><td>Evaluator-optimizer</td><td>One LLM drafts, another critiques, loop until it passes.</td></tr>
+      <tr><td>Excessive agency</td><td>Giving an AI more tools or permissions than its task needs.</td></tr>
+      <tr><td>Faithfulness</td><td>Every claim in the answer is supported by the given context (also "groundedness").</td></tr>
+      <tr><td>Few-shot prompting</td><td>Putting a few worked examples in the prompt.</td></tr>
+      <tr><td>Fine-tuning</td><td>Training a pretrained model further on task-specific data.</td></tr>
+      <tr><td>Function calling</td><td>The model emits a structured tool request; your code runs it.</td></tr>
+      <tr><td>Gateway (LLM)</td><td>A central proxy for model calls: auth, routing, limits, caching, cost.</td></tr>
+      <tr><td>Golden dataset</td><td>Curated inputs with expected outputs, used for evaluation.</td></tr>
+      <tr><td>GQA</td><td>Grouped-query attention: query heads share key/value heads to shrink the KV cache.</td></tr>
+      <tr><td>Grounding</td><td>Tying answers to provided evidence such as retrieved documents.</td></tr>
+      <tr><td>Guardrails</td><td>Input, output and action checks that enforce safety and policy.</td></tr>
+      <tr><td>Hallucination</td><td>Fluent output that is false or unsupported.</td></tr>
+      <tr><td>HNSW</td><td>A graph-based vector index that hops through layered neighbour graphs.</td></tr>
+      <tr><td>Human-in-the-loop</td><td>A person reviews or approves AI output or actions before they take effect.</td></tr>
+      <tr><td>Hybrid search</td><td>Combining keyword (BM25) and vector search results.</td></tr>
+      <tr><td>HyDE</td><td>Generate a hypothetical answer, embed it, and search with that.</td></tr>
+      <tr><td>In-context learning</td><td>The model picks up a task from the prompt alone, no weight change.</td></tr>
+      <tr><td>Indirect prompt injection</td><td>Malicious instructions hidden in content the model reads.</td></tr>
+      <tr><td>IVF</td><td>A vector index that only searches the clusters nearest to the query.</td></tr>
+      <tr><td>Jailbreak</td><td>A prompt crafted to make a model bypass its safety rules.</td></tr>
+      <tr><td>JSON-RPC 2.0</td><td>The small request/response message format MCP uses.</td></tr>
+      <tr><td>KV cache</td><td>Saved keys and values of earlier tokens so decode does not recompute them.</td></tr>
+      <tr><td>Lethal trifecta</td><td>Private data + untrusted content + outbound channel in one agent: a data-theft recipe.</td></tr>
+      <tr><td>LLM-as-judge</td><td>Using an LLM to grade outputs against a rubric.</td></tr>
+      <tr><td>Logits</td><td>Raw scores per possible next token, before softmax.</td></tr>
+      <tr><td>LoRA</td><td>Fine-tuning tiny low-rank matrices while the base model stays frozen.</td></tr>
+      <tr><td>Lost in the middle</td><td>Models use facts in the middle of long contexts less well than at the edges.</td></tr>
+      <tr><td>MCP</td><td>Open protocol connecting AI apps to tool and data servers.</td></tr>
+      <tr><td>Metadata filtering</td><td>Restricting search by attributes like tenant, date or access group.</td></tr>
+      <tr><td>Mixture of experts</td><td>A router runs only some expert sub-networks per token.</td></tr>
+      <tr><td>Model routing</td><td>Sending each request to the most suitable (often cheapest adequate) model.</td></tr>
+      <tr><td>MRR</td><td>Average of 1 / rank of the first relevant result.</td></tr>
+      <tr><td>nDCG</td><td>Ranking metric that rewards relevant results near the top.</td></tr>
+      <tr><td>Orchestrator-worker</td><td>A lead LLM splits a task and hands parts to worker LLMs.</td></tr>
+      <tr><td>Overfitting</td><td>Memorizing training data and failing on new data.</td></tr>
+      <tr><td>PagedAttention</td><td>Storing the KV cache in fixed-size blocks, like OS memory pages.</td></tr>
+      <tr><td>PEFT</td><td>Parameter-efficient fine-tuning: train only a small set of extra weights.</td></tr>
+      <tr><td>PQ</td><td>Product quantization: compress vectors with small codebooks.</td></tr>
+      <tr><td>Prefill phase</td><td>The inference phase that reads the whole prompt in parallel.</td></tr>
+      <tr><td>Prefix caching</td><td>Reusing computed state for a repeated prompt start to save time and money.</td></tr>
+      <tr><td>Prompt injection</td><td>Input that tricks the model into ignoring its instructions.</td></tr>
+      <tr><td>QLoRA</td><td>LoRA on top of a 4-bit quantized base model.</td></tr>
+      <tr><td>Quantization</td><td>Storing numbers in fewer bits to save memory and speed up inference.</td></tr>
+      <tr><td>RAG</td><td>Retrieve relevant documents and add them to the prompt before generating.</td></tr>
+      <tr><td>ReAct</td><td>Agent pattern: reason, act, observe, repeat.</td></tr>
+      <tr><td>Recall@k</td><td>Share of relevant items that appear in the top k results.</td></tr>
+      <tr><td>Red teaming</td><td>Attacking your own system on purpose to find weaknesses.</td></tr>
+      <tr><td>Regression set</td><td>Saved failure cases rerun on every change.</td></tr>
+      <tr><td>Reranker</td><td>Re-scores retrieved candidates so the best come first.</td></tr>
+      <tr><td>RLHF</td><td>Reinforcement learning from human feedback, to align with preferences.</td></tr>
+      <tr><td>RoPE</td><td>Rotary position embedding: encodes order by rotating query/key vectors.</td></tr>
+      <tr><td>RRF</td><td>Reciprocal rank fusion: merge ranked lists by summing 1 / (k + rank).</td></tr>
+      <tr><td>Semantic cache</td><td>Reuses answers for queries with similar meaning.</td></tr>
+      <tr><td>SFT</td><td>Supervised fine-tuning on input → ideal output pairs.</td></tr>
+      <tr><td>Shadow deployment</td><td>Run a new version on real traffic without showing users its output.</td></tr>
+      <tr><td>Speculative decoding</td><td>A small model drafts tokens; the big model verifies them in one pass.</td></tr>
+      <tr><td>Streamable HTTP</td><td>MCP transport for remote servers over HTTP.</td></tr>
+      <tr><td>Structured output</td><td>Provider feature that returns valid JSON, often matching a schema.</td></tr>
+      <tr><td>Sycophancy</td><td>The model agreeing with the user even when the user is wrong.</td></tr>
+      <tr><td>Temperature</td><td>Knob for how random sampling is.</td></tr>
+      <tr><td>Token</td><td>A sub-word unit of text the model reads and writes.</td></tr>
+      <tr><td>Tool poisoning</td><td>Malicious instructions hidden in tool descriptions or tool outputs.</td></tr>
+      <tr><td>Top-p sampling</td><td>Sample from the smallest set of tokens whose probabilities add up to p.</td></tr>
+      <tr><td>TPOT</td><td>Time per output token after the first one.</td></tr>
+      <tr><td>Tracing</td><td>Recording each step of a request as linked spans.</td></tr>
+      <tr><td>Transformer</td><td>Neural architecture built on attention; the basis of LLMs.</td></tr>
+      <tr><td>TTFT</td><td>Time to first token: request sent to first output token.</td></tr>
+      <tr><td>Vector database</td><td>A store built to index and search embedding vectors.</td></tr>
+      <tr><td>vLLM</td><td>Open-source high-throughput LLM serving engine (PagedAttention).</td></tr>
+      <tr><td>Workflow (LLM)</td><td>A code-defined sequence of steps that includes LLM calls.</td></tr>
+      <tr><td>Zero-shot prompting</td><td>Instructions only, no examples.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="last-ten-minutes">
+  <h2>Last 10 minutes before the interview</h2>
+  <ul class="key-points">
+    <li>Say the answer in one line first, then expand.</li>
+    <li>In design rounds, ask clarifying questions and write down requirements and success metrics.</li>
+    <li>Draw the diagram early and talk through the data flow.</li>
+    <li>For every box: one trade-off, one failure mode.</li>
+    <li>Mention evals, security and cost in every design, even if not asked.</li>
+    <li>Use numbers, or say exactly how you would measure.</li>
+    <li>For fast-changing facts, say "I would check the current docs".</li>
+    <li>Behavioural rounds: say "I", end with results and what you changed afterwards.</li>
+    <li>You have built distributed systems. AI systems are distributed systems with a probabilistic component.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions: explain it in one line</h2>
+  <div class="qa-tip"><b>Interview tip:</b> Lead with the one-liner. Then stop and let the interviewer pull you deeper. Rambling before the one-liner is the most common way to lose a fast screening round.</div>
+
+  <h3>Fresher / basics</h3>
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">Explain an <b>LLM</b> in one line.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> A large transformer trained to predict the next token on huge text, then tuned to follow instructions.</p>
+    <ul><li>Pretraining gives knowledge and language; SFT and preference tuning give helpful behaviour.</li><li>It generates one token at a time by sampling from a probability distribution.</li><li>Trade-off: fluent and general, but can hallucinate and has a knowledge cutoff.</li></ul>
+    <p><b>Follow-up:</b> Why does temperature 0 still vary? <b>What they look for:</b> You know it is next-token prediction, not a database.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Explain an <b>embedding</b> in one line.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> A list of numbers that places similar meanings close together, so "refund window" and "return period" land near each other.</p>
+    <ul><li>Produced by an encoder model; typical sizes 384–3072 dimensions.</li><li>Compared with cosine similarity (or dot product when normalized).</li><li>Production note: changing the embedding model means re-embedding the whole corpus.</li></ul>
+    <p><b>Follow-up:</b> Why not just use keyword search? <b>What they look for:</b> Meaning vs exact terms, and why hybrid wins.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">Explain <b>attention</b> in one line.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Each token looks at all other tokens and mixes in the ones most relevant to it.</p>
+    <ul><li>Query asks "what do I need?", key says "what do I have?", value is "what I pass on".</li><li>Scores go through softmax so weights sum to 1.</li><li>Trade-off: captures long-range links but costs grow with the square of sequence length.</li></ul>
+    <p><b>Follow-up:</b> What does the KV cache store? <b>What they look for:</b> Intuition, not the full maths.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">Explain <b>RAG</b> in one line, and when you would <b>not</b> use it.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Retrieve the right document chunks and put them in the prompt so the model answers from your data with citations.</p>
+    <ul><li>Offline: chunk, embed, index. Online: hybrid retrieve, rerank, prompt, generate, cite.</li><li>Skip it when the corpus is tiny and stable (long context works) or the need is behaviour, not knowledge (fine-tune).</li><li>Production note: most RAG bugs are retrieval bugs; measure recall@k first.</li></ul>
+    <p><b>Follow-up:</b> How do you enforce document permissions? <b>What they look for:</b> Pre-filtering in retrieval, not prompt rules.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Explain an <b>agent</b> in one line, and how it differs from a workflow.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> An agent lets the LLM choose the next tool in a loop; a workflow has the steps fixed in code.</p>
+    <ul><li>Agent loop: LLM → tool call → observation → LLM, until done or a limit fires.</li><li>Example: 10 steps at 95% each ≈ 60% success, so keep loops short.</li><li>Trade-off: flexibility vs predictability, cost and testability.</li></ul>
+    <p><b>Follow-up:</b> What guards do you put on an agent? <b>What they look for:</b> Max steps, budgets, approvals, traces.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">Explain <b>MCP</b> in one line.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> An open protocol so any AI host can discover and call tools from any server, turning N×M integrations into N+M.</p>
+    <ul><li>Host runs a client per server; JSON-RPC 2.0 over stdio or Streamable HTTP.</li><li>Servers expose tools, resources and prompts.</li><li>Trade-off vs in-app function calling: reuse and governance vs an extra process and hop.</li></ul>
+    <p><b>Follow-up:</b> What are the security risks? <b>What they look for:</b> Tool poisoning, token passthrough, pinning, OAuth.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">Explain <b>LoRA</b> in one line.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Freeze the big model and train tiny add-on matrices, so fine-tuning needs a fraction of the memory and produces a small adapter file.</p>
+    <ul><li>QLoRA does it on a 4-bit base, so a 7B model trains on one 24 GB GPU.</li><li>Many adapters can share one base model in serving.</li><li>Trade-off: may underfit very large domain shifts compared with full fine-tuning.</li></ul>
+    <p><b>Follow-up:</b> Would you fine-tune to add new product facts? <b>What they look for:</b> No — RAG for facts, fine-tune for behaviour.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">Explain <b>TTFT vs TPOT</b> in one line, and how to improve each.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> TTFT is how long until the first token (driven by prefill and queueing); TPOT is the time per token after that (driven by decode).</p>
+    <ul><li>Cut TTFT: shorter prompts, prefix caching, faster retrieval, less queueing.</li><li>Cut TPOT: quantization, speculative decoding, smaller model; cut total time by capping output length.</li><li>Example: 0.5 s TTFT + 400 tokens × 20 ms ≈ 8.5 s total.</li></ul>
+    <p><b>Follow-up:</b> Why is decode memory-bound? <b>What they look for:</b> You can reason from the latency formula.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Explain <b>prompt injection</b> in one line, and the real fix.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Text that makes the model follow an attacker's instructions instead of yours, often hidden in documents or tool output.</p>
+    <ul><li>Prompt wording reduces it but cannot stop it; the model cannot reliably separate data from instructions.</li><li>Real fix: least-privilege tools, approval for writes, permission checks in code, break the lethal trifecta.</li><li>Production note: log and red-team regularly; add an injection classifier as one layer, not the only one.</li></ul>
+    <p><b>Follow-up:</b> How would an email assistant leak data? <b>What they look for:</b> Defence in depth, not a magic prompt.</p>
+  </div></details>
+
+  <h3>Staff / design &amp; leadership</h3>
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">Explain your <b>eval strategy</b> in one line.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> A versioned golden set plus a regression set of past failures, scored by code checks first and a human-calibrated LLM judge second, gating every release in CI.</p>
+    <ul><li>Retrieval: recall@k. Generation: faithfulness and relevance. Agents: task success, steps, cost.</li><li>Example gate: faithfulness ≥ 0.9 on 200 cases, judge agreement with humans ≥ 85%.</li><li>Trade-off: judges are cheap but biased; humans are accurate but slow — use both.</li></ul>
+    <p><b>Follow-up:</b> How do you keep the eval set fresh? <b>What they look for:</b> Production traces feeding new cases, owned like test code.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">Explain <b>build vs buy</b> for an LLM in one line.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Start with a hosted API behind a gateway; self-host only when data rules, steady high volume, eval-passing open models and GPU on-call skills all line up.</p>
+    <ul><li>Self-hosting cost is GPUs plus people plus utilization risk, not just per-token price.</li><li>A gateway keeps the switch cheap either way.</li><li>Production note: re-check the decision quarterly; prices and open-model quality move fast.</li></ul>
+    <p><b>Follow-up:</b> At what volume does self-hosting break even? <b>What they look for:</b> Total cost of ownership reasoning, not a fixed number.</p>
+  </div></details>
+</div>

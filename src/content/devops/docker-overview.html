@@ -1,70 +1,328 @@
 ---
-title: "Docker Overview – Images, Containers & Architecture"
-description: "Comprehensive Docker overview covering containerization concepts, Docker architecture, namespaces, control groups, Dockerfile, port mapping, Docker Compose, and networking."
+title: "Docker Explained – Architecture, Images, Layers, Dockerfile, Networking & Volumes"
+description: "Docker explained simply: client-daemon architecture, images vs containers, layers and build cache, every Dockerfile instruction, CMD vs ENTRYPOINT, multi-stage builds, networking, port mapping, volumes, security, Jib and Buildpacks, with interview questions."
 heading: "Docker Overview"
 nav: "Docker Overview"
 redirectFrom:
   - /design/pages/devops/docker.html
 ---
-docker architecture namespace control groups what is docker file how to write
-the dockerfile what is important terminology in dockerfile port mapping in
-docker docker compose docker network buildpacks google jib Here’s a
-comprehensive list of points showcasing an in-depth understanding of Docker: ###
-Docker Overview - **Containerization:** Docker provides a platform for
-developing, shipping, and running applications in isolated environments called
-containers. - **Lightweight Virtualization:** Containers share the host OS
-kernel, making them more resource-efficient than traditional virtual machines
-(VMs). ### Core Components - **Docker Daemon:** A server that runs on the host
-and manages Docker containers, images, networks, and volumes. - **Docker
-Client:** A command-line interface (CLI) that allows users to interact with the
-Docker daemon. - **Docker Registry:** A service for storing and distributing
-Docker images (e.g., Docker Hub, private registries). ### Docker Architecture -
-**Images:** Read-only templates used to create containers; they consist of a
-series of layers. - **Containers:** Running instances of Docker images, isolated
-from each other and the host. - **Volumes:** Persistent storage solutions that
-provide data retention beyond the lifecycle of a container. - **Networks:**
-Enable communication between containers, allowing them to interact securely and
-efficiently. ### Dockerfile - **Definition:** A text file with instructions for
-building a Docker image. - **Basic Commands:** - `FROM`: Defines the base image.
-- `RUN`: Executes commands in the image during the build process. - `COPY`:
-Transfers files from the host to the image. - `CMD`: Specifies the default
-command to run when the container starts. - `ENTRYPOINT`: Sets the main command
-that runs when the container launches. - `ENV`: Declares environment variables
-for the container. ### Building and Managing Images - **Build Process:** Utilize
-the `docker build` command to create images from a Dockerfile, caching layers
-for efficiency. - **Image Versioning:** Use tags to version images, facilitating
-easy rollbacks and updates. - **Docker Compose:** A tool for defining and
-running multi-container Docker applications using a YAML file for configuration.
-### Networking in Docker - **Bridge Network:** The default network type for
-containers, allowing communication on the same host. - **Overlay Network:**
-Facilitates communication between containers across different hosts in a Docker
-Swarm. - **Host Network:** Shares the host's networking namespace, providing
-performance benefits for certain applications. - **Macvlan Network:** Allows
-containers to have their own MAC addresses, enabling direct access to the
-physical network. ### Container Orchestration - **Kubernetes:** A widely-used
-orchestration tool for managing containerized applications at scale, offering
-features like auto-scaling, self-healing, and rolling updates. - **Docker
-Swarm:** Docker's native clustering and orchestration tool for managing multiple
-containers across different hosts. ### Additional Technologies - **Buildpacks:**
-A set of scripts that automate the process of transforming source code into a
-runnable Docker image, primarily used in platforms like Cloud Foundry. -
-**Google Jib:** A tool designed for building Docker images for Java applications
-without the need for a Docker daemon, enabling fast and efficient image
-creation. ### Use Cases - **Microservices Architecture:** Containers are ideal
-for deploying microservices, allowing independent scaling and management. -
-**CI/CD Pipelines:** Docker integrates seamlessly into Continuous
-Integration/Continuous Deployment workflows, enabling automated testing and
-deployment. - **Cloud Migration:** Legacy applications can be containerized for
-easier deployment in cloud environments, enhancing portability and scalability.
-### Security Considerations - **Container Isolation:** Docker containers provide
-a level of isolation but require careful configuration to prevent
-vulnerabilities. - **Image Scanning:** Regularly scan images for known
-vulnerabilities using tools like Docker Bench Security or third-party services.
-### Best Practices - **Optimize Dockerfile:** Minimize image size by using
-multi-stage builds and minimizing layers. - **Regular Updates:** Keep Docker and
-container images updated to address security vulnerabilities. - **Resource
-Management:** Configure resource limits (CPU and memory) for containers to
-prevent resource exhaustion on the host. ### Conclusion - **Community and
-Ecosystem:** Docker has a vast ecosystem with numerous tools, libraries, and a
-strong community support network, making it a foundational technology for modern
-software development and operations.
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>Image</b> = read-only template (like a class). <b>Container</b> = a running instance of an image (like an object). One image, many containers.</li>
+    <li>Architecture: <b>docker CLI → Docker daemon (dockerd) → containerd → runc</b>; images come from a <b>registry</b> (Docker Hub, ECR, Artifact Registry).</li>
+    <li>An image is a stack of <b>layers</b>; each Dockerfile instruction that changes files adds one. Unchanged layers are <b>cached</b>, so put rarely changing steps (dependencies) first.</li>
+    <li><b>CMD</b> = default command, easy to override. <b>ENTRYPOINT</b> = the fixed executable; CMD then supplies default arguments.</li>
+    <li><b>COPY</b> copies files; <b>ADD</b> also extracts tar files and downloads URLs (prefer COPY). <b>ARG</b> = build-time only; <b>ENV</b> = also at runtime.</li>
+    <li><b>Multi-stage builds</b>: build in a big image, copy only the result into a small runtime image (900 MB → 150 MB).</li>
+    <li>Networks: <b>bridge</b> (default, containers on one host), <b>host</b> (share the host's network), <b>none</b>, <b>overlay</b> (across hosts). <code>-p 8080:80</code> = host port 8080 → container port 80.</li>
+    <li>Data: container files disappear with the container. Use <b>volumes</b> (managed by Docker) or <b>bind mounts</b> (a host folder).</li>
+    <li>Security: small base images, non-root <code>USER</code>, no secrets in images, scan images, pin versions.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="what-is-docker">
+  <h2>What is Docker?</h2>
+  <p><b>One line:</b> Docker packages an application and everything it needs into an <b>image</b>, and runs that image as an isolated <b>container</b> that behaves the same on any machine.</p>
+  <div class="diagram-box">
+    <div class="diagram-label">Build, ship, run</div>
+    <pre>   Dockerfile ──docker build──► IMAGE ──docker push──► REGISTRY ──docker pull──► IMAGE ──docker run──► CONTAINER
+   (recipe)                    (template)              (Docker Hub,                              (running process)
+                                                         ECR, GAR)</pre>
+  </div>
+  <p><b>Analogy:</b> the Dockerfile is a recipe, the image is a frozen ready-meal, the registry is the supermarket, and the container is the meal being eaten. You can heat up many identical meals from the same packet.</p>
+</div>
+
+<hr>
+
+<div id="architecture">
+  <h2>Docker architecture</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Client, daemon, registry</div>
+    <pre>   CLIENT                         DOCKER HOST                                  REGISTRY
+  ┌──────────────┐  REST API   ┌───────────────────────────────────────────┐   ┌──────────────┐
+  │ docker build │────────────►│ dockerd (Docker daemon)                   │   │ Docker Hub   │
+  │ docker run   │ (unix socket│   manages images, networks, volumes       │◄─►│ ECR          │
+  │ docker pull  │  /var/run/  │          │                                │   │ Artifact Reg.│
+  └──────────────┘  docker.sock│          ▼                                │   └──────────────┘
+                               │ containerd (container lifecycle)          │
+                               │          │                                │
+                               │          ▼                                │
+                               │ runc ──► creates namespaces + cgroups     │
+                               │          │                                │
+                               │   ┌──────┴──────┬─────────────┐           │
+                               │   │ container 1 │ container 2 │ ...       │
+                               │   └─────────────┴─────────────┘           │
+                               └───────────────────────────────────────────┘</pre>
+  </div>
+  <table>
+    <thead><tr><th>Component</th><th>Role</th></tr></thead>
+    <tbody>
+      <tr><td><b>Docker client</b></td><td>The <code>docker</code> CLI. Sends commands to the daemon (local or remote).</td></tr>
+      <tr><td><b>Docker daemon (dockerd)</b></td><td>Background service that builds images and manages containers, networks and volumes.</td></tr>
+      <tr><td><b>containerd</b></td><td>Industry-standard runtime that manages container lifecycles. Kubernetes talks to containerd directly, without Docker.</td></tr>
+      <tr><td><b>runc</b></td><td>Low-level OCI runtime that actually creates the isolated process.</td></tr>
+      <tr><td><b>Registry</b></td><td>Stores and distributes images. Public (Docker Hub) or private (ECR, Artifact Registry, Harbor, Nexus).</td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Security note:</b> access to <code>/var/run/docker.sock</code> is equal to root on the host. Never mount it into an untrusted container. In CI, prefer rootless builders such as BuildKit rootless, Kaniko or Buildah.</div>
+</div>
+
+<hr>
+
+<div id="images-layers">
+  <h2>Images, layers and the build cache</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">An image is a stack of read-only layers</div>
+    <pre>   ┌───────────────────────────────────┐
+   │ thin WRITABLE layer (per container)│  ◄── changes made at runtime; deleted with the container
+   ├───────────────────────────────────┤
+   │ COPY target/app.jar  (20 MB)      │  ◄── changes on every code commit
+   ├───────────────────────────────────┤      read-only image layers,
+   │ RUN apt-get install curl (5 MB)   │      shared between all containers
+   ├───────────────────────────────────┤      and images that use them
+   │ FROM eclipse-temurin:21-jre (180MB)│
+   └───────────────────────────────────┘</pre>
+  </div>
+  <ul>
+    <li>Each layer stores only the <b>difference</b> from the layer below. OverlayFS stacks them into one view.</li>
+    <li><b>Copy-on-write:</b> when a container modifies a file from an image layer, the file is copied into its writable layer first.</li>
+    <li><b>Build cache:</b> Docker reuses a layer if the instruction and its inputs have not changed. Once one layer changes, <b>every layer after it is rebuilt</b>.</li>
+    <li><b>Tag vs digest:</b> <code>orders:1.4.2</code> is a movable label; <code>orders@sha256:9f…</code> is the exact, unchangeable content.</li>
+  </ul>
+  <h3>Ordering for a fast cache</h3>
+  <pre><code class="language-docker"># BAD: any code change invalidates the dependency download
+COPY . .
+RUN mvn -B package
+
+# GOOD: dependencies are cached until pom.xml changes
+COPY pom.xml .
+RUN mvn -B dependency:go-offline
+COPY src ./src
+RUN mvn -B package -DskipTests</code></pre>
+</div>
+
+<hr>
+
+<div id="dockerfile">
+  <h2>Dockerfile instructions</h2>
+  <table>
+    <thead><tr><th>Instruction</th><th>What it does</th><th>Example</th></tr></thead>
+    <tbody>
+      <tr><td><code>FROM</code></td><td>Base image; every Dockerfile starts with it</td><td><code>FROM eclipse-temurin:21-jre-alpine</code></td></tr>
+      <tr><td><code>WORKDIR</code></td><td>Sets (and creates) the working directory</td><td><code>WORKDIR /app</code></td></tr>
+      <tr><td><code>COPY</code></td><td>Copies files from the build context into the image</td><td><code>COPY target/app.jar app.jar</code></td></tr>
+      <tr><td><code>ADD</code></td><td>Like COPY, plus auto-extracts local tar files and fetches URLs</td><td><code>ADD rootfs.tar.gz /</code></td></tr>
+      <tr><td><code>RUN</code></td><td>Runs a command at <b>build</b> time and saves the result as a layer</td><td><code>RUN apk add --no-cache curl</code></td></tr>
+      <tr><td><code>ENV</code></td><td>Environment variable available at build and run time</td><td><code>ENV SPRING_PROFILES_ACTIVE=prod</code></td></tr>
+      <tr><td><code>ARG</code></td><td>Variable available only at build time (<code>--build-arg</code>)</td><td><code>ARG VERSION=1.0</code></td></tr>
+      <tr><td><code>EXPOSE</code></td><td>Documents the port the app listens on (does not publish it)</td><td><code>EXPOSE 8080</code></td></tr>
+      <tr><td><code>USER</code></td><td>Runs following steps and the container as this user</td><td><code>USER 10001</code></td></tr>
+      <tr><td><code>CMD</code></td><td>Default command or arguments when the container starts</td><td><code>CMD ["--server.port=8080"]</code></td></tr>
+      <tr><td><code>ENTRYPOINT</code></td><td>The main executable of the container</td><td><code>ENTRYPOINT ["java","-jar","app.jar"]</code></td></tr>
+      <tr><td><code>HEALTHCHECK</code></td><td>Command Docker runs to check the container is healthy</td><td><code>HEALTHCHECK CMD curl -f localhost:8080/health</code></td></tr>
+      <tr><td><code>VOLUME</code></td><td>Marks a path for persistent or shared data</td><td><code>VOLUME /data</code></td></tr>
+      <tr><td><code>LABEL</code></td><td>Metadata (owner, Git SHA, source)</td><td><code>LABEL org.opencontainers.image.source=...</code></td></tr>
+    </tbody>
+  </table>
+  <h3>CMD vs ENTRYPOINT</h3>
+  <table>
+    <thead><tr><th>Dockerfile</th><th><code>docker run img</code></th><th><code>docker run img --debug</code></th></tr></thead>
+    <tbody>
+      <tr><td><code>CMD ["java","-jar","app.jar"]</code></td><td>java -jar app.jar</td><td>--debug (CMD fully replaced, fails)</td></tr>
+      <tr><td><code>ENTRYPOINT ["java","-jar","app.jar"]</code></td><td>java -jar app.jar</td><td>java -jar app.jar --debug</td></tr>
+      <tr><td><code>ENTRYPOINT ["java","-jar","app.jar"]</code> + <code>CMD ["--port=8080"]</code></td><td>java -jar app.jar --port=8080</td><td>java -jar app.jar --debug</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Use the exec form</b> <code>["java","-jar","app.jar"]</code>, not the shell form <code>java -jar app.jar</code>. With the shell form, <code>/bin/sh</code> becomes PID 1 and does not forward SIGTERM, so the app cannot shut down gracefully and gets killed after the timeout.</div>
+</div>
+
+<hr>
+
+<div id="multi-stage">
+  <h2>Multi-stage builds: small, secure images</h2>
+  <pre><code class="language-docker"># ---- Stage 1: build (has Maven + JDK, ~800 MB, thrown away) ----
+FROM maven:3.9-eclipse-temurin-21 AS build
+WORKDIR /src
+COPY pom.xml .
+RUN mvn -B dependency:go-offline
+COPY src ./src
+RUN mvn -B package -DskipTests
+
+# ---- Stage 2: runtime (only JRE + jar, ~180 MB) ----
+FROM eclipse-temurin:21-jre-alpine
+WORKDIR /app
+RUN addgroup -S app &amp;&amp; adduser -S -G app -u 10001 app
+COPY --from=build /src/target/*.jar app.jar
+USER 10001
+EXPOSE 8080
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "app.jar"]</code></pre>
+  <h3>How to shrink an image</h3>
+  <ul>
+    <li><b>Multi-stage builds:</b> compilers and build tools stay out of the final image.</li>
+    <li><b>Smaller bases:</b> <code>-slim</code>, <code>-alpine</code> or <b>distroless</b> (no shell, no package manager, smallest attack surface).</li>
+    <li><b>.dockerignore:</b> exclude <code>.git</code>, <code>node_modules</code>, <code>target</code>, <code>.env</code>, so they do not enter the build context.</li>
+    <li><b>Combine and clean in one RUN:</b> <code>RUN apt-get update &amp;&amp; apt-get install -y curl &amp;&amp; rm -rf /var/lib/apt/lists/*</code>. Deleting files in a later layer does not shrink earlier layers.</li>
+  </ul>
+  <p><b>Real example:</b> a Spring Boot image built on <code>maven:3.9</code> was 870 MB and had 400 known CVEs. A multi-stage build on a JRE base cut it to 190 MB, and a distroless base to 160 MB with under 10 CVEs. Pulls got faster, so pods started faster during autoscaling.</p>
+</div>
+
+<hr>
+
+<div id="networking">
+  <h2>Docker networking</h2>
+  <table>
+    <thead><tr><th>Driver</th><th>How it works</th><th>Use for</th></tr></thead>
+    <tbody>
+      <tr><td><b>bridge</b> (default)</td><td>Private network on one host; containers get internal IPs; publish ports to reach them from outside</td><td>Most single-host setups</td></tr>
+      <tr><td><b>user-defined bridge</b></td><td>Like bridge, plus <b>DNS by container name</b> (<code>http://db:5432</code>)</td><td>Multi-container apps (Compose creates one)</td></tr>
+      <tr><td><b>host</b></td><td>Container uses the host's network directly; no port mapping</td><td>Maximum network performance, monitoring agents</td></tr>
+      <tr><td><b>none</b></td><td>No network</td><td>Isolated batch jobs</td></tr>
+      <tr><td><b>overlay</b></td><td>Virtual network spanning multiple hosts</td><td>Docker Swarm</td></tr>
+      <tr><td><b>macvlan</b></td><td>Container gets its own MAC address on the physical network</td><td>Legacy apps that must look like physical devices</td></tr>
+    </tbody>
+  </table>
+  <div class="diagram-box">
+    <div class="diagram-label">Port mapping: docker run -p 8080:80 nginx</div>
+    <pre>   browser ──► host:8080 ──(iptables NAT)──► container 172.17.0.2:80 (nginx)
+               HOST port                     CONTAINER port
+   -p 8080:80          publish on all host interfaces
+   -p 127.0.0.1:8080:80 publish only on localhost (safer)
+   -P                  publish every EXPOSEd port on random host ports</pre>
+  </div>
+  <div class="warn-box"><b>Common mistake:</b> the app listens on <code>127.0.0.1</code> inside the container, so the port mapping cannot reach it. Inside containers, apps must listen on <code>0.0.0.0</code>.</div>
+</div>
+
+<hr>
+
+<div id="volumes">
+  <h2>Storage: volumes, bind mounts, tmpfs</h2>
+  <table>
+    <thead><tr><th>Type</th><th>Where data lives</th><th>Example</th><th>Use for</th></tr></thead>
+    <tbody>
+      <tr><td><b>Volume</b></td><td>Managed by Docker (<code>/var/lib/docker/volumes</code>)</td><td><code>-v pgdata:/var/lib/postgresql/data</code></td><td>Databases and persistent data</td></tr>
+      <tr><td><b>Bind mount</b></td><td>Any host folder</td><td><code>-v $(pwd)/src:/app/src</code></td><td>Local development (live code reload), config files</td></tr>
+      <tr><td><b>tmpfs</b></td><td>Host memory only</td><td><code>--tmpfs /tmp</code></td><td>Temporary or sensitive data that must not touch disk</td></tr>
+    </tbody>
+  </table>
+  <p>The container's writable layer is deleted with the container. Anything that must survive a restart or a new version goes in a volume (or, better in production, a managed database).</p>
+</div>
+
+<hr>
+
+<div id="lifecycle">
+  <h2>Container lifecycle, limits and restart policies</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Container states</div>
+    <pre>   created ──start──► running ──stop (SIGTERM, then SIGKILL after 10 s)──► exited ──rm──► (gone)
+                        │   ▲                                               │
+                        │   └──────────────── start / restart ◄─────────────┘
+                        └─pause─► paused ─unpause─┘</pre>
+  </div>
+  <ul>
+    <li><b>Resource limits:</b> <code>--memory=512m --cpus=1.5</code>. Exceeding the memory limit gets the process OOM-killed (exit code 137).</li>
+    <li><b>Restart policies:</b> <code>no</code>, <code>on-failure[:5]</code>, <code>always</code>, <code>unless-stopped</code>.</li>
+    <li><b>Exit codes to remember:</b> 0 = success, 1 = app error, 137 = killed (SIGKILL, often OOM), 143 = SIGTERM, 126/127 = command not executable / not found.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="security">
+  <h2>Docker security best practices</h2>
+  <ul>
+    <li><b>Minimal, trusted base images</b> (official, distroless, slim), pinned to a version or digest, rebuilt regularly for patches.</li>
+    <li><b>Non-root user</b> (<code>USER 10001</code>), read-only root filesystem, drop all capabilities and add back only what is needed.</li>
+    <li><b>No secrets in images:</b> not in ENV, not in layers (deleted files stay in old layers). Use BuildKit secrets at build time (<code>RUN --mount=type=secret</code>) and runtime secret injection.</li>
+    <li><b>Scan images</b> in CI with Trivy, Grype, Snyk or Docker Scout; fail on critical CVEs.</li>
+    <li><b>Sign images</b> (cosign) and generate an SBOM (list of everything inside).</li>
+    <li>Set <b>resource limits</b> so one container cannot starve the host.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="build-tools">
+  <h2>Building images without a Dockerfile: Jib and Buildpacks</h2>
+  <table>
+    <thead><tr><th>Tool</th><th>How it works</th><th>Good for</th></tr></thead>
+    <tbody>
+      <tr><td><b>Google Jib</b></td><td>Maven/Gradle plugin builds an optimised Java image with no Dockerfile and no Docker daemon; splits dependencies, resources and classes into separate layers</td><td>Java teams, fast incremental builds in CI</td></tr>
+      <tr><td><b>Cloud Native Buildpacks</b></td><td>Detects the language and builds a secure image from source (<code>pack build</code>, Spring Boot <code>bootBuildImage</code>)</td><td>Standard images across many teams, automatic base-image patching</td></tr>
+      <tr><td><b>BuildKit / buildx</b></td><td>Modern Docker builder: parallel stages, cache export, secrets, <b>multi-architecture</b> images (amd64 + arm64)</td><td>Everything; needed for ARM (Graviton) nodes</td></tr>
+      <tr><td><b>Kaniko / Buildah</b></td><td>Build images inside Kubernetes without privileged Docker</td><td>CI on Kubernetes</td></tr>
+    </tbody>
+  </table>
+  <p><b>Orchestration:</b> Docker alone runs containers on one machine. To run them across many machines with healing and scaling, use <a href="/devops/kubernetes-architecture/">Kubernetes</a> (Docker Swarm exists but is rarely chosen today).</p>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is the difference between an <b>image and a container</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> an image is a read-only template of layers; a container is a running instance of that image with its own writable layer. Like a class and an object.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Explain the <b>Docker architecture</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the CLI sends REST calls to the Docker daemon, which uses containerd and runc to run containers, and pulls or pushes images from a registry.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text"><b>COPY vs ADD</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> both copy files into the image; ADD can also extract local tar archives and fetch URLs. Prefer COPY because it is predictable.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text"><b>CMD vs ENTRYPOINT</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> ENTRYPOINT defines the executable that always runs; CMD gives default arguments (or a default command) that <code>docker run</code> arguments replace.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">What does <b>EXPOSE</b> do? Does it publish the port?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> it only documents the port; publishing needs <code>-p host:container</code> (or <code>-P</code>).</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">How do Docker <b>layers and caching</b> work, and how do you speed up builds?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> each instruction creates a cached layer; a change invalidates that layer and all later ones. Put rarely changing steps (base image, dependencies) first and the frequently changing code last.</p>
+    <ul><li>Use <code>.dockerignore</code> and BuildKit cache mounts (<code>RUN --mount=type=cache,target=/root/.m2</code>).</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">What is a <b>multi-stage build</b> and why use it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> several FROM stages in one Dockerfile; you build in a full toolchain image and copy only the output into a minimal runtime image, which is smaller, faster to pull and has fewer vulnerabilities.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text"><b>ARG vs ENV</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> ARG exists only during the build; ENV is stored in the image and available at runtime. Neither is safe for secrets, because both show up in image history or metadata.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text"><b>Volume vs bind mount</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a volume is storage managed by Docker and portable across hosts' Docker setups; a bind mount maps a specific host path. Volumes for data, bind mounts for local development.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">A container <b>exits immediately</b> after <code>docker run</code>. How do you debug it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> check the exit code and logs, then run it interactively.</p>
+    <ul><li><code>docker ps -a</code> (exit code), <code>docker logs &lt;id&gt;</code>.</li><li>Exit 0: the main process finished (for example a script without a foreground server). Exit 1: app error. 127: command not found. 137: OOM or killed.</li><li><code>docker run -it --entrypoint sh img</code> to look inside.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">Your image is <b>1.2 GB</b>. How do you reduce it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> multi-stage build, a slim/distroless base, a .dockerignore, and cleaning package caches in the same RUN layer. Use <code>docker history</code> or <code>dive</code> to find the big layers.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text">The app does not <b>shut down gracefully</b> and loses in-flight requests on deploy.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> SIGTERM is not reaching the app, usually because of shell-form ENTRYPOINT (sh is PID 1). Use exec form or an init like <code>tini</code>, and implement graceful shutdown in the app.</p>
+  </div></details>
+
+  <h3>Staff / strategy</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">13</span><span class="qa-q-text">How would you standardise <b>container images across 40 teams</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> provide curated, patched base images per language (or Buildpacks/Jib), rebuilt automatically when a CVE fix lands; enforce scanning, signing and allowed registries in CI and at cluster admission.</p>
+    <ul><li>Track "images with critical CVEs older than 7 days" as a team metric.</li><li>Renovate/Dependabot to bump base images automatically.</li></ul>
+  </div></details>
+</div>

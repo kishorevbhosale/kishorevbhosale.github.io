@@ -6,6 +6,19 @@ nav: "Service Discovery"
 redirectFrom:
   - /design/pages/microservices/service_discovery.html
 ---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Problem: service instances come and go (autoscaling, crashes, deploys) and their IPs change, so hard-coded URLs break.</li>
+    <li><b>Service registry</b> = a live phone book of instances (Eureka, Consul, Kubernetes). <b>Registration</b> = an instance adds itself on startup and sends <b>heartbeats</b>. <b>Discovery</b> = a caller looks up healthy instances by <b>name</b>.</li>
+    <li><b>Client-side discovery</b> (Eureka + Spring Cloud LoadBalancer): the caller fetches the list and picks an instance itself.</li>
+    <li><b>Server-side discovery</b> (Kubernetes Service, AWS ALB): the caller hits one stable name; the platform picks the instance.</li>
+    <li>Eureka defaults: heartbeat every <b>30 s</b>, evicted after <b>90 s</b> without one; clients refresh their cached registry every <b>30 s</b>.</li>
+    <li>On Kubernetes you usually <b>don't need Eureka</b>: Services + DNS do discovery and load balancing.</li>
+  </ul>
+</div>
+
+<hr>
 <div>
   
   
@@ -70,7 +83,9 @@ redirectFrom:
 
         <h2>How Traditional Load Balancers Operate</h2>
         <p>Traditional load balancers distribute incoming client requests across a pool of backend servers to optimize resource utilization and enhance application performance. They operate on the basis of algorithms and rules to determine which server receives the next request.</p>
-        <img src="/images/traditional_lb.png" class="img-narrow" alt="Traditional lb diagram">
+        <figure class="diagram">
+          <img src="/images/microservices/traditional-load-balancer.svg" alt="Traditional setup: clients resolve services.bank.com through DNS to a primary load balancer with a manually maintained routing table of service IPs, backed by a standby secondary load balancer">
+        </figure>
 
         <h3>Basic Architecture</h3>
         <p>Traditional load balancers use a primary-secondary setup, with the primary load balancer handling all incoming traffic. The secondary load balancer acts as a failover mechanism in case the primary fails. The load balancer sits between the client and the backend servers, directing requests based on its load balancing algorithms.</p>
@@ -105,48 +120,35 @@ redirectFrom:
     <h3>Service Discovery</h3>
     <p>Service Discovery enables applications to discover and communicate with other services in a dynamic environment. It reduces the need for hard-coded IP addresses and simplifies the process of adding new services.</p>
     <p><strong>How it Works:</strong> Services register themselves with the service registry upon startup, and the registry keeps track of all available services. Other services can query the registry to find the available instances of a specific service.</p>
-    <pre>public class EurekaServiceRegistry implements ServiceRegistry {
-    private final EurekaClient eurekaClient;
+    <p>In Spring Cloud you rarely call the registry directly, but you can, through the vendor-neutral <code>DiscoveryClient</code> abstraction (works with Eureka, Consul or Kubernetes):</p>
+    <pre>@RestController
+public class InstancesController {
 
-    public EurekaServiceRegistry(EurekaClient eurekaClient) {
-        this.eurekaClient = eurekaClient;
+    private final DiscoveryClient discoveryClient;
+
+    public InstancesController(DiscoveryClient discoveryClient) {
+        this.discoveryClient = discoveryClient;
     }
 
-    @Override
-    public List<serviceinstance> getAllServices() {
-        return eurekaClient.getInstancesById("my-service-id");
+    @GetMapping("/instances/loans")
+    public List&lt;ServiceInstance&gt; loansInstances() {
+        return discoveryClient.getInstances("loans");   // host, port, metadata of each UP instance
     }
-}
-</serviceinstance></pre>
-    <p><strong>Configuration:</strong> In Spring Cloud, enable service discovery with <code>@EnableEurekaClient</code> for Eureka, or <code>@EnableDiscoveryClient</code> for Consul.</p>
+}</pre>
+    <p><strong>Configuration:</strong> adding <code>spring-cloud-starter-netflix-eureka-client</code> to the classpath is enough; the service registers automatically. <code>@EnableEurekaClient</code> is no longer needed (it was removed in Spring Cloud 2022), and <code>@EnableDiscoveryClient</code> is optional.</p>
 <hr>
     <h3>Service Registry</h3>
     <p>Service Registry keeps a catalog of services available in the system. This ensures services can register and deregister automatically, making it easier to handle failures and scale services dynamically.</p>
-    <p><strong>How it Works:</strong> Services register themselves with the service registry, and the registry provides a central view of all service instances. This setup allows services to be self-healing, where a failed instance can be automatically removed from the registry and replaced by a new instance.</p>
-    <pre>public class EurekaServiceRegistry implements ServiceRegistry {
-    private final EurekaClient eurekaClient;
-
-    public EurekaServiceRegistry(EurekaClient eurekaClient) {
-        this.eurekaClient = eurekaClient;
-    }
-
-    @Override
-    public void register(ServiceInstance serviceInstance) {
-        eurekaClient.registerInstance(serviceInstance);
-    }
-
-    @Override
-    public void deregister(ServiceInstance serviceInstance) {
-        eurekaClient.deregisterInstance(serviceInstance.getServiceId(), serviceInstance.getInstanceId());
-    }
-}
-</pre>
+    <p><strong>How it Works:</strong> Services register themselves with the service registry, and the registry provides a central view of all service instances. A failed instance stops sending heartbeats and is removed automatically, and a replacement instance registers itself, so the system heals without manual changes.</p>
+    <p>On graceful shutdown, a Spring Boot Eureka client <b>deregisters</b> itself immediately, so callers stop routing to it before the 90-second timeout.</p>
 <hr>
     <h3>Load Balancing in Cloud-Native Applications</h3>
     <p>Load balancing in cloud-native applications can be done either at the client-side or server-side.</p>
     <h4>Client-Side Service Discovery</h4>
     <p>Client-side load balancing involves the client application making decisions about which service instance to call. The client consults the service registry to discover the available instances of a service, chooses one, and then sends requests directly to that service.</p>
-    <img src="/images/client-side_SD.png" alt="Client side SD diagram">
+    <figure class="diagram">
+      <img src="/images/microservices/client-side-discovery.svg" alt="Client-side discovery: loans instances register with the Eureka server and send heartbeats every 30 seconds; the accounts service fetches and caches the registry, then calls a loans instance directly using round-robin load balancing">
+    </figure>
     
     <h4>Key aspects of client side service discovery</h4>
     <ol>
@@ -161,15 +163,30 @@ redirectFrom:
             balancing strategy to select a specific instance based on factors like round-robin, weighted
             distribution, or latency.</li>
     </ol>
-    <img src="/images/client-side_SD_1.png" alt="Client side SD 1 diagram">
-    
-    <img src="/images/client-side_SD_2.png" alt="Client side SD 2 diagram">
+    <p><b>Calling another service by name</b> (the load balancer resolves <code>loans</code> to a real instance):</p>
+    <pre>// Option 1: OpenFeign (declarative)
+@FeignClient(name = "loans")
+public interface LoansClient {
+    @GetMapping("/api/loans/{mobile}")
+    LoanDto fetchLoan(@PathVariable String mobile);
+}
+
+// Option 2: RestClient with client-side load balancing
+@Bean
+@LoadBalanced
+RestClient.Builder restClientBuilder() {
+    return RestClient.builder();
+}
+
+LoanDto loan = restClientBuilder.build()
+        .get().uri("http://loans/api/loans/{mobile}", mobile)
+        .retrieve().body(LoanDto.class);</pre>
     
     <h4>Spring cloud support for client side discovery:</h4>
     <ol>
         <li><b>Eureka Server: </b>Spring Cloud Netflix's Eureka service which will act as a service discovery agent</li>
-        <li>Spring Cloud Load Balancer library for client-side load balancing</li>
-        <li><b>Feign Client: </b>Netflix Feign client to look up for a service b/w microservices</li>
+        <li><b>Spring Cloud LoadBalancer: </b>client-side load balancing (round robin by default); it replaced Netflix Ribbon</li>
+        <li><b>OpenFeign: </b>declarative REST client; you write an interface and Spring generates the HTTP calls, using the service name</li>
     </ol>
    
     <hr>
@@ -206,14 +223,17 @@ redirectFrom:
     <p>Start by creating a new Spring Boot project using your preferred IDE or by using Spring Initializr (https://start.spring.io/). Include the <code>spring-cloud-starter-netflix-eureka-client</code> Maven dependency.</p>
 
     <h4>2. Configure the Properties</h4>
-    <pre>eureka:
+    <pre>spring:
+  application:
+    name: loans          # the name other services use to find this one
+eureka:
   instance:
     preferIpAddress: true
   client:
     registerWithEureka: true
     fetchRegistry: true
-  serviceUrl:
-    defaultZone: "http://localhost:8070/eureka/"
+    serviceUrl:
+      defaultZone: "http://localhost:8070/eureka/"
 </pre>
 
     <h4>3. Build and Run the Application</h4>
@@ -224,20 +244,43 @@ redirectFrom:
     <h4>Server-Side Service Discovery</h4>
     <p>In server-side load balancing, a central component (like a load balancer) decides which service instance to forward a request to. The client application does not need to be aware of the specific instances or their details; it simply sends requests to a load balancer.</p>
     <p><strong>How it Works:</strong> The load balancer chooses an appropriate instance to forward the request based on factors like health, load, or latency.</p>
+    <figure class="diagram">
+      <img src="/images/microservices/server-side-discovery.svg" alt="Server-side discovery: the accounts pod calls the stable name loans:8090; a Kubernetes Service or load balancer, which watches the registry of endpoints, forwards the call to one of three healthy loans pods">
+    </figure>
+    <table>
+      <thead><tr><th></th><th>Client-side (Eureka)</th><th>Server-side (K8s Service / ALB)</th></tr></thead>
+      <tbody>
+        <tr><td>Who picks the instance?</td><td>The calling service</td><td>The platform / load balancer</td></tr>
+        <tr><td>Extra network hop</td><td>No</td><td>Yes (usually tiny, e.g. kube-proxy rules)</td></tr>
+        <tr><td>Code changes</td><td>Needs a discovery client library</td><td>None, just call a DNS name</td></tr>
+        <tr><td>Language support</td><td>Mostly Java / Spring</td><td>Any language</td></tr>
+        <tr><td>Best fit</td><td>VMs, non-Kubernetes setups</td><td>Kubernetes, cloud load balancers</td></tr>
+      </tbody>
+    </table>
 <hr>
 <div>
-    <h2>Scenario-Based Interview Questions and Answers</h2>
-    <ul>
-        <li><strong>Q1: What are the main differences between client-side and server-side service discovery?</strong>
-            <p><em>Answer:</em> Client-side service discovery involves the client making requests directly to service instances based on dynamic information from the service registry. Server-side discovery involves a central load balancer making decisions about which instance to forward the request to.</p>
-        </li>
-        <li><strong>Q2: How do you handle service failures in a cloud-native environment?</strong>
-            <p><em>Answer:</em> Cloud-native applications use service registries that automatically remove failed instances, ensuring that new requests are not directed to them. Additionally, health checks (liveness and readiness probes) can be used to detect and respond to failures.</p>
-        </li>
-        <li><strong>Q3: What are the advantages of using a service registry?</strong>
-            <p><em>Answer:</em> A service registry provides a central point of truth for service instances, simplifying service discovery and making the system more resilient to changes and failures. It allows for automatic registration and deregistration of services, reducing manual management efforts.</p>
-        </li>
-    </ul>
+    <h2 id="interview">Interview questions</h2>
+
+<details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">Client-side vs server-side service discovery?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> in client-side discovery the caller asks the registry and picks an instance itself (Eureka + Spring Cloud LoadBalancer); in server-side discovery the caller hits one stable address and a load balancer or Kubernetes Service picks the instance.</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">What happens if the Eureka server goes down?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> existing calls keep working because every client has a <b>cached copy</b> of the registry, but new instances cannot register and changes are not seen. In production run 2-3 Eureka peers that replicate to each other.</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What is Eureka <b>self-preservation</b> mode?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> if Eureka suddenly receives far fewer heartbeats than expected (below 85% by default), it assumes a network problem rather than mass failure and <b>stops evicting</b> instances, so a network blip does not wipe the registry. Clients must still handle calls to dead instances with retries and circuit breakers.</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">Do you need Eureka on Kubernetes?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> usually no. Kubernetes Services give each service a stable DNS name and load-balance across ready pods, and readiness probes remove unhealthy pods. Use Spring Cloud Kubernetes if you want <code>DiscoveryClient</code> on top of it.</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">A new instance takes traffic before it is ready and requests fail. Why?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> it registered (or was added to the Service) before warming up. Fix with readiness probes on Kubernetes, or on Eureka by registering only when ready and relying on graceful shutdown to deregister. Also add retries for idempotent calls.</p>
+</div></details>
+
 
 </div>
 

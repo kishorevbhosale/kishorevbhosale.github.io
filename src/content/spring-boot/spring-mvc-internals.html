@@ -70,7 +70,58 @@ spring:
 
 <div id="request-flow">
   <h2>Request lifecycle: from socket to response</h2>
-  <p>This is the most-asked Spring MVC internals question. The full path for <code>POST /api/orders</code> handled by a <code>@RestController</code>:</p>
+  <p>This is the most-asked Spring MVC internals question. First the short version to remember:</p>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 532" style="--fig-max: 520px" role="img" aria-labelledby="mvc-flow-t">
+        <title id="mvc-flow-t">After the filters, DispatcherServlet runs seven steps: HandlerMapping finds the handler, a HandlerAdapter is picked, interceptors run preHandle, argument resolvers build the parameters using HttpMessageConverter and @Valid, the controller runs, a return value handler writes JSON through a converter, and interceptors run postHandle and afterCompletion. Any exception in steps 1 to 6 goes to the HandlerExceptionResolver chain, which writes the error response.</title>
+        <defs>
+          <marker id="mvc-flow-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="20" y="8" width="340" height="40" rx="10" class="f-box"/>
+          <text x="190" y="33"><tspan class="f-title">Filters</tspan> (Security, CORS …)</text>
+          <line x1="190" y1="48" x2="190" y2="76" class="f-line" marker-end="url(#mvc-flow-a)"/>
+
+          <rect x="20" y="78" width="340" height="352" rx="12" class="f-group"/>
+          <text x="190" y="98" class="f-label">DispatcherServlet · doDispatch()</text>
+
+          <rect x="34" y="108" width="312" height="34" rx="6" class="f-box t-violet"/>
+          <text x="190" y="130">1 · HandlerMapping finds handler</text>
+          <rect x="34" y="148" width="312" height="34" rx="6" class="f-box t-violet"/>
+          <text x="190" y="170">2 · HandlerAdapter picked</text>
+          <rect x="34" y="188" width="312" height="34" rx="6" class="f-box t-warn"/>
+          <text x="190" y="210">3 · Interceptors: preHandle</text>
+          <rect x="34" y="228" width="312" height="52" rx="6" class="f-box t-info"/>
+          <text x="190" y="250">4 · Argument resolvers</text>
+          <text x="190" y="270" class="f-sub">body: HttpMessageConverter + @Valid</text>
+          <rect x="34" y="286" width="312" height="34" rx="6" class="f-box t-tip"/>
+          <text x="190" y="308" class="f-title">5 · Your controller method</text>
+          <rect x="34" y="326" width="312" height="52" rx="6" class="f-box t-info"/>
+          <text x="190" y="348">6 · Return value handler</text>
+          <text x="190" y="368" class="f-sub">converter writes JSON to the response</text>
+          <rect x="34" y="384" width="312" height="34" rx="6" class="f-box t-warn"/>
+          <text x="190" y="406">7 · postHandle, afterCompletion</text>
+
+          <path d="M346,125 H384 M346,205 H384 M346,254 H384 M346,303 H384 M346,352 H384 M384,125 V466" class="f-line f-dash s-danger"/>
+          <line x1="384" y1="456" x2="384" y2="468" class="f-line s-danger" marker-end="url(#mvc-flow-a)"/>
+          <text x="404" y="290" class="f-sub c-danger" transform="rotate(90 404 290)">exception thrown</text>
+
+          <line x1="100" y1="430" x2="100" y2="468" class="f-line s-tip" marker-end="url(#mvc-flow-a)"/>
+          <rect x="20" y="470" width="160" height="52" rx="10" class="f-box t-tip"/>
+          <text x="100" y="492" class="f-title">Response</text>
+          <text x="100" y="512" class="f-sub">filters unwind</text>
+
+          <rect x="200" y="470" width="248" height="52" rx="10" class="f-box t-danger"/>
+          <text x="324" y="492" class="f-title">HandlerExceptionResolver</text>
+          <text x="324" y="512" class="f-sub">@ExceptionHandler, advice</text>
+          <line x1="200" y1="496" x2="182" y2="496" class="f-line" marker-end="url(#mvc-flow-a)"/>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Inside the DispatcherServlet.</b> Mapping finds <em>who</em> handles the request, the adapter knows <em>how</em> to call it, resolvers build the arguments, return value handlers write the result. Any exception in steps 1–6 goes to the <code>HandlerExceptionResolver</code> chain, which is where <code>@RestControllerAdvice</code> runs. <code>afterCompletion</code> runs even after an exception.</figcaption>
+  </figure>
+  <p>The full path for <code>POST /api/orders</code> handled by a <code>@RestController</code>, with the real class names:</p>
   <pre>Client
   |  TCP + HTTP bytes
   v
@@ -411,25 +462,43 @@ List&lt;OrderSummary&gt; myOrders(@CurrentUser UserContext user) {
   </table>
 
   <h3>Nesting order</h3>
-  <pre>Filter A (before chain.doFilter)
-  Filter B (Spring Security)
-    DispatcherServlet
-      Interceptor 1 preHandle
-        Interceptor 2 preHandle
-          [argument resolution, @Valid]
-          AOP @Around (before)            on the controller proxy
-            Controller method
-              AOP @Around (before)        on the service proxy (@Transactional, @Cacheable ...)
-                Service method
-              AOP (after / commit)
-          AOP @Around (after)
-          [return value written by HttpMessageConverter]
-        Interceptor 2 postHandle
-      Interceptor 1 postHandle
-        Interceptor 2 afterCompletion
-      Interceptor 1 afterCompletion
-  Filter B (after chain.doFilter)
-Filter A (after chain.doFilter)</pre>
+  <p>Think of them as layers of an onion. A request enters from the outside, and each layer runs its "after" code on the way back out.</p>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 468" style="--fig-max: 520px" role="img" aria-labelledby="mvc-nest-t">
+        <title id="mvc-nest-t">Nested layers from outside in: servlet filters, the DispatcherServlet, handler interceptors with argument resolution, the AOP proxy on the controller, the controller method, the AOP proxy on the service and finally the service method. On the way out the converter writes the body, interceptors run postHandle and afterCompletion in reverse, and filters run their code after chain.doFilter.</title>
+        <rect x="10" y="10" width="440" height="448" rx="14" class="f-group"/>
+        <rect x="24" y="44" width="412" height="380" rx="12" class="f-group"/>
+        <rect x="38" y="78" width="384" height="332" rx="10" class="f-box t-warn"/>
+        <rect x="52" y="158" width="356" height="174" rx="10" class="f-box t-violet"/>
+        <rect x="66" y="192" width="328" height="128" rx="8" class="f-box t-tip"/>
+        <rect x="80" y="226" width="300" height="82" rx="8" class="f-box t-violet"/>
+        <g text-anchor="start">
+          <text x="24" y="32" class="f-label">Filters (servlet container)</text>
+          <text x="436" y="32" text-anchor="end" class="f-sub">raw request, every URL</text>
+          <text x="38" y="66" class="f-label c-primary">DispatcherServlet</text>
+          <text x="52" y="100" class="f-title">Interceptors: preHandle</text>
+          <text x="408" y="100" text-anchor="end" class="f-sub">sees HandlerMethod</text>
+          <text x="66" y="180" class="f-title">AOP proxy</text>
+          <text x="394" y="180" text-anchor="end" class="f-sub">resolved arguments</text>
+          <text x="80" y="214" class="f-title">Controller method</text>
+          <text x="94" y="248" class="f-title">AOP proxy</text>
+          <text x="366" y="248" text-anchor="end" class="f-sub">@Transactional …</text>
+        </g>
+        <g text-anchor="middle">
+          <rect x="52" y="112" width="356" height="34" rx="6" class="f-box t-info"/>
+          <text x="230" y="134">Argument resolvers + @Valid</text>
+          <rect x="94" y="260" width="272" height="34" rx="6" class="f-box t-tip"/>
+          <text x="230" y="282" class="f-title">Service method</text>
+          <rect x="52" y="342" width="356" height="34" rx="6" class="f-box t-info"/>
+          <text x="230" y="364">Converter writes the body</text>
+          <text x="230" y="398" class="f-sub">postHandle, afterCompletion (reverse order)</text>
+          <text x="230" y="444" class="f-sub">code after chain.doFilter() runs last</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Where each hook sits.</b> Filters wrap everything, even 404s and static files. Interceptors live inside the <code>DispatcherServlet</code> and know which controller method was chosen. AOP wraps single bean methods, so it sees resolved arguments but only runs after validation passed. Interview line: "filter = raw HTTP, interceptor = chosen handler, aspect = method call".</figcaption>
+  </figure>
   <ul>
     <li>Interceptors run <code>preHandle</code> in registration order and <code>postHandle</code>/<code>afterCompletion</code> in <strong>reverse</strong> order, like nested try/finally blocks.</li>
     <li>Argument resolution and <code>@Valid</code> happen before AOP on the controller runs, so an aspect on controllers never sees requests that failed validation.</li>

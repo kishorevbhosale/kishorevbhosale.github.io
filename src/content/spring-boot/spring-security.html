@@ -75,31 +75,64 @@ nav: "Spring Security"
 <div id="architecture">
   <h2>Architecture: from the servlet container to the security filters</h2>
   <p>Spring Security on the servlet stack is <strong>entirely a chain of servlet filters</strong>. It runs before the <code>DispatcherServlet</code>, so a rejected request never reaches your controller (see <a href="/spring-boot/servlets/">Servlets</a> and <a href="/spring-boot/spring-mvc-internals/">Spring MVC internals</a>).</p>
-  <pre>HTTP request
-    |
-    v
-Servlet container filter chain (Tomcat)
-    |  other servlet filters (encoding, observation, ...)
-    v
-DelegatingFilterProxy  name = "springSecurityFilterChain"   (plain servlet Filter)
-    |  looks up the bean lazily: the filter is registered before the context is ready
-    v
-FilterChainProxy  (bean "springSecurityFilterChain")
-    |  firewall checks (StrictHttpFirewall), then picks the FIRST SecurityFilterChain
-    |  whose securityMatcher matches the request
-    |
-    +-- @Order(1)  SecurityFilterChain  securityMatcher("/api/**")    stateless JWT
-    +-- @Order(2)  SecurityFilterChain  securityMatcher("/admin/**")  form login + session
-    +-- @Order(3)  SecurityFilterChain  (any request)                 fallback
-                     |
-                     v
-          security filters of the chosen chain, in a fixed order
-          SecurityContextHolderFilter -&gt; HeaderWriterFilter -&gt; CorsFilter -&gt; CsrfFilter
-          -&gt; ... authentication filters ... -&gt; ExceptionTranslationFilter
-          -&gt; AuthorizationFilter
-                     |
-                     v
-          rest of the servlet chain -&gt; DispatcherServlet -&gt; controller</pre>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 686" style="--fig-max: 520px" role="img" aria-labelledby="sec-chain-t">
+        <title id="sec-chain-t">An HTTP request enters Tomcat, passes DelegatingFilterProxy, then FilterChainProxy, which picks the first SecurityFilterChain whose matcher fits. That chain's security filters run in order, and only then does the request reach the DispatcherServlet and your controller.</title>
+        <defs>
+          <marker id="sec-chain-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="130" y="8" width="200" height="36" rx="8" class="f-box"/>
+          <text x="230" y="31" class="f-title">HTTP request</text>
+          <line x1="230" y1="44" x2="230" y2="74" class="f-line" marker-end="url(#sec-chain-a)"/>
+
+          <rect x="10" y="76" width="440" height="600" rx="12" class="f-group"/>
+          <text x="230" y="98" class="f-label">Tomcat filter chain</text>
+
+          <rect x="50" y="108" width="360" height="52" rx="8" class="f-box"/>
+          <text x="230" y="130" class="f-title">1 · DelegatingFilterProxy</text>
+          <text x="230" y="150" class="f-sub">plain servlet Filter, finds the Spring bean</text>
+          <line x1="230" y1="160" x2="230" y2="186" class="f-line" marker-end="url(#sec-chain-a)"/>
+
+          <rect x="50" y="188" width="360" height="52" rx="8" class="f-box t-violet"/>
+          <text x="230" y="210" class="f-title">2 · FilterChainProxy</text>
+          <text x="230" y="230" class="f-sub">firewall, then picks the first matching chain</text>
+
+          <line x1="200" y1="240" x2="96" y2="270" class="f-line s-primary" marker-end="url(#sec-chain-a)"/>
+          <line x1="230" y1="240" x2="230" y2="270" class="f-line f-dash" marker-end="url(#sec-chain-a)"/>
+          <line x1="260" y1="240" x2="364" y2="270" class="f-line f-dash" marker-end="url(#sec-chain-a)"/>
+
+          <rect x="30" y="272" width="124" height="52" rx="8" class="f-box t-primary"/>
+          <text x="92" y="294" class="f-mono">/api/**</text>
+          <text x="92" y="314" class="f-sub">@Order(1)</text>
+          <rect x="168" y="272" width="124" height="52" rx="8" class="f-box"/>
+          <text x="230" y="294" class="f-mono">/admin/**</text>
+          <text x="230" y="314" class="f-sub">@Order(2)</text>
+          <rect x="306" y="272" width="124" height="52" rx="8" class="f-box"/>
+          <text x="368" y="294" class="f-mono">/**</text>
+          <text x="368" y="314" class="f-sub">@Order(3)</text>
+
+          <text x="120" y="348" text-anchor="start" class="f-sub">3 · first match wins, only ONE chain runs</text>
+          <line x1="92" y1="324" x2="92" y2="362" class="f-line s-primary" marker-end="url(#sec-chain-a)"/>
+
+          <rect x="50" y="364" width="360" height="212" rx="10" class="f-box"/>
+          <text x="230" y="388" class="f-title">4 · Its security filters, in order</text>
+          <rect x="70" y="400" width="320" height="28" rx="6" class="f-box t-violet"/><text x="230" y="419" class="f-mono">SecurityContextHolderFilter</text>
+          <rect x="70" y="434" width="320" height="28" rx="6" class="f-box t-violet"/><text x="230" y="453" class="f-mono">CorsFilter, CsrfFilter</text>
+          <rect x="70" y="468" width="320" height="28" rx="6" class="f-box t-violet"/><text x="230" y="487">Bearer / Form / Basic auth</text>
+          <rect x="70" y="502" width="320" height="28" rx="6" class="f-box t-violet"/><text x="230" y="521" class="f-mono">ExceptionTranslationFilter</text>
+          <rect x="70" y="536" width="320" height="28" rx="6" class="f-box t-violet"/><text x="230" y="555" class="f-mono">AuthorizationFilter</text>
+          <line x1="230" y1="576" x2="230" y2="606" class="f-line" marker-end="url(#sec-chain-a)"/>
+
+          <rect x="80" y="608" width="300" height="52" rx="10" class="f-box t-tip"/>
+          <text x="230" y="630" class="f-title">5 · DispatcherServlet</text>
+          <text x="230" y="650" class="f-sub">then your controller</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Request path through Spring Security.</b> Security is just servlet filters that run <em>before</em> the <code>DispatcherServlet</code>, so a rejected request never reaches your controller. <code>FilterChainProxy</code> picks exactly one <code>SecurityFilterChain</code> (first matching <code>securityMatcher</code>, by <code>@Order</code>), and that chain's filters run in a fixed order.</figcaption>
+  </figure>
   <ul>
     <li><strong><code>DelegatingFilterProxy</code>:</strong> bridges the servlet container's lifecycle and the Spring <code>ApplicationContext</code>. Spring Boot registers it automatically.</li>
     <li><strong><code>FilterChainProxy</code>:</strong> the single entry point. It clears the <code>SecurityContextHolder</code> at the end of each request, applies the <code>HttpFirewall</code> (rejects encoded slashes, <code>..</code> path traversal, non-normalized URLs) and is the best place to set a breakpoint when debugging.</li>
@@ -284,6 +317,60 @@ TaskDecorator securityContextTaskDecorator() {
 
 <div id="authentication-flow">
   <h2>Authentication flow: AuthenticationManager, providers and UserDetailsService</h2>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 470" style="--fig-max: 520px" role="img" aria-labelledby="sec-authn-t">
+        <title id="sec-authn-t">An authentication filter builds an unauthenticated token and passes it to ProviderManager, which asks each AuthenticationProvider that supports it. DaoAuthenticationProvider loads the user with UserDetailsService and checks the password with PasswordEncoder. On success the authenticated token is stored in SecurityContextHolder; on failure an AuthenticationException leads to 401.</title>
+        <defs>
+          <marker id="sec-authn-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="80" y="8" width="300" height="52" rx="10" class="f-box"/>
+          <text x="230" y="30" class="f-title">1 · Authentication filter</text>
+          <text x="230" y="50" class="f-sub">builds token, authenticated = false</text>
+          <line x1="230" y1="60" x2="230" y2="90" class="f-line" marker-end="url(#sec-authn-a)"/>
+          <text x="240" y="80" text-anchor="start" class="f-mono c-violet">authenticate(token)</text>
+
+          <rect x="80" y="92" width="300" height="52" rx="10" class="f-box t-violet"/>
+          <text x="230" y="114" class="f-title">2 · ProviderManager</text>
+          <text x="230" y="134" class="f-sub">implements AuthenticationManager</text>
+
+          <line x1="140" y1="144" x2="140" y2="182" class="f-line s-primary" marker-end="url(#sec-authn-a)"/>
+          <line x1="360" y1="144" x2="360" y2="182" class="f-line f-dash" marker-end="url(#sec-authn-a)"/>
+          <text x="250" y="168" class="f-sub">3 · supports(token)?</text>
+
+          <rect x="20" y="184" width="240" height="52" rx="10" class="f-box t-primary"/>
+          <text x="140" y="206" class="f-mono">DaoAuthenticationProvider</text>
+          <text x="140" y="226" class="f-sub">username + password</text>
+          <rect x="280" y="184" width="160" height="52" rx="10" class="f-box"/>
+          <text x="360" y="206" class="f-title">Other providers</text>
+          <text x="360" y="226" class="f-sub">JWT, API key, LDAP</text>
+
+          <line x1="110" y1="236" x2="110" y2="274" class="f-line" marker-end="url(#sec-authn-a)"/>
+          <line x1="200" y1="236" x2="330" y2="274" class="f-line" marker-end="url(#sec-authn-a)"/>
+
+          <rect x="20" y="276" width="200" height="56" rx="10" class="f-box t-tip"/>
+          <text x="120" y="299" class="f-title">UserDetailsService</text>
+          <text x="120" y="320" class="f-sub">4 · load user + hash</text>
+          <rect x="240" y="276" width="200" height="56" rx="10" class="f-box t-warn"/>
+          <text x="340" y="299" class="f-title">PasswordEncoder</text>
+          <text x="340" y="320" class="f-sub">5 · matches(raw, hash)</text>
+
+          <line x1="120" y1="332" x2="196" y2="370" class="f-line s-tip" marker-end="url(#sec-authn-a)"/>
+          <line x1="340" y1="332" x2="264" y2="370" class="f-line s-tip" marker-end="url(#sec-authn-a)"/>
+          <text x="230" y="356" class="f-sub c-tip">success</text>
+
+          <rect x="80" y="372" width="300" height="56" rx="10" class="f-box t-primary"/>
+          <text x="230" y="395" class="f-title">6 · SecurityContextHolder</text>
+          <text x="230" y="416" class="f-sub">principal + authorities</text>
+
+          <text x="230" y="456" class="f-sub c-danger">any check fails → AuthenticationException → 401</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Authentication architecture.</b> The filter only builds a token; <code>ProviderManager</code> delegates to the first <code>AuthenticationProvider</code> that supports it. For username/password, <code>DaoAuthenticationProvider</code> uses <em>your</em> <code>UserDetailsService</code> and a <code>PasswordEncoder</code>. The authenticated token ends up in <code>SecurityContextHolder</code>, which is what <code>@AuthenticationPrincipal</code> and <code>@PreAuthorize</code> read.</figcaption>
+  </figure>
+  <p>The same flow step by step, for a form login:</p>
   <pre>POST /login  username=asha  password=secret
     |
     v
@@ -432,11 +519,49 @@ http.addFilterBefore(new ApiKeyFilter(new ProviderManager(apiKeyProvider), entry
                      BearerTokenAuthenticationFilter.class);</pre>
   <p>An OTP or "magic link" provider follows the same pattern: a token type, a provider that validates it, and a filter or endpoint that starts the flow. Spring Security 6.4 also ships one-time token login (<code>oneTimeTokenLogin()</code>) and passkeys (<code>webAuthn()</code>) out of the box.</p>
   <h3>AuthenticationEntryPoint (401) vs AccessDeniedHandler (403)</h3>
-  <pre>ExceptionTranslationFilter catches an exception thrown further down the chain:
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 480 360" style="--fig-max: 540px" role="img" aria-labelledby="sec-deny-t">
+        <title id="sec-deny-t">ExceptionTranslationFilter catches exceptions from later filters. An AuthenticationException goes to the AuthenticationEntryPoint and returns 401. An AccessDeniedException returns 401 if the user is anonymous, otherwise the AccessDeniedHandler returns 403.</title>
+        <defs>
+          <marker id="sec-deny-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="90" y="8" width="300" height="52" rx="10" class="f-box t-violet"/>
+          <text x="240" y="30" class="f-title">ExceptionTranslationFilter</text>
+          <text x="240" y="50" class="f-sub">catches exceptions from later filters</text>
 
-AuthenticationException --------------------&gt; AuthenticationEntryPoint (401 / login)
-AccessDeniedException  -- user anonymous? --&gt; yes: AuthenticationEntryPoint (401 / login)
-                                          --&gt; no:  AccessDeniedHandler      (403)</pre>
+          <line x1="200" y1="60" x2="124" y2="98" class="f-line" marker-end="url(#sec-deny-a)"/>
+          <line x1="280" y1="60" x2="356" y2="98" class="f-line" marker-end="url(#sec-deny-a)"/>
+
+          <rect x="16" y="100" width="216" height="40" rx="8" class="f-box"/>
+          <text x="124" y="125" class="f-mono">AuthenticationException</text>
+          <rect x="248" y="100" width="216" height="40" rx="8" class="f-box"/>
+          <text x="356" y="125" class="f-mono">AccessDeniedException</text>
+
+          <line x1="356" y1="140" x2="356" y2="170" class="f-line" marker-end="url(#sec-deny-a)"/>
+          <rect x="288" y="172" width="136" height="40" rx="20" class="f-box t-warn"/>
+          <text x="356" y="197">anonymous?</text>
+
+          <line x1="124" y1="140" x2="124" y2="258" class="f-line" marker-end="url(#sec-deny-a)"/>
+          <line x1="288" y1="200" x2="206" y2="258" class="f-line" marker-end="url(#sec-deny-a)"/>
+          <text x="262" y="244" class="f-sub">yes</text>
+          <line x1="356" y1="212" x2="356" y2="258" class="f-line" marker-end="url(#sec-deny-a)"/>
+          <text x="368" y="240" text-anchor="start" class="f-sub">no</text>
+
+          <rect x="16" y="260" width="216" height="56" rx="10" class="f-box t-warn"/>
+          <text x="124" y="283" class="f-title">401 Unauthorized</text>
+          <text x="124" y="304" class="f-sub">AuthenticationEntryPoint</text>
+          <rect x="248" y="260" width="216" height="56" rx="10" class="f-box t-danger"/>
+          <text x="356" y="283" class="f-title">403 Forbidden</text>
+          <text x="356" y="304" class="f-sub">AccessDeniedHandler</text>
+
+          <text x="240" y="346" class="f-sub">401 = "who are you?"   ·   403 = "I know you, but no"</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>401 vs 403 decision.</b> <code>ExceptionTranslationFilter</code> decides the status. Not logged in (or an anonymous user hitting a protected URL) gives <strong>401</strong> through the <code>AuthenticationEntryPoint</code>; logged in but missing the authority gives <strong>403</strong> through the <code>AccessDeniedHandler</code>.</figcaption>
+  </figure>
   <ul>
     <li>Form login's entry point redirects to <code>/login</code> (after saving the request in the <code>RequestCache</code>); HTTP Basic returns 401 with <code>WWW-Authenticate: Basic</code>; the resource server returns 401 with <code>WWW-Authenticate: Bearer error="invalid_token"</code>.</li>
     <li>For JSON APIs, plug in handlers that return a <code>ProblemDetail</code> body (see <a href="/spring-boot/exception-handling/">Exception handling</a>).</li>
@@ -679,6 +804,49 @@ static RoleHierarchy roleHierarchy() {
   &lt;input type="hidden" name="to" value="attacker"&gt;&lt;input type="hidden" name="amount" value="5000"&gt;
 &lt;/form&gt;
 &lt;script&gt;document.forms[0].submit()&lt;/script&gt;   &lt;!-- session cookie is sent automatically --&gt;</pre>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 480 420" style="--fig-max: 540px" role="img" aria-labelledby="sec-csrf-t">
+        <title id="sec-csrf-t">The victim logs in to bank.example and gets a session cookie. Later the victim visits evil.example, which returns an auto-submitting form. The browser posts to bank.example and attaches the cookie automatically. Spring's CsrfFilter rejects the request with 403 because it has no CSRF token.</title>
+        <defs>
+          <marker id="sec-csrf-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="8" y="8" width="112" height="40" rx="8" class="f-box t-danger"/>
+          <text x="64" y="33" class="f-title">evil.example</text>
+          <rect x="154" y="8" width="112" height="40" rx="8" class="f-box"/>
+          <text x="210" y="33" class="f-title">Browser</text>
+          <rect x="340" y="8" width="120" height="40" rx="8" class="f-box t-tip"/>
+          <text x="400" y="33" class="f-title">bank.example</text>
+
+          <line x1="64" y1="48" x2="64" y2="300" class="f-line f-dash"/>
+          <line x1="210" y1="48" x2="210" y2="300" class="f-line f-dash"/>
+          <line x1="400" y1="48" x2="400" y2="318" class="f-line f-dash"/>
+
+          <text x="305" y="84" class="f-sub">1 · log in</text>
+          <line x1="210" y1="94" x2="398" y2="94" class="f-line" marker-end="url(#sec-csrf-a)"/>
+          <text x="305" y="124" class="f-sub">session cookie</text>
+          <line x1="400" y1="134" x2="212" y2="134" class="f-line f-dash" marker-end="url(#sec-csrf-a)"/>
+
+          <text x="137" y="174" class="f-sub">2 · visit page</text>
+          <line x1="210" y1="184" x2="66" y2="184" class="f-line" marker-end="url(#sec-csrf-a)"/>
+          <text x="137" y="214" class="f-sub c-danger">auto-submit form</text>
+          <line x1="64" y1="224" x2="208" y2="224" class="f-line s-danger f-dash" marker-end="url(#sec-csrf-a)"/>
+
+          <text x="305" y="264" class="f-title c-danger">3 · POST /transfer</text>
+          <line x1="210" y1="276" x2="398" y2="276" class="f-line s-danger" marker-end="url(#sec-csrf-a)"/>
+          <text x="305" y="296" class="f-sub">cookie sent automatically</text>
+
+          <rect x="326" y="320" width="148" height="56" rx="10" class="f-box t-tip"/>
+          <text x="400" y="343" class="f-title">4 · CsrfFilter</text>
+          <text x="400" y="364" class="f-sub">no token → 403</text>
+
+          <text x="240" y="408" class="f-sub">evil.example cannot read the CSRF token (same-origin policy)</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>How a CSRF attack works.</b> The attacker never sees the cookie; the browser attaches it to the forged request by itself. The defence is a secret token the attacker's page cannot read. That is why CSRF matters for cookie-based sessions but not for APIs that only accept an <code>Authorization: Bearer</code> header.</figcaption>
+  </figure>
   <ul>
     <li><strong>Defense: the synchronizer token.</strong> The server issues a random token tied to the session; every state-changing request (<code>POST</code>, <code>PUT</code>, <code>PATCH</code>, <code>DELETE</code>) must echo it in a form field or header. The attacker's page cannot read it because of the same-origin policy. Safe methods (<code>GET</code>, <code>HEAD</code>) must therefore never change state.</li>
     <li><strong><code>SameSite</code> cookies:</strong> <code>SameSite=Lax</code> (what Chrome assumes for cookies without the attribute) does not send the cookie on cross-site <code>POST</code>; <code>Strict</code> never sends it cross-site. A strong second layer, but not a full replacement (subdomains count as same-site, older clients).</li>

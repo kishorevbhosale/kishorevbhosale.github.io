@@ -1,0 +1,270 @@
+---
+title: "Observability & SRE – Prometheus, Grafana, Logs, Traces, SLOs, Error Budgets, Incidents"
+description: "Observability and site reliability engineering explained simply: metrics, logs and traces, golden signals, RED and USE, Prometheus architecture and PromQL, Grafana, logging stacks, OpenTelemetry tracing, SLI/SLO/SLA, error budgets, burn-rate alerting, incident response, postmortems and interview questions."
+heading: "Observability and SRE"
+nav: "Observability & SRE"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>Monitoring</b> tells you <i>when</i> something is wrong (known questions). <b>Observability</b> lets you find out <i>why</i>, including problems you never predicted.</li>
+    <li>Three pillars: <b>metrics</b> (numbers over time: cheap, for alerts and dashboards), <b>logs</b> (detailed events), <b>traces</b> (one request's path across services).</li>
+    <li><b>Four golden signals:</b> latency, traffic, errors, saturation. <b>RED</b> for services (Rate, Errors, Duration). <b>USE</b> for resources (Utilisation, Saturation, Errors).</li>
+    <li><b>Prometheus</b> pulls (scrapes) metrics from <code>/metrics</code> endpoints, stores time series, evaluates alert rules; <b>Alertmanager</b> routes alerts; <b>Grafana</b> visualises.</li>
+    <li>Metric types: <b>counter</b> (only goes up, use <code>rate()</code>), <b>gauge</b> (up and down), <b>histogram</b> (buckets, for percentiles like p99).</li>
+    <li><b>SLI</b> = what you measure (% of requests under 300 ms). <b>SLO</b> = your target (99.9%). <b>SLA</b> = a contract with penalties (looser than the SLO).</li>
+    <li><b>Error budget</b> = 100% − SLO. 99.9% over 30 days ≈ <b>43 minutes</b> of allowed failure. Budget left → ship faster; budget gone → focus on reliability.</li>
+    <li>Alert on <b>symptoms users feel</b> (SLO burn rate), not on every CPU spike. Every page must be actionable.</li>
+    <li>Incidents: mitigate first, then find the root cause; <b>blameless postmortems</b> with tracked action items.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="pillars">
+  <h2>Metrics, logs and traces</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">How the three pillars work together during an incident</div>
+    <pre>   METRICS (alert fires)        TRACES (where?)                     LOGS (why?)
+   ┌────────────────────┐       ┌────────────────────────────────┐   ┌──────────────────────────────┐
+   │ checkout p99 = 4 s │ ────► │ checkout 4.1s                  │──►│ trace_id=ab12 payment-svc    │
+   │ errors 5%          │       │  ├─ cart        40 ms          │   │ ERROR timeout calling bank   │
+   │ (SLO burn alert)   │       │  └─ payment   3.9 s  ◄── slow  │   │ API after 3000 ms, retry 3/3 │
+   └────────────────────┘       │      └─ bank-api 3.0 s timeout │   └──────────────────────────────┘
+                                └────────────────────────────────┘
+   "something is wrong"          "it's the payment → bank call"      "timeouts; bank API degraded"</pre>
+  </div>
+  <table>
+    <thead><tr><th></th><th>Metrics</th><th>Logs</th><th>Traces</th></tr></thead>
+    <tbody>
+      <tr><td>What</td><td>Numeric time series with labels</td><td>Timestamped event records</td><td>Spans of one request across services</td></tr>
+      <tr><td>Cost</td><td>Cheap (aggregated)</td><td>Expensive at volume</td><td>Medium (usually sampled)</td></tr>
+      <tr><td>Best for</td><td>Alerts, dashboards, trends, SLOs</td><td>Details and context of specific errors</td><td>Latency breakdown, dependency maps</td></tr>
+      <tr><td>Tools</td><td>Prometheus, CloudWatch, Datadog, Cloud Monitoring</td><td>ELK/EFK, Loki, CloudWatch Logs, Cloud Logging, Splunk</td><td>OpenTelemetry → Jaeger, Tempo, X-Ray, Cloud Trace</td></tr>
+    </tbody>
+  </table>
+  <p><b>OpenTelemetry (OTel)</b> is the vendor-neutral standard for producing all three signals: instrument once, send anywhere. Put the <b>trace ID in every log line</b> so you can jump from a trace to its logs.</p>
+</div>
+
+<hr>
+
+<div id="what-to-measure">
+  <h2>What to measure: golden signals, RED and USE</h2>
+  <table>
+    <thead><tr><th>Method</th><th>For</th><th>Signals</th></tr></thead>
+    <tbody>
+      <tr><td><b>Golden signals</b> (Google SRE)</td><td>Any user-facing system</td><td>Latency, Traffic, Errors, Saturation</td></tr>
+      <tr><td><b>RED</b></td><td>Request-driven services (APIs)</td><td>Rate (req/s), Errors (failed req/s), Duration (latency distribution)</td></tr>
+      <tr><td><b>USE</b></td><td>Resources (CPU, memory, disk, network, pools)</td><td>Utilisation, Saturation (queueing), Errors</td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Use percentiles, not averages.</b> An average latency of 120 ms can hide that 1% of users wait 5 seconds. Track p50, p95 and p99. And make sure errors are counted: a fast stream of 500 errors looks great on a latency graph.</div>
+</div>
+
+<hr>
+
+<div id="prometheus">
+  <h2>Prometheus and Grafana</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Prometheus architecture</div>
+    <pre>   ┌──────────────┐  scrape /metrics every 15-30 s (PULL)   ┌──────────────────────────┐
+   │ app pods     │◄────────────────────────────────────────│ Prometheus               │
+   │ node-exporter│   targets found via Kubernetes service   │  time-series DB (TSDB)   │
+   │ kube-state-  │   discovery (ServiceMonitor/PodMonitor)  │  rules: recording, alert │
+   │ metrics      │                                          └──────┬────────────┬──────┘
+   └──────────────┘                                                 │ alerts     │ PromQL
+   short-lived jobs ──push──► Pushgateway ──scraped──►              ▼            ▼
+                                                    ┌──────────────────┐   ┌───────────┐
+                                                    │ Alertmanager     │   │ Grafana   │
+                                                    │ group, dedupe,   │   │ dashboards│
+                                                    │ silence, route ──┼─► Slack / PagerDuty / email
+                                                    └──────────────────┘   └───────────┘
+   Long-term / multi-cluster storage: Thanos, Mimir, Cortex, or managed (AMP, Google Managed Prometheus)</pre>
+  </div>
+  <ul>
+    <li>On Kubernetes, install <b>kube-prometheus-stack</b> (Prometheus Operator, Alertmanager, Grafana, node-exporter, kube-state-metrics, default dashboards and alerts).</li>
+    <li><b>kube-state-metrics</b> exposes object state (desired vs ready replicas, pod restarts); <b>node-exporter</b> exposes node CPU, memory, disk; cAdvisor (in the kubelet) exposes container usage.</li>
+  </ul>
+  <h3>PromQL you should know</h3>
+  <pre><code class="language-text"># Requests per second per service (counter → rate)
+sum by (service) (rate(http_requests_total[5m]))
+
+# Error ratio (% of 5xx)
+sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))
+
+# p99 latency from a histogram
+histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))
+
+# Pods restarting
+increase(kube_pod_container_status_restarts_total[1h]) &gt; 3
+
+# Container memory vs its limit
+container_memory_working_set_bytes / on(pod, container) kube_pod_container_resource_limits{resource="memory"}</code></pre>
+  <div class="warn-box"><b>Cardinality trap:</b> every unique label combination is a separate time series. A label like <code>user_id</code> or <code>request_id</code> creates millions of series and takes Prometheus down. Labels must have a small, bounded set of values (service, status code, route template).</div>
+</div>
+
+<hr>
+
+<div id="logging">
+  <h2>Logging</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Kubernetes logging pipeline</div>
+    <pre>   app writes JSON to stdout ──► container runtime file on the node ──► Fluent Bit (DaemonSet)
+                                                                          │ add pod, namespace, labels
+                                                                          ▼
+                                   Loki / Elasticsearch (OpenSearch) / CloudWatch Logs / Cloud Logging
+                                                                          ▼
+                                                              Grafana / Kibana search</pre>
+  </div>
+  <ul>
+    <li><b>Log to stdout/stderr</b> in containers; let the platform collect logs. Never only to files inside the container.</li>
+    <li><b>Structured logs</b> (JSON) with fields: timestamp, level, service, trace_id, user-safe context. Easy to filter and aggregate.</li>
+    <li>Never log secrets, tokens, passwords or full card numbers; mask personal data.</li>
+    <li>Control cost: sensible log levels in production, retention policies (hot 7–14 days, archive to S3/GCS), sampling noisy debug logs.</li>
+    <li><b>ELK</b> (Elasticsearch, Logstash, Kibana) gives powerful full-text search at higher cost; <b>Loki</b> indexes only labels, so it is much cheaper.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="slos">
+  <h2>SLIs, SLOs, SLAs and error budgets</h2>
+  <table>
+    <thead><tr><th>Term</th><th>Meaning</th><th>Example</th></tr></thead>
+    <tbody>
+      <tr><td><b>SLI</b> (indicator)</td><td>A measured ratio of good events to total events</td><td>Successful checkout requests served under 500 ms ÷ all checkout requests</td></tr>
+      <tr><td><b>SLO</b> (objective)</td><td>The internal target for the SLI over a window</td><td>99.9% over 30 days</td></tr>
+      <tr><td><b>SLA</b> (agreement)</td><td>External contract with consequences</td><td>99.5% monthly or 10% service credit</td></tr>
+      <tr><td><b>Error budget</b></td><td>Allowed unreliability = 100% − SLO</td><td>0.1% ≈ 43 min per 30 days</td></tr>
+    </tbody>
+  </table>
+  <table>
+    <thead><tr><th>SLO</th><th>Allowed downtime per 30 days</th><th>Per year</th></tr></thead>
+    <tbody>
+      <tr><td>99%</td><td>7.2 hours</td><td>3.65 days</td></tr>
+      <tr><td>99.5%</td><td>3.6 hours</td><td>1.8 days</td></tr>
+      <tr><td>99.9%</td><td>43 minutes</td><td>8.8 hours</td></tr>
+      <tr><td>99.95%</td><td>22 minutes</td><td>4.4 hours</td></tr>
+      <tr><td>99.99%</td><td>4.3 minutes</td><td>53 minutes</td></tr>
+    </tbody>
+  </table>
+  <ul class="key-points">
+    <li>SLA &lt; SLO &lt; what you actually achieve, so you have a safety margin before penalties.</li>
+    <li><b>Error budget policy:</b> budget available → release freely, experiment. Budget exhausted → freeze risky launches and spend the time on reliability work. This turns "dev wants speed, ops wants stability" into one shared number.</li>
+    <li>Every extra nine costs roughly 10x more. 100% is the wrong target; users cannot tell 99.99% from 100% through their own Wi-Fi.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="alerting">
+  <h2>Alerting that does not burn people out</h2>
+  <ul>
+    <li><b>Page only on user impact</b> that needs a human now (SLO burning fast, site down). Everything else becomes a ticket or a dashboard.</li>
+    <li><b>Burn-rate alerts:</b> "at the current error rate we will use 2% of the monthly budget in 1 hour" (fast burn → page) and "10% in 6 hours" (slow burn → ticket). Fewer false alarms than fixed thresholds.</li>
+    <li>Every alert has: a clear title, severity, dashboard link, <b>runbook link</b>, and an owner.</li>
+    <li>Review alerts monthly: delete or fix any alert that fired without action being needed.</li>
+  </ul>
+  <pre><code class="language-yaml"># PrometheusRule (excerpt)
+- alert: CheckoutHighErrorBudgetBurn
+  expr: |
+    (sum(rate(http_requests_total{service="checkout",status=~"5.."}[1h]))
+      / sum(rate(http_requests_total{service="checkout"}[1h]))) &gt; (14.4 * 0.001)
+  for: 5m
+  labels: { severity: page, team: payments }
+  annotations:
+    summary: "Checkout is burning its 99.9% error budget 14x too fast"
+    runbook_url: https://runbooks.example.com/checkout/high-errors</code></pre>
+</div>
+
+<hr>
+
+<div id="incidents">
+  <h2>Incident management and postmortems</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Incident lifecycle</div>
+    <pre>  DETECT ──► TRIAGE ──► MITIGATE ──► RESOLVE ──► POSTMORTEM ──► FOLLOW-UP
+  alert /     severity,   stop the     root cause   blameless:     action items with
+  customer    assign IC,  bleeding:    fixed        timeline,      owners and dates,
+  report      open        rollback,                 impact, what   tracked to done
+              channel     failover,                 went well /
+                          scale, flag               badly</pre>
+  </div>
+  <ul>
+    <li><b>Roles:</b> Incident Commander (coordinates, decides), Communications lead (status page, stakeholders), Operations/subject experts (hands on keyboard), Scribe (timeline).</li>
+    <li><b>Mitigate before you debug:</b> roll back the last deploy, fail over, disable the feature flag, scale up. The root cause can wait until users are safe.</li>
+    <li><b>Severity levels</b> (example): SEV1 = major outage or data loss; SEV2 = significant degradation; SEV3 = minor, workaround exists.</li>
+    <li><b>Blameless postmortems</b> ask "how did our system allow this?" rather than "who did it?". People only share the real story when it is safe to.</li>
+    <li>Track <b>MTTD</b> (time to detect), <b>MTTR</b> (time to restore), number of incidents, and repeat incidents.</li>
+  </ul>
+  <h3>SRE practices worth knowing</h3>
+  <ul>
+    <li><b>Toil:</b> manual, repetitive, automatable work. SRE teams cap it (about 50% of time) and automate the rest.</li>
+    <li><b>Chaos engineering:</b> inject failures deliberately (kill pods, add latency, fail a zone) with tools like Chaos Mesh, Litmus or AWS FIS, to prove resilience before real incidents do.</li>
+    <li><b>Game days:</b> rehearse incidents and DR as a team.</li>
+    <li><b>Capacity planning:</b> forecast from traffic trends; load test before big events.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text"><b>Monitoring vs observability</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> monitoring watches known metrics and alerts when they cross thresholds; observability is the ability to ask new questions of your system's telemetry (metrics, logs, traces) to understand unknown failures.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">What are the <b>three pillars</b> of observability?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> metrics (aggregated numbers for alerts and trends), logs (detailed events) and traces (a request's path and timing across services).</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">How does <b>Prometheus</b> collect metrics?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> it pulls (scrapes) HTTP <code>/metrics</code> endpoints at intervals, using service discovery (for example Kubernetes) to find targets; short-lived jobs can push via the Pushgateway.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text"><b>SLI vs SLO vs SLA</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the SLI is the measurement (good/total requests), the SLO is the internal target (99.9% over 30 days), the SLA is the external contract with penalties, set looser than the SLO.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">What is an <b>error budget</b> and how is it used?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the amount of unreliability the SLO allows (99.9% → about 43 minutes per 30 days). While budget remains, teams ship; when it is spent, they prioritise reliability. It aligns product speed with stability using data.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text"><b>Counter vs gauge vs histogram</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a counter only increases (requests total; query with <code>rate()</code>), a gauge goes up and down (memory in use, queue length), a histogram counts observations in buckets so you can compute percentiles like p99 latency.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">Why <b>percentiles instead of averages</b> for latency?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> averages hide the slow tail; p99 shows what the slowest 1% of users experience, and with many backend calls per page, most users hit the tail at least once.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">The on-call engineer gets <b>80 alerts a week</b>. How do you fix it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> audit every alert for actionability; replace cause-based alerts (CPU, single pod restarts) with SLO burn-rate alerts on user symptoms; group and deduplicate in Alertmanager; turn non-urgent ones into tickets; add runbooks; review monthly.</p>
+    <p>Target: a handful of pages per week, each requiring action.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Production is <b>down</b> and you are the incident commander. What do you do in the first 15 minutes?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> declare the incident and set severity, open a channel, assign roles, check what changed (recent deploys, config, infrastructure), mitigate fast (roll back, fail over, disable a flag), and communicate status regularly. Root-cause analysis comes after recovery.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">Prometheus is running <b>out of memory</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> almost always high cardinality: find the top series by metric and label (<code>topk(10, count by (__name__)({__name__=~".+"}))</code>, the TSDB status page), drop or relabel unbounded labels, reduce retention, and shard or move long-term storage to Thanos/Mimir.</p>
+  </div></details>
+
+  <h3>Staff / design</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">Design <b>observability for 60 microservices</b> across 3 clusters.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> OpenTelemetry instrumentation in every service template; per-cluster Prometheus or agents shipping to a central long-term store (Mimir/Thanos or managed); Fluent Bit to Loki or a managed log store; traces with tail sampling to Tempo/Jaeger; Grafana with standard RED dashboards generated per service; SLOs and burn-rate alerts defined as code; cost controls on cardinality and log volume.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text">How do you choose the right <b>SLO</b> for a new service?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> start from user expectations and dependencies, not from "as high as possible": measure current performance for a few weeks, set the SLO slightly below it, make sure it is lower than any dependency's reliability allows, agree it with product, and revisit quarterly.</p>
+  </div></details>
+</div>

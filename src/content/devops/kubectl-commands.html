@@ -1,0 +1,218 @@
+---
+title: "kubectl Commands Cheat Sheet – Daily Kubernetes Commands with Examples"
+description: "The kubectl commands DevOps engineers use every day: contexts and namespaces, get and describe, output formats and jsonpath, apply and delete, logs, exec, port-forward, rollouts, scaling, debug containers, events, top, node maintenance, plus productivity tools and interview questions."
+heading: "kubectl Commands Cheat Sheet"
+nav: "kubectl Commands"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>The debugging trio: <code>kubectl get pods</code> → <code>kubectl describe pod X</code> (look at <b>Events</b> at the bottom) → <code>kubectl logs X</code> (<code>--previous</code> for the crashed container).</li>
+    <li>Always know where you are: <code>kubectl config current-context</code> and the namespace (<code>-n</code>). Running a command in the wrong cluster is a classic production incident.</li>
+    <li><code>-o wide</code> (node, IP), <code>-o yaml</code> (full object), <code>-o jsonpath</code> (extract a field), <code>-w</code> (watch), <code>-l app=orders</code> (filter by label), <code>-A</code> (all namespaces).</li>
+    <li><code>kubectl apply -f</code> (declarative) vs <code>create</code> (imperative, fails if it exists). <code>kubectl diff -f</code> before applying.</li>
+    <li><code>exec -it ... -- sh</code> (shell), <code>port-forward</code> (reach a pod or Service locally), <code>debug</code> (ephemeral debug container for distroless images).</li>
+    <li><code>rollout status / history / undo / restart</code> for Deployments.</li>
+    <li>Node maintenance: <code>cordon</code> → <code>drain</code> → (work) → <code>uncordon</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="context">
+  <h2>Clusters, contexts and namespaces</h2>
+  <pre><code class="language-bash">kubectl config get-contexts                       # all clusters in ~/.kube/config
+kubectl config current-context                    # where am I?
+kubectl config use-context prod-ap-south-1        # switch cluster
+kubectl config set-context --current --namespace=orders   # default namespace
+
+aws eks update-kubeconfig --name prod --region ap-south-1          # add an EKS cluster
+gcloud container clusters get-credentials prod --region asia-south1  # add a GKE cluster
+
+kubectl cluster-info
+kubectl version                                   # client and server versions
+kubectl api-resources                             # every resource type and short name
+kubectl explain deployment.spec.strategy          # field documentation</code></pre>
+  <div class="tip-box"><b>Safety habit:</b> show the current context and namespace in your shell prompt (kube-ps1, starship), use a different terminal colour for production, and use <code>kubectx</code> / <code>kubens</code> to switch quickly and visibly.</div>
+</div>
+
+<hr>
+
+<div id="viewing">
+  <h2>Viewing resources</h2>
+  <pre><code class="language-bash">kubectl get pods                                  # current namespace
+kubectl get pods -n prod -o wide                  # + node and pod IP
+kubectl get pods -A                               # all namespaces
+kubectl get pods -l app=orders,version=1.4        # by label
+kubectl get pods --field-selector=status.phase!=Running   # not running
+kubectl get pods -w                               # watch changes live
+kubectl get pods --sort-by=.status.containerStatuses[0].restartCount
+kubectl get deploy,svc,ingress,hpa -n prod        # several kinds at once
+kubectl get all -n prod                           # common kinds (not ConfigMaps/Secrets/Ingress)
+kubectl get events -n prod --sort-by=.lastTimestamp       # recent events: start debugging here
+
+kubectl describe pod orders-7d9f-x2k4p            # details + EVENTS (why is it failing?)
+kubectl describe node ip-10-0-1-10                # capacity, allocated, conditions, taints
+
+kubectl get deploy orders -o yaml                 # full live object
+kubectl get pod orders-x -o jsonpath='{.status.podIP}'
+kubectl get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.containers[0].image}{"\n"}{end}'
+kubectl get pods -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName,STATUS:.status.phase</code></pre>
+  <p>Short names save typing: <code>po</code> pods, <code>deploy</code>, <code>rs</code>, <code>sts</code>, <code>ds</code>, <code>svc</code>, <code>ing</code>, <code>cm</code>, <code>ns</code>, <code>no</code> nodes, <code>pv</code>, <code>pvc</code>, <code>sa</code>, <code>hpa</code>, <code>pdb</code>, <code>netpol</code>.</p>
+</div>
+
+<hr>
+
+<div id="changing">
+  <h2>Creating, changing and deleting</h2>
+  <pre><code class="language-bash">kubectl apply -f deploy.yaml                      # create or update (declarative)
+kubectl apply -f k8s/                             # a whole folder
+kubectl apply -k overlays/prod                    # Kustomize
+kubectl diff -f deploy.yaml                       # preview changes before apply
+kubectl delete -f deploy.yaml
+kubectl delete pod orders-x                       # Deployment creates a replacement
+kubectl delete pod orders-x --grace-period=0 --force   # last resort for stuck Terminating pods
+
+# Generate YAML instead of writing it from scratch
+kubectl create deployment orders --image=nginx:1.27 --replicas=2 --dry-run=client -o yaml > deploy.yaml
+kubectl create service clusterip orders --tcp=80:8080 --dry-run=client -o yaml
+kubectl create configmap app-config --from-file=application.yaml --dry-run=client -o yaml
+kubectl create secret generic db --from-literal=password=x --dry-run=client -o yaml
+
+kubectl edit deploy orders                        # edit live (avoid in GitOps)
+kubectl patch deploy orders -p '{"spec":{"replicas":5}}'
+kubectl label pod orders-x tier=backend --overwrite
+kubectl annotate deploy orders owner=payments-team</code></pre>
+</div>
+
+<hr>
+
+<div id="logs-exec">
+  <h2>Logs, exec, port-forward, copy</h2>
+  <pre><code class="language-bash">kubectl logs orders-x                             # logs of the (only) container
+kubectl logs orders-x -c istio-proxy              # a specific container
+kubectl logs orders-x --previous                  # the crashed, previous container (CrashLoopBackOff!)
+kubectl logs -f orders-x --since=15m --tail=200   # follow recent logs
+kubectl logs -l app=orders --all-containers --max-log-requests=10   # all pods of an app
+kubectl logs deploy/orders                        # one pod of the deployment
+
+kubectl exec -it orders-x -- sh                   # shell inside
+kubectl exec orders-x -- env | grep DB            # run one command
+kubectl exec orders-x -- curl -s localhost:8080/actuator/health
+
+kubectl port-forward pod/orders-x 8080:8080       # localhost:8080 → pod
+kubectl port-forward svc/orders 8080:80 -n prod   # localhost:8080 → Service
+kubectl port-forward svc/grafana 3000:80 -n monitoring
+
+kubectl cp orders-x:/tmp/heapdump.hprof ./heapdump.hprof   # copy from a pod
+kubectl cp ./fix.sql orders-x:/tmp/fix.sql</code></pre>
+</div>
+
+<hr>
+
+<div id="deployments">
+  <h2>Deployments, scaling and rollouts</h2>
+  <pre><code class="language-bash">kubectl scale deploy orders --replicas=6
+kubectl autoscale deploy orders --min=3 --max=20 --cpu-percent=60   # quick HPA
+kubectl set image deploy/orders orders=repo/orders:1.4.3
+kubectl set env deploy/orders LOG_LEVEL=DEBUG
+kubectl rollout status deploy/orders --timeout=5m  # wait (use in CI)
+kubectl rollout history deploy/orders
+kubectl rollout undo deploy/orders                 # previous revision
+kubectl rollout undo deploy/orders --to-revision=4
+kubectl rollout restart deploy/orders              # rolling restart (new Secret, stuck caches)
+kubectl rollout pause deploy/orders                # batch several changes, then resume</code></pre>
+</div>
+
+<hr>
+
+<div id="debugging">
+  <h2>Debugging tools</h2>
+  <pre><code class="language-bash"># Temporary pod with network tools in the same namespace
+kubectl run tmp --rm -it --image=nicolaka/netshoot -- bash
+#   inside: nslookup orders, curl -v http://orders/health, nc -zv postgres 5432, dig, tcpdump
+
+# Ephemeral debug container in a running pod (works with distroless images that have no shell)
+kubectl debug -it orders-x --image=busybox:1.36 --target=orders
+
+# Copy of a crashing pod with a different command, so you can look inside
+kubectl debug orders-x -it --copy-to=orders-debug --container=orders -- sh
+
+# Debug a node (shell with the node's filesystem at /host)
+kubectl debug node/ip-10-0-1-10 -it --image=ubuntu
+
+kubectl top nodes                                  # CPU/memory per node (needs metrics-server)
+kubectl top pods -n prod --sort-by=memory --containers
+kubectl auth can-i create deployments -n prod      # RBAC check
+kubectl get endpointslices -l kubernetes.io/service-name=orders   # does the Service have backends?</code></pre>
+</div>
+
+<hr>
+
+<div id="nodes">
+  <h2>Node maintenance</h2>
+  <pre><code class="language-bash">kubectl get nodes -o wide -L topology.kubernetes.io/zone,node.kubernetes.io/instance-type
+kubectl cordon ip-10-0-1-10                        # stop new pods landing here
+kubectl drain ip-10-0-1-10 --ignore-daemonsets --delete-emptydir-data --timeout=10m
+kubectl uncordon ip-10-0-1-10
+kubectl taint nodes ip-10-0-1-10 dedicated=batch:NoSchedule
+kubectl taint nodes ip-10-0-1-10 dedicated=batch:NoSchedule-      # remove a taint (trailing -)
+kubectl label nodes ip-10-0-1-10 disk=ssd</code></pre>
+</div>
+
+<hr>
+
+<div id="productivity">
+  <h2>Productivity tools</h2>
+  <table>
+    <thead><tr><th>Tool</th><th>What it gives you</th></tr></thead>
+    <tbody>
+      <tr><td><code>alias k=kubectl</code> + shell completion</td><td>Less typing: <code>source &lt;(kubectl completion zsh)</code></td></tr>
+      <tr><td><b>k9s</b></td><td>Terminal UI: browse pods, logs, exec, describe with keystrokes</td></tr>
+      <tr><td><b>kubectx / kubens</b></td><td>Fast, visible context and namespace switching</td></tr>
+      <tr><td><b>stern</b></td><td>Tail logs from many pods at once, colour-coded (<code>stern orders -n prod</code>)</td></tr>
+      <tr><td><b>krew</b></td><td>kubectl plugin manager (neat, tree, who-can, view-secret)</td></tr>
+      <tr><td><b>Lens / Headlamp</b></td><td>Desktop or web UI for clusters</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">How do you see <b>why a pod is failing</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> <code>kubectl get pods</code> for the status, <code>kubectl describe pod</code> for events (scheduling, image pull, probe failures, OOM), and <code>kubectl logs</code> (with <code>--previous</code> for a crashed container).</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text"><b>kubectl apply vs kubectl create</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> create is imperative and fails if the object exists; apply is declarative, creates or updates to match the file, and tracks what it last applied so it can compute changes.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">How do you access a service in the cluster <b>from your laptop</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> <code>kubectl port-forward svc/orders 8080:80</code>, then open <code>localhost:8080</code>. It tunnels through the API server, with no public exposure.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">How do you debug a container built on <b>distroless</b> (no shell)?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> <code>kubectl debug -it pod --image=busybox --target=app</code> adds an ephemeral container that shares the app's process namespace, so you get tools without changing the image.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">How do you list the <b>images running</b> in a namespace?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> with jsonpath or custom columns, for example <code>kubectl get pods -o jsonpath='{..image}' | tr ' ' '\n' | sort -u</code>.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">How do you safely take a node out for <b>maintenance</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> <code>kubectl cordon</code> (no new pods), <code>kubectl drain --ignore-daemonsets --delete-emptydir-data</code> (evict while respecting PDBs), do the work, then <code>kubectl uncordon</code>.</p>
+  </div></details>
+
+  <h3>Senior</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">A pod is stuck in <b>Terminating</b> for 20 minutes.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> usually a finalizer that never completes, a node that is unreachable, or a volume that will not detach. Check <code>kubectl get pod -o yaml</code> (finalizers, node), the node status and CSI logs; force deletion (<code>--grace-period=0 --force</code>) only once you understand why, especially for StatefulSet pods (risk of two pods writing to the same data).</p>
+  </div></details>
+</div>

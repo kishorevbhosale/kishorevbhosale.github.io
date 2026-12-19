@@ -21,6 +21,10 @@ redirectFrom:
       cache for future requests.
     </li>
   </ul>
+  <figure class="diagram is-narrow">
+    <img src="/images/system-design/scale-cache-flow.svg" alt="Flowchart: a request checks the cache; on a hit it returns from the cache in about 1 ms; on a miss it reads from the database, saves the result in the cache with a TTL and returns">
+    <figcaption><strong>Cache-aside (lazy loading), the most common pattern.</strong> Check the cache first; on a miss, read the database and fill the cache with a TTL.</figcaption>
+  </figure>
   <hr>
   <h2>Why Cache is Useful?</h2>
   <ul><li>
@@ -87,6 +91,10 @@ redirectFrom:
       </tr>
     </tbody>
   </table>
+  <figure class="diagram">
+    <img src="/images/system-design/cache-layers.svg" alt="Cache layers from fastest to slowest: browser or app cache, CDN edge, application in-memory cache, distributed cache such as Redis, and the database buffer pool">
+    <figcaption><strong>Caching happens at every layer.</strong> A request stops at the first layer that has the data; each miss falls through to the next, slower layer.</figcaption>
+  </figure>
   <hr>
   <h2>Types of Cache Writing Policies</h2>
   <ol>
@@ -135,6 +143,10 @@ redirectFrom:
       </li>
     </ul>
   </ol>
+  <figure class="diagram">
+    <img src="/images/system-design/cache-write-policies.svg" alt="Three panels: write-through writes cache and database in the same request; write-around writes only the database and fills the cache on a later read miss; write-back writes the cache, acknowledges at once and flushes to the database later">
+    <figcaption><strong>Three write policies side by side.</strong> Write-through = always fresh but slower writes. Write-around = no cache pollution but first read misses. Write-back = fastest but can lose data.</figcaption>
+  </figure>
   <hr>
   <h2>Eviction Policies in Cache</h2>
   <p>
@@ -159,6 +171,10 @@ redirectFrom:
       Time-to-Live (TTL): Automatically removes data after a specified time.
     </li>
   </ul>
+  <figure class="diagram">
+    <img src="/images/system-design/lru-eviction.svg" alt="LRU cache of size three step by step: put A, put B, put C, get A moves A to the front, put D evicts B because it is the least recently used">
+    <figcaption><strong>LRU in five steps.</strong> Every read or write moves a key to the front. When the cache is full, the item at the back (least recently used) is evicted.</figcaption>
+  </figure>
   <hr>
   <h2>Cache invalidation</h2>
   <p>
@@ -202,8 +218,8 @@ redirectFrom:
 
     <li><b>Data Structure for Cache Storage:</b></li>
     <ul>
-      <li>Use a doubly linked list for simplicity and efficiency.</li>
-      <li>Supports constant-time operations for adding/removing data.</li>
+      <li>Use a <b>hash map + doubly linked list</b>: the map finds a key in O(1), the list keeps the usage order.</li>
+      <li>Supports constant-time operations for adding, moving and removing entries.</li>
     </ul>
 
     <li><b>Bloom Filters for Quick Checks:</b></li>
@@ -232,6 +248,18 @@ redirectFrom:
       </li>
     </ul>
   </ul>
+  <figure class="diagram">
+    <img src="/images/system-design/consistent-hashing.svg" alt="Hash ring with servers A, B and C and keys k1 to k6; each key belongs to the next server clockwise; adding server D only moves key k4">
+    <figcaption><strong>Consistent hashing.</strong> Keys and servers share one ring; a key belongs to the next server clockwise. Adding or removing a server only moves the keys next to it.</figcaption>
+  </figure>
+  <div class="tip-box">
+    <p><strong>Remember for the interview</strong></p>
+    <ul>
+      <li><code>hash(key) % N</code> breaks when N changes: almost every key moves and the cache empties.</li>
+      <li>Consistent hashing moves only about 1/N of the keys when a server joins or leaves.</li>
+      <li>Use <b>virtual nodes</b> (each server appears many times on the ring) to spread load evenly.</li>
+    </ul>
+  </div>
   <hr>
   <h2>High-level Design of a Distributed Cache</h2>
   <b>Functional Requirement:</b>
@@ -274,7 +302,10 @@ redirectFrom:
     <li><b>Retrieval:</b></li>
     <pre>retrieve(key)</pre>
   </ul>
-  <img src="/images/distributed_cache_design.PNG" alt="lb">
+  <figure class="diagram">
+    <img src="/images/system-design/distributed-cache-hld.svg" alt="Distributed cache design: clients go through a load balancer to app servers, each with a cache client using a hash ring; the client picks one of three cache shards, each with a primary and two replicas; a config service such as ZooKeeper tracks live servers; misses go to the database; monitoring tracks hit ratio and latency">
+    <figcaption><strong>The whole distributed cache.</strong> The cache client picks a shard with consistent hashing; each shard has a primary and replicas; a config service keeps every client’s server list up to date; misses go to the database.</figcaption>
+  </figure>
   <b>Cache Client:</b>
   <ul>
     <li>
@@ -336,7 +367,10 @@ redirectFrom:
       <b>Solution:</b>
       Each cache client should use three mechanisms to store and evict entries
       from the cache servers:
-      <img src="/images/dc_internal.png" alt="lb">
+      <figure class="diagram">
+        <img src="/images/system-design/lru-internals.svg" alt="LRU internals: a hash map points each key to a node in a doubly linked list ordered from the most recently used head to the least recently used tail">
+        <figcaption><strong>Inside one cache server.</strong> The hash map finds the node in O(1); the doubly linked list keeps usage order so moving to the head and evicting the tail are also O(1).</figcaption>
+      </figure>
 
       <ul>
         <li>
@@ -358,8 +392,7 @@ redirectFrom:
       </ul>
     </div>
   </ol>
-  <b>Detail Desigh</b>
-  <img src="/images/dc_detail.png" alt="lb" class="img-narrow">
+  <b>Putting it together (see the design diagram above)</b>
   <ul>
     <li>
       Client requests are routed through load balancers to cache clients on

@@ -35,13 +35,11 @@ nav: "Medallion & Modeling"
       <tr><td>Typical object</td><td>Streaming table</td><td>Streaming table / AUTO CDC target</td><td>Materialized view / table / metric view</td></tr>
     </tbody>
   </table>
-  <pre><code class="language-text">Sources                Bronze                    Silver                      Gold
-───────                ──────                    ──────                      ────
-Kafka orders   ──▶  orders_raw (json)   ──▶  orders (typed, dedup)  ──┐
-Postgres CDC   ──▶  customers_cdc       ──▶  dim_customer (SCD2)    ──┼──▶ fct_sales / daily_revenue
-S3 product CSV ──▶  products_raw        ──▶  dim_product (SCD1)     ──┘      customer_360 / ML features
-                         ▲
-              quarantine tables for rejected rows</code></pre>
+  <figure class="diagram">
+    <img src="/images/databricks/med-layers.svg" alt="Medallion architecture: Kafka, Postgres CDC and S3 files land raw in bronze tables, are cleaned into silver orders and dimensions with a quarantine table, and become gold business tables used by BI, Genie, ML and agents">
+    <figcaption><strong>Raw → clean → business-ready.</strong> Bronze keeps a replayable copy of the source, silver is the trusted cleaned version, and gold is shaped for one business use.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> Bronze is groceries straight from the market, silver is washed and chopped ingredients, and gold is the finished dish served to the customer. If a recipe goes wrong you can cook again from the groceries.</p>
   <div class="tip-box"><b>Interview tip:</b> If asked "why not transform directly from source to gold?", answer with replayability and isolation: bronze lets you reprocess after a logic bug without re-extracting from sources (which may have rotated the data), and silver gives one reusable, trusted entity layer instead of every gold table re-implementing cleansing.</div>
 </div>
 
@@ -60,6 +58,10 @@ S3 product CSV ──▶  products_raw        ──▶  dim_product (SCD1)     
       <tr><td>Materialized view</td><td>Engine decides incremental vs full</td><td>Aggregations</td></tr>
     </tbody>
   </table>
+  <figure class="diagram">
+    <img src="/images/databricks/med-idempotent.svg" alt="With append, retries and re-runs of the 12-16 job produce 200 then 300 rows; with REPLACE WHERE date = 12-16 the table always has 100 rows">
+    <figcaption><strong>Run it twice, get the same table.</strong> Plain append duplicates data on every retry; replaceWhere, MERGE or checkpoints make the write safe to repeat.</figcaption>
+  </figure>
   <pre><code class="language-python"># Recompute one day atomically; re-running produces the same result
 (daily_df.write.format("delta")
    .mode("overwrite")
@@ -106,6 +108,10 @@ GROUP BY ALL;</code></pre>
     </tbody>
   </table>
   <p>A common Databricks pattern: silver in normalized or vault-like entity form, gold as star schemas for BI plus OBT/feature tables for ML.</p>
+  <figure class="diagram">
+    <img src="/images/databricks/med-star-schema.svg" alt="Star schema: the fct_sales fact table in the centre linked by surrogate keys to dim_customer, dim_product, dim_date and dim_store">
+    <figcaption><strong>Facts in the middle, dimensions around it.</strong> Facts hold the numbers you add up; dimensions hold the words you filter and group by.</figcaption>
+  </figure>
   <h3>Star schema DDL on Databricks</h3>
   <pre><code class="language-sql">CREATE TABLE prod.gold.dim_customer (
   customer_sk  BIGINT GENERATED ALWAYS AS IDENTITY,
@@ -149,6 +155,10 @@ CREATE TABLE prod.gold.fct_sales (
       <tr><td>SCD 6</td><td>Hybrid 1+2+3</td><td>SCD2 rows plus current-value columns</td></tr>
     </tbody>
   </table>
+  <figure class="diagram">
+    <img src="/images/databricks/med-scd.svg" alt="Customer C1 moves from Pune to Delhi: SCD Type 1 overwrites the city and loses history; SCD Type 2 closes the Pune row and adds a current Delhi row with valid_from and valid_to dates">
+    <figcaption><strong>Type 1 overwrites, Type 2 keeps history.</strong> Type 2 adds a new row for every change, so facts can be joined to the version that was true at the time.</figcaption>
+  </figure>
   <p>Point-in-time joins for facts against an SCD2 dimension:</p>
   <pre><code class="language-sql">SELECT f.order_id, d.segment
 FROM fct_orders f

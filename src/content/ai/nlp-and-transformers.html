@@ -1,0 +1,474 @@
+---
+title: "NLP and Transformers Explained – Tokens, Attention, BERT/GPT"
+description: "Tokenization, embeddings, self-attention, multi-head attention, RoPE, transformer block, BERT vs GPT vs T5 and O(n²) context cost, plus 28 interview questions."
+heading: "NLP, Embeddings and Transformers"
+nav: "NLP & Transformers"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Models read <strong>tokens</strong>, not words. A tokenizer (usually <strong>BPE</strong>) turns text into integer IDs from a fixed vocabulary.</li>
+    <li>English rule of thumb: <strong>1 token ≈ 4 characters ≈ ¾ of a word</strong>. Code, JSON, numbers and non-English text use more.</li>
+    <li>Tokens drive <strong>cost, latency, rate limits and context limits</strong>. Output tokens are slower and usually pricier than input tokens.</li>
+    <li>An <strong>embedding</strong> is a point in space: similar meanings sit close together. Compare with cosine similarity.</li>
+    <li>Transformers give <strong>contextual</strong> embeddings: "bank" in "river bank" and "bank account" get different vectors.</li>
+    <li><strong>Self-attention</strong> = every token runs a soft search over all tokens: <strong>query</strong> (what I need), <strong>key</strong> (what I contain), <strong>value</strong> (what I share).</li>
+    <li>Formula to remember: <code>softmax(Q·Kᵀ / √d_k) · V</code>.</li>
+    <li><strong>Multi-head</strong> attention runs several searches in parallel, each free to track a different relationship.</li>
+    <li>Attention ignores word order, so <strong>positional encoding</strong> adds it. Modern LLMs use <strong>RoPE</strong>.</li>
+    <li>A <strong>transformer block</strong> = attention (tokens talk) → add &amp; norm → feed-forward (each token thinks) → add &amp; norm. Stack N of them.</li>
+    <li><strong>Encoder-only</strong> (BERT) understands, <strong>decoder-only</strong> (GPT) generates, <strong>encoder-decoder</strong> (T5) transforms input to output.</li>
+    <li>Attention is <strong>O(n²)</strong>: 2× longer context = 4× attention work. The <strong>KV cache</strong> avoids recomputing past tokens during generation.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="big-picture">
+  <h2>The big picture: from text to predictions</h2>
+  <figure class="diagram">
+    <img src="/images/ai/nlp-big-picture.svg" alt="Pipeline: the prompt Kafka lag is rising goes through a BPE tokenizer into token IDs, an embedding lookup turns each ID into a vector plus position, N transformer blocks produce one contextual vector per token, which an encoder uses to classify, embed or rerank and a decoder uses to predict the next token">
+    <figcaption><strong>Text → tokens → vectors → blocks → predictions.</strong> Read top to bottom. The grey notes on the right show what the data looks like at each step.</figcaption>
+  </figure>
+  <ul class="key-points">
+    <li>Tokens are the unit of <b>everything operational</b>: billing, latency, rate limits, context window.</li>
+    <li>Attention is how retrieved documents, chat history and tool results actually influence the answer.</li>
+    <li>This page assumes the basics from <a href="/ai/neural-networks/">Neural Networks</a> (layers, softmax, residuals, layer norm).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="tokenization">
+  <h2>Tokenization</h2>
+  <p><b>Definition:</b> a tokenizer splits text into pieces from a fixed vocabulary and maps each piece to an integer ID. The model only ever sees those IDs.</p>
+  <p>Backend analogy: a serializer with a fixed schema. Producer and consumer must use the same schema, or the bytes are garbage. The tokenizer is part of the model, not a pre-processing detail.</p>
+
+  <h3>Why subwords?</h3>
+  <table>
+    <thead><tr><th>Approach</th><th>Problem</th></tr></thead>
+    <tbody>
+      <tr><td>Word-level</td><td>Huge vocabulary; new words ("Kubernetes", typos) become <code>[UNK]</code>.</td></tr>
+      <tr><td>Character-level</td><td>No unknowns, but sequences get 4–5× longer and each token means little.</td></tr>
+      <tr><td><b>Subword (BPE, WordPiece, SentencePiece)</b></td><td>The middle ground: common words stay whole, rare words split into reusable pieces. Used by every modern LLM.</td></tr>
+    </tbody>
+  </table>
+
+  <h3>BPE (byte-pair encoding) in one picture</h3>
+  <figure class="diagram">
+    <img src="/images/ai/nlp-bpe.svg" alt="BPE merges on the corpus low lower lowest: start from single letters, merge l and o into lo, then lo and w into low, then e and r into er; the merged token chips grow row by row">
+    <figcaption><strong>Frequent pairs fuse into one token.</strong> Each row is one merge step. The amber chip is the pair merged in that step; it is then reused in every word that contains it.</figcaption>
+  </figure>
+  <ul>
+    <li>Like building a compression dictionary: frequent strings earn their own symbol.</li>
+    <li><b>Byte-level BPE</b> (GPT family) starts from all 256 bytes, so any text — emoji, any script — can be encoded. No unknowns ever.</li>
+    <li><b>WordPiece</b> (BERT) is similar but marks continuations with <code>##</code> ("play", "##ing"). <b>SentencePiece</b> (T5, many multilingual models) works on raw text and encodes spaces as <code>▁</code>.</li>
+    <li>You never train a tokenizer for an LLM app. You use the model's own (<code>tiktoken</code>, Hugging Face <code>AutoTokenizer</code>, or the provider's token-count API).</li>
+  </ul>
+
+  <h3>Tokens are not words</h3>
+  <table>
+    <thead><tr><th>Text</th><th>Possible tokens (illustrative, tokenizer-specific)</th><th>Words</th><th>Tokens</th></tr></thead>
+    <tbody>
+      <tr><td>Hello world</td><td><code>["Hello", " world"]</code></td><td>2</td><td>2</td></tr>
+      <tr><td>unbelievably</td><td><code>["un", "believ", "ably"]</code></td><td>1</td><td>3</td></tr>
+      <tr><td>strawberry</td><td><code>["str", "aw", "berry"]</code></td><td>1</td><td>3</td></tr>
+      <tr><td>2026-12-18</td><td><code>["202", "6", "-", "12", "-", "18"]</code></td><td>1</td><td>6</td></tr>
+      <tr><td><code>{"id": 42}</code></td><td><code>['{"', 'id', '":', ' ', '42', '}']</code></td><td>–</td><td>6</td></tr>
+    </tbody>
+  </table>
+  <p>Notice the leading space is often part of the token (<code>" world"</code>), and the same word can tokenize differently with or without a space or capital letter.</p>
+
+  <h3>Token cost implications</h3>
+  <ul>
+    <li><b>Input tokens</b> = system prompt + tool definitions + chat history + retrieved chunks + user message. <b>Output tokens</b> = generated text.</li>
+    <li>Output tokens are generated one at a time, so they dominate latency and usually cost more per token.</li>
+    <li><b>Example:</b> 600-token system prompt + 5 chunks × 400 + 200 history + 50 question = <b>2,850 input tokens</b>. At 100K requests/day that is 285M input + 30M output tokens per day (300-token answers). Multiply by your provider's current prices.</li>
+    <li><b>Multilingual inflation:</b> tokenizers trained mostly on English split Hindi, Tamil, Thai etc. into many more pieces. The same sentence can cost 2–4× the tokens — higher cost, slower responses, smaller effective context.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> token economics <em>is</em> the cost model. Build a per-feature estimate — requests/day × (input + output tokens) × price — and revisit it whenever prompts, retrieval settings or models change. Most cost levers are token levers: shorter prompts, fewer chunks, summarised history, prompt caching, smaller models for easy requests.</div>
+  <div class="warn-box"><b>Common mistake:</b> counting tokens with word counts or another model's tokenizer in production code. Different model families give different counts for the same text. Count with the target model's tokenizer, and truncate deterministically (drop oldest history first), never by slicing characters.</div>
+</div>
+
+<hr>
+
+<div id="embeddings">
+  <h2>Embeddings: words as points in space</h2>
+  <p><b>Definition:</b> an embedding is a list of numbers (a vector) that places a token, sentence or document as a point in space, so that things with similar meaning land close together.</p>
+  <figure class="diagram">
+    <img src="/images/ai/nlp-embedding-space.svg" alt="Scatter plot of a 2-D embedding space: kitten, cat, dog and puppy form one cluster, car, truck and bus another, and reset my password sits next to forgot my login but far from reset my router">
+    <figcaption><strong>Close points = similar meaning.</strong> A 2-D cartoon; real embeddings have 384–4,096 dimensions. Note that sharing words ("reset my") does not make two sentences close.</figcaption>
+  </figure>
+  <ul>
+    <li><b>One-hot vs dense:</b> a one-hot ID is like a primary key — unique but meaningless; "cat" is as far from "dog" as from "carburettor". A dense embedding is a learned feature profile.</li>
+    <li><b>How it is stored:</b> the model holds an embedding table of shape <code>[vocab_size, d_model]</code>. Token ID 17183 simply means "fetch row 17183".</li>
+    <li><b>Size check:</b> 50,000 tokens × 768 dims = 38.4M parameters just for the table.</li>
+    <li><b>Learned meaning:</b> word2vec showed that words used in similar contexts get similar vectors; <code>king - man + woman ≈ queen</code> (approximately).</li>
+  </ul>
+
+  <h3>Contextual embeddings</h3>
+  <figure class="diagram">
+    <img src="/images/ai/nlp-contextual.svg" alt="Two panels: in a static embedding the word bank has one point between river words and money words; in a contextual embedding river bank sits near shore, water and mud, and bank account sits near money, loan and deposit">
+    <figcaption><strong>Static = one vector per word. Contextual = one vector per use.</strong> Transformers move "bank" next to the words that match its meaning in that sentence.</figcaption>
+  </figure>
+  <p>Each transformer layer mixes in information from the surrounding words, so the output vector for a token depends on the whole sentence. Pool all token vectors (mean or a <code>[CLS]</code> token) and you get a <b>sentence embedding</b> — the thing RAG systems store in a vector database.</p>
+
+  <h3>Cosine similarity, in one line</h3>
+  <p>Compare two embeddings by the <b>angle</b> between them: 1 = same direction, 0 = unrelated. On unit-length vectors it equals the dot product, which is fast. Details in <a href="/ai/embeddings-and-vector-databases/">Embeddings &amp; Vector Databases</a>.</p>
+  <div class="warn-box"><b>Common mistake:</b> mixing vectors from two embedding models (or versions) in one index, or reusing a cosine threshold across models. Each model has its own space; 0.8 means different things in different models. Upgrading the model means re-embedding the whole corpus.</div>
+</div>
+
+<hr>
+
+<div id="self-attention">
+  <h2>Self-attention</h2>
+  <p><b>Definition:</b> self-attention lets every token look at every other token in the input, decide how relevant each one is, and rebuild its own vector as a weighted mix of them.</p>
+
+  <h3>A sentence example</h3>
+  <p>In <i>"The animal didn't cross the street because it was too tired"</i>, what does <b>"it"</b> refer to? A human knows instantly. Attention is how the model figures it out:</p>
+  <figure class="diagram">
+    <img src="/images/ai/nlp-attention-weights.svg" alt="Horizontal heat bars of attention weights for the token it in the sentence The animal didn't cross the street because it was too tired: animal 0.62, tired 0.12, street 0.08, others small, summing to 1.00">
+    <figcaption><strong>Attention is a percentage split.</strong> "it" spends 62% of its attention on "animal" (one head, illustrative). Longer bar = more influence on the new vector for "it".</figcaption>
+  </figure>
+
+  <h3>Q, K, V: attention as a search engine</h3>
+  <p>Each token's vector is projected (by three learned matrices) into three roles:</p>
+  <ul>
+    <li><b>Query</b> — "what am I looking for?" (the search request)</li>
+    <li><b>Key</b> — "what do I contain?" (the index entry)</li>
+    <li><b>Value</b> — "what will I hand over if picked?" (the document returned)</li>
+  </ul>
+  <figure class="diagram">
+    <img src="/images/ai/nlp-qkv.svg" alt="Query key value lookup: the query of token it is scored against the keys of animal, street and tired, softmax gives weights 0.62, 0.08 and 0.12, and the new vector for it is the weighted blend of their values">
+    <figcaption><strong>A soft hash-map lookup.</strong> The query is matched against every key; the weights decide how much of each value goes into the result, instead of returning one exact hit.</figcaption>
+  </figure>
+  <ul>
+    <li>A normal hash map lookup returns <b>one exact</b> match. Attention returns a <b>blend</b> of all values, weighted by how well each key matches. A "soft lookup".</li>
+    <li>Every token does this in parallel, in every layer — that is the whole <code>[n × n]</code> score matrix.</li>
+    <li>Formula: <code>Attention(Q, K, V) = softmax(Q·Kᵀ / √d_k) · V</code>.</li>
+    <li><b>Why divide by √d_k?</b> Dot products grow with vector size; huge scores make softmax pick one token with ~100% and kill the gradients. Scaling keeps it soft.</li>
+  </ul>
+
+  <h3>Causal masking (decoders)</h3>
+  <p>Like writing an essay word by word: you can reread everything you have written, but not the words that come next.</p>
+  <figure class="diagram">
+    <img src="/images/ai/nlp-causal-mask.svg" alt="Causal mask as a 3 by 3 coloured grid for The cat sat: the lower triangle including the diagonal is green and allowed, the upper triangle is red and hidden; the row for cat can see The and itself but not sat">
+    <figcaption><strong>Each token sees only the past.</strong> Rows are the token doing the looking. Green = allowed (1), red = future tokens hidden (0, score set to −∞ before softmax).</figcaption>
+  </figure>
+  <p>GPT-style models hide future tokens so they cannot "cheat" while learning to predict the next one. Bonus: one forward pass trains every position at once — a key reason transformers train faster than RNNs.</p>
+  <div class="note-box"><b>Note:</b> attention weights are tempting as "explanations" for users or auditors, but research shows they are not reliable explanations of model decisions.</div>
+</div>
+
+<hr>
+
+<div id="multi-head">
+  <h2>Multi-head attention</h2>
+  <p><b>Definition:</b> run several attention operations ("heads") side by side, each with its own Q/K/V projections, then concatenate the results.</p>
+  <figure class="diagram">
+    <img src="/images/ai/nlp-multi-head.svg" alt="Token vectors fan out to several attention heads in parallel, each tracking a different relationship such as what it refers to, the next word or subject-verb agreement, and their outputs are concatenated and projected">
+    <figcaption><strong>Several searches at once, then combined.</strong> Each head has its own Q/K/V projections and can learn a different relationship; the outputs are joined back into one vector per token.</figcaption>
+  </figure>
+  <ul>
+    <li>Like several specialised indexes over the same table (by customer, by date, by product), queried together.</li>
+    <li>The model dimension is split across heads: BERT-base has 768 dims = 12 heads × 64. Total compute is about the same as one big head.</li>
+    <li>Heads are learned, not designed. Some track syntax or coreference; many are hard to interpret.</li>
+    <li><b>GQA / MQA</b> (grouped / multi-query attention) let many query heads share fewer key/value heads — a big saving on KV-cache memory at inference.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="positional-encoding">
+  <h2>Positional encoding</h2>
+  <p><b>Why it exists:</b> attention treats input as a <b>set</b>. Without position information, "dog bites man" and "man bites dog" look identical. Positional encoding stamps each token with where it sits.</p>
+  <table>
+    <thead><tr><th>Scheme</th><th>One-line intuition</th><th>Used by</th></tr></thead>
+    <tbody>
+      <tr><td>Sinusoidal</td><td>Add fixed sine/cosine waves of different frequencies; no parameters.</td><td>Original 2017 transformer</td></tr>
+      <tr><td>Learned absolute</td><td>A learned vector per position up to a hard max.</td><td>BERT (512), GPT-2 (1,024)</td></tr>
+      <tr><td><b>RoPE</b></td><td>Rotate query and key vectors by an angle proportional to position, so their dot product depends on <b>relative distance</b>.</td><td>Llama, Mistral, Qwen and most modern open LLMs</td></tr>
+      <tr><td>ALiBi</td><td>Penalise attention scores by distance.</td><td>Some long-context models</td></tr>
+    </tbody>
+  </table>
+  <p>Backend analogy: sequence numbers on Kafka messages, so a consumer can rebuild order after parallel processing.</p>
+  <div class="tip-box"><b>Staff-level angle:</b> "supports 128K context" is a claim about positions, not about quality. Context-extension tricks (RoPE scaling) stretch the range, but models often recall facts in the middle of long inputs worse than at the start or end ("lost in the middle"). Test with your own needle-in-a-haystack evals at different depths before you design around a long window.</div>
+</div>
+
+<hr>
+
+<div id="transformer-block">
+  <h2>The transformer block</h2>
+  <p><b>Definition:</b> a block is multi-head self-attention followed by a small per-token feed-forward network, each wrapped in a residual connection and layer normalization. Models stack dozens of identical blocks.</p>
+  <figure class="diagram">
+    <img src="/images/ai/nlp-transformer-block.svg" alt="One transformer block drawn bottom to top: token embeddings plus positions, multi-head self-attention, add and norm, feed-forward, add and norm, output; orange residual skip arrows add each sub-layer's input to its output, and the block repeats N times">
+    <figcaption><strong>Talk, then think, with a shortcut around each.</strong> Read bottom to top. Attention lets tokens exchange information, feed-forward processes each token alone, and the orange residual arrows add the input back (+ x) so deep stacks stay trainable.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Attention = communication:</b> tokens exchange information, like services calling each other.</li>
+    <li><b>Feed-forward = computation:</b> each token processes its own vector independently, like local business logic. Two linear layers with GELU/SwiGLU in between, usually 4× wider than the model dimension.</li>
+    <li><b>Add &amp; Norm:</b> the residual "+ x" keeps gradients flowing through dozens of layers; normalization keeps values in a stable range.</li>
+    <li>Modern LLMs use <b>pre-norm</b> (normalise <em>before</em> each sub-layer) and RMSNorm — more stable for deep stacks.</li>
+    <li><b>Where the parameters live:</b> in BERT-base each block's feed-forward has ~4.7M weights vs ~2.4M for attention. Feed-forward layers hold most of a transformer's parameters.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="families">
+  <h2>Encoder-only vs decoder-only vs encoder-decoder</h2>
+  <table>
+    <thead><tr><th></th><th>Encoder-only</th><th>Decoder-only</th><th>Encoder-decoder</th></tr></thead>
+    <tbody>
+      <tr><td><b>Examples</b></td><td>BERT, RoBERTa, most embedding models, cross-encoder rerankers</td><td>GPT family, Claude, Llama, Mistral, Gemini</td><td>T5, BART, Whisper (speech)</td></tr>
+      <tr><td><b>Attention</b></td><td>Bidirectional: sees left and right</td><td>Causal: sees only the left</td><td>Encoder bidirectional; decoder causal + cross-attention to the encoder</td></tr>
+      <tr><td><b>Pretraining</b></td><td>Masked LM: fill in the blanks</td><td>Next-token prediction: autocomplete</td><td>Span corruption / text-to-text</td></tr>
+      <tr><td><b>Good at</b></td><td>Understanding: classify, tag, embed, rerank</td><td>Generating: chat, code, agents, reasoning</td><td>Transforming input to output</td></tr>
+      <tr><td><b>Use cases</b></td><td>Ticket routing, NER, semantic search, RAG reranking</td><td>Assistants, drafting, tool-calling agents</td><td>Translation, summarisation, speech-to-text</td></tr>
+      <tr><td><b>Serving cost</b></td><td>Small, fast, often CPU; one pass</td><td>Larger; one pass per output token</td><td>Medium</td></tr>
+    </tbody>
+  </table>
+  <p>Backend analogy: an encoder is a read-only analytics engine (great at understanding, does not write); a decoder is an append-only log writer (each entry depends on what came before); an encoder-decoder is parser → renderer.</p>
+  <div class="tip-box"><b>Staff-level angle:</b> mixing families is normal and cheap. For 1M tickets/day with a fixed label set, a fine-tuned encoder classifies in tens of milliseconds on CPU; an LLM call per ticket costs orders of magnitude more. A good pattern: use an LLM to bootstrap labels, humans verify a sample, then fine-tune the encoder — and keep the LLM for the long tail.</div>
+</div>
+
+<hr>
+
+<div id="quadratic-cost">
+  <h2>Why attention is O(n²), and what it means for context length</h2>
+  <p><b>Definition:</b> every token scores every other token, so a sequence of <code>n</code> tokens produces an <code>n × n</code> score grid per head, per layer.</p>
+  <figure class="diagram is-narrow">
+    <img src="/images/ai/nlp-quadratic.svg" alt="Two dot grids: 3 tokens give a 3 by 3 grid of 9 attention scores, 6 tokens give a 6 by 6 grid of 36 scores, so doubling the tokens gives four times the work">
+    <figcaption><strong>2× tokens = 4× scores.</strong> Every dot is one token scoring another. The orange dots are the extra work you pay for when the input doubles.</figcaption>
+  </figure>
+  <table>
+    <thead><tr><th>Context length</th><th>Scores per head per layer</th><th>vs 1K</th></tr></thead>
+    <tbody>
+      <tr><td>1,024</td><td>~1 million</td><td>1×</td></tr>
+      <tr><td>8,192</td><td>~67 million</td><td>64×</td></tr>
+      <tr><td>32,768</td><td>~1.1 billion</td><td>1,024×</td></tr>
+      <tr><td>131,072 (128K)</td><td>~17 billion</td><td>16,384×</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>Backend analogy: an all-pairs join without an index. Double the rows, quadruple the work.</li>
+    <li><b>What it means for you:</b> long prompts raise <b>time to first token</b> and cost. Sending a 100-page document "just in case" is slow, expensive and often <em>less</em> accurate than retrieving the right 5 chunks (<a href="/ai/rag/">RAG</a>).</li>
+    <li><b>How systems cope:</b> <b>FlashAttention</b> computes exact attention in GPU on-chip tiles, so memory grows linearly (compute is still quadratic). <b>Sliding-window</b> attention looks only at the last <i>w</i> tokens. <b>GQA</b> shrinks the KV cache.</li>
+    <li>For short inputs, the feed-forward layers dominate compute; the quadratic term takes over as context grows.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="kv-cache">
+  <h2>Teaser: the KV cache</h2>
+  <p>During generation, each new token attends to all previous tokens. The keys and values of past tokens never change, so servers <b>cache</b> them instead of recomputing them every step.</p>
+  <figure class="diagram">
+    <img src="/images/ai/nlp-kv-cache.svg" alt="Without a cache the model recomputes keys and values for tokens 1 to 100 when generating token 101; with a KV cache they stay in GPU memory and only token 101 is computed. Memory bars: about 16 GB per 32K-token sequence with 32 KV heads versus about 4 GB with GQA and 8 KV heads">
+    <figcaption><strong>Trade memory for speed.</strong> Past keys and values never change, so they are stored instead of recomputed. The bars show the price: GPU memory per long sequence, which GQA cuts by 4×.</figcaption>
+  </figure>
+  <p>The KV cache, not the weights, is often what limits how many users one GPU can serve. Full treatment — paged attention, prefix caching, quantized caches — in <a href="/ai/inference-and-serving/">Inference &amp; Serving</a>.</p>
+</div>
+
+<hr>
+
+<div id="production-bugs">
+  <h2>Production gotchas</h2>
+  <ul>
+    <li><b>Tokenizer mismatch:</b> weights from one checkpoint, tokenizer from another. No error, just garbage. Always load both from the same model ID and revision.</li>
+    <li><b>Wrong chat template</b> for open instruction-tuned models: answers ramble and ignore instructions. Use the tokenizer's <code>apply_chat_template</code>.</li>
+    <li><b>Silent truncation:</b> embedding models have their own max length (BERT: 512 tokens). Define RAG chunk sizes in tokens, not characters.</li>
+    <li><b>Missing padding / attention masks</b> when batching: outputs change with batch composition.</li>
+    <li><b>Golden test:</b> tokenize a fixed set of strings in CI and compare IDs with a stored file. Cheap insurance against upgrades.</li>
+  </ul>
+  <pre><code class="language-python">import tiktoken
+enc = tiktoken.get_encoding("o200k_base")
+ids = enc.encode("Kafka consumers are lagging")
+print(len(ids), [enc.decode([i]) for i in ids])   # see the actual pieces
+
+def fits(system, history, chunks, question, max_output, window, margin=1000):
+    used = sum(len(enc.encode(t)) for t in [system, *history, *chunks, question])
+    return used + max_output + margin &lt;= window</code></pre>
+  <div class="qa-tip"><b>Interview tip:</b> when asked about any transformer concept, connect it to an operational consequence — tokens to cost, attention to context limits, the KV cache to concurrency. That link is what separates a senior answer from a textbook one.</div>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is a <b>token</b>, and why do LLM providers charge per token?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a token is a unit of text from the model's vocabulary, often a subword; compute and memory scale with tokens processed, so tokens are the natural billing unit.</p>
+    <ul><li>English: ~4 characters or ~¾ of a word per token.</li><li>Input and output are billed separately; output usually costs more.</li><li>Example: 2,850-token prompt + 300-token answer.</li></ul>
+    <p><b>Follow-up:</b> "Why are output tokens pricier?" Each one needs its own forward pass; input tokens are processed in parallel. <b>What they look for:</b> tokens as the unit of cost, latency and limits.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Why do models use <b>subword tokenization</b> instead of words or characters?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> it balances vocabulary size against sequence length and never hits unknown words.</p>
+    <ul><li>Words: huge vocabulary, <code>[UNK]</code> for new terms.</li><li>Characters: very long sequences, weak meaning per token, expensive attention.</li><li>Subwords: "unbelievably" → "un" + "believ" + "ably"; byte-level fallback covers any input.</li></ul>
+    <p><b>Follow-up:</b> "What does byte-level BPE add?" All 256 bytes are in the base vocabulary, so emoji and any script encode. <b>What they look for:</b> the trade-off.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">Roughly how many tokens is a <b>1,000-word English document</b>? What makes estimates wrong?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> about 1,300–1,400 tokens (100 tokens ≈ 75 words), but code, JSON, numbers and non-English text can be far higher.</p>
+    <ul><li>Dates, IDs and URLs split into many small pieces.</li><li>Hindi or Thai can use 2–4× the tokens of the English equivalent.</li><li>Different model families tokenize differently.</li></ul>
+    <p><b>Follow-up:</b> "So how do you enforce limits?" Count with the target model's tokenizer, never estimates. <b>What they look for:</b> knowing the rule of thumb <em>and</em> its limits.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">What is an <b>embedding</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a dense vector that places text (or images, items) as a point in space so similar meanings are close together.</p>
+    <ul><li>Token embeddings are rows of a lookup table inside the model.</li><li>Sentence embeddings come from embedding models that pool contextual token vectors.</li><li>Typical size: 384–4,096 dims; used for semantic search, RAG, clustering, dedup.</li></ul>
+    <p><b>Follow-up:</b> "Can you compare vectors from two models?" No — each model has its own space. <b>What they look for:</b> dense vs one-hot and practical uses.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">What is <b>cosine similarity</b> and why use it for embeddings?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> it measures the angle between two vectors (1 = same direction, 0 = unrelated), ignoring length.</p>
+    <ul><li>Meaning lives mostly in direction; length can vary with text length.</li><li>On unit-normalised vectors it equals the dot product — fast.</li><li>"Reset my password" vs "forgot my login" scores high despite few shared words.</li></ul>
+    <p><b>Follow-up:</b> "Is 0.8 always similar?" No; thresholds are model-specific and must be calibrated on labelled pairs. <b>What they look for:</b> normalisation trick and calibration.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">What is the difference between <b>BERT and GPT</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> BERT is an encoder that reads both directions and is built for understanding; GPT is a decoder that reads left-to-right and is built for generation.</p>
+    <ul><li>BERT: masked-LM pretraining → classify, tag, embed, rerank.</li><li>GPT: next-token pretraining → chat, code, agents.</li><li>Example: BERT-style model routes the ticket; GPT-style model drafts the reply.</li></ul>
+    <p><b>Follow-up:</b> "Which family are most embedding models?" Mostly encoder-based, though some recent ones are built from decoder LLMs. <b>What they look for:</b> architecture, objective and use case tied together.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">Why do transformers need <b>positional encoding</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> attention treats input as an unordered set, so without position information "dog bites man" equals "man bites dog".</p>
+    <ul><li>Options: sinusoidal, learned absolute, relative schemes (RoPE, ALiBi).</li><li>RoPE rotates Q and K by position so attention depends on relative distance.</li><li>The positional scheme plus training sets the usable max context.</li></ul>
+    <p><b>Follow-up:</b> "Why is RoPE popular?" Relative distance is built into the dot product and it extends to longer contexts more gracefully. <b>What they look for:</b> the order-blindness argument.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text"><b>Explain attention to a non-ML engineer.</b></span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> "Every word in the sentence runs a quick search over all the other words, finds the ones that matter to it, and updates its own meaning by blending in what they say."</p>
+    <ul><li>Search analogy: each word sends a <b>query</b>, every word has a <b>key</b> (what it is about) and a <b>value</b> (its information). Good query–key matches get more weight.</li><li>Example: in "the animal didn't cross the street because it was tired", "it" puts ~60% of its attention on "animal".</li><li>It is a soft hash-map lookup: instead of one exact hit, you get a weighted blend of all entries.</li><li>Why it matters: this is how the model uses your prompt, retrieved documents and chat history.</li></ul>
+    <p><b>Follow-up:</b> "So why are long prompts expensive?" Every word searches every other word — double the words, four times the work. <b>What they look for:</b> a clear analogy with no jargon, plus an operational consequence.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Walk through <b>self-attention</b> step by step.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> project each token into Q, K, V; score queries against keys; softmax the scores; output a weighted sum of values.</p>
+    <ul><li><code>Q = XW_Q</code>, <code>K = XW_K</code>, <code>V = XW_V</code>.</li><li>Scores <code>Q·Kᵀ</code> form an <code>[n × n]</code> matrix; divide by √d_k; mask if needed; softmax each row.</li><li>Output <code>= weights · V</code>: each token becomes a blend of value vectors.</li></ul>
+    <p><b>Follow-up:</b> "Shape of the attention matrix?" <code>[n, n]</code> per head — the source of quadratic cost. <b>What they look for:</b> the formula and the intuition behind Q, K, V.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">Why divide by <b>√d_k</b> in scaled dot-product attention?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> dot products grow with vector size; scaling keeps scores in a range where softmax stays soft and gradients survive.</p>
+    <ul><li>Without it, one weight goes to ~1 and the rest to ~0 (saturation).</li><li>Saturated softmax has near-zero gradients → training stalls.</li><li>For d_k = 128, unscaled scores are ~11× larger.</li></ul>
+    <p><b>Follow-up:</b> link to vanishing gradients from <a href="/ai/neural-networks/">Neural Networks</a>. <b>What they look for:</b> the variance argument.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">What is <b>multi-head attention</b> and why use it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> several attention heads run in parallel with different projections, so each can capture a different relationship; results are concatenated and projected.</p>
+    <ul><li>BERT-base: 12 heads × 64 dims = 768.</li><li>Compute is similar to one big head; representation is richer.</li><li>Heads may track coreference, syntax or nearby positions.</li></ul>
+    <p><b>Follow-up:</b> "How do GQA/MQA change this?" Query heads share fewer K/V heads, shrinking the KV cache. <b>What they look for:</b> parallel subspaces at the same cost.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text">Describe a <b>transformer block</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> multi-head self-attention, then a per-token feed-forward network, each with a residual connection and layer norm.</p>
+    <ul><li>Attention = tokens talk; feed-forward = each token thinks.</li><li>Feed-forward is ~4× wider than the model dim and holds most parameters.</li><li>Modern LLMs use pre-norm + RMSNorm; decoders add a causal mask; encoder-decoders add cross-attention.</li></ul>
+    <p><b>Follow-up:</b> "Why residuals?" Gradient highway through dozens of layers. <b>What they look for:</b> all four components and their roles.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">13</span><span class="qa-q-text">How does <b>BPE</b> tokenization work?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> start from characters or bytes and repeatedly merge the most frequent adjacent pair into a new token until the vocabulary reaches its target size.</p>
+    <ul><li>"l o w" → "lo w" → "low" on a corpus full of "low…" words.</li><li>Save the merge list; at tokenization time apply merges in order.</li><li>Frequent strings become single tokens; rare words split into known pieces.</li></ul>
+    <p><b>Follow-up:</b> "How is WordPiece different?" Picks merges that maximise likelihood, marks continuations with <code>##</code>. <b>What they look for:</b> the merge loop.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">14</span><span class="qa-q-text">How do <b>contextual embeddings</b> differ from word2vec?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> word2vec gives one fixed vector per word; transformers give each occurrence a vector shaped by the whole sentence.</p>
+    <ul><li>"bank" in "river bank" vs "bank account" → different contextual vectors.</li><li>Sentence embeddings pool token vectors, usually after contrastive fine-tuning for similarity.</li><li>Raw pooled BERT vectors are poor for cosine search without that fine-tuning.</li></ul>
+    <p><b>Follow-up:</b> "Why does that matter for RAG?" Queries match documents by meaning, not keywords. <b>What they look for:</b> polysemy example.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">15</span><span class="qa-q-text">What is <b>causal masking</b>, and how is it different from a padding mask?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a causal mask hides future tokens so a decoder cannot peek at what it must predict; a padding mask hides filler tokens in a batch.</p>
+    <ul><li>Future scores are set to −∞ before softmax → weight 0.</li><li>Lets training predict every position in one parallel pass.</li><li>Missing padding masks make outputs depend on batch composition.</li></ul>
+    <p><b>Follow-up:</b> "Does BERT use a causal mask?" No — it is bidirectional. <b>What they look for:</b> both the "no cheating" and parallel-training reasons.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">16</span><span class="qa-q-text"><b>Why do LLMs struggle to count letters in a word</b> (e.g. the r's in "strawberry")?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the model never sees letters — it sees token IDs like "str" + "aw" + "berry", so character-level facts are hidden inside opaque chunks.</p>
+    <ul><li>Token 17183 carries no explicit spelling; the model must have memorised what letters it contains.</li><li>Counting is also an exact, step-by-step operation, while the model produces one token at a time from learned patterns.</li><li>Same root cause: weak at reversing strings, exact arithmetic on long numbers, and rhymes.</li><li>Fixes: ask it to spell the word out letter by letter first (each letter becomes its own token), or give it a code tool. Reasoning models do better by doing exactly that.</li></ul>
+    <p><b>Follow-up:</b> "What does this teach about production use?" Do not trust LLMs for exact string or numeric operations; use code or tools. <b>What they look for:</b> linking a famous failure to tokenization.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">17</span><span class="qa-q-text">Compare <b>learned absolute positions and RoPE</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> learned positions give each slot a trained vector up to a hard max; RoPE rotates Q and K so attention depends on relative distance.</p>
+    <ul><li>Learned: simple, but BERT stops at 512 and GPT-2 at 1,024.</li><li>RoPE: relative distance is what language relationships depend on; extends via frequency scaling plus some fine-tuning.</li><li>Neither guarantees good recall over the whole window.</li></ul>
+    <p><b>Follow-up:</b> "Can you just raise max length?" Not without changes and retraining; output degrades beyond the trained range. <b>What they look for:</b> absolute vs relative and context-length impact.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">18</span><span class="qa-q-text">Why is attention <b>O(n²)</b>, and what does that mean for context length in practice?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> each of n tokens scores all n tokens, so 8× longer input means 64× more attention work; long prompts cost more and slow time to first token.</p>
+    <ul><li>128K tokens ≈ 17 billion scores per head per layer.</li><li>FlashAttention fixes memory (exact, tiled); sliding-window cuts compute; GQA shrinks the KV cache.</li><li>During generation, per-token cost and KV memory grow linearly with context.</li></ul>
+    <p><b>Follow-up:</b> "Does FlashAttention change outputs?" No — same math, computed more efficiently. <b>What they look for:</b> separating memory fixes from compute fixes.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">19</span><span class="qa-q-text">Your <b>LLM bill doubled</b> after a release but traffic is flat. How do you investigate?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> compare input and output tokens per request by feature and model before vs after the release — the cause is almost always a token change.</p>
+    <ul><li>Suspects: longer system prompt, more or bigger chunks, full history every turn, verbose tool schemas, retries, higher <code>max_tokens</code>, pricier model, new language mix.</li><li>Fixes: trim prompts, cap context by tokens, summarise history, prompt caching, route easy requests to smaller models.</li><li>Prevent: token budgets in code, cost dashboards with alerts.</li></ul>
+    <p><b>Follow-up:</b> "Cost per tenant?" Log tenant ID with token counts and aggregate. <b>What they look for:</b> data-driven diagnosis with token telemetry.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">20</span><span class="qa-q-text">After switching to a new open-source LLM, <b>quality dropped</b> although benchmarks say it is better. What do you check?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> check the plumbing before blaming the model — chat template, tokenizer, special tokens and generation settings.</p>
+    <ul><li>Prompts must use the new model's template (<code>apply_chat_template</code>).</li><li>Tokenizer and weights from the same ID and revision; BOS/EOS not duplicated or missing.</li><li>Temperature, stop sequences, max length tuned for the old model; shorter context causing silent truncation.</li></ul>
+    <p><b>Follow-up:</b> "How do you catch this automatically?" A fixed eval set run in CI on every model or prompt change. <b>What they look for:</b> tokenizer/template awareness.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">21</span><span class="qa-q-text">Semantic search returns junk after the team <b>"upgraded the embedding model"</b>. What happened?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> queries are embedded with the new model while documents still hold old-model vectors — two incompatible spaces.</p>
+    <ul><li>Fix: re-embed the full corpus into a new index version, switch traffic atomically (blue-green), keep the old index for rollback.</li><li>Validate with recall@k / MRR on a retrieval eval set before switching.</li><li>Store model name and version with every vector; block mixed versions.</li></ul>
+    <p><b>Follow-up:</b> "50M documents?" Batch job with checkpoints and rate limits, like a database migration. <b>What they look for:</b> embedding spaces are model-specific.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">22</span><span class="qa-q-text">Users paste <b>200-page documents</b> and expect accurate answers. Long context or RAG?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> count tokens first; use retrieval for specific facts and map-reduce summaries for global questions, and only use the full window when evals show it wins.</p>
+    <ul><li>Long context: simple, but high cost and time to first token, and "lost in the middle" misses.</li><li>RAG: chunk by tokens, retrieve and rerank the relevant parts — cheaper, often more accurate.</li><li>Prompt caching helps when users ask many questions about the same document.</li></ul>
+    <p><b>Follow-up:</b> "What is lost in the middle?" Models use the start and end of long inputs better than the middle. <b>What they look for:</b> trade-offs decided by evals. See <a href="/ai/rag/">RAG</a>.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">23</span><span class="qa-q-text">Your product launches in India and costs per request jump. Why, and what do you do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> multilingual token inflation — the tokenizer splits Hindi and other scripts into many more tokens than English for the same meaning.</p>
+    <ul><li>Measure tokens per request per language with the real tokenizer.</li><li>Set language-aware budgets and chunk sizes; compare models whose tokenizers handle your languages efficiently.</li><li>Consider fairness: some users get slower, pricier responses.</li></ul>
+    <p><b>Follow-up:</b> "Translate to English first?" Sometimes, but it adds latency, cost and translation errors — evaluate end to end. <b>What they look for:</b> root cause plus concrete mitigations.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">24</span><span class="qa-q-text">RAG chunks are defined as <b>2,000 characters</b>; some get truncated and answers miss facts. What do you change?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> define chunks in tokens with the embedding model's tokenizer, below its max length, and split on document structure.</p>
+    <ul><li>Characters map to variable token counts; code, tables and non-English text overflow and their tail is never indexed.</li><li>Typical start: 300–500 tokens with 10–15% overlap, tuned by eval.</li><li>Log truncation count during indexing (should be zero); measure recall@k before and after.</li></ul>
+    <p><b>Follow-up:</b> "Why overlap?" So facts crossing a boundary appear whole in at least one chunk. <b>What they look for:</b> linking tokenization to retrieval quality.</p>
+  </div></details>
+
+  <h3>Staff / design &amp; leadership</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">25</span><span class="qa-q-text">Design <b>ticket triage for 1M tickets/day</b> on a small budget. Encoder or LLM?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a fine-tuned encoder for classification on every ticket, an LLM only for the hard or low-confidence tail.</p>
+    <ul><li>Encoder: tens of ms on CPU, fixed labels, easy to evaluate and calibrate.</li><li>Bootstrap labels with an LLM, verify a sample with humans, fine-tune, retrain monthly.</li><li>LLM cost = escalated share × tokens per request × price — most tickets never touch it.</li></ul>
+    <p><b>Follow-up:</b> "New category next month?" Add examples, retrain; route to the LLM path until accuracy is acceptable. <b>What they look for:</b> right model per sub-task and cost control.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">26</span><span class="qa-q-text">Calculate <b>KV cache size</b> and explain how GQA changes serving capacity.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> per token = 2 (K and V) × layers × KV heads × head dim × bytes; GQA cuts KV heads, so more users fit per GPU.</p>
+    <ul><li>32 layers, 32 KV heads, dim 128, BF16 → ~0.5 MB/token → 32K context ≈ 16 GB per sequence.</li><li>GQA with 8 KV heads → ~4 GB: about 4× more concurrent long-context users.</li><li>Further levers: paged allocation, prefix caching, KV quantization.</li></ul>
+    <p><b>Follow-up:</b> "Why not always MQA?" One shared K/V head can cost quality; GQA is the compromise. <b>What they look for:</b> the formula with a worked number. See <a href="/ai/inference-and-serving/">Inference &amp; Serving</a>.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">27</span><span class="qa-q-text">A vendor pitches a <b>1M-token context window</b> as a replacement for your RAG pipeline. How do you evaluate it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> treat it as a hypothesis — compare quality, latency and cost per query against RAG on your own eval set, not the vendor's demo.</p>
+    <ul><li>Quality: needle-in-a-haystack at many depths, multi-fact questions, citation accuracy.</li><li>Cost: 1M input tokens per question vs ~3K with RAG — often 100×+ more per query, even with caching.</li><li>Latency: time to first token on huge prompts; plus access control — RAG can filter by user entitlements, a giant prompt cannot.</li></ul>
+    <p><b>Follow-up:</b> "Where does long context genuinely win?" Whole-document reasoning on one document reused across many questions with prompt caching. <b>What they look for:</b> eval-driven, cost-aware decisions.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">28</span><span class="qa-q-text">How would you set up <b>token governance</b> across ten teams shipping LLM features?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> make tokens observable, budgeted and owned — like cloud spend.</p>
+    <ul><li>Central gateway logs model, team, feature, tenant, input/output tokens and latency per request.</li><li>Per-feature budgets enforced in code (prompt token caps, max output), with alerts on p95 tokens per request.</li><li>Shared tooling: one token-counting library per model, golden tokenizer tests, a cost review in the release checklist.</li></ul>
+    <p><b>Follow-up:</b> "How do you explain it to stakeholders?" "We pay per token in and out; longer prompts are slower and costlier and don't always help, so we send only what the model needs." <b>What they look for:</b> org-level FinOps thinking. See <a href="/ai/llmops/">LLMOps</a>.</p>
+  </div></details>
+</div>

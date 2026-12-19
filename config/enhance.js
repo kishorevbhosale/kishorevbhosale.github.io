@@ -3,13 +3,13 @@ import Prism from 'prismjs';
 import loadLanguages from 'prismjs/components/index.js';
 import { icon } from './icons.js';
 
-loadLanguages(['java', 'yaml', 'markup', 'properties', 'docker', 'bash', 'json', 'sql', 'python', 'javascript', 'typescript', 'go', 'kotlin']);
+loadLanguages(['java', 'yaml', 'markup', 'properties', 'docker', 'bash', 'json', 'sql', 'python', 'javascript', 'typescript', 'go', 'kotlin', 'groovy', 'hcl']);
 Prism.manual = true;
 
-const LANG_ALIASES = { xml: 'markup', html: 'markup', dockerfile: 'docker', shell: 'bash', sh: 'bash', yml: 'yaml', js: 'javascript', ts: 'typescript' };
+const LANG_ALIASES = { xml: 'markup', html: 'markup', dockerfile: 'docker', shell: 'bash', sh: 'bash', yml: 'yaml', js: 'javascript', ts: 'typescript', terraform: 'hcl', jenkinsfile: 'groovy' };
 const LANG_LABELS = {
   java: 'Java', yaml: 'YAML', markup: 'XML', properties: 'Properties', docker: 'Dockerfile', bash: 'Shell', json: 'JSON',
-  sql: 'SQL', python: 'Python', javascript: 'JavaScript', typescript: 'TypeScript', go: 'Go', kotlin: 'Kotlin', text: 'Text',
+  sql: 'SQL', python: 'Python', javascript: 'JavaScript', typescript: 'TypeScript', go: 'Go', kotlin: 'Kotlin', groovy: 'Groovy', hcl: 'Terraform', text: 'Text',
 };
 const WORDS_PER_MINUTE = 220;
 

@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Module 04 – Large Language Models – Interview Notes</title>
+<style>
+  @page { size: A4; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font: 10.5pt/1.4 -apple-system, "Segoe UI", Arial, sans-serif; color: #111; max-width: 190mm; margin: 0 auto; padding: 10mm; }
+  h1 { font-size: 18pt; margin: 0 0 2px; border-bottom: 3px solid #1d4ed8; padding-bottom: 4px; }
+  .sub { color: #555; font-size: 9pt; margin-bottom: 10px; }
+  h2 { font-size: 12.5pt; background: #1d4ed8; color: #fff; padding: 3px 8px; margin: 14px 0 6px; border-radius: 3px; break-after: avoid; }
+  .q { border: 1px solid #cbd5e1; border-left: 4px solid #1d4ed8; border-radius: 3px; padding: 4px 8px; margin: 6px 0; break-inside: avoid; }
+  .q h3 { font-size: 10.5pt; margin: 0 0 2px; color: #1e3a8a; }
+  .q h3 span { font-size: 8pt; color: #fff; background: #64748b; padding: 0 5px; border-radius: 8px; margin-left: 4px; font-weight: normal; }
+  ul { margin: 2px 0 2px 16px; padding: 0; }
+  li { margin: 1px 0; }
+  .fu { font-size: 9.5pt; color: #7c2d12; background: #fff7ed; padding: 2px 6px; border-radius: 3px; margin-top: 3px; }
+  code { background: #f1f5f9; padding: 0 3px; border-radius: 2px; font-size: 9.5pt; }
+  table { border-collapse: collapse; width: 100%; font-size: 9.5pt; margin: 4px 0; }
+  th, td { border: 1px solid #94a3b8; padding: 2px 6px; text-align: left; vertical-align: top; }
+  th { background: #e2e8f0; }
+  .cheat { page-break-before: always; }
+  .cols { columns: 2; column-gap: 14px; }
+  .cols li { break-inside: avoid; }
+  .box { border: 2px dashed #1d4ed8; padding: 6px 10px; border-radius: 4px; }
+  @media print { body { padding: 0; } h2 { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
+</style>
+</head>
+<body>
+
+<h1>Module 04: Large Language Models — Interview Notes</h1>
+<div class="sub">27 Q&amp;As grouped by topic · each answer = key points + one follow-up · cheat sheet on last page</div>
+
+<!-- ============ A ============ -->
+<h2>A. LLM fundamentals &amp; chat format</h2>
+
+<div class="q"><h3>Q1. What is an LLM and how does it generate text? <span>Basic</span></h3>
+<ul>
+  <li>Large transformer trained to <b>predict the next token</b>; generates by looping: predict distribution → pick token → append → repeat.</li>
+  <li>Per step: tokens → embeddings → transformer layers → logits over vocab → softmax → decoding strategy.</li>
+  <li>E.g. "The capital of France is" → " Paris" (~0.9). Stops at stop token / max tokens.</li>
+  <li>Generation is sequential → output length drives latency and cost.</li>
+</ul>
+<div class="fu">Follow-up: Why output tokens pricier than input? Input = one parallel prefill pass; each output token needs its own sequential forward pass.</div></div>
+
+<div class="q"><h3>Q2. Base vs instruct/chat model <span>Basic</span></h3>
+<table>
+<tr><th></th><th>Base</th><th>Instruct / chat</th></tr>
+<tr><td>Training</td><td>Pretraining only</td><td>+ SFT + preference alignment</td></tr>
+<tr><td>Behaviour</td><td>Just continues text (may extend a list instead of answering)</td><td>Follows instructions, uses chat template with role tokens, knows when to stop</td></tr>
+<tr><td>Use</td><td>Further fine-tuning, pure completion</td><td>Products</td></tr>
+</table>
+<div class="fu">Follow-up: Chat template? Model-specific special tokens marking system/user/assistant turns; wrong template degrades output.</div></div>
+
+<div class="q"><h3>Q7. System, user, assistant and tool roles <span>Basic</span></h3>
+<ul>
+  <li><b>System/developer:</b> your rules; highest priority. <b>User:</b> end-user input; untrusted.</li>
+  <li><b>Assistant:</b> prior model outputs incl. tool-call requests. <b>Tool:</b> tool results, linked by call ID.</li>
+  <li>Provider flattens these into one token sequence with role markers.</li>
+</ul>
+<div class="fu">Follow-up: Where do retrieved docs go? In a user/tool message, clearly delimited – not the system prompt.</div></div>
+
+<div class="q"><h3>Q4. Context window and what happens when exceeded <span>Basic</span></h3>
+<ul>
+  <li>Max tokens (prompt + output) per request. Exceeded → API error (or silent truncation in some frameworks).</li>
+  <li>Model is <b>stateless</b>: history resent every turn, so long chats fill the window.</li>
+  <li>Fixes: trim/summarise history, retrieve only relevant chunks, longer-context model.</li>
+</ul>
+<div class="fu">Follow-up: Bigger window solves all? No – cost/latency grow; middle of long context used less reliably.</div></div>
+
+<!-- ============ B ============ -->
+<h2>B. Training pipeline, scaling &amp; emergence</h2>
+
+<div class="q"><h3>Q8. Training pipeline: raw data → chat model <span>Intermediate</span></h3>
+<table>
+<tr><th>Stage</th><th>What / purpose</th></tr>
+<tr><td>Pretraining</td><td>Next-token on trillions of cleaned, deduped tokens; most compute; → base model (knowledge)</td></tr>
+<tr><td>SFT</td><td>Curated instruction–response data, loss on assistant tokens; teaches format</td></tr>
+<tr><td>Preference alignment</td><td>RLHF (RM + PPO + KL) or DPO on chosen/rejected pairs; RLAIF = AI judges</td></tr>
+<tr><td>Reasoning RL</td><td>RL on verifiable tasks (maths, code tests) → long chains of thought</td></tr>
+</table>
+<ul><li>Plus safety tuning, long-context extension, evals at every stage.</li></ul>
+<div class="fu">Follow-up: Knowledge vs behaviour? Pretraining = knowledge; post-training = behaviour &amp; format.</div></div>
+
+<div class="q"><h3>Q9. RLHF and why a KL penalty <span>Intermediate</span></h3>
+<ul>
+  <li>Humans rank answer pairs → <b>reward model (RM)</b> scores preferred higher → LLM optimised with RL (classically <b>PPO</b>) to maximise reward.</li>
+  <li><b>KL penalty</b> keeps policy near the SFT model → prevents reward hacking / degenerate text (e.g. RM likes length → verbose model).</li>
+  <li>Side effects: sycophancy, verbosity, over-refusal.</li>
+</ul>
+<div class="fu">Follow-up: Why is PPO hard? Four models in memory (policy, reference, reward, value), sensitive hyperparameters, unstable.</div></div>
+
+<div class="q"><h3>Q10. DPO vs RLHF-PPO <span>Intermediate</span></h3>
+<table>
+<tr><th></th><th>RLHF (PPO)</th><th>DPO</th></tr>
+<tr><td>Data</td><td colspan="2">Preference pairs (same)</td></tr>
+<tr><td>Reward model / RL loop</td><td>Yes</td><td>No – loss raises chosen vs rejected likelihood vs frozen reference; <code>beta</code> controls drift</td></tr>
+<tr><td>Pros / cons</td><td>Online, can explore; complex, unstable</td><td>Simple, stable, cheap; offline, can overfit</td></tr>
+</table>
+<ul><li>Use DPO to fine-tune open models on your own style/preference data.</li></ul>
+<div class="fu">Follow-up: Source of pairs? Human reviewers, thumbs up/down, or stronger-model judge + human spot checks.</div></div>
+
+<div class="q"><h3>Q11. Scaling laws and Chinchilla <span>Intermediate</span></h3>
+<ul>
+  <li>Loss falls as a <b>power law</b> in params, data, compute → extrapolate from small runs.</li>
+  <li><b>Chinchilla (2022):</b> scale params and tokens together, ~<b>20 tokens/param</b>; 70B on ~1.4T tokens beat 280B Gopher at same compute.</li>
+  <li>Now: deliberately <b>over-train small models</b> – inference cost dominates lifetime cost.</li>
+  <li>Caveat: predicts loss, not task accuracy.</li>
+</ul>
+<div class="fu">Follow-up: Why over-train a small model? Training is one-off; smaller model is cheaper/faster on every request.</div></div>
+
+<div class="q"><h3>Q19. Are emergent abilities real? <span>Advanced</span></h3>
+<ul>
+  <li><b>Wei 2022:</b> performance jumps at certain scales. <b>Schaeffer 2023:</b> jumps come from discontinuous metrics (exact match); continuous metrics look smooth.</li>
+  <li>E.g. per-digit accuracy 0.8 → 0.98 moves 5-digit exact match ~33% → ~90%.</li>
+  <li>Practical: all-or-nothing business metrics can look sudden – test your task at each model size.</li>
+</ul>
+<div class="fu">Follow-up: Impact on selection? Smaller model may fail sharply even if "close" – evaluate, don't extrapolate.</div></div>
+
+<!-- ============ C ============ -->
+<h2>C. Decoding, determinism &amp; reasoning models</h2>
+
+<div class="q"><h3>Q3. Temperature and top-p; SQL vs marketing values <span>Basic</span></h3>
+<ul>
+  <li><b>Temperature</b> divides logits before softmax: low = sharper/safer, high = flatter/varied.</li>
+  <li><b>Top-p</b> keeps smallest token set with cumulative prob ≥ p, then samples.</li>
+  <li><b>SQL:</b> T 0–0.2 (one right answer). <b>Marketing:</b> T 0.7–1.0.</li>
+  <li>Mainly tune one; extreme settings of both are hard to reason about.</li>
+</ul>
+<div class="fu">Follow-up: T=0 deterministic? Not fully – batching and floating-point non-associativity (see Q17).</div></div>
+
+<div class="q"><h3>Q12. Top-k vs top-p vs min-p <span>Intermediate</span></h3>
+<table>
+<tr><th>Method</th><th>Keeps</th><th>Weakness / strength</th></tr>
+<tr><td>Top-k</td><td>k most likely tokens</td><td>Fixed size; ignores distribution shape</td></tr>
+<tr><td>Top-p</td><td>Tokens until cumulative prob = p</td><td>Adaptive, but flat distribution admits many poor tokens</td></tr>
+<tr><td>Min-p</td><td>Tokens with prob ≥ <code>min_p × p_max</code></td><td>Confident → few pass; uncertain → more. E.g. p_max 0.6, min_p 0.1 → cutoff 0.06</td></tr>
+</table>
+<ul><li>Min-p allows higher T with less incoherence; mostly open-source engines.</li></ul>
+<div class="fu">Follow-up: Order applied? Typically penalties → temperature → truncation → sampling (engine-dependent).</div></div>
+
+<div class="q"><h3>Q17. Non-determinism at T=0 with fixed seed <span>Advanced</span></h3>
+<ul>
+  <li>Float addition not associative; GPU kernels sum in different orders by batch size/kernel.</li>
+  <li><b>Dynamic batching:</b> batch composition changes numerics; near-tie logits flip argmax → rest diverges.</li>
+  <li>Also: MoE routing depends on batch, alias model updates, best-effort provider seeds.</li>
+  <li>Implications: tolerant evals, pin model versions, log <code>system_fingerprint</code>, store outputs needing reproducibility.</li>
+</ul>
+<div class="fu">Follow-up: Self-hosted deterministic? Partly – fixed batch size, deterministic/batch-invariant kernels, at throughput cost.</div></div>
+
+<div class="q"><h3>Q18. Reasoning models; when not to use <span>Advanced</span></h3>
+<ul>
+  <li>RL on <b>verifiable rewards</b> (maths, unit tests) → long chain of thought before answering (DeepSeek-R1 used GRPO). More test-time compute → better on hard tasks.</li>
+  <li><b>Avoid for:</b> low-latency UX, simple classification/extraction, high-volume cheap tasks, creative writing.</li>
+  <li><b>Costs:</b> thinking tokens billed, high/variable latency, harder streaming UX, hidden reasoning not auditable.</li>
+  <li>Route hard requests to reasoning, rest to fast models; tune effort on your eval.</li>
+</ul>
+<div class="fu">Follow-up: Other test-time compute? Self-consistency (majority vote) and best-of-N with a verifier.</div></div>
+
+<!-- ============ D ============ -->
+<h2>D. Hallucination &amp; evaluation</h2>
+
+<div class="q"><h3>Q5. What is a hallucination; why does it happen? <span>Basic</span></h3>
+<ul>
+  <li>Fluent, confident output that is false/unsupported by sources (e.g. invented Spring property).</li>
+  <li><b>Causes:</b> plausibility-optimised training; rare facts weakly stored; knowledge cutoff; evals rewarding guessing; sampling randomness; leading questions.</li>
+  <li>Mitigations: RAG, citations, tools, validation, allow "I don't know".</li>
+</ul>
+<div class="fu">Follow-up: RAG eliminates it? No – reduces; model can still misread/ignore context → measure faithfulness.</div></div>
+
+<div class="q"><h3>Q22. Training-level causes → mitigations <span>Advanced</span></h3>
+<ul>
+  <li>Pretraining rewards plausible continuation, no "unknown" signal; accuracy-scored post-training/benchmarks reward guessing over abstaining.</li>
+  <li>RLHF adds <b>sycophancy</b> (agrees with false premises).</li>
+  <li><b>Implies:</b> supply facts at inference (RAG, tools); permit/reward abstention in prompts &amp; evals; verify (citations, schema, DB lookup); low T for facts; avoid leading questions.</li>
+</ul>
+<div class="fu">Follow-up: Measure it? Groundedness/faithfulness vs sources via LLM-as-judge + human audit of a sample.</div></div>
+
+<div class="q"><h3>Q20. Why benchmarks mislead; evaluating for your use case <span>Advanced</span></h3>
+<ul>
+  <li><b>Problems:</b> contamination, saturation (MMLU, HumanEval), differing prompting/scaffolding, style bias in preference leaderboards, Goodhart's law; rarely match your domain/language/format.</li>
+  <li><b>Process:</b> 100–500 real labelled examples → metrics (accuracy, JSON validity, groundedness, latency, cost) → run 3–5 models with your prompts → shadow test live.</li>
+  <li>Public benchmarks (GPQA, SWE-bench Verified, LMArena) only to shortlist.</li>
+</ul>
+<div class="fu">Follow-up: Avoid eval contamination? Keep it private, refresh from recent prod data, don't paste into vendor tools that may train.</div></div>
+
+<div class="q"><h3>Q27. On-call assistant invented a Kubernetes command <span>Scenario</span></h3>
+<ul>
+  <li><b>Root cause:</b> recalling rare, version-specific facts from memory; maybe cutoff.</li>
+  <li><b>Fix:</b> RAG over runbooks/current docs with required citations; "if not in sources, say you don't know"; low T; validate command (allowlist / <code>--help</code> in sandbox); show sources + human confirmation before execution.</li>
+  <li><b>Measure:</b> groundedness on sampled eval; track "unsupported command" incidents.</li>
+</ul>
+<div class="fu">Follow-up: Fine-tune on runbooks? Unreliable for facts – RAG for knowledge, fine-tuning for format/behaviour (Module 08).</div></div>
+
+<!-- ============ E ============ -->
+<h2>E. Latency, cost &amp; caching</h2>
+
+<div class="q"><h3>Q6. TTFT and tokens/sec vs perceived latency <span>Basic</span></h3>
+<ul>
+  <li><b>TTFT:</b> request → first output token (network, queue, prefill). <b>Tokens/s:</b> decode speed.</li>
+  <li>Total ≈ TTFT + out_tokens / tok_per_s. E.g. 0.5 s + 300/60 = <b>5.5 s</b>.</li>
+  <li>Streaming makes long answers feel fast (text after TTFT).</li>
+</ul>
+<div class="fu">Follow-up: What raises TTFT? Longer prompts, queueing under load, reasoning before first visible token, cold caches.</div></div>
+
+<div class="q"><h3>Q13. API pricing and monthly cost estimate <span>Intermediate</span></h3>
+<ul>
+  <li>Per token, input and output separate; output several × pricier; cached input discounted; reasoning tokens bill as output.</li>
+  <li><code>calls × (in × in_price + out × out_price)</code>. E.g. $1/M in, $4/M out: 2,000 in + 200 out = $0.0028/call → 500k calls ≈ <b>$1,400/mo</b>.</li>
+  <li>Add retries, eval traffic, growth. Levers: shorter prompts, caching, smaller models, shorter outputs, batch APIs.</li>
+</ul>
+<div class="fu">Follow-up: Cheapest lever? Cut output tokens and route simple requests to a smaller model.</div></div>
+
+<div class="q"><h3>Q14. Prompt caching and prompt design <span>Intermediate</span></h3>
+<ul>
+  <li>Provider stores KV cache of a prompt prefix; identical later prefix reuses it → lower cost &amp; TTFT.</li>
+  <li><b>Exact prefix match:</b> one changed token invalidates the rest. Layout: stable first (system, tool schemas, few-shots, long docs), variable last (question, timestamps).</li>
+  <li>Some auto-cache above min length, others need markers; short TTLs (minutes). Monitor cached token counts.</li>
+</ul>
+<div class="fu">Follow-up: vs response caching? Prompt caching reuses compute but still generates fresh answer; response caching skips the model.</div></div>
+
+<div class="q"><h3>Q23. Bill tripled but traffic only doubled <span>Scenario</span></h3>
+<table>
+<tr><th>Step</th><th>Actions</th></tr>
+<tr><td>Diagnose</td><td>Cost by feature/model/input-output-cached; tokens/request trend (history grows ~quadratically, bigger RAG contexts, longer outputs); retry rate (429 storms); cache hit rate (timestamp at top?); shift to pricier model</td></tr>
+<tr><td>Fix</td><td>Sliding window + summary; fewer/better chunks (rerank); stable prefix; max tokens + concise output; route to smaller model; backoff + client token budgeting; per-user quotas</td></tr>
+<tr><td>Prevent</td><td>Per-feature cost dashboards, alerts on tokens/request, cost check in PR review of prompts</td></tr>
+</table>
+<div class="fu">Follow-up: Prove quality held? Eval suite before/after + live A/B with user feedback.</div></div>
+
+<!-- ============ F ============ -->
+<h2>F. API integration &amp; reliability (Spring)</h2>
+
+<div class="q"><h3>Q15. Streaming in Spring; pitfalls <span>Intermediate</span></h3>
+<ul>
+  <li>Spring AI <code>.stream().content()</code> → <code>Flux&lt;String&gt;</code>, returned as <code>text/event-stream</code> from WebFlux (or <code>SseEmitter</code> in MVC).</li>
+  <li><b>Pitfalls:</b> proxy buffering; LB idle timeouts (heartbeats); client disconnect not cancelling upstream (wasted tokens); usage only at stream end; guardrails on partial text; retry after partial output.</li>
+  <li>Assemble full response server-side for logs/evals.</li>
+</ul>
+<div class="fu">Follow-up: SSE or WebSocket? SSE for one-way token streams; WebSocket for bidirectional (voice, interrupt).</div></div>
+
+<div class="q"><h3>Q16. Rate limits and transient failures <span>Intermediate</span></h3>
+<ul>
+  <li>Limits: RPM and TPM per model/tier; TPM often binds first.</li>
+  <li>Retry only transient (429, 5xx, overloaded, timeout): exponential backoff + <b>jitter</b>, honour <code>Retry-After</code>, cap 4–5. <b>Never</b> retry 400/401/403 or context-length errors.</li>
+  <li>Client-side token budgeting/queueing; circuit breaker + fallback model/provider; gateway for shared quotas; idempotent side effects.</li>
+</ul>
+<div class="fu">Follow-up: Why jitter? Avoids synchronized retries (thundering herd).</div></div>
+
+<div class="q"><h3>Q24. Streaming chat "freezes 10 s then dumps answer" <span>Scenario</span></h3>
+<ul>
+  <li>Likely <b>buffering</b>. Check each hop: backend really streams (Flux, not collected String)? <code>text/event-stream</code>? Nginx/ingress/gateway (<code>proxy_buffering</code>, <code>X-Accel-Buffering: no</code>)? compression/CDN?</li>
+  <li>Also: reasoning model "thinking" before first token (show indicator); frontend reading incrementally.</li>
+  <li>Verify with <code>curl -N</code> per hop.</li>
+</ul>
+<div class="fu">Follow-up: Drops at 60 s? LB idle timeout – raise it + SSE heartbeats.</div></div>
+
+<div class="q"><h3>Q25. Extraction returns invalid or cut-off JSON <span>Scenario</span></h3>
+<ul>
+  <li><b>Cut-off:</b> check <code>finish_reason</code>; <code>length</code> → raise max tokens, compact output, split input.</li>
+  <li><b>Invalid JSON:</b> structured outputs/JSON-schema mode or tool calling, low T, schema validation (Pydantic / Jackson + bean validation).</li>
+  <li>On failure: retry once with error message → fallback / human queue. Avoid frequency penalties (break JSON). Log failures → add to eval set (Module 05).</li>
+</ul>
+<div class="fu">Follow-up: Strict schema = correct values? No – guarantees shape, not truth; still validate business rules.</div></div>
+
+<!-- ============ G ============ -->
+<h2>G. Model selection &amp; compliance</h2>
+
+<div class="q"><h3>Q21. Open-weight vs closed models for an enterprise <span>Advanced</span></h3>
+<table>
+<tr><th></th><th>Closed (GPT, Claude, Gemini)</th><th>Open-weight (Llama, Mistral, Qwen, DeepSeek, Gemma)</th></tr>
+<tr><td>Pros</td><td>Top quality, managed scaling, fast features</td><td>Control, data residency, deep fine-tuning, pinned versions</td></tr>
+<tr><td>Cons</td><td>Data leaves boundary, lock-in, deprecations</td><td>You own GPUs, serving, safety, upgrades; licences vary</td></tr>
+</table>
+<ul>
+  <li>Decide on: eval quality, cost at volume (per-token vs GPU-hours at utilisation), latency, privacy/residency, licence, team skills.</li>
+  <li>Common: hybrid behind a gateway – closed for hard tasks, open for high-volume narrow / sensitive data.</li>
+</ul>
+<div class="fu">Follow-up: Self-host cheaper when? High, steady utilisation; low/spiky volume favours per-token APIs.</div></div>
+
+<div class="q"><h3>Q26. EU-only data but product wants best model <span>Scenario</span></h3>
+<ul>
+  <li><b>Clarify:</b> what data counts (PII, contracts?), is in-region EU endpoint OK, retention/training-use terms.</li>
+  <li><b>Options:</b> closed models via cloud EU regions + DPA + zero-retention; managed open-weight in EU region; self-hosted open-weight in EU VPC.</li>
+  <li>PII redaction before calls; <b>route by sensitivity</b> (non-sensitive → best model, sensitive → in-region).</li>
+  <li>Evaluate on your set; present quality/cost/compliance matrix; legal sign-off.</li>
+</ul>
+<div class="fu">Follow-up: Enforce routing? At LLM gateway via data-classification tags + audit logs.</div></div>
+
+<!-- ============ CHEAT SHEET ============ -->
+<div class="cheat">
+<h2>Cheat sheet</h2>
+<div class="box cols">
+<ul>
+  <li><b>LLM</b> = transformer on next-token prediction; autoregressive, one forward pass per output token.</li>
+  <li><b>Pipeline:</b> pretraining (knowledge) → SFT (format) → RLHF/DPO/RLAIF (preferences) → reasoning RL (verifiable rewards).</li>
+  <li><b>RLHF</b> = pairs → reward model → PPO + <b>KL penalty</b> (stops reward hacking). <b>DPO</b> = no RM, no RL loop; <code>beta</code> limits drift. <b>GRPO</b> = group-relative RL (DeepSeek-R1).</li>
+  <li>Training compute ≈ 6 × params × tokens. <b>Chinchilla</b> ≈ 20 tokens/param; small models deliberately over-trained.</li>
+  <li><b>Emergence:</b> partly metric artefact (all-or-nothing metrics).</li>
+  <li><code>p_i = e^(z_i/T) / Σ e^(z_j/T)</code>; low T sharper, T=0 greedy.</li>
+  <li><b>Top-k</b> fixed count · <b>top-p</b> cumulative mass · <b>min-p</b> relative to top token.</li>
+  <li>T=0 + seed ≠ deterministic (batching, floating point, MoE, version changes).</li>
+  <li>Always set max tokens; check <code>finish_reason</code> (<code>length</code> = truncated).</li>
+  <li>1 token ≈ 4 English chars ≈ 0.75 words.</li>
+  <li>Output tokens cost &gt; input; reasoning tokens bill as output; cached input discounted.</li>
+  <li><b>Cost</b> = calls × (in × price_in + out × price_out).</li>
+  <li><b>Prompt caching</b> = exact prefix; stable first, dynamic last.</li>
+  <li><b>Latency</b> ≈ TTFT + out_tokens / decode speed; output length dominates.</li>
+  <li><b>Streaming = SSE:</b> disable proxy buffering, heartbeats, cancel upstream on disconnect.</li>
+  <li><b>Retry</b> 429/5xx with backoff + jitter; never blindly retry 400s; idempotent side effects.</li>
+  <li><b>Roles:</b> system (rules) · user (untrusted) · assistant · tool (by call ID). Model is stateless.</li>
+  <li><b>Hallucination fixes:</b> RAG, citations, tools, validation, abstention, low T, human review. RAG reduces, doesn't eliminate.</li>
+  <li><b>Reasoning models:</b> hard tasks only; costly, slow, hidden CoT; route by difficulty.</li>
+  <li><b>Choose models with your own eval;</b> benchmarks only shortlist (contamination, saturation).</li>
+  <li><b>Cost spike checklist:</b> history growth, RAG size, retries, cache breaks, model drift to pricier tier.</li>
+  <li><b>Open vs closed:</b> quality/ops vs control/residency; hybrid via gateway.</li>
+</ul>
+</div>
+
+<h2>Quick decoding chooser</h2>
+<table>
+<tr><th>Task</th><th>Setting</th></tr>
+<tr><td>SQL / extraction / JSON</td><td>T 0–0.2, schema-constrained output</td></tr>
+<tr><td>Factual Q&amp;A</td><td>Low T + RAG + citations</td></tr>
+<tr><td>Marketing / creative</td><td>T 0.7–1.0 (top-p or min-p)</td></tr>
+<tr><td>Hard maths / code reasoning</td><td>Reasoning model, tuned effort</td></tr>
+<tr><td>Simple high-volume</td><td>Small fast model, short outputs</td></tr>
+</table>
+</div>
+
+</body>
+</html>

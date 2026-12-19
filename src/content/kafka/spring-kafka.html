@@ -1,0 +1,198 @@
+---
+title: "Spring Boot + Kafka – KafkaTemplate, @KafkaListener, Retries, DLT"
+description: "Spring Kafka for interviews and real projects: producer and consumer configuration in Spring Boot, KafkaTemplate, @KafkaListener, concurrency, ack modes, DefaultErrorHandler, @RetryableTopic, ErrorHandlingDeserializer, transactions, batch listeners and testing with Testcontainers."
+heading: "Spring Boot with Kafka"
+nav: "Spring Kafka"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>KafkaTemplate</b> sends messages (wraps a thread-safe producer). <b>@KafkaListener</b> consumes them (a listener container runs the poll loop for you).</li>
+    <li><code>concurrency = "3"</code> → 3 consumer threads (3 consumers in the group). Keep total threads ≤ partitions.</li>
+    <li><b>Ack modes:</b> default <code>BATCH</code> (commit after the records of a poll are processed); <code>RECORD</code>; <code>MANUAL</code> / <code>MANUAL_IMMEDIATE</code> with <code>Acknowledgment.acknowledge()</code>.</li>
+    <li><b>DefaultErrorHandler</b>: blocking retries with backoff, then a recoverer, typically <code>DeadLetterPublishingRecoverer</code> → <code>&lt;topic&gt;.DLT</code>.</li>
+    <li><b>@RetryableTopic</b>: non-blocking retries through auto-created retry topics (<code>-retry</code> suffix by default) plus a DLT (<code>-dlt</code>).</li>
+    <li><b>ErrorHandlingDeserializer</b> turns deserialization failures into normal errors, so poison pills reach the DLT instead of looping forever.</li>
+    <li>Test with <b>Testcontainers</b> (real Kafka in Docker) or <code>@EmbeddedKafka</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="big-picture">
+  <h2>The building blocks</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/spring-flow.svg" alt="OrderService uses KafkaTemplate to send to the orders topic; the listener container with concurrency 3 calls the KafkaListener method; exceptions go to DefaultErrorHandler, which retries then publishes to orders.DLT">
+    <figcaption><strong>Spring runs the poll loop, commits and error routing.</strong> You write one method per topic.</figcaption>
+  </figure>
+</div>
+
+<hr>
+
+<div id="config">
+  <h2>Configuration</h2>
+  <pre><code class="language-yaml">spring:
+  kafka:
+    bootstrap-servers: broker1:9092,broker2:9092
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      acks: all
+      properties:
+        enable.idempotence: true
+        linger.ms: 10
+        compression.type: zstd
+    consumer:
+      group-id: billing-service
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      properties:
+        spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JsonDeserializer
+        spring.json.trusted.packages: com.acme.events
+        max.poll.records: 200
+    listener:
+      ack-mode: record
+      concurrency: 3</code></pre>
+</div>
+
+<hr>
+
+<div id="producer">
+  <h2>Producing</h2>
+  <pre><code class="language-java">@Service
+@RequiredArgsConstructor
+public class OrderEvents {
+    private final KafkaTemplate&lt;String, OrderPlaced&gt; kafka;
+
+    public void publish(OrderPlaced e) {
+        kafka.send("orders", e.orderId(), e)                       // key = orderId → ordering per order
+             .whenComplete((result, ex) -&gt; {
+                 if (ex != null) log.error("publish failed {}", e.orderId(), ex);
+                 else log.debug("offset {}", result.getRecordMetadata().offset());
+             });
+    }
+}</code></pre>
+  <div class="note-box"><b>Note:</b> In Spring Kafka 3.x, <code>send()</code> returns a <code>CompletableFuture</code>. In 2.x it was a <code>ListenableFuture</code> with <code>addCallback</code>. For "DB write + publish", use the <a href="/kafka/delivery-semantics/#outbox">outbox pattern</a>, not <code>@Transactional</code> around <code>kafka.send()</code>.</div>
+</div>
+
+<hr>
+
+<div id="consumer">
+  <h2>Consuming</h2>
+  <pre><code class="language-java">@Component
+public class BillingListener {
+
+    @KafkaListener(topics = "orders", groupId = "billing-service", concurrency = "3")
+    public void onOrder(@Payload OrderPlaced e,
+                        @Header(KafkaHeaders.RECEIVED_PARTITION) int partition,
+                        @Header(KafkaHeaders.OFFSET) long offset) {
+        billing.charge(e);                 // idempotent: dedupe on e.eventId()
+    }                                      // returns normally → offset committed (per ack-mode)
+
+    // manual acknowledgment (ack-mode: manual)
+    @KafkaListener(topics = "payments", groupId = "ledger")
+    public void onPayment(PaymentDone p, Acknowledgment ack) {
+        ledger.apply(p);
+        ack.acknowledge();
+    }
+
+    // batch listener for bulk DB writes
+    @KafkaListener(topics = "clicks", groupId = "clicks-sink", batch = "true")
+    public void onClicks(List&lt;Click&gt; clicks) {
+        repo.bulkInsert(clicks);
+    }
+}</code></pre>
+</div>
+
+<hr>
+
+<div id="errors">
+  <h2>Error handling</h2>
+  <h3>Blocking retries + DLT (DefaultErrorHandler)</h3>
+  <pre><code class="language-java">@Bean
+DefaultErrorHandler errorHandler(KafkaTemplate&lt;Object, Object&gt; template) {
+    var recoverer = new DeadLetterPublishingRecoverer(template);          // → orders.DLT, same partition
+    var backoff = new ExponentialBackOffWithMaxRetries(3);
+    backoff.setInitialInterval(1_000);
+    backoff.setMultiplier(2.0);
+    var handler = new DefaultErrorHandler(recoverer, backoff);
+    handler.addNotRetryableExceptions(ValidationException.class,          // straight to DLT
+                                      DeserializationException.class);
+    return handler;                                                        // Boot wires it into the container factory
+}</code></pre>
+  <h3>Non-blocking retries (@RetryableTopic)</h3>
+  <pre><code class="language-java">@RetryableTopic(
+    attempts = "4",                                          // 1 try + 3 retries
+    backoff = @Backoff(delay = 10_000, multiplier = 6.0),     // 10 s, 60 s, 6 min
+    exclude = { ValidationException.class },
+    dltStrategy = DltStrategy.FAIL_ON_ERROR)
+@KafkaListener(topics = "orders", groupId = "shipping")
+public void ship(OrderPaid e) { shipping.create(e); }
+
+@DltHandler
+public void dlt(OrderPaid e, @Header(KafkaHeaders.EXCEPTION_MESSAGE) String error) {
+    alerts.raise("shipping DLT", e.orderId(), error);
+}</code></pre>
+  <div class="warn-box"><b>Pitfall:</b> Total blocking retry time must stay well below <code>max.poll.interval.ms</code>. Otherwise the consumer is kicked out mid-retry, a rebalance starts, and the same record is retried by another consumer. Spring handles long back-offs by pausing and seeking, but keep retries short anyway.</div>
+</div>
+
+<hr>
+
+<div id="testing">
+  <h2>Testing</h2>
+  <pre><code class="language-java">@SpringBootTest
+@Testcontainers
+class BillingListenerIT {
+    @Container @ServiceConnection
+    static KafkaContainer kafka = new KafkaContainer("apache/kafka:4.1.0");   // org.testcontainers.kafka
+
+    @Autowired KafkaTemplate&lt;String, OrderPlaced&gt; template;
+    @Autowired LedgerRepository ledger;
+
+    @Test
+    void chargesOnceEvenIfDeliveredTwice() {
+        var e = new OrderPlaced("evt-1", "order-991", new BigDecimal("49.90"));
+        template.send("orders", e.orderId(), e);
+        template.send("orders", e.orderId(), e);                                 // simulate redelivery
+
+        await().atMost(Duration.ofSeconds(10))
+               .untilAsserted(() -&gt; assertThat(ledger.countByOrderId("order-991")).isEqualTo(1));
+    }
+}</code></pre>
+  <ul>
+    <li>Test the <b>unhappy paths</b>: the same event delivered twice (idempotency), a poison message (goes to the DLT), and a downstream timeout (retries, then the DLT).</li>
+    <li>Use Awaitility to wait for async results instead of <code>Thread.sleep</code>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">How does <code>@KafkaListener</code> work internally?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a <code>ConcurrentMessageListenerContainer</code> creates N <code>KafkaConsumer</code>s (concurrency), each on its own thread running the poll loop, invoking your method per record (or batch), then committing per the ack mode.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">What happens by default when a listener throws?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> <code>DefaultErrorHandler</code> retries the record 9 more times (10 attempts, no delay), then logs it and skips it; configure a DLT recoverer so it is not lost.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">How do you handle JSON that cannot be deserialized?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> wrap the real deserializer in <code>ErrorHandlingDeserializer</code>; the failure is passed to the error handler, marked non-retryable, and published to the DLT with the raw bytes.</p>
+  </div></details>
+
+  <h3>Senior</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">@RetryableTopic vs DefaultErrorHandler: which one and when?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> DefaultErrorHandler (blocking) when per-key order matters or outages are short; @RetryableTopic (non-blocking) when throughput matters more than order and failures can take minutes to clear.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Concurrency is 10 but the topic has 4 partitions, and only 4 threads do work. Why?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> each partition goes to one consumer in a group; 6 consumers are idle. Add partitions or add in-consumer parallelism.</p>
+  </div></details>
+</div>

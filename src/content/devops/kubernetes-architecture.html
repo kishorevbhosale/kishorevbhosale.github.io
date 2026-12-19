@@ -1,0 +1,296 @@
+---
+title: "Kubernetes Architecture Explained – Control Plane, Nodes, etcd, kubectl apply Flow"
+description: "Kubernetes from zero: why it exists, cluster architecture, API server, etcd, scheduler, controller manager, kubelet, kube-proxy, the reconciliation loop, what happens on kubectl apply, YAML structure, namespaces, labels and interview questions."
+heading: "Kubernetes Architecture"
+nav: "K8s Architecture"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>Kubernetes (K8s)</b> runs containers across many machines and keeps them in the state you asked for: it schedules, heals, scales, load-balances and rolls out updates.</li>
+    <li>A <b>cluster</b> = <b>control plane</b> (the brain) + <b>worker nodes</b> (the muscle, where pods run).</li>
+    <li>Control plane: <b>kube-apiserver</b> (front door, the only component that talks to etcd), <b>etcd</b> (key-value database of all cluster state), <b>kube-scheduler</b> (picks a node for each new pod), <b>kube-controller-manager</b> (control loops that fix differences), <b>cloud-controller-manager</b> (load balancers, volumes, nodes in the cloud).</li>
+    <li>Every node: <b>kubelet</b> (agent that starts pods and reports health), <b>kube-proxy</b> (Service networking rules), <b>container runtime</b> (containerd / CRI-O).</li>
+    <li>Kubernetes is <b>declarative</b>: you write the <i>desired state</i> in YAML; controllers run a loop <b>observe → compare → act</b> forever. This is called <b>reconciliation</b>.</li>
+    <li>Every object has <code>apiVersion</code>, <code>kind</code>, <code>metadata</code> and <code>spec</code> (desired); Kubernetes fills in <code>status</code> (actual).</li>
+    <li><b>Labels</b> are key-value tags; <b>selectors</b> find objects by label. This is how Services find pods and Deployments own pods.</li>
+    <li><b>Namespaces</b> split one cluster into virtual sections (per team or environment) for names, RBAC and quotas.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="why-kubernetes">
+  <h2>Why Kubernetes?</h2>
+  <p><b>One line:</b> Docker runs containers on one machine. Kubernetes runs thousands of containers on hundreds of machines and keeps them healthy without humans watching.</p>
+  <table>
+    <thead><tr><th>Problem with plain Docker at scale</th><th>What Kubernetes does</th></tr></thead>
+    <tbody>
+      <tr><td>Which server should this container run on?</td><td><b>Scheduling</b>: places pods on nodes with enough CPU and memory</td></tr>
+      <tr><td>A container or a server dies at 3 AM</td><td><b>Self-healing</b>: restarts containers, reschedules pods from dead nodes</td></tr>
+      <tr><td>Traffic doubles on Black Friday</td><td><b>Autoscaling</b>: more pods (HPA) and more nodes (cluster autoscaler)</td></tr>
+      <tr><td>Containers get new IPs all the time</td><td><b>Service discovery and load balancing</b>: one stable name and IP</td></tr>
+      <tr><td>Deploying a new version without downtime</td><td><b>Rolling updates and rollbacks</b></td></tr>
+      <tr><td>Passwords and config per environment</td><td><b>ConfigMaps and Secrets</b></td></tr>
+      <tr><td>Disks that follow the app</td><td><b>Persistent volumes</b></td></tr>
+    </tbody>
+  </table>
+  <p><b>Analogy:</b> Kubernetes is an airport control tower. Pilots (you) file flight plans (YAML). The tower (control plane) decides runways and gates (nodes), ground crews (kubelets) do the work, and if a plane breaks, the tower reassigns another one automatically.</p>
+</div>
+
+<hr>
+
+<div id="cluster-architecture">
+  <h2>Cluster architecture</h2>
+  <img src="/images/devops/k8s-cluster-architecture.svg" alt="Kubernetes cluster: control plane with API server, etcd, scheduler, controller manager and cloud controller manager; worker nodes with kubelet, kube-proxy and pods">
+  <p><small>Image: <a href="https://kubernetes.io/docs/concepts/architecture/" rel="noopener">kubernetes.io</a>, CC BY 4.0.</small></p>
+  <div class="diagram-box">
+    <div class="diagram-label">The same picture, with who talks to whom</div>
+    <pre>   kubectl / CI / Argo CD
+            │ HTTPS (REST, authn + authz + admission)
+            ▼
+  ┌──────────────────────── CONTROL PLANE ─────────────────────────┐
+  │                  ┌──────────────────┐        ┌──────────┐      │
+  │                  │  kube-apiserver  │◄──────►│   etcd   │      │
+  │                  └──▲─────▲─────▲───┘        │ (state)  │      │
+  │   watch / update    │     │     │            └──────────┘      │
+  │  ┌──────────────┐   │  ┌──┴─────────────┐  ┌─┴──────────────┐  │
+  │  │ scheduler    │───┘  │ controller-    │  │ cloud-control- │──┼──► cloud API
+  │  │ (pick node)  │      │ manager (loops)│  │ ler-manager    │  │   (LB, disks)
+  │  └──────────────┘      └────────────────┘  └────────────────┘  │
+  └───────────────────────────────▲────────────────────────────────┘
+                                  │ watch pods for my node, report status
+         ┌────────────────────────┼──────────────────────────┐
+  ┌──────┴────── NODE 1 ───────┐  │  ┌──────────── NODE 2 ───┴────┐
+  │ kubelet ─► containerd      │  │  │ kubelet ─► containerd      │
+  │ kube-proxy (iptables/IPVS) │     │ kube-proxy                 │
+  │ [pod] [pod] [pod]          │     │ [pod] [pod]                │
+  └────────────────────────────┘     └────────────────────────────┘</pre>
+  </div>
+</div>
+
+<hr>
+
+<div id="control-plane">
+  <h2>Control plane components</h2>
+  <table>
+    <thead><tr><th>Component</th><th>Job, in one line</th><th>Remember</th></tr></thead>
+    <tbody>
+      <tr><td><b>kube-apiserver</b></td><td>The front door: every request (kubectl, controllers, kubelets) goes through it</td><td>Authenticates, authorises (RBAC), runs admission checks, validates and stores objects in etcd. Stateless, scales horizontally.</td></tr>
+      <tr><td><b>etcd</b></td><td>Distributed key-value store holding the entire cluster state</td><td>Uses the Raft consensus algorithm; run 3 or 5 members (odd number for quorum). <b>Back it up</b>: lose etcd, lose the cluster.</td></tr>
+      <tr><td><b>kube-scheduler</b></td><td>Chooses a node for each new pod</td><td>Two phases: <b>filter</b> (nodes with enough resources, matching taints/affinity) then <b>score</b> (best fit). It only writes <code>nodeName</code>; it does not start the pod.</td></tr>
+      <tr><td><b>kube-controller-manager</b></td><td>Runs the built-in control loops</td><td>Deployment, ReplicaSet, Node, Job, EndpointSlice, ServiceAccount controllers, and more.</td></tr>
+      <tr><td><b>cloud-controller-manager</b></td><td>Talks to the cloud provider</td><td>Creates cloud load balancers for <code>type: LoadBalancer</code>, manages node lifecycle and routes.</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Key fact interviewers love:</b> only the API server talks to etcd. Everything else, including the scheduler and kubelets, watches and updates objects through the API server.</div>
+</div>
+
+<hr>
+
+<div id="node-components">
+  <h2>Node components and add-ons</h2>
+  <table>
+    <thead><tr><th>Component</th><th>Job</th></tr></thead>
+    <tbody>
+      <tr><td><b>kubelet</b></td><td>Agent on every node. Watches for pods assigned to its node, asks the runtime to start containers, runs probes, reports status back.</td></tr>
+      <tr><td><b>Container runtime</b></td><td>containerd or CRI-O, via the Container Runtime Interface (CRI). Docker Engine support (dockershim) was removed in v1.24, but Docker-built images still run fine.</td></tr>
+      <tr><td><b>kube-proxy</b></td><td>Programs iptables/IPVS rules so traffic to a Service IP reaches a healthy pod. Some CNIs (Cilium) replace it with eBPF.</td></tr>
+      <tr><td><b>CNI plugin</b></td><td>Gives every pod an IP and connects pods across nodes (AWS VPC CNI, Calico, Cilium, GKE Dataplane V2).</td></tr>
+      <tr><td><b>CoreDNS</b></td><td>Cluster DNS: <code>orders.prod.svc.cluster.local</code> resolves to the Service IP.</td></tr>
+      <tr><td><b>metrics-server</b></td><td>CPU and memory usage for <code>kubectl top</code> and the HPA.</td></tr>
+      <tr><td><b>Ingress controller</b></td><td>NGINX, AWS Load Balancer Controller, GKE Ingress: turns Ingress rules into a real load balancer.</td></tr>
+    </tbody>
+  </table>
+  <img src="/images/devops/k8s-components-of-kubernetes.svg" alt="Components of Kubernetes: API server, cloud controller manager, controller manager, etcd, kubelet, kube-proxy and scheduler">
+  <p><small>Image: <a href="https://kubernetes.io/docs/concepts/overview/components/" rel="noopener">kubernetes.io</a>, CC BY 4.0.</small></p>
+</div>
+
+<hr>
+
+<div id="reconciliation">
+  <h2>Declarative model and the reconciliation loop</h2>
+  <p><b>One line:</b> you tell Kubernetes <i>what</i> you want ("3 replicas of orders:1.4"), not <i>how</i> to do it. Controllers keep comparing what you want with what exists and fix the difference, forever.</p>
+  <div class="diagram-box">
+    <div class="diagram-label">Every controller runs this loop</div>
+    <pre>        ┌──────────────────────────────────────────────┐
+        │                                              │
+        ▼                                              │
+   ┌─────────┐      ┌─────────────────────┐       ┌────┴────┐
+   │ OBSERVE │ ───► │ COMPARE             │ ────► │   ACT   │
+   │ actual  │      │ desired: 3 replicas │       │ create  │
+   │ state   │      │ actual:  2 running  │       │ 1 pod   │
+   └─────────┘      └─────────────────────┘       └─────────┘
+   A node dies at 3 AM ─► actual = 2 ─► controller creates a pod ─► scheduler places it ─► 3 again</pre>
+  </div>
+  <table>
+    <thead><tr><th>Imperative</th><th>Declarative</th></tr></thead>
+    <tbody>
+      <tr><td><code>kubectl run</code>, <code>kubectl create</code>, <code>kubectl scale</code></td><td><code>kubectl apply -f deploy.yaml</code></td></tr>
+      <tr><td>"Do this step now"</td><td>"Make it look like this file"</td></tr>
+      <tr><td>Fine for quick tests and debugging</td><td>Production: files in Git, reviewed, repeatable (the basis of GitOps)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="apply-flow">
+  <h2>What happens when you run kubectl apply</h2>
+  <p>This is one of the most common senior interview questions. Learn this sequence.</p>
+  <div class="diagram-box">
+    <div class="diagram-label">kubectl apply -f deployment.yaml (replicas: 3)</div>
+    <pre>  1. kubectl ──HTTPS──► API server
+  2. API server: AUTHENTICATE (who are you? cert, token, IAM)
+                 AUTHORIZE    (RBAC: may you create deployments here?)
+                 ADMISSION    (mutating: add defaults/sidecars; validating: policies)
+                 VALIDATE + store Deployment in etcd
+  3. Deployment controller (watching) ──► creates a ReplicaSet
+  4. ReplicaSet controller            ──► creates 3 Pod objects (no node yet: "Pending")
+  5. Scheduler (watching unscheduled pods) ──► filter + score ──► writes nodeName on each pod
+  6. kubelet on that node (watching its pods):
+        pull image ──► create pod sandbox + network (CNI gives an IP)
+        ──► start containers via containerd ──► run startup/readiness probes
+  7. kubelet reports status "Running / Ready" ──► API server ──► etcd
+  8. EndpointSlice controller adds the ready pod IPs to the Service ──► kube-proxy updates rules
+  9. Traffic now reaches the new pods</pre>
+  </div>
+  <div class="tip-box"><b>Staff-level angle:</b> each step is a separate component that only <i>watches</i> the API server and does its own small job. Nothing calls anything else directly. That loose coupling is why Kubernetes survives partial failures, and also why debugging means asking "which step stopped?" (no ReplicaSet? pod stuck Pending? image pull failing? not Ready?).</div>
+</div>
+
+<hr>
+
+<div id="objects-yaml">
+  <h2>Kubernetes objects and YAML structure</h2>
+  <pre><code class="language-yaml">apiVersion: apps/v1          # API group/version of this kind
+kind: Deployment             # what type of object
+metadata:
+  name: orders               # unique within the namespace
+  namespace: prod
+  labels: { app: orders, team: payments }
+  annotations: { owner: "payments-team@example.com" }
+spec:                        # DESIRED state (you write this)
+  replicas: 3
+  selector:
+    matchLabels: { app: orders }
+  template:
+    metadata:
+      labels: { app: orders }
+    spec:
+      containers:
+        - name: orders
+          image: 123456789012.dkr.ecr.ap-south-1.amazonaws.com/orders:1.4.2
+          ports: [{ containerPort: 8080 }]
+# status:                    # ACTUAL state (Kubernetes writes this)
+#   readyReplicas: 3</code></pre>
+  <ul>
+    <li><b>Labels</b> are for selecting and grouping (<code>app</code>, <code>env</code>, <code>team</code>, <code>version</code>). <b>Annotations</b> are for non-identifying metadata used by tools (owner, Git SHA, ingress settings).</li>
+    <li><code>kubectl explain deployment.spec.strategy</code> shows the documentation for any field, right in the terminal.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="labels-namespaces">
+  <h2>Labels, selectors and namespaces</h2>
+  <img src="/images/devops/k8s-labels-selectors.svg" class="img-narrow" alt="A Service with selector app=A routes to pods labelled app: A, which are owned by a ReplicaSet inside a Deployment">
+  <p><small>Image: <a href="https://kubernetes.io/docs/tutorials/kubernetes-basics/expose/expose-intro/" rel="noopener">kubernetes.io</a>, CC BY 4.0.</small></p>
+  <ul>
+    <li>The Service with <code>selector: app=A</code> sends traffic to every ready pod labelled <code>app: A</code>, wherever it runs. The pod labelled <code>app: B</code> is ignored.</li>
+    <li>The Deployment owns a ReplicaSet, which owns pods with matching labels.</li>
+  </ul>
+  <h3>Namespaces</h3>
+  <ul>
+    <li>Virtual clusters inside one cluster: names must be unique per namespace; RBAC, ResourceQuotas, LimitRanges and NetworkPolicies are applied per namespace.</li>
+    <li>Built-in: <code>default</code>, <code>kube-system</code> (cluster components), <code>kube-public</code>, <code>kube-node-lease</code> (node heartbeats).</li>
+    <li>Common patterns: one namespace per team or per service, and separate <b>clusters</b> for prod vs non-prod.</li>
+    <li>Namespaces are <b>not</b> a security boundary by themselves: add RBAC, NetworkPolicies and quotas.</li>
+    <li>Not everything is namespaced: Nodes, PersistentVolumes, StorageClasses, ClusterRoles and Namespaces themselves are cluster-scoped.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="ways-to-run">
+  <h2>Ways to run Kubernetes</h2>
+  <table>
+    <thead><tr><th>Option</th><th>Examples</th><th>Who runs the control plane</th><th>Use for</th></tr></thead>
+    <tbody>
+      <tr><td><b>Local</b></td><td>kind, minikube, k3d, Docker Desktop</td><td>You, on a laptop</td><td>Learning, testing manifests, CI</td></tr>
+      <tr><td><b>Managed</b></td><td>EKS, GKE, AKS</td><td>Cloud provider (HA, patched, backed up)</td><td>Most production clusters</td></tr>
+      <tr><td><b>Self-managed</b></td><td>kubeadm, kOps, Rancher RKE2, OpenShift</td><td>Your team</td><td>On-premise, special compliance needs</td></tr>
+      <tr><td><b>Lightweight</b></td><td>k3s, MicroK8s</td><td>You</td><td>Edge, IoT, small servers</td></tr>
+    </tbody>
+  </table>
+  <p>In a managed cluster you never see the control plane machines; you get an API endpoint. You still own nodes (unless you use GKE Autopilot or EKS Auto Mode / Fargate), add-ons, upgrades, security and everything you deploy.</p>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is <b>Kubernetes</b> and why do we need it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> an open-source container orchestrator that schedules, heals, scales and updates containerised apps across a cluster of machines, based on a desired state you declare.</p>
+    <p><b>What they look for:</b> concrete problems it solves (self-healing, scaling, rolling updates, service discovery).</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Explain the <b>Kubernetes architecture</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a control plane (API server, etcd, scheduler, controller manager, cloud controller manager) manages worker nodes, each running kubelet, kube-proxy and a container runtime, where pods run.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What is <b>etcd</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a consistent, distributed key-value store that holds all cluster data; it uses Raft, so it needs a majority (quorum) of members, which is why clusters run 3 or 5 members.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">What does the <b>kubelet</b> do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the node agent: it watches the API server for pods assigned to its node, starts their containers through the runtime, runs probes and reports pod and node status.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">What is a <b>namespace</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a logical partition of a cluster for naming, access control and resource quotas, for example one per team or environment.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">How does the <b>scheduler</b> decide where to put a pod?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> it filters out nodes that cannot run the pod (not enough requested CPU/memory, taints, node selectors, affinity, volume zone), then scores the rest (spreading, resource balance, affinity preferences) and binds the pod to the best node.</p>
+    <p>It uses <b>requests</b>, not actual usage. A node can be "full" while idle if requests are too high.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">What is the <b>reconciliation loop</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> controllers continuously compare desired state (spec) with actual state (status) and take actions to make them match; this is how Kubernetes self-heals.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">Labels vs annotations?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> labels identify and select objects (selectors use them); annotations store extra metadata for tools and humans and cannot be used in selectors.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Walk me through <b>everything that happens</b> when you run <code>kubectl apply</code> for a Deployment.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> API server authenticates, authorises, admits and stores it in etcd; the Deployment controller creates a ReplicaSet; the ReplicaSet controller creates pods; the scheduler binds them to nodes; kubelets pull images and start containers; once ready, the pods are added to Service endpoints.</p>
+    <p><b>What they look for:</b> the order, and that components communicate only through the API server.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">The <b>control plane goes down</b>. Do running apps stop?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> no. Running pods keep running and serving traffic, because kubelets and kube-proxy rules keep working. But nothing new happens: no scheduling, no self-healing, no scaling, no deploys, and kubectl does not work.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">Why does etcd need an <b>odd number</b> of members?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Raft needs a majority to accept writes. 3 members tolerate 1 failure, 5 tolerate 2; 4 members also tolerate only 1, so an even number adds cost without adding fault tolerance.</p>
+  </div></details>
+
+  <h3>Staff / design</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text"><b>One big shared cluster</b> or many small clusters?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> it depends on isolation, blast radius and operational cost. Typical answer: separate prod and non-prod clusters (and per region), shared by many teams using namespaces, RBAC, quotas and NetworkPolicies; dedicated clusters only for strict compliance or noisy workloads.</p>
+    <ul><li>Few clusters: cheaper, easier to upgrade, but a bad change has a larger blast radius.</li><li>Many clusters: strong isolation, but upgrades, add-ons and policies must be automated (fleet management, GitOps).</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">13</span><span class="qa-q-text">Managed Kubernetes (EKS/GKE) or <b>self-managed</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> managed by default: the provider runs a highly available, patched, backed-up control plane for about $0.10 per hour, which is far cheaper than an engineer's time. Self-manage only for on-premise, air-gapped or special compliance needs.</p>
+  </div></details>
+</div>

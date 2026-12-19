@@ -1,0 +1,130 @@
+---
+title: "Kafka Schema Registry – Avro, Protobuf, Compatibility Modes"
+description: "Schema Registry explained simply: why schemas matter, JSON vs Avro vs Protobuf, how schema IDs travel in messages, backward/forward/full compatibility, safe schema evolution rules and data contracts — with interview questions."
+heading: "Schema Registry & Schema Evolution"
+nav: "Schema Registry"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Kafka stores bytes; it does not check what is inside. <b>Schema Registry</b> is a separate service that stores versioned schemas and enforces compatibility rules.</li>
+    <li>Producers register a schema and get an <b>ID</b>; each message carries <code>magic byte + schema ID + payload</code>, not the whole schema.</li>
+    <li>Formats: <b>Avro</b> (compact, great evolution, common with Kafka), <b>Protobuf</b> (popular with gRPC teams), <b>JSON Schema</b> (readable, bigger).</li>
+    <li><b>Subject</b> = the name a schema is registered under; default <code>&lt;topic&gt;-value</code> (TopicNameStrategy).</li>
+    <li><b>BACKWARD</b> (default): new schema can read old data; upgrade consumers first. <b>FORWARD</b>: old schema can read new data; upgrade producers first. <b>FULL</b>: both.</li>
+    <li>Safe evolution: add fields <b>with defaults</b>, remove only optional fields, never rename, never change types, never reuse field numbers (Protobuf).</li>
+    <li>Breaking change? Create a new topic version (<code>orders.v2</code>) and migrate consumers.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="why">
+  <h2>Why schemas matter</h2>
+  <p>Without schemas, one producer renames <code>amount</code> to <code>totalAmount</code> and ten consumer teams break at 2 a.m. The topic is a public API between teams. The schema is its contract.</p>
+  <p><b>In simple words:</b> A schema is like the agreed format of a railway ticket. If the ticket office changes the format, every ticket checker must still be able to read it. The registry is the official who checks every new format before it is printed.</p>
+  <table>
+    <thead><tr><th></th><th>JSON (no schema)</th><th>JSON Schema</th><th>Avro</th><th>Protobuf</th></tr></thead>
+    <tbody>
+      <tr><td>Size</td><td>Large (field names repeated)</td><td>Large</td><td>Small (binary, no names)</td><td>Small</td></tr>
+      <tr><td>Contract enforced</td><td>No</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
+      <tr><td>Evolution</td><td>Hope</td><td>OK</td><td>Excellent (defaults)</td><td>Excellent (field numbers)</td></tr>
+      <tr><td>Human readable</td><td>Yes</td><td>Yes</td><td>No (needs tooling)</td><td>No</td></tr>
+      <tr><td>Typical with</td><td>Prototypes</td><td>Web teams</td><td>Kafka, data platforms</td><td>gRPC shops</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="how">
+  <h2>How it works</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/sr-flow.svg" alt="Producer registers schema and gets id 17; messages carry the id; the consumer fetches schema 17 once, caches it and deserializes">
+    <figcaption><strong>Only a 5-byte prefix travels with each message.</strong> Schemas are fetched once and cached by both sides.</figcaption>
+  </figure>
+  <pre><code class="language-json">{
+  "type": "record",
+  "name": "OrderPlaced",
+  "namespace": "com.acme.orders",
+  "fields": [
+    {"name": "orderId",  "type": "string"},
+    {"name": "amount",   "type": {"type": "bytes", "logicalType": "decimal", "precision": 12, "scale": 2}},
+    {"name": "currency", "type": "string", "default": "INR"},
+    {"name": "coupon",   "type": ["null", "string"], "default": null}
+  ]
+}</code></pre>
+  <pre><code class="language-properties"># producer
+value.serializer=io.confluent.kafka.serializers.KafkaAvroSerializer
+schema.registry.url=https://schema-registry:8081
+auto.register.schemas=false          # in prod, register via CI, not at runtime
+use.latest.version=true
+
+# consumer
+value.deserializer=io.confluent.kafka.serializers.KafkaAvroDeserializer
+specific.avro.reader=true</code></pre>
+</div>
+
+<hr>
+
+<div id="compatibility">
+  <h2>Compatibility modes</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/sr-compat.svg" alt="Table of BACKWARD, FORWARD, FULL and NONE compatibility modes with deploy order, safe changes and use cases">
+    <figcaption><strong>The mode tells you which side to deploy first.</strong> BACKWARD → consumers first. FORWARD → producers first. FULL → either.</figcaption>
+  </figure>
+  <ul>
+    <li>Add the compatibility check to CI: the build fails if a schema change breaks the rule. Problems are caught at pull-request time, not in production.</li>
+    <li>For long retention or replays, use <b>*_TRANSITIVE</b> modes: consumers may read data written with any old version.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> "Adding a required field" is the classic breaking change. Old records don't have it, so new consumers fail to read them (BACKWARD broken). Always add fields with a default.</div>
+</div>
+
+<hr>
+
+<div id="data-contracts">
+  <h2>Data contracts (staff-level view)</h2>
+  <ul class="key-points">
+    <li><b>Schema</b> + <b>semantics</b> (what "amount" means, units, currency) + <b>quality rules</b> (amount &gt; 0) + <b>ownership</b> and SLA + <b>PII tags</b>.</li>
+    <li>The producer team owns the contract; consumer teams are subscribers. Breaking changes need a new major version and a deprecation window.</li>
+    <li>These contracts also feed AI: LLM agents and RAG over your event catalog need accurate field descriptions to generate correct queries.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is <b>Schema Registry</b> and why use it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a service that stores versioned schemas for topics and rejects incompatible changes, so producers cannot break consumers.</p>
+    <ul><li>Also shrinks messages: only a schema ID travels with each record.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Why Avro over JSON?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> smaller binary payloads, an enforced schema, and safe evolution with defaults.</p>
+    <ul><li>Trade-off: not human-readable; you need tooling to inspect messages.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">Backward vs forward compatibility?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> backward = new readers can read old data (upgrade consumers first); forward = old readers can read new data (upgrade producers first).</p>
+  </div></details>
+
+  <h3>Senior / Staff</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">You must rename a field used by 12 consumer teams. How?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> never rename in place; add the new field (with a default), dual-populate both, migrate consumers, then remove the old field once no one reads it.</p>
+    <ul><li>Use consumer-group and lineage data to know who still reads it.</li><li>If the semantics change, publish a new versioned topic instead.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Should producers auto-register schemas in production?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> no; register through CI/CD after a compatibility check, and set <code>auto.register.schemas=false</code> in production so a bad deploy cannot create a schema.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">Multiple event types in one topic: how with Schema Registry?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> use <code>RecordNameStrategy</code> or <code>TopicRecordNameStrategy</code> (subject per record type) or an Avro union, so that related events of one entity stay in one topic in order.</p>
+    <ul><li>Example: <code>OrderPlaced</code>, <code>OrderPaid</code>, <code>OrderShipped</code> in <code>orders</code>, keyed by orderId.</li></ul>
+  </div></details>
+</div>

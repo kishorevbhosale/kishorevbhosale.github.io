@@ -1,0 +1,146 @@
+---
+title: "Kafka System Design Interview Scenarios – Saga, Clickstream, Platform"
+description: "Kafka system design practice: a repeatable answer framework, order processing saga, clickstream analytics at 1M events/s, notification fan-out, ride location updates, a multi-team event platform and a RabbitMQ-to-Kafka migration — with key decisions and follow-up questions."
+heading: "Kafka System Design Scenarios"
+nav: "System Design Scenarios"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Use the same six steps every time: <b>why async → events and keys → topics and partitions → guarantees → failures → operations</b>.</li>
+    <li>The <b>key</b> is the unit of ordering: name it explicitly ("key = orderId so each order's events stay ordered").</li>
+    <li>State guarantees end to end: acks=all + idempotent producer, outbox for DB + event, idempotent consumers, DLT, replay.</li>
+    <li>Do the numbers: events/s × size → MB/s → partitions; retention × RF → storage.</li>
+    <li>Say what you would <b>not</b> put on Kafka (user-facing reads, request/reply) and why.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="framework">
+  <h2>The answer framework</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/sd-kafka-framework.svg" alt="Six steps: why async, events, topics, guarantees, failures, operate">
+    <figcaption><strong>Spend about 5 minutes per step in a 45-minute interview.</strong> Steps 4 and 5 are where senior and staff candidates separate from the rest.</figcaption>
+  </figure>
+</div>
+
+<hr>
+
+<div id="order-saga">
+  <h2>Scenario 1: E-commerce order processing (saga)</h2>
+  <p><b>Prompt:</b> "Design order placement across order, payment, inventory and shipping services. 2,000 orders/s at peak. No lost or double-charged orders."</p>
+  <figure class="diagram">
+    <img src="/images/kafka/sd-order-saga.svg" alt="Choreography saga: order.created to payment service, payment.done to inventory, stock.reserved to shipping; payment.failed triggers the order service to cancel">
+    <figcaption><strong>Each service owns its data and reacts to events.</strong> Failures trigger compensating actions, not distributed transactions.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Events:</b> <code>order.created</code>, <code>payment.done / payment.failed</code>, <code>stock.reserved / stock.failed</code>, <code>order.shipped</code>. Key = <code>orderId</code> on all of them.</li>
+    <li><b>Topics:</b> one per domain (<code>orders</code>, <code>payments</code>, <code>inventory</code>) with 12–24 partitions each; 2,000/s is small for Kafka, so partitions are sized for consumer parallelism.</li>
+    <li><b>Guarantees:</b> outbox in every service (no dual writes); idempotent consumers (eventId table); payment calls use <code>orderId</code> as the idempotency key with the provider.</li>
+    <li><b>Failures:</b> compensation (<code>payment.failed</code> → cancel the order; <code>stock.failed</code> → refund); a timeout job for orders stuck in PENDING; DLT + alert per service.</li>
+    <li><b>Read path:</b> order status API reads the order service DB (sync), not Kafka.</li>
+  </ul>
+  <p><b>Follow-ups:</b> "Choreography or orchestration?" (Orchestration, e.g. Temporal or an orchestrator service, once there are more than 4–5 steps or complex rules.) "How do you see where an order is stuck?" (Trace IDs in headers plus a saga state view built from the events.)</p>
+</div>
+
+<hr>
+
+<div id="clickstream">
+  <h2>Scenario 2: Clickstream analytics at 1M events/s</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/sd-clickstream.svg" alt="Web and mobile send batched events to a collector API, which produces to a 96-partition clicks topic; Flink computes sessions into an OLAP store; an S3 sink archives raw events to the lake">
+    <figcaption><strong>Throughput design:</strong> batch at the edge, compress, partition wide, and separate the real-time path from the archive path.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Numbers:</b> 1M × 1 KB = 1 GB/s ingress; zstd ≈ 4× → 250 MB/s on the wire; RF 3 → 750 MB/s replication; 7-day retention ≈ 150 TB compressed raw with RF → tiered storage.</li>
+    <li><b>Producer:</b> linger 20–50 ms, 256 KB batches, zstd; <code>acks=1</code> is acceptable if losing a few clicks in a broker crash is fine (state this trade-off!).</li>
+    <li><b>Key:</b> <code>userId</code> (sessionisation needs per-user order). Watch for bots creating hot keys and filter them at the collector.</li>
+    <li><b>Consumers:</b> Flink for sessions/aggregates → Pinot/ClickHouse (dashboards in seconds); an S3 sink for the lake (training data, backfills).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="notifications">
+  <h2>Scenario 3: Notification fan-out (email, SMS, push)</h2>
+  <ul>
+    <li><b>Flow:</b> domain events (<code>order.shipped</code>) → notification service decides channel and template from user preferences → per-channel topics (<code>notify.email</code>, <code>notify.sms</code>, <code>notify.push</code>) → channel workers call providers.</li>
+    <li><b>Why per-channel topics:</b> independent scaling and rate limits; an SMS provider outage doesn't block email.</li>
+    <li><b>Idempotency:</b> <code>notificationId</code> = hash(eventId + channel); providers get it as the idempotency key; a dedupe table prevents double SMS.</li>
+    <li><b>Priorities:</b> OTP and security alerts on a separate high-priority topic with dedicated consumers.</li>
+    <li><b>Retries:</b> non-blocking retry topics (order does not matter), then DLT; respect provider rate limits with pause/resume.</li>
+  </ul>
+  <p>See also the full <a href="/system-design/case-studies/notification-system/">notification system case study</a>.</p>
+</div>
+
+<hr>
+
+<div id="location">
+  <h2>Scenario 4: Ride-hailing driver locations</h2>
+  <ul>
+    <li><b>Load:</b> 500k drivers × 1 update every 4 s = 125k events/s, tiny payloads.</li>
+    <li><b>Key:</b> <code>driverId</code> (latest location per driver, ordered).</li>
+    <li><b>Topics:</b> <code>driver.locations</code> (short retention, 1–2 h, <code>acks=1</code> acceptable because the next update arrives in 4 s) and a compacted <code>driver.latest-location</code> for bootstrapping caches.</li>
+    <li><b>Consumers:</b> geo-index service (Redis GEO / H3 cells) for matching; ETA/ML features; an archive to the lake for analytics.</li>
+    <li><b>Staff point:</b> this is a "latest value wins" stream, so losing an update is cheap while latency matters. Choose settings accordingly, unlike payments.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="platform">
+  <h2>Scenario 5 (Staff): An event platform for 40 teams</h2>
+  <ul class="key-points">
+    <li><b>Self-service:</b> topics, ACLs, schemas and connectors via GitOps (Terraform/YAML in a repo) with review and automatic checks (naming, partitions, retention, PII flag, owner).</li>
+    <li><b>Contracts:</b> Schema Registry with BACKWARD_TRANSITIVE by default; CI compatibility checks; event catalog with owners, SLAs and sample payloads.</li>
+    <li><b>Paved road:</b> internal client libraries (Spring Boot starter, Python package) with safe defaults: idempotence, acks=all, tracing headers, ErrorHandlingDeserializer, DLT, metrics.</li>
+    <li><b>Multi-tenancy:</b> quotas per team, ACL prefixes per domain, separate clusters for very noisy or regulated workloads.</li>
+    <li><b>Observability:</b> lag, DLT and error dashboards per team; chargeback by bytes and storage.</li>
+    <li><b>Reliability:</b> 3 AZs, RF 3, min.insync 2; DR via MirrorMaker 2 for tier-1 topics; regular game days.</li>
+    <li><b>AI-ready:</b> governed event catalog and lake archive so AI teams can build RAG, features and agents on trusted events.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="migration">
+  <h2>Scenario 6 (Staff): Migrating from RabbitMQ (or a monolith) to Kafka</h2>
+  <ol>
+    <li><b>Why:</b> state the driver (replay, many consumers, throughput, stream processing). Don't migrate work queues that RabbitMQ serves well.</li>
+    <li><b>Bridge:</b> run both systems; a connector or bridge copies messages so consumers can move one at a time.</li>
+    <li><b>Strangler:</b> new consumers read from Kafka; producers switch last; verify with shadow reads and count reconciliation.</li>
+    <li><b>Semantics gaps:</b> RabbitMQ per-message ack, TTL, priority and routing keys need Kafka equivalents (retry topics, separate topics, header-based filtering).</li>
+    <li><b>Rollback plan</b> at every step, and success metrics (latency, incidents, cost).</li>
+  </ol>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Scenario questions to practise aloud</h2>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">Design a payment event pipeline where no payment may be lost or double-applied.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> outbox from the payment DB → Kafka (acks=all, RF 3, min.insync 2, idempotent producer) → consumers that apply ledger entries idempotently (eventId unique key) with blocking retries to keep per-account order.</p>
+    <ul><li>Key = accountId; DLT with paging alerts; daily reconciliation job comparing DB and ledger totals.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Design a system to detect fraud within 200 ms of a card swipe.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the authorization path stays synchronous (a model service with online features from Redis); Kafka + Flink keep those features fresh from transaction events and log every decision for monitoring and retraining.</p>
+    <ul><li>Don't put a Kafka round trip inside the 200 ms path.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">How would you rebuild a corrupted Elasticsearch index that is fed from Kafka?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> create a new index, start a new consumer group from earliest (or from a compacted topic / lake snapshot plus Kafka for the tail), then switch the alias when it has caught up.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">Design an inventory service that must never oversell during a flash sale.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the reservation decision is synchronous and atomic in the inventory DB (conditional decrement), and Kafka carries the resulting <code>stock.reserved</code> events to others; or partition by SKU so a single consumer serialises reservations per SKU.</p>
+    <ul><li>Per-SKU partitioning creates hot partitions for hot SKUs; consider sharded counters.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Design a streaming RAG platform for 10 product teams.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> shared CDC → document topics → embedding service (rate-limited, multi-model) → per-team indexes with ACL metadata, plus freshness SLOs, blue/green re-indexing and cost per team.</p>
+    <p>Details in <a href="/kafka/kafka-for-ai/#streaming-rag">Kafka for AI</a>.</p>
+  </div></details>
+</div>

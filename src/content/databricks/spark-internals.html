@@ -26,16 +26,11 @@ nav: "Spark Internals"
 
 <div id="architecture">
   <h2>Spark architecture</h2>
-  <pre><code class="language-text">          ┌──────────────── Driver ────────────────┐
-          │ SparkSession → Catalyst → DAG scheduler │
-          │ → Task scheduler → task results         │
-          └──────┬─────────────┬──────────────┬─────┘
-                 │ tasks       │              │
-        ┌────────▼───┐  ┌──────▼─────┐  ┌─────▼──────┐
-        │ Executor 1 │  │ Executor 2 │  │ Executor 3 │   one JVM per worker on Databricks
-        │ 4 cores =  │  │ 4 slots    │  │ 4 slots    │   slots = cores
-        │ 4 slots    │  │ cache      │  │ shuffle    │
-        └────────────┘  └────────────┘  └────────────┘</code></pre>
+  <figure class="diagram">
+    <img src="/images/databricks/spark-architecture.svg" alt="One Spark driver sending tasks to three executors, each with four task slots, cache and shuffle files">
+    <figcaption><strong>One boss, many workers.</strong> The driver plans the work and hands out tasks; each executor core runs one task at a time.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> The driver is a kitchen head chef who reads the recipe and splits it into small jobs; executors are cooks, and each cook has a fixed number of hands (cores). More cooks or more hands means more dishes at once.</p>
   <ul>
     <li><strong>SparkSession</strong> (<code>spark</code>) is pre-created in Databricks notebooks.</li>
     <li><strong>Cluster manager</strong> (Databricks' own) allocates executors.</li>
@@ -57,12 +52,21 @@ agg.write.mode("overwrite").saveAsTable("main.sales.cust_totals")      # ACTION 
     <li><strong>Stage 1:</strong> scan + filter + project + partial aggregation (map-side combine), then write shuffle files.</li>
     <li><strong>Stage 2:</strong> read shuffle blocks, final aggregation, write Delta files.</li>
   </ol>
+  <figure class="diagram">
+    <img src="/images/databricks/spark-job-stage-task.svg" alt="One write action creates a job with two stages: stage 1 has four scan tasks, a shuffle moves rows by key, and stage 2 aggregates and writes">
+    <figcaption><strong>Action → job → stages → tasks.</strong> Every shuffle cuts the job into a new stage; inside a stage, one task runs per partition.</figcaption>
+  </figure>
   <table>
     <thead><tr><th>Narrow (no shuffle)</th><th>Wide (shuffle → new stage)</th></tr></thead>
     <tbody>
       <tr><td><code>select</code>, <code>filter</code>, <code>withColumn</code>, <code>map</code>, <code>union</code>, <code>coalesce</code>, broadcast join</td><td><code>groupBy</code>, <code>join</code> (non-broadcast), <code>distinct</code>, <code>orderBy</code>, <code>repartition</code>, window functions with <code>partitionBy</code></td></tr>
     </tbody>
   </table>
+  <figure class="diagram">
+    <img src="/images/databricks/spark-narrow-wide.svg" alt="Narrow transformations map each input partition to one output partition; wide transformations need data from all partitions and cause a shuffle">
+    <figcaption><strong>Narrow stays local, wide shuffles.</strong> Wide transformations move data across the network, so they are where most Spark time and cost goes.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> Narrow is each student marking their own paper. Wide is collecting all papers and re-sorting them by surname: everyone has to pass paper around the room.</p>
   <div class="tip-box"><b>Why lazy?</b> Spark sees the whole pipeline before running it, so Catalyst can push filters into the scan, prune columns, reorder joins and fuse operators into one generated function. Laziness also means errors in a transformation surface only when an action runs — a frequent interview trick question.</div>
 </div>
 
@@ -77,6 +81,10 @@ agg.write.mode("overwrite").saveAsTable("main.sales.cust_totals")      # ACTION 
     <li><strong>Physical planning:</strong> generate candidate physical plans; the cost model (with table statistics) chooses join strategies and order.</li>
     <li><strong>Code generation:</strong> whole-stage codegen compiles a chain of operators into a single Java function (shown as <code>*(1)</code> in plans), or Photon executes it natively.</li>
   </ol>
+  <figure class="diagram">
+    <img src="/images/databricks/spark-catalyst.svg" alt="Catalyst pipeline: unresolved logical plan, analyzed plan, optimized logical plan, physical plan, and generated code, with common failure points">
+    <figcaption><strong>Four plans before any data moves.</strong> Errors about missing columns happen at analysis; slow queries are usually decided at the optimized and physical plan steps.</figcaption>
+  </figure>
   <pre><code class="language-python">df.explain("formatted")     # simple | extended | codegen | cost | formatted</code></pre>
   <p>What to look for in a plan: <code>PushedFilters</code> and <code>PartitionFilters</code> in the scan, <code>Exchange</code> (shuffle), <code>BroadcastExchange</code>, <code>SortMergeJoin</code> vs <code>BroadcastHashJoin</code>, <code>Photon</code> operators, and <code>AdaptiveSparkPlan isFinalPlan=true</code>.</p>
   <div class="warn-box"><b>Pitfall:</b> Python UDFs are opaque to Catalyst: no pushdown through them, row-by-row serialization between the JVM and Python, and no Photon. Prefer built-in functions; if you need Python, use a vectorized <code>pandas_udf</code> or Arrow-optimized UDFs.</div>
@@ -93,6 +101,10 @@ agg.write.mode("overwrite").saveAsTable("main.sales.cust_totals")      # ACTION 
     <li><strong>Skew join handling:</strong> splits a partition that is much larger than the median (default: 5× median and &gt; 256 MB) into sub-partitions and replicates the other side.</li>
     <li><strong>Dynamic partition pruning (DPP):</strong> uses filter results from a dimension table to skip partitions of the fact table at runtime.</li>
   </ul>
+  <figure class="diagram">
+    <img src="/images/databricks/spark-aqe.svg" alt="Adaptive Query Execution: coalescing tiny partitions, splitting a skewed partition, and switching a sort-merge join to a broadcast join at runtime">
+    <figcaption><strong>AQE re-plans using real sizes.</strong> After each shuffle it looks at the actual data and fixes the plan: merge tiny partitions, split huge ones, and pick a cheaper join.</figcaption>
+  </figure>
   <pre><code class="language-python">spark.conf.set("spark.sql.shuffle.partitions", "auto")          # Databricks: auto-optimized shuffle
 spark.conf.set("spark.sql.adaptive.skewJoin.enabled", "true")
 spark.conf.set("spark.sql.autoBroadcastJoinThreshold", 50 * 1024 * 1024)   # 50 MB</code></pre>
@@ -137,6 +149,11 @@ df.coalesce(8).write...                      # fewer output files, no shuffle (m
       <tr><td>Cartesian</td><td>Cross join of large sides</td><td>Avoid</td></tr>
     </tbody>
   </table>
+  <figure class="diagram">
+    <img src="/images/databricks/spark-joins.svg" alt="Broadcast hash join copies a small table to every executor so the big table is not shuffled; sort-merge join shuffles both big tables by key">
+    <figcaption><strong>Broadcast = copy the small side; sort-merge = shuffle both.</strong> Broadcast is fastest when one side is small; sort-merge is the safe default for two large tables.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> Broadcast is giving every worker a photocopy of the small phone book. Sort-merge is sorting two huge phone books by name and walking through them side by side.</p>
   <pre><code class="language-python">from pyspark.sql.functions import broadcast
 facts.join(broadcast(dim_country), "country_code")</code></pre>
   <pre><code class="language-sql">SELECT /*+ BROADCAST(d) */ f.*, d.country_name
@@ -160,6 +177,10 @@ FROM facts f JOIN dim_country d USING (country_code);</code></pre>
   </table>
   <p>Call <code>unpersist()</code> when done. Caching is not available for all APIs on serverless; on serverless, rely on the disk cache and result caching.</p>
   <h3>Executor memory layout</h3>
+  <figure class="diagram">
+    <img src="/images/databricks/spark-memory.svg" alt="Executor memory: overhead outside the heap, then reserved, user and unified memory inside the heap, with unified memory shared by execution and storage">
+    <figcaption><strong>Execution and cache share one pool.</strong> Shuffles, joins and sorts can push cached data out. When even that is not enough, Spark spills to disk or fails with out-of-memory.</figcaption>
+  </figure>
   <ul>
     <li><strong>Reserved</strong> (300 MB) + <strong>user memory</strong> (UDF objects, data structures) + <strong>unified memory</strong> (<code>spark.memory.fraction</code> 0.6 of heap).</li>
     <li>Unified memory is shared by <strong>execution</strong> (shuffles, joins, sorts, aggregations) and <strong>storage</strong> (cache, broadcast); execution can evict cached blocks.</li>

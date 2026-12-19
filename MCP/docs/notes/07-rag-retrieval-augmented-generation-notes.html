@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Module 07: RAG (Retrieval-Augmented Generation) — Interview Notes</title>
+<style>
+  @page { size: A4; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font: 10.5pt/1.4 -apple-system, "Segoe UI", Arial, sans-serif; color: #111; max-width: 190mm; margin: 0 auto; padding: 10mm; }
+  h1 { font-size: 18pt; margin: 0 0 2px; border-bottom: 3px solid #1d4ed8; padding-bottom: 4px; }
+  .sub { color: #555; font-size: 9pt; margin-bottom: 10px; }
+  h2 { font-size: 12.5pt; background: #1d4ed8; color: #fff; padding: 3px 8px; margin: 14px 0 6px; border-radius: 3px; break-after: avoid; }
+  .q { border: 1px solid #cbd5e1; border-left: 4px solid #1d4ed8; border-radius: 3px; padding: 4px 8px; margin: 6px 0; break-inside: avoid; }
+  .q h3 { font-size: 10.5pt; margin: 0 0 2px; color: #1e3a8a; }
+  .q h3 span { font-size: 8pt; color: #fff; background: #64748b; padding: 0 5px; border-radius: 8px; margin-left: 4px; font-weight: normal; }
+  ul { margin: 2px 0 2px 16px; padding: 0; }
+  li { margin: 1px 0; }
+  .fu { font-size: 9.5pt; color: #7c2d12; background: #fff7ed; padding: 2px 6px; border-radius: 3px; margin-top: 3px; }
+  code { background: #f1f5f9; padding: 0 3px; border-radius: 2px; font-size: 9.5pt; }
+  table { border-collapse: collapse; width: 100%; font-size: 9.5pt; margin: 4px 0; }
+  th, td { border: 1px solid #94a3b8; padding: 2px 6px; text-align: left; vertical-align: top; }
+  th { background: #e2e8f0; }
+  .cheat { page-break-before: always; }
+  .cols { columns: 2; column-gap: 14px; }
+  .cols li { break-inside: avoid; }
+  .box { border: 2px dashed #1d4ed8; padding: 6px 10px; border-radius: 4px; }
+  @media print { body { padding: 0; } h2 { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
+</style>
+</head>
+<body>
+
+<h1>Module 07: RAG (Retrieval-Augmented Generation) — Interview Notes</h1>
+<div class="sub">26 Q&amp;As grouped by topic · each answer = key points + one follow-up · cheat sheet on last page</div>
+
+<h2>A. Fundamentals &amp; when to use RAG</h2>
+
+<div class="q"><h3>Q1. What is RAG and why use it? <span>Basic</span></h3>
+<ul>
+  <li>Retrieve relevant docs at request time, put them in the prompt → grounded answer.</li>
+  <li>Solves: knowledge cutoff, private data, citations, fast updates (re-index, not retrain), per-user permissions.</li>
+  <li>Reduces hallucination, doesn't eliminate it.</li>
+  <li>E.g. HR bot: "26 weeks parental leave [HR-Policy-IN 4.2]" from the current policy.</li>
+</ul>
+<div class="fu">Follow-up: Wrong choice when? Need behaviour/format change (fine-tune) or material easily fits in context.</div></div>
+
+<div class="q"><h3>Q2. Basic RAG pipeline <span>Basic</span></h3>
+<ul>
+  <li><b>Offline:</b> ingest → parse → chunk → embed → store in vector (+ keyword) index with metadata.</li>
+  <li><b>Online:</b> question → embed → top-k retrieve → build prompt → LLM answers.</li>
+  <li><b>Production adds:</b> query rewriting, hybrid retrieval, reranking, ACL filters, citations, evals, caching.</li>
+</ul>
+<div class="fu">Follow-up: Biggest quality gain? Often parsing/chunking fixes + hybrid + reranking.</div></div>
+
+<div class="q"><h3>Q14. RAG vs long context vs fine-tuning <span>Intermediate</span></h3>
+<table>
+<tr><th>Option</th><th>Best for</th><th>Not for</th></tr>
+<tr><td>RAG</td><td>Large, changing, permissioned knowledge; citations; cheap per request</td><td>Behaviour/format change</td></tr>
+<tr><td>Long context</td><td>Few docs needing whole-doc reasoning; no retrieval misses</td><td>Big corpora; higher token cost</td></tr>
+<tr><td>Fine-tuning</td><td>Behaviour, format, tone, domain skill, smaller/cheaper model</td><td>Frequently changing facts</td></tr>
+</table>
+<ul><li>Combine: fine-tuned model + RAG; RAG picks docs, long context reasons over them.</li></ul>
+<div class="fu">Follow-up: Do bigger windows kill RAG? No – cost, latency, permissions, corpora beyond any window.</div></div>
+
+<h2>B. Chunking &amp; indexing</h2>
+
+<div class="q"><h3>Q3. Why chunk, and how to pick size? <span>Basic</span></h3>
+<ul>
+  <li>Embedder token limits; one vector can't represent a long doc; LLM context is limited &amp; costly.</li>
+  <li>Small = precise, little context. Large = more context, blurrier embeddings, more tokens.</li>
+  <li>Start <b>300–800 tokens, 10–20% overlap</b>, respect structure, tune on eval set. Parent-child: match small, return big.</li>
+</ul>
+<div class="fu">Follow-up: Tables? Keep table (or row group) intact with header, as Markdown/HTML.</div></div>
+
+<div class="q"><h3>Q7. Chunking strategies compared <span>Intermediate</span></h3>
+<table>
+<tr><th>Strategy</th><th>Notes</th></tr>
+<tr><td>Fixed</td><td>Simplest; breaks sentences/sections</td></tr>
+<tr><td>Recursive</td><td>Paragraph → sentence → word; good default</td></tr>
+<tr><td>Structure-aware</td><td>Headings/sections/functions/tables + section-path metadata; best for structured docs</td></tr>
+<tr><td>Semantic</td><td>Split where neighbouring-sentence similarity drops; extra compute, gains vary</td></tr>
+<tr><td>Parent-child</td><td>Index small children, return parent; precise match + rich context</td></tr>
+</table>
+<ul><li>Choose per content type; validate with recall@k.</li></ul>
+<div class="fu">Follow-up: Overlap buys? Boundary content in two chunks → split answers stay retrievable; costs storage.</div></div>
+
+<div class="q"><h3>Q15. Contextual retrieval – when worth the cost? <span>Advanced</span></h3>
+<ul>
+  <li>Prepend situating context (doc title, section, LLM-written sentence) to each chunk before embedding <i>and</i> BM25. Fixes ambiguous chunks ("The limit is 1 year").</li>
+  <li>Anthropic reported large drop in retrieval failures, esp. with BM25 + reranking.</li>
+  <li><b>Cost:</b> one LLM call/chunk at index time; prompt-cache the doc; redo only changed docs. Cheap first step: heading-path prefix (no LLM).</li>
+</ul>
+<div class="fu">Follow-up: Rollout? A/B on golden set with recall@20; blue/green re-index.</div></div>
+
+<h2>C. Query-side &amp; retrieval</h2>
+
+<div class="q"><h3>Q8. Hybrid search &amp; why it matters <span>Intermediate</span></h3>
+<ul>
+  <li>BM25 + dense in parallel; fuse with <b>RRF</b>: sum of <code>1/(60 + rank)</code>. Fused top-50 → reranker.</li>
+  <li>BM25 = exact terms (codes, names, acronyms); dense = paraphrases.</li>
+  <li>E.g. "ERR-4031 upload": BM25 finds code; dense finds "large upload fails".</li>
+</ul>
+<div class="fu">Follow-up: RRF vs weighted? RRF needs no normalization, robust; weighted can win after tuning.</div></div>
+
+<div class="q"><h3>Q4. Reranker – what and why <span>Basic</span></h3>
+<ul>
+  <li><b>Cross-encoder</b>: scores (query, chunk) jointly with full attention; more accurate than bi-encoder similarity but too slow for whole corpus.</li>
+  <li>Reorders top 20–100 → send fewer, better chunks: better answers, lower cost.</li>
+  <li>E.g. Cohere Rerank, bge-reranker, ms-marco cross-encoders.</li>
+</ul>
+<div class="fu">Follow-up: Latency? Tens–few hundred ms for 50 candidates; fall back to fused order on timeout.</div></div>
+
+<div class="q"><h3>Q9. HyDE – what and when <span>Intermediate</span></h3>
+<ul>
+  <li>LLM writes a hypothetical answer → embed it → retrieve similar docs (answers resemble docs more than short queries do).</li>
+  <li>Helps vague/short queries, domains without labelled data.</li>
+  <li>Risks: extra LLM call; wrong terminology misleads. Enable only if evals show gain.</li>
+</ul>
+<div class="fu">Follow-up: Alternatives? Multi-query generation; index-time doc expansion (likely questions per chunk).</div></div>
+
+<div class="q"><h3>Q10. Follow-ups in chat-based RAG <span>Intermediate</span></h3>
+<ul>
+  <li><b>Query rewriting:</b> history + latest turn → standalone query. E.g. "and for the Pro plan?" → "refund policy for Pro plan subscriptions".</li>
+  <li>Keep memory separate from retrieval context; summarise long history; retrieve fresh each turn (optionally keep prior cited sources as candidates).</li>
+</ul>
+<div class="fu">Follow-up: Rewrite latency? Small fast model, skip on first turn, run parallel with ACL resolution.</div></div>
+
+<div class="q"><h3>Q24. Bot fine on FAQs, fails on "compare X and Y" / "how many" <span>Scenario</span></h3>
+<ul>
+  <li>Diagnose by intent: comparison = multi-doc/multi-hop; "how many" = aggregation (vector search can't).</li>
+  <li><b>Query routing</b> (classifier/LLM) → docs RAG, SQL/analytics tool, or decomposition.</li>
+  <li>Comparisons: sub-query per entity, retrieve each, comparison template. Aggregates: text-to-SQL/API tool (read-only, row limits).</li>
+  <li>Agentic RAG only for complex intents, with iteration caps; per-intent eval questions &amp; metrics.</li>
+</ul>
+<div class="fu">Follow-up: Evaluate router? As classifier – labelled intents, accuracy, confusion matrix + downstream answer quality.</div></div>
+
+<h2>D. Generation, citations &amp; advanced patterns</h2>
+
+<div class="q"><h3>Q18. Context assembly for 128k model – why not send 100 chunks? <span>Advanced</span></h3>
+<ul>
+  <li>Cost/latency linear in tokens; noisy long context hurts accuracy ("Lost in the Middle"); conflicting chunks confuse.</li>
+  <li><b>Design:</b> rerank, dedup, expand to parent, token budget (e.g. 3–6k), best first, IDs + dates, conflict-resolution instruction.</li>
+  <li>Measure faithfulness/correctness vs budget size.</li>
+</ul>
+<div class="fu">Follow-up: Send more when? Analytical tasks needing whole docs – send whole docs with prompt caching.</div></div>
+
+<div class="q"><h3>Q5. Making RAG say "I don't know" <span>Basic</span></h3>
+<ul>
+  <li><b>Prompt:</b> answer only from sources; exact abstain phrase.</li>
+  <li><b>Retrieval gate:</b> top reranker score below calibrated threshold → skip generation, abstain.</li>
+  <li>Eval with unanswerable questions; track abstention rate; log abstentions as content gaps.</li>
+</ul>
+<div class="fu">Follow-up: Why not prompt only? Model may still use parametric knowledge; score gate is deterministic.</div></div>
+
+<div class="q"><h3>Q6. Citations – what and how <span>Basic</span></h3>
+<ul>
+  <li>Label chunks <code>[S1]..[Sn]</code>; instruct citing after each sentence; map IDs → URL/page <b>server-side</b>.</li>
+  <li>Validate cited IDs exist; optionally check chunk supports the sentence.</li>
+  <li>Builds trust; enables debugging and audits.</li>
+</ul>
+<div class="fu">Follow-up: Fabricated citations? Yes – restrict to known IDs and validate.</div></div>
+
+<div class="q"><h3>Q16. Corrective RAG &amp; Self-RAG – cheap implementation <span>Advanced</span></h3>
+<ul>
+  <li><b>CRAG:</b> grade retrieved docs; if poor → rewrite / search elsewhere / abstain before generating.</li>
+  <li><b>Self-RAG:</b> model decides when to retrieve and critiques support (reflection tokens, trained).</li>
+  <li><b>Cheap version:</b> reranker threshold + one query-rewrite retry + abstain; post-generation faithfulness check for high stakes.</li>
+  <li>Trade-off: extra latency/calls vs fewer wrong answers.</li>
+</ul>
+<div class="fu">Follow-up: Post-check where? Only high-risk intents (legal, medical, financial).</div></div>
+
+<div class="q"><h3>Q17. When to use GraphRAG <span>Advanced</span></h3>
+<ul>
+  <li>Relationship questions across many docs (dependencies, ownership) or global sensemaking ("themes across 10k reports").</li>
+  <li>Build: LLM extracts entities/relations → clustering → community summaries; or graph DB via generated Cypher.</li>
+  <li>Costs: heavy indexing, graph upkeep on updates, extraction errors. Otherwise hybrid + rerank is simpler.</li>
+</ul>
+<div class="fu">Follow-up: Graph + vector? Vector finds entry entities/chunks → graph expands related facts → generate.</div></div>
+
+<h2>E. Security, access control &amp; multi-tenancy</h2>
+
+<div class="q"><h3>Q11. Document-level access control <span>Intermediate</span></h3>
+<ul>
+  <li>Ingest source ACLs into chunk metadata (groups/users/tenant/classification); resolve user's groups at request time (short cache).</li>
+  <li>Filter <b>inside retrieval</b> (pre-filter / filtered ANN) – never after generation or via prompt. LLM is not a security boundary.</li>
+  <li>Sync permission changes by event with an SLO; scope caches by permission set; optionally re-check top-k against source.</li>
+  <li>Test with canary docs + audit logs.</li>
+</ul>
+<div class="fu">Follow-up: Derived summaries/caches? Inherit strictest ACL of inputs.</div></div>
+
+<div class="q"><h3>Q23. Engineer saw salary info via assistant <span>Scenario</span></h3>
+<ul>
+  <li><b>Incident:</b> disable source/feature, preserve logs, assess exposure.</li>
+  <li><b>Causes:</b> HR docs ingested without ACLs; filter after retrieval/in prompt only; group-sync lag; shared semantic cache; summary not inheriting ACLs.</li>
+  <li><b>Fix:</b> ingest source ACLs; in-retrieval filter; permission-scoped caches; derived artifacts inherit ACL; re-check top-k for sensitive spaces; revocation SLO.</li>
+  <li><b>Prevent:</b> canary restricted docs + per-role tests, audit log of retrieved doc IDs per user, connector security review.</li>
+</ul>
+<div class="fu">Follow-up: Test ACLs continuously? Synthetic users in different groups probe canary docs in CI and hourly in prod.</div></div>
+
+<div class="q"><h3>Q25. Design multi-tenant RAG for B2B SaaS (3,000 customers) <span>Scenario</span></h3>
+<ul>
+  <li><b>Ingest:</b> upload API → object storage → Kafka → parse/chunk/embed workers; per-tenant quotas, rate limits, DLQ.</li>
+  <li><b>Storage:</b> shared index with mandatory partitioned <code>tenant_id</code> for small tenants; dedicated collections for large/regulated; encryption; regional residency.</li>
+  <li><b>Retrieval:</b> hybrid + rerank; tenant filter in repository layer + DB policy (RLS/namespaces); user ACLs within tenant.</li>
+  <li><b>Gen/Ops:</b> LLM gateway with per-tenant metering/templates/fallbacks; per-tenant evals for top customers; tenant-scoped caches; deletion API.</li>
+  <li>Scale: 3,000 × 5k docs × 20 chunks = 300M chunks → shard by tenant, quantize.</li>
+</ul>
+<div class="fu">Follow-up: Tenant deletes data? Delete by tenant_id across vectors, keyword index, object store, caches, traces/logs; report; backups age out.</div></div>
+
+<h2>F. Freshness, latency &amp; cost</h2>
+
+<div class="q"><h3>Q20. Freshness, updates &amp; deletes <span>Advanced</span></h3>
+<ul>
+  <li>CDC/webhooks/crawls → Kafka → re-parse/chunk. Content-hash diff → re-embed only changed chunks; delete stale by doc_id/version.</li>
+  <li>Permission-only change → update metadata, no re-embed.</li>
+  <li>Version + effective-date metadata; prefer newest. Freshness SLO via canary probe; invalidate caches by index version.</li>
+</ul>
+<div class="fu">Follow-up: Policy effective next month? Store <code>effective_date</code>; filter <code>&lt;= today</code> unless user asks about future.</div></div>
+
+<div class="q"><h3>Q22. Outdated answers on travel policy <span>Scenario</span></h3>
+<ul>
+  <li><b>Diagnose:</b> traces – old chunks retrieved? old + new both present?</li>
+  <li><b>Causes:</b> upsert without deleting old chunks; old PDFs in another space; no version metadata; stale cached answers.</li>
+  <li><b>Fix:</b> delete-by-doc_id on update, dedupe mirrored sources, <code>effective_date</code>/<code>version</code> + "current only" filter, dates in context + "prefer newest", index version in cache keys.</li>
+  <li><b>Prevent:</b> freshness canary, golden questions on recently changed policies.</li>
+</ul>
+<div class="fu">Follow-up: Find stale duplicates? Near-duplicate detection on chunk embeddings + title matching across sources.</div></div>
+
+<div class="q"><h3>Q21. Latency &amp; cost of a RAG request <span>Advanced</span></h3>
+<table>
+<tr><th>Stage</th><th>Typical</th></tr>
+<tr><td>Auth/ACL</td><td>10 ms</td></tr>
+<tr><td>Query rewrite</td><td>200–400 ms</td></tr>
+<tr><td>Embed / hybrid retrieve</td><td>20 ms / 40 ms</td></tr>
+<tr><td>Rerank</td><td>100–200 ms</td></tr>
+<tr><td>LLM TTFT / generation</td><td>0.5–1 s / 1–4 s</td></tr>
+</table>
+<ul>
+  <li>Cost dominated by input tokens: 5k in + 300 out at $1/$4 per 1M ≈ <b>$0.006</b>/request.</li>
+  <li><b>Cuts:</b> reranked small context, prompt caching, small model for rewrite/routing, skip first-turn rewrite, caches (embeddings, retrieval, answers), streaming, parallel sub-queries.</li>
+</ul>
+<div class="fu">Follow-up: Drop first under SLO breach? First-turn rewriting, then smaller reranker / fewer candidates.</div></div>
+
+<h2>G. Evaluation &amp; launch</h2>
+
+<div class="q"><h3>Q12. Retrieval metrics <span>Intermediate</span></h3>
+<table>
+<tr><th>Metric</th><th>Meaning</th></tr>
+<tr><td>Recall@k</td><td>Share of all relevant items found in top-k</td></tr>
+<tr><td>Precision@k</td><td>Share of top-k that is relevant</td></tr>
+<tr><td>MRR</td><td>Mean of 1/rank of first relevant</td></tr>
+<tr><td>nDCG@k</td><td>Graded relevance, log-discounted, normalized to ideal</td></tr>
+</table>
+<ul><li>E.g. first relevant at ranks 1, 3, none → MRR = (1 + 0.33 + 0)/3 = 0.44. Use recall@50 for first stage, nDCG@5 for final context.</li></ul>
+<div class="fu">Follow-up: Doc-level labels why? Chunk IDs change on re-chunk; doc labels survive.</div></div>
+
+<div class="q"><h3>Q13. Faithfulness, answer relevance, context precision/recall <span>Intermediate</span></h3>
+<table>
+<tr><th>Metric</th><th>Checks</th><th>Component</th></tr>
+<tr><td>Faithfulness</td><td>Answer claims supported by context</td><td>Generator</td></tr>
+<tr><td>Answer relevance</td><td>Answer addresses the question</td><td>Generator</td></tr>
+<tr><td>Context precision</td><td>Retrieved chunks relevant &amp; well-ranked</td><td>Retriever</td></tr>
+<tr><td>Context recall</td><td>Context covers what reference needs</td><td>Retriever</td></tr>
+</table>
+<ul><li>Usually LLM judges (RAGAS, DeepEval); calibrate against human labels.</li></ul>
+<div class="fu">Follow-up: Correct but low faithfulness? Model used own knowledge, not context – risky next time.</div></div>
+
+<div class="q"><h3>Q19. Building a golden dataset <span>Advanced</span></h3>
+<ul>
+  <li><b>Sources:</b> sampled PII-scrubbed prod questions, SME-written, synthetic from chunks (human-filtered), known failures.</li>
+  <li><b>Item:</b> question, reference answer, relevant doc/section IDs, answerable flag, tags (multi-hop, table, code, ACL, adversarial).</li>
+  <li>Start 50–200, grow from prod failures; version in git; stratify by intent/difficulty; keep held-out slice.</li>
+</ul>
+<div class="fu">Follow-up: Synthetic danger? Mirrors chunk wording → inflated retrieval; mix with real queries.</div></div>
+
+<div class="q"><h3>Q26. "Is our RAG assistant good enough to launch?" <span>Scenario</span></h3>
+<ul>
+  <li><b>Define success:</b> faithfulness (e.g. ≥ 0.9), correctness, abstention, p95 latency, cost/answer, zero permission leaks.</li>
+  <li><b>Evidence:</b> golden set by intent (incl. unanswerable/adversarial), human review of 100–200 answers, red-team (Module 14).</li>
+  <li><b>Launch:</b> small beta with thumbs feedback, human escalation, dashboards/alerts (Module 13); expand when online metrics hold.</li>
+  <li>State known weak intents, mitigations, rollback plan.</li>
+</ul>
+<div class="fu">Follow-up: Key online metric for support bots? Resolution/deflection with CSAT, balanced vs escalations/complaints.</div></div>
+
+<div class="cheat">
+<h2>Cheat sheet</h2>
+<div class="box cols">
+<ul>
+  <li><b>RAG</b> = retrieve text at request time + grounded generation with citations.</li>
+  <li>Most quality problems are <b>retrieval/parsing</b>, not prompt.</li>
+  <li><b>Parsing:</b> keep structure, tables as Markdown/HTML, provenance (URL, page, section).</li>
+  <li><b>Chunking:</b> 300–800 tokens, 10–20% overlap, structure-aware; parent-child for precision + context.</li>
+  <li><b>Contextual retrieval:</b> prepend doc/section context before embedding &amp; BM25.</li>
+  <li><b>Query side:</b> rewrite follow-ups, HyDE for vague, multi-query/decomposition for complex, route aggregates to SQL/tools.</li>
+  <li><b>Retrieval:</b> hybrid BM25 + dense, RRF <code>1/(60 + rank)</code>, retrieve 50–100.</li>
+  <li><b>Rerank</b> (cross-encoder) top 20–100 → send 3–8 chunks.</li>
+  <li><b>Context:</b> dedup, token budget, best first, IDs + dates, "prefer newest". Avoid "Lost in the Middle".</li>
+  <li><b>Prompt:</b> only from sources, cite [S#], exact abstain phrase, sources are data not instructions.</li>
+  <li><b>Abstain:</b> prompt + reranker-score gate; log gaps.</li>
+  <li><b>Citations:</b> map IDs server-side, validate.</li>
+  <li><b>ACLs</b> filtered inside retrieval; LLM isn't a security boundary; scope caches by permission; derived data inherits strictest ACL.</li>
+  <li><b>Freshness:</b> CDC, hash diff, delete old chunks, version/effective_date, canary probe, cache keys include index version.</li>
+  <li><b>Debug:</b> in corpus? parsed? in top-50? in top-k? used correctly? cited?</li>
+  <li><b>Retrieval metrics:</b> hit rate, recall@k, precision@k, MRR, nDCG (recall@50 first stage, nDCG@5 final).</li>
+  <li><b>Generation metrics:</b> faithfulness, answer relevance, context precision/recall (LLM judges, calibrate to humans).</li>
+  <li><b>RAG vs long ctx vs FT:</b> knowledge vs few-doc reasoning vs behaviour.</li>
+  <li><b>Cost</b> dominated by input tokens: rerank + budgets + prompt caching. ~5k in ≈ $0.006.</li>
+  <li><b>Latency:</b> rewrite 200–400 ms, rerank 100–200 ms, TTFT 0.5–1 s; drop rewrite first.</li>
+  <li><b>Advanced</b> (CRAG, Self-RAG, GraphRAG, agentic): only where evals show simple pipeline fails.</li>
+  <li><b>Golden set:</b> 50–200 items, real + synthetic, versioned, held-out slice.</li>
+  <li><b>Multi-tenant:</b> mandatory tenant_id filter, dedicated index for big tenants, full-purge deletion.</li>
+</ul>
+</div>
+
+<h2>Quick chooser</h2>
+<table>
+<tr><th>Problem</th><th>Fix</th></tr>
+<tr><td>Exact codes/names missed</td><td>Hybrid BM25 + RRF</td></tr>
+<tr><td>Right docs, wrong order</td><td>Cross-encoder rerank</td></tr>
+<tr><td>Ambiguous chunk</td><td>Contextual retrieval / heading prefix</td></tr>
+<tr><td>Vague/short query</td><td>HyDE / multi-query</td></tr>
+<tr><td>Follow-up question</td><td>Query rewriting</td></tr>
+<tr><td>"How many" / compare</td><td>Router → SQL / decomposition</td></tr>
+<tr><td>Stale answers</td><td>Delete-by-doc_id, version filter, cache invalidation</td></tr>
+<tr><td>Hallucination</td><td>Citations + score gate + faithfulness check</td></tr>
+</table>
+</div>
+
+</body>
+</html>

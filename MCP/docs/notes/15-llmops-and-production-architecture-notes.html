@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Module 15: LLMOps &amp; Production Architecture — Interview Notes</title>
+<style>
+  @page { size: A4; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font: 10.5pt/1.4 -apple-system, "Segoe UI", Arial, sans-serif; color: #111; max-width: 190mm; margin: 0 auto; padding: 10mm; }
+  h1 { font-size: 18pt; margin: 0 0 2px; border-bottom: 3px solid #1d4ed8; padding-bottom: 4px; }
+  .sub { color: #555; font-size: 9pt; margin-bottom: 10px; }
+  h2 { font-size: 12.5pt; background: #1d4ed8; color: #fff; padding: 3px 8px; margin: 14px 0 6px; border-radius: 3px; break-after: avoid; }
+  .q { border: 1px solid #cbd5e1; border-left: 4px solid #1d4ed8; border-radius: 3px; padding: 4px 8px; margin: 6px 0; break-inside: avoid; }
+  .q h3 { font-size: 10.5pt; margin: 0 0 2px; color: #1e3a8a; }
+  .q h3 span { font-size: 8pt; color: #fff; background: #64748b; padding: 0 5px; border-radius: 8px; margin-left: 4px; font-weight: normal; }
+  ul { margin: 2px 0 2px 16px; padding: 0; }
+  li { margin: 1px 0; }
+  .fu { font-size: 9.5pt; color: #7c2d12; background: #fff7ed; padding: 2px 6px; border-radius: 3px; margin-top: 3px; }
+  code { background: #f1f5f9; padding: 0 3px; border-radius: 2px; font-size: 9.5pt; }
+  table { border-collapse: collapse; width: 100%; font-size: 9.5pt; margin: 4px 0; }
+  th, td { border: 1px solid #94a3b8; padding: 2px 6px; text-align: left; vertical-align: top; }
+  th { background: #e2e8f0; }
+  .cheat { page-break-before: always; }
+  .cols { columns: 2; column-gap: 14px; }
+  .cols li { break-inside: avoid; }
+  .box { border: 2px dashed #1d4ed8; padding: 6px 10px; border-radius: 4px; }
+  @media print { body { padding: 0; } h2 { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
+</style>
+</head>
+<body>
+
+<h1>Module 15: LLMOps &amp; Production Architecture — Interview Notes</h1>
+<div class="sub">27 Q&amp;As grouped by topic · each answer = key points + one follow-up · cheat sheet on last page</div>
+
+<h2>A. Gateway, platform &amp; stack</h2>
+
+<div class="q"><h3>Q1. What is an LLM gateway and why use one? <span>Basic</span></h3>
+<ul>
+  <li>Reverse proxy: one API to all models; centralizes keys, quotas, retries, fallbacks, caching, logging, cost tracking.</li>
+  <li>Without it: keys and retry logic in every service; no budgets, no cost attribution, slow provider switch.</li>
+  <li>Features: virtual keys per team, token rate limits, fallback chains, circuit breakers, load balancing, audit logs.</li>
+  <li>E.g. repoint "chat-default" alias in one config vs 20 deploys. <b>Trade-off:</b> extra hop + critical shared dependency → HA, low latency.</li>
+</ul>
+<div class="fu">Follow-up: Build or buy? Adopt LiteLLM / Kong / Envoy AI Gateway / cloud gateway; add thin custom auth &amp; chargeback.</div></div>
+
+<div class="q"><h3>Q4. LLMOps vs MLOps vs DevOps <span>Basic</span></h3>
+<table>
+<tr><th>Practice</th><th>Scope</th></tr>
+<tr><td>DevOps</td><td>Build, deploy, run code</td></tr>
+<tr><td>MLOps</td><td>+ data, training, model registry, drift for models you train</td></tr>
+<tr><td>LLMOps</td><td>Apps on pre-trained LLMs: prompts as artifacts, gateways, token cost, LLM-judge evals, guardrails, RAG, chain tracing</td></tr>
+</table>
+<ul>
+  <li>New: non-deterministic output, statistical quality, per-token cost, provider dependency, prompt change = deploy. CI/CD, canary, SLOs, incident mgmt carry over.</li>
+</ul>
+<div class="fu">Follow-up: Most important new practice? Eval-gated releases for prompt/model changes.</div></div>
+
+<div class="q"><h3>Q21. Java shop: build AI stack; where does resilience live? <span>Advanced</span></h3>
+<ul>
+  <li>Spring Boot + Spring AI / LangChain4j; WebFlux or virtual threads for many long calls.</li>
+  <li><b>Resilience:</b> gateway owns retries, fallbacks, quotas, caching; services keep thin Resilience4j (timeout, circuit breaker, bulkhead, ≤1 retry before first token).</li>
+  <li>Edge: Spring Cloud Gateway / existing API gateway configured for SSE. Observability: Micrometer + OTel with LLM attributes.</li>
+  <li>Python where it wins (evals, fine-tuning, experimental agents); both use OpenAI-compatible APIs via same gateway.</li>
+</ul>
+<div class="fu">Follow-up: Why not Python everywhere? Domain services, security integrations, team skills are Java; model API is language-neutral.</div></div>
+
+<div class="q"><h3>Q25. Design internal GenAI platform for 20 teams <span>Scenario</span></h3>
+<ul>
+  <li><b>Flow:</b> API gateway → team orchestration → shared LLM gateway (keys, quotas, retries, fallbacks, routing, cache) → providers (private endpoints) + self-hosted vLLM pool.</li>
+  <li><b>Shared services:</b> prompt registry, guardrails, vector DB, eval service, OTel tracing, cost pipeline (Kafka → warehouse → dashboards).</li>
+  <li><b>Paved road:</b> Spring Boot / FastAPI templates, SSE-safe ingress, CI templates with eval gates.</li>
+  <li><b>Governance:</b> model allow-list by data class, pinned versions, prod-prompt approval, chargeback. Gateway HA across zones, &lt;~20 ms overhead; Redis limits/cache, Postgres keys/spend.</li>
+</ul>
+<div class="fu">Follow-up: Build first? Gateway (keys/budgets) + tracing → prompt versioning + eval gates → caching &amp; routing.</div></div>
+
+<h2>B. Rate limits, retries &amp; resilience</h2>
+
+<div class="q"><h3>Q5. Handling 429s from a provider <span>Basic</span></h3>
+<ul>
+  <li><b>Prevent:</b> per-team token budgets below provider limit, queues for bursts, separate batch limits.</li>
+  <li><b>Handle:</b> honor <code>Retry-After</code>; exponential backoff + jitter; capped attempts within deadline.</li>
+  <li><b>Spill over:</b> other deployment / region / fallback model.</li>
+  <li><b>Root cause:</b> more quota or provisioned throughput; cut tokens (prompt caching, shorter prompts, smaller models).</li>
+</ul>
+<div class="fu">Follow-up: Why jitter? Without it clients retry in sync → spikes.</div></div>
+
+<div class="q"><h3>Q7. Token-based rate limiting for teams sharing one quota <span>Intermediate</span></h3>
+<ul>
+  <li>Split provider TPM across teams (e.g. 500K/300K/200K of 1M) + global limiter below provider cap.</li>
+  <li>Per request reserve <code>est_input + max_tokens</code> from team bucket in Redis (atomic Lua); reconcile with actual usage, refund unused.</li>
+  <li>Over limit: 429 + <code>Retry-After</code>, or queue for async. Add RPM limits + monthly $ budgets with alerts.</li>
+  <li>E.g. 6K in + 1K max out = 7K reserved → 500K TPM team ≈ 71 req/min.</li>
+</ul>
+<div class="fu">Follow-up: Redis down? Per-replica in-memory limiters with conservative limits.</div></div>
+
+<div class="q"><h3>Q8. Backoff + jitter and retry amplification <span>Intermediate</span></h3>
+<ul>
+  <li>Full jitter: <code>sleep = random(0, min(cap, base × 2^attempt))</code>; spreads retries.</li>
+  <li>Retry only 429 / 5xx / timeouts; respect <code>Retry-After</code>; cap attempts + total deadline.</li>
+  <li><b>Amplification:</b> client × service × gateway retries = 3×3×3 = 27 calls per request.</li>
+  <li><b>Fix:</b> retry in one layer (gateway); others use timeouts + circuit breakers, ≤1 retry.</li>
+</ul>
+<div class="fu">Follow-up: Retry during streaming? Only before first token reaches user.</div></div>
+
+<div class="q"><h3>Q9. Fallbacks + circuit breakers: how and pitfalls <span>Intermediate</span></h3>
+<ul>
+  <li><b>Breaker</b> tracks failure/slow rate per deployment; open = fail fast. States: CLOSED → OPEN → HALF-OPEN.</li>
+  <li><b>Fallback chain:</b> same model other region → other provider → smaller model → cached/canned answer.</li>
+  <li><b>Pitfalls:</b> different format/tool-calling, prompt variants needed, quality shift, residency/contract limits, fallback quota too small.</li>
+  <li><b>Mitigate:</b> eval fallback paths, residency-aware rules, failover capacity planning, alert on fallback rate.</li>
+</ul>
+<div class="fu">Follow-up: Test? Game days / chaos blocking primary in staging; mock fallback flags in CI.</div></div>
+
+<div class="q"><h3>Q24. 2-hour provider outage at peak — prevent recurrence <span>Scenario</span></h3>
+<ul>
+  <li><b>Gaps:</b> single provider, no breaker (hung to timeout), no fallback prompts, no degraded mode.</li>
+  <li><b>Design:</b> per-deployment breakers; fallback to 2nd region + 2nd provider (residency-aware); provider-specific prompt variants evaluated in CI; capacity agreement.</li>
+  <li><b>Degradation ladder:</b> smaller model → reduced context → cached answers → non-LLM search/FAQ → human handoff.</li>
+  <li><b>Ops:</b> alerts on error + fallback rates, alias-switch runbook, quarterly game days. SLO counts fallback; track its quality separately.</li>
+</ul>
+<div class="fu">Follow-up: Fallback costlier/worse OK? Yes for limited windows; alert so it isn't silently permanent.</div></div>
+
+<h2>C. Routing, cost &amp; capacity</h2>
+
+<div class="q"><h3>Q10. Model routing &amp; cascades to cut cost <span>Intermediate</span></h3>
+<ul>
+  <li><b>Routing:</b> choose model per request via feature, rules (length, tier) or difficulty classifier.</li>
+  <li><b>Cascade:</b> small model first, verify (schema / confidence / verifier), escalate on failure.</li>
+  <li><b>Cost</b> = small + escalation_rate × large. E.g. $0.0004 + 20% × $0.006 = $0.0016 vs $0.006 (73% cheaper).</li>
+  <li>Watch latency of escalated (2 calls) and per-route quality; log routing decisions on traces.</li>
+</ul>
+<div class="fu">Follow-up: When not to cascade? Open-ended chat with no good verifier, or strict latency SLOs.</div></div>
+
+<div class="q"><h3>Q14. Track and control LLM cost across teams <span>Intermediate</span></h3>
+<ul>
+  <li>Tag every call (team, feature, env, tenant) via virtual keys/headers.</li>
+  <li>Cost from usage (input, cached input, output, reasoning tokens) × maintained price table → warehouse.</li>
+  <li>Budgets + alerts; hard limit/downgrade at 100%. Guards: <code>max_tokens</code>, input limits, agent step/token budgets.</li>
+  <li>Report cost per successful task + top consumers monthly; reconcile with invoices.</li>
+</ul>
+<div class="fu">Follow-up: Why per successful task? Cheap failed calls cause retries, escalations, human work.</div></div>
+
+<div class="q"><h3>Q23. Monthly LLM bill doubled — what do you do? <span>Scenario</span></h3>
+<ul>
+  <li><b>Attribute:</b> spend by feature/team/model/day from gateway logs; find start of jump.</li>
+  <li><b>Causes:</b> new feature, longer prompts (more RAG chunks/history), timestamp at prompt top breaking caching, agent loop, retry storm, routing to bigger model, batch on real-time APIs.</li>
+  <li><b>Contain:</b> budgets/alerts, <code>max_tokens</code>, step limits, kill switch.</li>
+  <li><b>Optimize:</b> cache-friendly prompt layout, small-model routing, batch APIs, trim context. <b>Report:</b> cost/successful task before/after.</li>
+</ul>
+<div class="fu">Follow-up: Prevent surprises? Hourly spend anomaly alerts + per-feature gateway budgets.</div></div>
+
+<div class="q"><h3>Q27. Nightly 10M-doc job starved the chatbot quota — redesign <span>Scenario</span></h3>
+<ul>
+  <li><b>Root cause:</b> batch + interactive share deployment/quota, no isolation.</li>
+  <li><b>Redesign:</b> provider batch API (discounted, separate limits) or separate/self-hosted pool; else queue workers with dedicated low-priority token budget.</li>
+  <li><b>Gateway:</b> separate virtual keys + TPM per traffic class; interactive gets reserved capacity.</li>
+  <li><b>Job:</b> idempotent workers by doc ID, checkpoints, DLQ, prompt caching, smallest passing model.</li>
+  <li><b>Math:</b> 10M × 1,500 = 15B tokens; at 2M TPM = 7,500 min (5+ days) → batch/self-hosted needed.</li>
+</ul>
+<div class="fu">Follow-up: Monitor progress? Processed/failed counts, tokens/cost so far, ETA, DLQ growth alerts.</div></div>
+
+<h2>D. Caching</h2>
+
+<div class="q"><h3>Q2. Exact cache vs semantic cache <span>Basic</span></h3>
+<table>
+<tr><th></th><th>Exact</th><th>Semantic</th></tr>
+<tr><td>Key</td><td>Hash of normalized model + prompt + params</td><td>Embedding similarity ≥ threshold</td></tr>
+<tr><td>Hit rate</td><td>Low on free text</td><td>Higher</td></tr>
+<tr><td>Risk</td><td>No wrong hits</td><td>Wrong answer ("cancel order" vs "cancel subscription")</td></tr>
+</table>
+<ul><li>Scope both by tenant, permissions, prompt version, data freshness.</li></ul>
+<div class="fu">Follow-up: Pick threshold? Tune on labeled query pairs for hit precision; monitor wrong-hit reports.</div></div>
+
+<div class="q"><h3>Q15. Semantic caching risks and making it safe <span>Advanced</span></h3>
+<ul>
+  <li><b>Risks:</b> similar wording/different meaning, stale answers, cross-tenant/permission leakage, personalized answers served to others.</li>
+  <li><b>Safety:</b> threshold tuned on labeled pairs; keys scoped by tenant, permissions, language, prompt + data version; TTLs; only non-personalized low-stakes; skip queries with order IDs/dates.</li>
+  <li><b>Monitor:</b> log hits + similarity, sample for review, "regenerate" feedback, wrong-hit rate.</li>
+  <li>E.g. 0.90 → 35% hits / 4% wrong; 0.97 → 12% hits / 0.3% wrong.</li>
+</ul>
+<div class="fu">Follow-up: Safer alternatives? Provider prompt caching, exact cache of normalized queries, cache retrieval results.</div></div>
+
+<h2>E. Streaming, async &amp; idempotency</h2>
+
+<div class="q"><h3>Q6. SSE or WebSockets for streaming? <span>Basic</span></h3>
+<ul>
+  <li><b>SSE (default):</b> one-way over plain HTTP, simple, HTTP/2-friendly, LLM-API standard, proxy-friendly.</li>
+  <li><b>WebSockets:</b> bidirectional – voice, mid-generation interrupts, collaboration.</li>
+  <li>Either: disable proxy buffering, heartbeats for idle timeouts, cancel upstream on client disconnect.</li>
+</ul>
+<div class="fu">Follow-up: Stop paying for abandoned streams? Propagate client cancellation to upstream call.</div></div>
+
+<div class="q"><h3>Q16. Streaming works locally, breaks in prod <span>Advanced</span></h3>
+<ul>
+  <li><b>Symptoms:</b> answer arrives at once (buffering) or cuts after N s (idle timeout).</li>
+  <li><b>Layers:</b> CDN, WAF, LB, ingress, API gateway, mesh sidecar, app framework, compression.</li>
+  <li><b>Fixes:</b> <code>proxy_buffering off</code> / <code>X-Accel-Buffering: no</code>; no gzip on event streams; raise idle timeouts; heartbeat comments every 15–30 s; reactive/async stack; gateway passes chunks unaggregated.</li>
+  <li>Verify with synthetic TTFT probe on public endpoint.</li>
+</ul>
+<div class="fu">Follow-up: Reasoning models hit idle timeouts more? Long silence before first token; heartbeats fix it.</div></div>
+
+<div class="q"><h3>Q26. Chatbot "thinks 10 s then dumps answer" <span>Scenario</span></h3>
+<ul>
+  <li><b>Hypothesis:</b> proxy buffers SSE or app aggregates stream.</li>
+  <li><b>Check:</b> <code>curl -N</code> per hop (pod → service → ingress → public URL); inspect configs, headers, compression.</li>
+  <li><b>Likely:</b> ingress buffering default, or gzip on <code>text/event-stream</code>.</li>
+  <li><b>Fix:</b> disable buffering on route, exclude streams from compression, heartbeats, higher idle timeouts, return reactive stream. <b>Prevent:</b> TTFT probe + streaming test in release checklist.</li>
+</ul>
+<div class="fu">Follow-up: Output guardrails while streaming? Check per sentence/small window; stop with safe message on violation.</div></div>
+
+<div class="q"><h3>Q13. Idempotent LLM-backed operations <span>Intermediate</span></h3>
+<ul>
+  <li>Accept <code>Idempotency-Key</code>, store result; retry returns stored output, not a new generation.</li>
+  <li>Persist output before acting; separate generation from side effects (refunds, emails, tickets) with own keys.</li>
+  <li>Agent write tools idempotent or guarded (check-before-act, unique constraints); Kafka consumers dedupe by event ID.</li>
+  <li>Temperature 0 / seed reduces variation but doesn't guarantee identical output.</li>
+</ul>
+<div class="fu">Follow-up: Streaming? Store final assembled answer by key; replay on retry.</div></div>
+
+<h2>F. Versioning, CI/CD &amp; testing</h2>
+
+<div class="q"><h3>Q3. Why pin model versions? <span>Basic</span></h3>
+<ul>
+  <li>Floating aliases can change model without your deploy → outputs, format, refusals, latency shift.</li>
+  <li>Pinned dated snapshots (or checkpoint hashes) = reproducible, debuggable; upgrade via eval → canary → rollback.</li>
+  <li>Track deprecation dates.</li>
+</ul>
+<div class="fu">Follow-up: Can pinned models drift? Slightly → daily canary eval on production models.</div></div>
+
+<div class="q"><h3>Q11. Managing prompts in production <span>Intermediate</span></h3>
+<ul>
+  <li>Prompt + model + params + schema = one versioned config.</li>
+  <li>Git (config as code, PR review) or registry with immutable versions + env labels; load by name/label; rollback = move label.</li>
+  <li>Every change runs eval suite; prompt version on every trace.</li>
+  <li>Access control on promotion; non-engineers edit via registry UI with gates.</li>
+</ul>
+<div class="fu">Follow-up: Git or registry? Git for code-coupled prompts; registry when domain experts iterate often (needs versions + audit).</div></div>
+
+<div class="q"><h3>Q12. CI/CD pipeline for an LLM app <span>Intermediate</span></h3>
+<ul>
+  <li><b>Triggers:</b> code, prompt, model version, retrieval config, guardrail changes.</li>
+  <li><b>Stages:</b> mocked-LLM unit → structured-output contract → offline eval vs baseline → staging + load → canary/shadow → full.</li>
+  <li><b>Gates:</b> block on regression beyond tolerance or critical-case failure. Online: quality sampling, feedback, latency, cost, auto-rollback.</li>
+  <li>Rollback in seconds via feature flag / prompt label.</li>
+</ul>
+<div class="fu">Follow-up: Evals slow/costly? Smoke subset per PR, full nightly/pre-release, cache unchanged cases.</div></div>
+
+<div class="q"><h3>Q19. Migrate to cheaper model: shadow, canary or A/B? <span>Advanced</span></h3>
+<table>
+<tr><th>Method</th><th>Use / notes</th></tr>
+<tr><td>Offline eval</td><td>First gate; proceed only if within tolerance</td></tr>
+<tr><td>Shadow</td><td>Sample live traffic to new model unseen; compare quality, latency, cost; no user risk, extra token cost, disable side effects</td></tr>
+<tr><td>Canary</td><td>Small sticky % of users; ramp with rollback triggers</td></tr>
+<tr><td>A/B</td><td>Prove business outcome (resolution, conversion); needs traffic for significance</td></tr>
+</table>
+<ul><li>Sequence: offline → shadow → canary → full (A/B if business impact uncertain).</li></ul>
+<div class="fu">Follow-up: Rollback triggers? Predefined thresholds on quality score, thumbs-down, schema failures, latency.</div></div>
+
+<div class="q"><h3>Q20. Testing a non-deterministic system <span>Advanced</span></h3>
+<ul>
+  <li>Unit test code with mocked LLM (malformed JSON, refusals, 429s, timeouts).</li>
+  <li>Contract tests on structured output vs real models when prompt/model changes.</li>
+  <li>Statistical evals: rates (accuracy, faithfulness, schema validity) vs thresholds, not single asserts.</li>
+  <li>Record-and-replay fixtures; adversarial + chaos tests; load tests with mock LLM.</li>
+</ul>
+<div class="fu">Follow-up: How many eval cases? Enough to separate real differences from noise – often a few hundred per feature; critical cases = hard gates.</div></div>
+
+<div class="q"><h3>Q22. JSON parse failures 0.5% → 7% overnight, no deploy <span>Scenario</span></h3>
+<ul>
+  <li><b>Hypothesis:</b> provider changed model behind alias, prompt/registry change, or input shift.</li>
+  <li><b>Check:</b> model version in traces before/after, registry changes, input distribution, gateway fallback rate.</li>
+  <li><b>Likely:</b> floating alias moved to snapshot adding preamble before JSON.</li>
+  <li><b>Fix now:</b> pin previous version via alias; enable JSON-schema/structured output; retry on validation failure.</li>
+  <li><b>Long-term:</b> pin all, contract tests in upgrade pipeline, daily canary eval, schema-failure alerts.</li>
+</ul>
+<div class="fu">Follow-up: Already pinned? Check fallback traffic, input drift, provider incidents; canary eval confirms model drift.</div></div>
+
+<h2>G. SLOs &amp; data residency</h2>
+
+<div class="q"><h3>Q17. Define SLOs for an AI feature incl. quality <span>Advanced</span></h3>
+<table>
+<tr><th>Dimension</th><th>Measure</th></tr>
+<tr><td>Availability</td><td>Non-error responses (acceptable fallbacks count)</td></tr>
+<tr><td>Latency</td><td>p95 TTFT and p95 E2E per feature</td></tr>
+<tr><td>Quality</td><td>Online judge faithfulness on samples, schema validity, thumbs-down, task success/escalation</td></tr>
+</table>
+<ul><li>Quality error-budget breach freezes prompt/model changes. Composite availability depends on providers; fallbacks raise it but add quality variance.</li></ul>
+<div class="fu">Follow-up: Cheap online quality? Sample 1–5% for LLM-judge + user feedback.</div></div>
+
+<div class="q"><h3>Q18. Multi-region LLM access with EU data residency <span>Advanced</span></h3>
+<ul>
+  <li>EU-region (or data-zone) model services with private endpoints; verify processing/storage/logging guarantees.</li>
+  <li>Primary + secondary EU regions; gateway routes by health + residency tags.</li>
+  <li>Residency-aware fallback: confidential data never leaves approved regions; degrade to self-hosted EU model or non-LLM path.</li>
+  <li>Keep vector DB, logs, traces, caches in EU; plan provisioned capacity per region; check model availability per region.</li>
+</ul>
+<div class="fu">Follow-up: Traces with prompts? Personal data – same residency, access, retention rules.</div></div>
+
+<!-- ============ CHEAT SHEET ============ -->
+<div class="cheat">
+<h2>Cheat sheet</h2>
+<div class="box cols">
+<ul>
+  <li><b>Path:</b> client → API gateway → orchestration → LLM gateway → providers / self-hosted; vector DB, cache, prompt registry, guardrails, evals, observability around.</li>
+  <li><b>LLM gateway</b> = unified API + virtual keys + token quotas + retries + fallbacks + breakers + load balancing + cost tracking + logs.</li>
+  <li><b>Rate limit by tokens:</b> reserve <code>input + max_tokens</code>, reconcile with actual.</li>
+  <li><b>Full jitter:</b> <code>random(0, min(cap, base × 2^attempt))</code>; honor <code>Retry-After</code>; retry in one layer only (3×3×3 = 27).</li>
+  <li>Never retry a stream after first token reached user.</li>
+  <li><b>Breaker:</b> CLOSED → OPEN (fail fast) → HALF-OPEN (probe).</li>
+  <li>Fallback models need own prompt variants + evals; respect residency.</li>
+  <li><b>Cascade cost</b> = small + escalation_rate × large.</li>
+  <li><b>Exact cache:</b> safe, low hits. <b>Semantic:</b> more hits, wrong-hit risk; scope by tenant/perm/prompt/data version, tune threshold.</li>
+  <li><b>Prompt caching:</b> static prefix first, dynamic last; watch cached-token ratio.</li>
+  <li><b>Long jobs:</b> 202 + queue + workers + webhooks; offline: batch APIs at discount; isolate batch from interactive quota.</li>
+  <li><b>SSE via proxies:</b> no buffering, no gzip, heartbeats 15–30 s, raise idle timeouts, cancel upstream on disconnect, <code>curl -N</code> per hop.</li>
+  <li>Output non-deterministic: persist, then act; idempotency keys on side effects.</li>
+  <li><b>Pin model versions;</b> daily canary eval for silent drift.</li>
+  <li><b>CI/CD:</b> mocked unit → contract → eval gate → staging → shadow/canary → rollback by flag/label.</li>
+  <li><b>Migration:</b> offline eval → shadow → canary → full (A/B for business proof).</li>
+  <li><b>SLOs:</b> availability, p95 TTFT/E2E, quality (faithfulness, schema validity, feedback).</li>
+  <li><b>Cost:</b> tag everything; budgets at gateway; measure cost per successful task, not per call.</li>
+  <li><b>Bill spike:</b> attribute → explain → contain → optimize → report.</li>
+  <li><b>Outage:</b> degradation ladder: smaller model → less context → cache → non-LLM → human.</li>
+  <li><b>EU residency:</b> logs, traces, vector DB, caches stay in region too.</li>
+  <li><b>Java:</b> Spring AI / LangChain4j + Resilience4j + Spring Cloud Gateway + Micrometer/OTel. <b>Python:</b> FastAPI + LangChain/LlamaIndex.</li>
+  <li>Every AI feature needs a kill switch and documented degraded mode.</li>
+</ul>
+</div>
+</div>
+
+</body>
+</html>

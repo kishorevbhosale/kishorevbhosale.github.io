@@ -52,15 +52,53 @@ nav: "Caching"
 <div id="caching-patterns">
   <h2>Caching patterns: cache-aside, read-through, write-through, write-behind</h2>
   <p>Spring's annotations implement <strong>cache-aside</strong> (also called lazy loading): the application code, through the proxy, decides when to read from and write to the cache.</p>
-  <pre>  Read (cache-aside, @Cacheable)                 Write (@CacheEvict / @CachePut)
-  +--------+  1 get(key)   +-------+             +--------+  1 UPDATE  +----+
-  | caller | ------------&gt; | cache |             | caller | ---------&gt; | DB |
-  +--------+  hit: return  +-------+             +--------+            +----+
-      | 2 miss                 ^                     | 2 evict(key) or put(key, value)
-      v                        | 4 put(key, value)   v
-  +--------+  3 SELECT  +----+ |                 +-------+
-  | method | ---------&gt; | DB |-+                 | cache |
-  +--------+            +----+                   +-------+</pre>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 424" style="--fig-max: 520px" role="img" aria-labelledby="cache-aside-t">
+        <title id="cache-aside-t">Read: the service asks the cache first; on a hit it returns the value, on a miss it selects from the database and puts the result into the cache. Write: the service updates the database first, then evicts or replaces the cache entry.</title>
+        <defs>
+          <marker id="cache-aside-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <text x="230" y="22" class="f-label">Read: @Cacheable</text>
+          <rect x="10" y="36" width="130" height="192" rx="10" class="f-box t-primary"/>
+          <text x="75" y="128" class="f-title">Service</text>
+          <text x="75" y="148" class="f-sub">via proxy</text>
+          <rect x="320" y="36" width="130" height="104" rx="10" class="f-box t-tip"/>
+          <text x="385" y="93" class="f-title">Cache</text>
+          <rect x="320" y="160" width="130" height="68" rx="10" class="f-box"/>
+          <text x="385" y="199" class="f-title">Database</text>
+
+          <line x1="142" y1="60" x2="318" y2="60" class="f-line" marker-end="url(#cache-aside-a)"/>
+          <text x="230" y="52" class="f-mono">1 · get(key)</text>
+          <line x1="318" y1="90" x2="142" y2="90" class="f-line f-dash s-tip" marker-end="url(#cache-aside-a)"/>
+          <text x="230" y="82" class="f-sub c-tip">hit: return value</text>
+          <line x1="142" y1="120" x2="318" y2="120" class="f-line" marker-end="url(#cache-aside-a)"/>
+          <text x="230" y="112" class="f-mono">3 · put(key, v)</text>
+          <line x1="142" y1="184" x2="318" y2="184" class="f-line" marker-end="url(#cache-aside-a)"/>
+          <text x="230" y="176" class="f-mono">2 · miss: SELECT</text>
+          <line x1="318" y1="214" x2="142" y2="214" class="f-line f-dash" marker-end="url(#cache-aside-a)"/>
+          <text x="230" y="206" class="f-sub">row</text>
+
+          <line x1="10" y1="250" x2="450" y2="250" class="f-line f-dash"/>
+
+          <text x="230" y="274" class="f-label">Write: @CacheEvict / @CachePut</text>
+          <rect x="10" y="288" width="130" height="110" rx="10" class="f-box t-primary"/>
+          <text x="75" y="348" class="f-title">Service</text>
+          <rect x="320" y="288" width="130" height="44" rx="10" class="f-box"/>
+          <text x="385" y="315" class="f-title">Database</text>
+          <rect x="320" y="354" width="130" height="44" rx="10" class="f-box t-tip"/>
+          <text x="385" y="381" class="f-title">Cache</text>
+          <line x1="142" y1="310" x2="318" y2="310" class="f-line" marker-end="url(#cache-aside-a)"/>
+          <text x="230" y="302" class="f-mono">1 · UPDATE</text>
+          <line x1="142" y1="376" x2="318" y2="376" class="f-line" marker-end="url(#cache-aside-a)"/>
+          <text x="230" y="368" class="f-mono">2 · evict / put</text>
+          <text x="230" y="418" class="f-sub">database first, cache second</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Cache-aside.</b> On a read the cache is checked first; only a miss goes to the database, and the result is stored for next time. On a write the database is updated first, then the entry is evicted (or replaced with <code>@CachePut</code>). Prefer evict: the next reader loads the committed value.</figcaption>
+  </figure>
   <table>
     <thead>
       <tr><th>Pattern</th><th>Who loads / writes</th><th>Pros</th><th>Cons</th></tr>
@@ -88,13 +126,50 @@ nav: "Caching"
     <li><strong><code>CacheInterceptor</code>:</strong> the <code>MethodInterceptor</code> that evaluates SpEL, computes the key, checks the cache and decides whether to call the real method.</li>
     <li><strong><code>KeyGenerator</code> and <code>CacheResolver</code>:</strong> pluggable strategies for building keys and choosing caches.</li>
   </ul>
-  <pre>  caller --&gt; [ proxy ] --&gt; CacheInterceptor --&gt; key = KeyGenerator / SpEL
-                                   |
-                                   +--&gt; CacheManager.getCache("products").get(key)
-                                   |        hit  -&gt; return cached value, method NOT called
-                                   |        miss -&gt; call target method -&gt; cache.put(key, result)
-                                   v
-                             target bean (ProductService)</pre>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 452" style="--fig-max: 520px" role="img" aria-labelledby="cache-px-t">
+        <title id="cache-px-t">The caller calls the proxy. The CacheInterceptor builds the key and looks it up in the cache. On a hit it returns the cached value and the real method is not called. On a miss it invokes the target method, puts the result into the cache and returns it.</title>
+        <defs>
+          <marker id="cache-px-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="130" y="8" width="200" height="44" rx="10" class="f-box"/>
+          <text x="230" y="35"><tspan class="f-title">Caller</tspan> (controller)</text>
+          <line x1="200" y1="52" x2="200" y2="84" class="f-line" marker-end="url(#cache-px-a)"/>
+          <text x="190" y="73" text-anchor="end" class="f-sub">call</text>
+          <line x1="260" y1="84" x2="260" y2="54" class="f-line" marker-end="url(#cache-px-a)"/>
+          <text x="270" y="73" text-anchor="start" class="f-sub">return</text>
+
+          <rect x="20" y="86" width="420" height="262" rx="12" class="f-box t-primary"/>
+          <text x="230" y="110" class="f-label">Proxy · CacheInterceptor</text>
+          <rect x="40" y="122" width="380" height="36" rx="6" class="f-box t-violet"/>
+          <text x="230" y="145">1 · key = SpEL / KeyGenerator</text>
+          <rect x="40" y="166" width="380" height="36" rx="6" class="f-box t-violet"/>
+          <text x="230" y="189" class="f-mono">2 · cache.get(key)</text>
+          <line x1="130" y1="202" x2="130" y2="232" class="f-line s-tip" marker-end="url(#cache-px-a)"/>
+          <line x1="330" y1="202" x2="330" y2="232" class="f-line" marker-end="url(#cache-px-a)"/>
+          <rect x="40" y="234" width="180" height="60" rx="8" class="f-box t-tip"/>
+          <text x="130" y="259" class="f-title">Hit</text>
+          <text x="130" y="280" class="f-sub">return cached value</text>
+          <rect x="240" y="234" width="180" height="60" rx="8" class="f-box t-warn"/>
+          <text x="330" y="259" class="f-title">Miss</text>
+          <text x="330" y="280" class="f-sub">invoke, then cache.put</text>
+          <text x="130" y="326" class="f-title c-tip">method NOT called</text>
+
+          <line x1="300" y1="294" x2="300" y2="384" class="f-line" marker-end="url(#cache-px-a)"/>
+          <text x="292" y="372" text-anchor="end" class="f-sub">3 · invoke</text>
+          <line x1="360" y1="384" x2="360" y2="296" class="f-line" marker-end="url(#cache-px-a)"/>
+          <text x="368" y="372" text-anchor="start" class="f-sub">4 · result</text>
+
+          <rect x="240" y="386" width="180" height="56" rx="10" class="f-box t-tip"/>
+          <text x="330" y="410" class="f-title">Target method</text>
+          <text x="330" y="430" class="f-sub">ProductService</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>How the @Cacheable proxy decides.</b> The proxy computes the key and checks the cache before your method. A hit returns immediately and your method body never runs; a miss runs it and stores the result. Because the logic lives in the proxy, a call on <code>this</code> inside the same class skips caching.</figcaption>
+  </figure>
   <pre>@SpringBootApplication
 @EnableCaching                                   // without it, the annotations are silently ignored
 public class ShopApplication {
@@ -473,11 +548,56 @@ public class RedisCacheConfig {
 <div id="multi-level">
   <h2>Multi-level cache: L1 Caffeine + L2 Redis</h2>
   <p>A <strong>two-level cache</strong> reads from the local Caffeine cache (L1) first, then Redis (L2), then the database. It combines the speed of local reads with a shared warm cache that survives deployments and protects the database when new instances start.</p>
-  <pre>  get(key): L1 Caffeine (ns) --miss--&gt; L2 Redis (~0.5 ms) --miss--&gt; DB (ms) --&gt; put L2, put L1
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 366" style="--fig-max: 520px" role="img" aria-labelledby="cache-ml-t">
+        <title id="cache-ml-t">Three application instances each have their own local Caffeine cache. On a miss they read the shared Redis cache, and on a Redis miss the database. Redis pub/sub messages tell every instance to evict its local copy when data changes.</title>
+        <defs>
+          <marker id="cache-ml-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="10" y="8" width="130" height="110" rx="10" class="f-group"/>
+          <text x="75" y="30" class="f-label">Instance A</text>
+          <rect x="22" y="44" width="106" height="60" rx="8" class="f-box t-tip"/>
+          <text x="75" y="69" class="f-title">Caffeine</text>
+          <text x="75" y="90" class="f-sub">L1 · ns</text>
 
-  evict(key) on instance A:
-      delete key in Redis --&gt; PUBLISH cache-invalidation "products:42"
-      instances B, C (subscribed) --&gt; evict "products:42" from their L1</pre>
+          <rect x="165" y="8" width="130" height="110" rx="10" class="f-group"/>
+          <text x="230" y="30" class="f-label">Instance B</text>
+          <rect x="177" y="44" width="106" height="60" rx="8" class="f-box t-tip"/>
+          <text x="230" y="69" class="f-title">Caffeine</text>
+          <text x="230" y="90" class="f-sub">L1 · ns</text>
+
+          <rect x="320" y="8" width="130" height="110" rx="10" class="f-group"/>
+          <text x="385" y="30" class="f-label">Instance C</text>
+          <rect x="332" y="44" width="106" height="60" rx="8" class="f-box t-tip"/>
+          <text x="385" y="69" class="f-title">Caffeine</text>
+          <text x="385" y="90" class="f-sub">L1 · ns</text>
+
+          <line x1="60" y1="118" x2="60" y2="174" class="f-line" marker-end="url(#cache-ml-a)"/>
+          <line x1="90" y1="174" x2="90" y2="120" class="f-line f-dash" marker-end="url(#cache-ml-a)"/>
+          <line x1="215" y1="118" x2="215" y2="174" class="f-line" marker-end="url(#cache-ml-a)"/>
+          <line x1="245" y1="174" x2="245" y2="120" class="f-line f-dash" marker-end="url(#cache-ml-a)"/>
+          <line x1="370" y1="118" x2="370" y2="174" class="f-line" marker-end="url(#cache-ml-a)"/>
+          <line x1="400" y1="174" x2="400" y2="120" class="f-line f-dash" marker-end="url(#cache-ml-a)"/>
+          <text x="52" y="151" text-anchor="end" class="f-sub">miss</text>
+          <text x="408" y="151" text-anchor="start" class="f-sub">evict</text>
+
+          <rect x="10" y="176" width="440" height="56" rx="10" class="f-box t-info"/>
+          <text x="230" y="200" class="f-title">L2 · Redis (shared)</text>
+          <text x="230" y="220" class="f-sub">~0.5 ms · survives deploys · pub/sub invalidation</text>
+          <line x1="230" y1="232" x2="230" y2="270" class="f-line" marker-end="url(#cache-ml-a)"/>
+          <text x="242" y="256" text-anchor="start" class="f-sub">miss</text>
+
+          <rect x="130" y="272" width="200" height="56" rx="10" class="f-box"/>
+          <text x="230" y="296" class="f-title">Database</text>
+          <text x="230" y="316" class="f-sub">milliseconds</text>
+          <text x="230" y="356" class="f-sub">read L1 → L2 → DB, then fill L2 and L1</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Local vs distributed cache.</b> Caffeine (L1) lives on each instance's heap: fastest, but every instance has its own copy and they can disagree. Redis (L2) is one shared copy reached over the network. When data changes, a pub/sub message tells each instance to evict its L1 entry; a short L1 TTL covers lost messages.</figcaption>
+  </figure>
   <ul>
     <li>Spring has no built-in two-level <code>CacheManager</code>; you implement a composite <code>Cache</code> that delegates to both, or use a library.</li>
     <li><strong>Invalidation across instances:</strong> L1 copies on other instances must be told. Redis pub/sub is fire-and-forget: a message is lost if an instance is disconnected at that moment, so keep a <strong>short L1 TTL</strong> (seconds) as a safety net.</li>

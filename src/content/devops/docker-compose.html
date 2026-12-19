@@ -1,165 +1,200 @@
 ---
-title: "Docker Compose Guide – Multi-Container Applications"
-description: "Learn Docker Compose for defining and managing multi-container applications. Covers docker-compose.yml configuration, services, networks, volumes, and practical examples."
+title: "Docker Compose Guide – Multi-Container Apps, compose.yaml, Healthchecks"
+description: "Docker Compose explained simply: why use it, how it works, a full compose.yaml for an app, database and web server, depends_on with healthchecks, networks, volumes, profiles, override files, Compose vs Kubernetes, and interview questions."
 heading: "Docker Compose"
 nav: "Docker Compose"
 redirectFrom:
   - /design/pages/devops/docker-compose.html
 ---
-<div>
-  
-  
-  <p>
-    Docker Compose is a tool provided by Docker to define and manage
-    multi-container applications. It uses a <strong>YAML</strong> file to
-    describe the services, networks, and volumes required for your application.
-    With Docker Compose, you can specify the configuration and relationships
-    between different containers, simplifying the setup and management of
-    complex application environments.
-  </p>
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>Docker Compose</b> defines and runs a multi-container app (API + database + cache) from one YAML file, <code>compose.yaml</code>.</li>
+    <li>One command starts everything: <code>docker compose up -d</code>; one stops it: <code>docker compose down</code>.</li>
+    <li>Compose automatically creates a <b>network</b> where services reach each other <b>by service name</b> (<code>db:5432</code>).</li>
+    <li>Key fields: <code>services</code>, <code>image</code> or <code>build</code>, <code>ports</code>, <code>environment</code>/<code>env_file</code>, <code>volumes</code>, <code>depends_on</code>, <code>healthcheck</code>, <code>networks</code>.</li>
+    <li><code>depends_on</code> controls start order only; add <code>condition: service_healthy</code> to wait until the dependency is actually ready.</li>
+    <li>Use Compose for <b>local development, CI integration tests and small single-host setups</b>. Use Kubernetes for production across many machines.</li>
+    <li>The <code>version:</code> key is obsolete in modern Compose; <code>docker compose</code> (v2) replaced <code>docker-compose</code>.</li>
+  </ul>
+</div>
 
-  <h3>Key Features:</h3>
-  <ul>
-    <li>Defines multiple services in a single YAML file.</li>
-    <li>Manages networks and volumes automatically.</li>
-    <li>Orchestrates container startup and dependencies seamlessly.</li>
-  </ul>
-</div>
-<div>
-  <h2>Advantages of Docker Compose</h2>
-  <ul>
-    <li>
-      <strong>Single Command Execution:</strong> You can create and start all
-      the containers defined in your Docker Compose file using a single command
-      (<code>docker-compose up</code>).
-    </li>
-    <li>
-      <strong>Orchestration:</strong> Docker Compose handles networking and
-      ensures containers can communicate as defined in the configuration.
-    </li>
-    <li>
-      <strong>Scaling:</strong> Easily scale services up or down by adjusting
-      the configuration.
-    </li>
-    <li>
-      <strong>Dependency Management:</strong> Ensures that dependent containers
-      start in the correct order.
-    </li>
-    <li>
-      <strong>Simplified Application Lifecycle:</strong> Makes it easy to stop,
-      start, and update your application.
-    </li>
-  </ul>
-</div>
 <hr>
-<div>
-  <h2>Why Not Use CLI for Multiple Containers?</h2>
-  <p>
-    Running multiple containers using the Docker CLI can become error-prone and
-    cumbersome:
-  </p>
-  <ul>
-    <li>Manual execution of multiple commands increases the risk of errors.</li>
-    <li>
-      Commands written directly in the terminal are harder to maintain and lack
-      clarity.
-    </li>
-    <li>
-      Version control for CLI commands is challenging compared to using a
-      structured YAML file.
-    </li>
-  </ul>
+
+<div id="why">
+  <h2>Why Docker Compose?</h2>
+  <p><b>One line:</b> instead of typing five long <code>docker run</code> commands in the right order, you describe the whole app in one file and start it with one command.</p>
+  <table>
+    <thead><tr><th>Without Compose (CLI)</th><th>With Compose</th></tr></thead>
+    <tbody>
+      <tr><td>Many long commands, easy to mistype</td><td>One YAML file, one command</td></tr>
+      <tr><td>Create networks and volumes manually</td><td>Created automatically</td></tr>
+      <tr><td>Start order is up to you</td><td><code>depends_on</code> with health checks</td></tr>
+      <tr><td>Commands live in someone's shell history</td><td>File is version-controlled and reviewed</td></tr>
+      <tr><td>New developer onboarding takes a day</td><td><code>git clone &amp;&amp; docker compose up</code></td></tr>
+    </tbody>
+  </table>
 </div>
+
 <hr>
-<div>
-  <h2>How Docker Compose Works</h2>
-  <p>
-    Docker Compose uses a YAML file (<code>docker-compose.yml</code>) to define
-    the services, networks, and volumes of an application. When you run the
-    <code>docker-compose up</code> command:
-  </p>
-  <ul>
-    <li>
-      Compose reads the YAML file and creates a network for the defined
-      services.
-    </li>
-    <li>It builds or pulls container images as specified.</li>
-    <li>
-      Starts all services and ensures they are connected to the specified
-      network.
-    </li>
-    <li>
-      Maintains the lifecycle of the containers, making it easy to scale, stop,
-      or restart services.
-    </li>
-  </ul>
+
+<div id="how-it-works">
+  <h2>How Compose works</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">docker compose up</div>
+    <pre>   compose.yaml ──► docker compose up
+                        │ 1. creates network  "myapp_default"
+                        │ 2. creates volumes  "myapp_db-data"
+                        │ 3. builds or pulls images
+                        │ 4. starts services in dependency order
+                        ▼
+   ┌──────────────────────── network: myapp_default ─────────────────────────┐
+   │  ┌───────────┐ :80   ┌───────────┐  db:5432  ┌───────────┐              │
+   │  │ web       │──────►│ app       │──────────►│ db        │──► volume    │
+   │  │ nginx     │       │ Spring    │           │ postgres  │    db-data   │
+   │  └─────┬─────┘       └───────────┘           └───────────┘              │
+   └────────┼────────────────────────────────────────────────────────────────┘
+            │ ports "8080:80"
+        localhost:8080</pre>
+  </div>
 </div>
+
 <hr>
-<div>
-  <h2>docker-compose.yml</h2>
-  <pre>version: "3.8"  # Specifies the Docker Compose file format version
-services:
+
+<div id="compose-file">
+  <h2>A complete compose.yaml</h2>
+  <pre><code class="language-yaml">services:
   web:
-    image: nginx:latest  # Specifies the image for the 'web' service
+    image: nginx:1.27                      # pinned version, never :latest
     ports:
-      - "8080:80"        # Maps port 80 in the container to port 8080 on the host
+      - "8080:80"                          # host 8080 -> container 80
     volumes:
-      - ./html:/usr/share/nginx/html  # Mounts local directory to the container's directory
-    networks:
-      - my-network        # Connects the service to 'my-network'
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro   # bind mount, read-only
+    depends_on:
+      - app
 
   app:
     build:
-      context: .          # Uses the current directory to build the image
-      dockerfile: Dockerfile  # Specifies the Dockerfile to use
-    depends_on:
-      - db               # Ensures the 'db' service starts before 'app'
+      context: .                           # build from the local Dockerfile
+      dockerfile: Dockerfile
     environment:
-      - SPRING_PROFILES_ACTIVE=prod  # Passes environment variables to the container
-    ports:
-      - "8081:8081"       # Maps port 8081 on the container to port 8081 on the host
-    networks:
-      - my-network        # Connects the service to 'my-network'
+      SPRING_PROFILES_ACTIVE: dev
+      DB_URL: jdbc:postgresql://db:5432/orders   # 'db' = service name = hostname
+    env_file: .env                         # secrets for local dev; .env is git-ignored
+    depends_on:
+      db:
+        condition: service_healthy         # wait until Postgres accepts connections
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 768M }
+    restart: unless-stopped
 
   db:
-    image: postgres:13    # Specifies the image for the 'db' service
-    volumes:
-      - db-data:/var/lib/postgresql/data  # Creates a named volume for persistent storage
+    image: postgres:16
     environment:
-      POSTGRES_USER: admin
-      POSTGRES_PASSWORD: password  # Passes database credentials to the container
-    networks:
-      - my-network        # Connects the service to 'my-network'
+      POSTGRES_DB: orders
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: ${DB_PASSWORD}    # taken from the shell or .env
+    volumes:
+      - db-data:/var/lib/postgresql/data   # named volume: data survives 'down'
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d orders"]
+      interval: 5s
+      retries: 10
 
-networks:
-  my-network:
-    driver: bridge         # Creates a custom bridge network
+  redis:
+    image: redis:7
+    profiles: ["cache"]                    # only started with --profile cache
 
 volumes:
-  db-data:                 # Defines a named volume for the database
-</pre>
+  db-data:</code></pre>
+  <table>
+    <thead><tr><th>Key</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>services</code></td><td>The containers that make up the app</td></tr>
+      <tr><td><code>image</code> / <code>build</code></td><td>Use an existing image, or build one from a Dockerfile</td></tr>
+      <tr><td><code>ports</code></td><td>Publish container ports on the host</td></tr>
+      <tr><td><code>environment</code> / <code>env_file</code></td><td>Environment variables; <code>${VAR}</code> is substituted from the shell or <code>.env</code></td></tr>
+      <tr><td><code>volumes</code></td><td>Named volumes (persistent data) or bind mounts (host files)</td></tr>
+      <tr><td><code>depends_on</code></td><td>Start order; with <code>condition: service_healthy</code> it waits for the healthcheck</td></tr>
+      <tr><td><code>healthcheck</code></td><td>How Compose knows the service is ready</td></tr>
+      <tr><td><code>networks</code></td><td>Custom networks; by default all services share one</td></tr>
+      <tr><td><code>profiles</code></td><td>Optional services started only when asked</td></tr>
+      <tr><td><code>restart</code></td><td>Restart policy (<code>no</code>, <code>always</code>, <code>on-failure</code>, <code>unless-stopped</code>)</td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Common mistake:</b> plain <code>depends_on: [db]</code> only waits until the database <i>container</i> has started, not until Postgres accepts connections. The app starts, fails to connect and crashes. Add a healthcheck and <code>condition: service_healthy</code>, and make the app retry connections anyway.</div>
+</div>
 
-  <h3>Explanation of Key Commands:</h3>
+<hr>
+
+<div id="daily-use">
+  <h2>Day-to-day usage</h2>
+  <pre><code class="language-bash">docker compose up -d                 # start everything in the background
+docker compose up -d --build app     # rebuild and restart one service after a code change
+docker compose ps                    # status and health
+docker compose logs -f app           # follow logs
+docker compose exec db psql -U app orders    # open a DB shell
+docker compose --profile cache up -d # include optional services
+docker compose down                  # stop and remove containers + network
+docker compose down -v               # ...and delete volumes (fresh database)</code></pre>
+  <h3>Override files for different environments</h3>
   <ul>
-    <li>
-      <code>version</code>: Specifies the Docker Compose file format version.
-    </li>
-    <li>
-      <code>services</code>: Defines the containers to be managed by Compose.
-    </li>
-    <li>
-      <code>image</code>: Specifies the Docker image to use for a service.
-    </li>
-    <li>
-      <code>build</code>: Builds an image using the specified Dockerfile and
-      context.
-    </li>
-    <li><code>ports</code>: Maps ports between the host and container.</li>
-    <li><code>volumes</code>: Defines persistent storage for containers.</li>
-    <li><code>depends_on</code>: Sets up service dependency order.</li>
-    <li>
-      <code>networks</code>: Connects services to custom networks for
-      communication.
-    </li>
+    <li><code>compose.yaml</code> holds the shared definition; <code>compose.override.yaml</code> is merged automatically (for example, bind-mount source code for hot reload in development).</li>
+    <li>Explicit files: <code>docker compose -f compose.yaml -f compose.ci.yaml up</code>.</li>
+    <li><b>In CI:</b> start real dependencies with Compose, run integration tests, then <code>down -v</code>. (Testcontainers does the same from inside test code.)</li>
   </ul>
+</div>
+
+<hr>
+
+<div id="compose-vs-k8s">
+  <h2>Compose vs Kubernetes</h2>
+  <table>
+    <thead><tr><th></th><th>Docker Compose</th><th>Kubernetes</th></tr></thead>
+    <tbody>
+      <tr><td>Scope</td><td>One host</td><td>A cluster of many nodes</td></tr>
+      <tr><td>Self-healing</td><td>Restart policy only</td><td>Reschedules pods onto healthy nodes</td></tr>
+      <tr><td>Scaling</td><td><code>--scale app=3</code> on one machine</td><td>HPA, cluster autoscaling</td></tr>
+      <tr><td>Rolling updates, load balancing</td><td>Basic</td><td>Built in</td></tr>
+      <tr><td>Best for</td><td>Local development, CI tests, demos, tiny apps</td><td>Production at scale</td></tr>
+    </tbody>
+  </table>
+  <p>Tools like <b>Kompose</b> convert compose files into Kubernetes manifests as a starting point, but production manifests need probes, resources and security settings that Compose does not have.</p>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is <b>Docker Compose</b> and when do you use it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a tool to define and run multi-container applications from one YAML file; used for local development, integration tests in CI and small single-host deployments.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">How do services in Compose <b>talk to each other</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Compose puts them on a shared network with DNS, so each service is reachable by its service name, for example <code>http://app:8080</code> or <code>db:5432</code>.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">Does <b>depends_on</b> guarantee the database is ready?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> no, only that its container started. Use a healthcheck with <code>condition: service_healthy</code>, and still add connection retries in the app.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">How do you keep <b>data</b> when you run <code>docker compose down</code>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> store it in a named volume; <code>down</code> keeps volumes, and only <code>down -v</code> deletes them.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">How do you handle <b>secrets</b> in Compose?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> for local development, a git-ignored <code>.env</code> file or <code>${VAR}</code> substitution; Compose also supports <code>secrets:</code>, mounted as files under <code>/run/secrets</code>. Production secrets belong in a secret manager, not in Compose files.</p>
+  </div></details>
+
+  <h3>Senior</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">Would you run <b>production on Docker Compose</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> only for small, non-critical, single-server apps. It has no multi-node scheduling, no automatic failover and limited rolling updates; for anything that needs high availability, use Kubernetes, ECS or Cloud Run.</p>
+  </div></details>
 </div>

@@ -99,7 +99,10 @@ t.start();   // IllegalThreadStateException</pre>
 <div id="thread-life-cycle">
   <h2>Thread lifecycle and Thread.State</h2>
   <p><code>Thread.getState()</code> returns one of exactly six <code>Thread.State</code> values. There is no <code>RUNNING</code> state: the textbook "ready" and "running" states are both reported as <code>RUNNABLE</code>, and so is a thread blocked in native socket I/O. This matters when you read thread dumps.</p>
-  <img src="/images/thread_lifecycle.PNG" alt="Java thread lifecycle: NEW, RUNNABLE, BLOCKED, WAITING, TIMED_WAITING and TERMINATED states with their transitions">
+  <figure class="diagram">
+    <img src="/images/java/thread-lifecycle.svg" alt="start() moves a thread from NEW to RUNNABLE (ready or running on a core); when run() ends it is TERMINATED. Entering a synchronized block whose lock is taken makes it BLOCKED until it gets the lock; wait(), join() or park() make it WAITING until notify, unpark or the joined thread ends; sleep(ms), wait(ms) or join(ms) make it TIMED_WAITING until the timeout or a notify">
+    <figcaption><strong>Six states.</strong> BLOCKED = waiting for a lock; WAITING = waiting for another thread; TIMED_WAITING = the same with a timeout. There is no RUNNING state.</figcaption>
+  </figure>
   <table>
     <thead>
       <tr><th><code>Thread.State</code></th><th>How a thread gets there</th><th>How it leaves</th></tr>
@@ -288,6 +291,10 @@ workers.list();               // prints the tree to System.out</pre>
   <p>A <strong>race condition</strong> exists when the correctness of a result depends on the timing or interleaving of threads. The two classic shapes are the <strong>lost update</strong> (read-modify-write) and <strong>check-then-act</strong>.</p>
 
   <h3>Lost update</h3>
+  <figure class="diagram">
+    <img src="/images/java/race-condition.svg" alt="Threads A and B both read count = 5, both compute 6, and both write 6, so count ends at 6 instead of 7 and one update is lost">
+    <figcaption><strong><code>count++</code> is three steps: read, add, write.</strong> If two threads interleave them, one update disappears.</figcaption>
+  </figure>
   <pre>class Counter {
     private int count;
     void increment() { count++; }   // read, add, write: three steps, not atomic
@@ -402,6 +409,10 @@ public void increment() { count.increment(); }   // read with count.sum()</pre>
 <div id="synchronized-monitor">
   <h2>How synchronized works: monitors and reentrancy</h2>
   <p>Every Java object has an associated <strong>monitor</strong> (an intrinsic lock). <code>synchronized</code> acquires it on entry and releases it on exit, including when an exception is thrown.</p>
+  <figure class="diagram">
+    <img src="/images/java/monitor.svg" alt="Monitor: threads T2 to T4 wait in the entry set (BLOCKED) to acquire the lock; T1 is the owner running the synchronized code; calling wait() releases the lock and moves the thread to the wait set (WAITING); notify() or notifyAll() moves it back to the entry set">
+    <figcaption><strong>One owner, two queues.</strong> Entry set = waiting for the lock; wait set = called <code>wait()</code> and waiting for <code>notify()</code>.</figcaption>
+  </figure>
   <ul>
     <li><strong>Bytecode:</strong> a block compiles to <code>monitorenter</code> / <code>monitorexit</code>, plus an extra <code>monitorexit</code> in an exception handler. A method gets the <code>ACC_SYNCHRONIZED</code> flag.</li>
     <li><strong>Monitor structure:</strong> an owner thread, a recursion count, an <strong>entry set</strong> (threads <code>BLOCKED</code> trying to enter) and a <strong>wait set</strong> (threads that called <code>wait()</code>).</li>
@@ -559,6 +570,10 @@ synchronized (lock) {
   </table>
 
   <h3>The classic visibility bug</h3>
+  <figure class="diagram">
+    <img src="/images/java/jmm-visibility.svg" alt="Thread 1 on core 1 sets running = false in its cache, flushed to main memory later; thread 2 on core 2 keeps reading running = true from its own stale cache and never re-reads main memory. volatile makes writes go to main memory and reads come from it">
+    <figcaption><strong>Each core may keep its own copy.</strong> Without <code>volatile</code> (or a lock), one thread's write may never become visible to another.</figcaption>
+  </figure>
   <pre>public class StopFlag {
     private static boolean stop = false;   // NOT volatile
 
@@ -667,6 +682,10 @@ synchronized (lock) {
 
   <h3>Worked example: publishing state through a volatile flag</h3>
   <p>A background thread loads configuration, and request threads must never see a half-loaded config.</p>
+  <figure class="diagram">
+    <img src="/images/java/happens-before.svg" alt="Thread A writes data = 42 then does a volatile write ready = true; thread B spins until its volatile read sees true, then prints data and gets 42, because the volatile write happens-before the volatile read">
+    <figcaption><strong>A volatile write publishes everything before it.</strong> Once B reads the flag, it sees all of A's earlier writes.</figcaption>
+  </figure>
   <pre>public class ConfigService {
     private Map&lt;String, String&gt; settings;   // plain field, NOT volatile
     private int timeoutMs;                  // plain field, NOT volatile
@@ -789,6 +808,10 @@ boolean compareAndSet(expected, newValue) {
 }</pre>
 
   <h3>The CAS retry loop</h3>
+  <figure class="diagram">
+    <img src="/images/java/cas-loop.svg" alt="CAS loop: read the current value 5, compute 6, and if memory still holds 5 write 6 and succeed; if another thread changed it, retry from the read">
+    <figcaption><strong>Read, compute, compare-and-swap, retry if someone beat you.</strong> No lock, so no thread ever blocks.</figcaption>
+  </figure>
   <pre>public final int incrementAndGet() {         // conceptually
     int current, next;
     do {
@@ -873,6 +896,10 @@ boolean ok = balance.compareAndSet(current, current + 10, stamp, stamp + 1);
 
 <div id="false-sharing">
   <h2>False sharing and @Contended</h2>
+  <figure class="diagram">
+    <img src="/images/java/false-sharing.svg" alt="Core 1 writes field a and core 2 writes field b, but both fields sit in one 64-byte cache line, so each write invalidates the other core's copy and the line bounces back and forth. Fix: pad the fields or use @Contended so each gets its own line">
+    <figcaption><strong>Different variables, same cache line = hidden contention.</strong> Padding gives each hot field its own line.</figcaption>
+  </figure>
   <p>CPUs move memory in <strong>cache lines</strong>, typically 64 bytes, and coherence (MESI) works per line, not per variable. <strong>False sharing</strong> happens when two threads write <strong>different</strong> variables that sit on the <strong>same</strong> cache line. Every write invalidates the line in the other core's cache, so the line ping-pongs between cores even though the threads share no data logically. Throughput can drop several-fold.</p>
   <pre>class Counters {
     volatile long requests;   // written only by thread 1
@@ -1134,6 +1161,10 @@ try (ExecutorService pool = Executors.newFixedThreadPool(2)) {   // Java 19+
   </ul>
 
   <h3>How it works</h3>
+  <figure class="diagram">
+    <img src="/images/java/threadlocal.svg" alt="One ThreadLocal key CTX is shared by all threads, but each thread has its own ThreadLocalMap: in thread 1 CTX maps to User alice, in thread 2 to User bob, so CTX.get() returns a different value per thread">
+    <figcaption><strong>Same key, a different value per thread.</strong> In thread pools, always call <code>remove()</code> in <code>finally</code>.</figcaption>
+  </figure>
   <p>Each <code>Thread</code> has a <code>ThreadLocalMap</code> field. Its entries have <code>WeakReference&lt;ThreadLocal&gt;</code> keys and <strong>strong</strong> references to the values, so a value lives as long as the <strong>thread</strong>, not as long as the request.</p>
   <pre>Thread (pool worker, lives as long as the pool)
   +-- threadLocals : ThreadLocalMap
@@ -1365,6 +1396,10 @@ public void refreshAndUse() {
   </table>
 
   <h3>A lock-ordering deadlock</h3>
+  <figure class="diagram">
+    <img src="/images/java/deadlock.svg" alt="Thread 1 holds lock A and waits for lock B, while thread 2 holds lock B and waits for lock A: a circular wait that never ends. Prevent it by locking in one global order, using tryLock with a timeout, holding one lock at a time and keeping lock scopes small; find it with jstack">
+    <figcaption><strong>Each thread holds what the other needs.</strong> The simplest fix: always acquire locks in the same order.</figcaption>
+  </figure>
   <pre>private static final Object lockA = new Object();
 private static final Object lockB = new Object();
 
@@ -1578,6 +1613,10 @@ void work(Lock mine, Lock other) throws InterruptedException {
 <div id="executor">
   <h2>Executor framework and thread pools</h2>
   <p>The executor framework separates <strong>what</strong> to run (a <code>Runnable</code> or <code>Callable</code>) from <strong>how</strong> it runs (which threads, how many, in what order). A <strong>thread pool</strong> keeps a set of reusable worker threads and a queue of waiting tasks.</p>
+  <figure class="diagram">
+    <img src="/images/java/thread-pool.svg" alt="Your code calls submit(task); tasks wait in a work queue; a few reusable worker threads take() tasks and run them, some idle; submit returns a Future to get the result later">
+    <figcaption><strong>Tasks go into a queue; a fixed set of workers keeps pulling from it.</strong> Threads are reused instead of created per task.</figcaption>
+  </figure>
 
   <h3>The interfaces</h3>
   <table>
@@ -1678,6 +1717,10 @@ direct.execute(() -&gt; System.out.println("task executed"));</pre>
   </table>
 
   <h3>Task flow: what execute(task) does</h3>
+  <figure class="diagram">
+    <img src="/images/java/thread-pool-flow.svg" alt="execute(task): if fewer than corePoolSize threads run, start a core thread; else if the queue has space, queue the task; else if fewer than maximumPoolSize threads run, start an extra thread; else reject it via the RejectedExecutionHandler">
+    <figcaption><strong>Core threads → queue → extra threads → reject.</strong> Extra threads start only when the queue is full.</figcaption>
+  </figure>
   <ol>
     <li><strong>Running threads &lt; <code>corePoolSize</code>:</strong> start a new worker with this task as its first task. The queue is not touched.</li>
     <li><strong>Otherwise, offer the task to the queue.</strong> If <code>offer()</code> succeeds, the task waits there. (Re-check: if the pool was shut down meanwhile, remove and reject it; if there are 0 workers, e.g. core = 0, start one.)</li>
@@ -2017,6 +2060,10 @@ try {
 <div id="CompletableFuture">
   <h2>CompletableFuture</h2>
   <p><code>CompletableFuture&lt;T&gt;</code> is a <code>Future</code> that can be completed manually and composed into non-blocking pipelines: transform, chain, combine and recover, with callbacks instead of blocking <code>get()</code> calls.</p>
+  <figure class="diagram">
+    <img src="/images/java/completablefuture-pipeline.svg" alt="supplyAsync getUser, then thenCompose getOrders(user); in parallel supplyAsync getPrices; thenCombine merges orders and prices, thenApply computes the total, thenAccept sends it; exceptionally supplies a fallback if any stage fails">
+    <figcaption><strong>Build a pipeline, don't block.</strong> <code>thenApply</code> = map, <code>thenCompose</code> = flatMap, <code>thenCombine</code> = join two futures.</figcaption>
+  </figure>
 
   <h3>Creating one</h3>
   <ul>
@@ -2218,6 +2265,10 @@ if (!counts.containsKey(word)) counts.put(word, 1);</pre>
   </table>
 
   <h3>Producer-consumer with a bounded queue</h3>
+  <figure class="diagram">
+    <img src="/images/java/producer-consumer.svg" alt="Two producers put() tasks into an ArrayBlockingQueue of capacity 5 and two consumers take() them; put waits while the queue is full and take waits while it is empty">
+    <figcaption><strong>The queue does the coordination.</strong> Full queue → producers wait; empty queue → consumers wait. No manual <code>wait()/notify()</code>.</figcaption>
+  </figure>
   <pre>BlockingQueue&lt;String&gt; queue = new ArrayBlockingQueue&lt;&gt;(100);   // bounded: a fast producer waits instead of exhausting memory
 String poison = "__DONE__";                                     // end-of-stream marker
 
@@ -2343,6 +2394,10 @@ phaser.arriveAndDeregister();                           // coordinator leaves; w
   </ul>
 
   <h3>CountDownLatch vs CyclicBarrier vs Phaser</h3>
+  <figure class="diagram">
+    <img src="/images/java/synchronizers.svg" alt="CountDownLatch: three workers call countDown() from 3 to 0 and then main's await() returns; one-shot. CyclicBarrier: three threads wait at a barrier for each other and then all continue; reusable. Semaphore(3): three threads hold permits while T4 and T5 block in acquire()">
+    <figcaption><strong>Latch = wait for N events (once). Barrier = N threads meet (repeatable). Semaphore = at most N inside.</strong></figcaption>
+  </figure>
   <table>
     <thead>
       <tr><th>Aspect</th><th><code>CountDownLatch</code></th><th><code>CyclicBarrier</code></th><th><code>Phaser</code></th></tr>
@@ -2400,12 +2455,10 @@ int[] data = IntStream.rangeClosed(1, 1_000_000).toArray();
 long sum = ForkJoinPool.commonPool().invoke(new SumTask(data, 0, data.length));   // 500000500000</pre>
 
   <h3>How work stealing works</h3>
-  <pre>Worker 1 deque                          Worker 2 (own deque empty)
-
- top   [0..12]     &lt;-- Worker 1 pushes and pops here (LIFO, newest, smallest)
-       [12..25]
-       [25..50]
- base  [50..100]   &lt;-- Worker 2 steals here (FIFO, oldest, biggest)</pre>
+  <figure class="diagram">
+    <img src="/images/java/fork-join.svg" alt="sum(0..8M) forks into halves and quarters until each piece is small enough to compute directly, then results are joined upward. In the ForkJoinPool, worker 1 pushes and pops tasks at its own end of its deque (LIFO) while idle worker 2 steals the oldest task from the other end">
+    <figcaption><strong>Split until small, then join.</strong> Owners work LIFO at one end; idle workers steal the oldest (biggest) task from the other end.</figcaption>
+  </figure>
   <ol>
     <li>Each worker owns a double-ended queue (deque). <code>fork()</code> pushes the subtask on the top of the current worker's deque.</li>
     <li>The owner pops from the <strong>top (LIFO)</strong>: the newest tasks are small and their data is still in the CPU cache.</li>
@@ -2461,13 +2514,10 @@ try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
 // About 1 s in total. A pool of 200 platform threads needs about 50 s for the same work.</pre>
 
   <h3>How it works</h3>
-  <pre>virtual threads (millions, stacks on the heap)
- VT1   VT2   VT3   VT4   VT5 ...
-  |  mount       \  unmount when blocked: stack frames copied to the heap
-  v               v
-[carrier-1] [carrier-2] [carrier-3] [carrier-4]   platform threads, one per core
-------------------------------------------------
-ForkJoinPool scheduler (FIFO mode), parallelism = availableProcessors()</pre>
+  <figure class="diagram">
+    <img src="/images/java/virtual-threads.svg" alt="Many virtual threads live on the heap; a few are mounted and running on four carrier threads, which are platform OS threads in a ForkJoinPool sized to the number of cores; others are parked on I/O with their stacks saved in the heap, or ready to run">
+    <figcaption><strong>Millions of virtual threads, a handful of OS threads.</strong> A blocked virtual thread unmounts, freeing its carrier for another one.</figcaption>
+  </figure>
   <ol>
     <li><strong>Continuation:</strong> each virtual thread wraps a continuation, code that can <strong>yield</strong> (suspend) and later <strong>resume</strong> where it stopped.</li>
     <li><strong>Mount:</strong> the scheduler (a dedicated <code>ForkJoinPool</code>, not the common pool) runs the virtual thread on a <strong>carrier thread</strong>, an ordinary platform thread.</li>
@@ -2560,6 +2610,10 @@ try {
 
   <h3>Structured concurrency: subtasks live inside a scope</h3>
   <p>With a plain <code>ExecutorService</code>, forked tasks can outlive the method that started them: if one fails, the others keep running (thread leaks), and cancelling the parent does not cancel the children. <code>StructuredTaskScope</code> treats a group of subtasks as one unit: they are forked in a scope, joined together, and guaranteed finished when the <code>try</code> block closes.</p>
+  <figure class="diagram">
+    <img src="/images/java/structured-concurrency.svg" alt="handle() opens a StructuredTaskScope, forks findUser and fetchOrders on virtual threads, and join() waits for both before building the response; if one subtask fails, the other is cancelled and the error is thrown from join()">
+    <figcaption><strong>Subtasks live and die inside the scope.</strong> One fails → the rest are cancelled; no leaked threads.</figcaption>
+  </figure>
   <pre>// Java 25 preview API (JEP 505)
 Response handle(long id) throws InterruptedException {
     try (var scope = StructuredTaskScope.open()) {                     // default: all must succeed

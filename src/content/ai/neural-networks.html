@@ -1,0 +1,506 @@
+---
+title: "Neural Networks for AI Engineers – Intuition and Interviews"
+description: "Neural networks explained simply: neurons, activations, loss, gradient descent, backprop, optimizers, GPUs, BF16 and memory math, plus 26 interview questions."
+heading: "Neural Networks and Deep Learning"
+nav: "Neural Networks"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>A <strong>neuron</strong> = weighted sum of inputs + bias, then an activation: <code>a = f(w·x + b)</code>. A layer is one matrix multiply: <code>activation(X @ W + b)</code>.</li>
+    <li>Without a <strong>non-linear activation</strong>, any stack of layers collapses into one linear function. ReLU/GELU inside, sigmoid/softmax at the output.</li>
+    <li><strong>Loss</strong> = how wrong the model is. MSE for numbers, cross-entropy for classes and for LLM next-token training.</li>
+    <li><strong>Gradient descent</strong> = feel the slope, step downhill: <code>w = w - lr × gradient</code>. The learning rate is the step size.</li>
+    <li><strong>Backpropagation</strong> = the chain rule run backwards: blame for the error flows from the output to every weight.</li>
+    <li>One <strong>iteration</strong> = one mini-batch; one <strong>epoch</strong> = one full pass over the data.</li>
+    <li><strong>AdamW</strong> is the default optimizer for transformers; it stores 2 extra numbers per parameter.</li>
+    <li>Deep nets train thanks to ReLU, good init, <strong>normalization</strong>, <strong>residual connections</strong> and gradient clipping (fixes for vanishing/exploding gradients).</li>
+    <li>Transformers replaced RNNs because they process all tokens <strong>in parallel</strong> and connect distant words in one step.</li>
+    <li>Deep learning is mostly <strong>matrix multiplication</strong>, which is why GPUs win.</li>
+    <li>Memory math: BF16 = 2 bytes/param. A 7B model is <strong>14 GB</strong> to serve and about <strong>112 GB</strong> (16 bytes/param) to fully fine-tune with AdamW.</li>
+    <li>BF16 has FP32's range with less precision; FP16 needs loss scaling. BF16 is the default for LLM training.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="big-picture">
+  <h2>The big picture: how a network learns</h2>
+  <p>Every model you will touch — LLMs, embedding models, image classifiers — is a neural network trained with the same four-step loop. If you can explain this loop, you can reason about training cost, GPU sizing and why fine-tuning jobs fail.</p>
+  <figure class="diagram">
+    <img src="/images/ai/nn-training-loop.svg" alt="Training loop in four boxes: forward pass, loss, backward pass and optimizer step, repeating for every mini-batch over many epochs">
+    <figcaption><strong>Predict, score, blame, adjust, repeat.</strong> Every network, from a digit classifier to an LLM, learns with this same four-step loop. Only the size changes.</figcaption>
+  </figure>
+  <ul class="key-points">
+    <li><b>Forward pass:</b> push inputs through the layers to get predictions.</li>
+    <li><b>Loss:</b> one number that says how wrong those predictions are.</li>
+    <li><b>Backward pass:</b> work out, for every weight, which way to move it to lower the loss.</li>
+    <li><b>Optimizer step:</b> move every weight a tiny bit in that direction. Repeat millions of times.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> This page builds on <a href="/ai/ml-foundations/">ML foundations</a> (train/validation/test, overfitting). The next page, <a href="/ai/nlp-and-transformers/">NLP &amp; Transformers</a>, applies these ideas to text.</div>
+</div>
+
+<hr>
+
+<div id="neuron">
+  <h2>The neuron</h2>
+  <p><b>Definition:</b> a neuron multiplies each input by a weight, adds them up with a bias, and passes the result through an activation function.</p>
+  <figure class="diagram">
+    <img src="/images/ai/nn-neuron.svg" alt="A neuron with inputs x1 = 2.0 and x2 = 3.0, weights 0.5 and −1.0 and bias 1.0, summing to −1, which ReLU turns into the output 0">
+    <figcaption><strong>Multiply, add, bend.</strong> Each input is scaled by its weight, the results and the bias are summed to −1, and ReLU clamps the negative value to 0.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Weights</b> say how much each input matters. Negative weight = this input pushes the answer down.</li>
+    <li><b>Bias</b> shifts the threshold, like a base score in a rules engine.</li>
+    <li><b>Activation</b> bends the output (clamp negatives, squash to 0–1). This bend is what makes deep networks powerful.</li>
+    <li>Backend analogy: a fraud-scoring rule — each signal has a weight, add them with a base offset, then apply a cutoff.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> A single neuron with a sigmoid activation <em>is</em> logistic regression. Neural networks are "many logistic regressions stacked and wired together".</div>
+  <p><b>In production:</b> nobody computes neurons one at a time. A layer of 4,096 neurons over a batch of 1,024 inputs is a single matrix multiply, <code>X @ W</code>. That fact drives everything about hardware later on this page.</p>
+</div>
+
+<hr>
+
+<div id="layers">
+  <h2>Layers and the multi-layer perceptron (MLP)</h2>
+  <p><b>Definition:</b> a network is a chain of layers. Each layer takes the previous layer's output, multiplies by its weights, adds bias and applies an activation. "Dense" or "fully connected" means every input connects to every neuron.</p>
+  <figure class="diagram">
+    <img src="/images/ai/nn-mlp.svg" alt="Multi-layer perceptron drawn as four columns of circles: 784 inputs, 128 and 64 hidden neurons and 10 outputs, every circle connected to the next column, with the output for digit 7 at 0.91">
+    <figcaption><strong>Every line is a weight.</strong> Each column is a layer, and dense layers connect every circle to every circle in the next column. Softmax at the end turns the scores into probabilities, here 0.91 for the digit 7.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Input layer:</b> raw numbers (784 pixel values of a 28×28 image).</li>
+    <li><b>Hidden layers:</b> learn useful features on their own — strokes, loops, corners.</li>
+    <li><b>Output layer:</b> one score (logit) per class; softmax turns scores into probabilities.</li>
+    <li><b>Parameter count:</b> layer 1 has <code>784 × 128 + 128 = 100,480</code> weights. Parameters = memory, so learn to count them.</li>
+  </ul>
+  <p>Backend analogy: a middleware chain. Each stage transforms the payload and hands it on; the final stage renders the response.</p>
+  <div class="warn-box"><b>Common mistake:</b> shape bugs. Most "it doesn't work" moments in deep learning are a tensor shaped <code>[batch, 784]</code> meeting a layer that expects <code>[batch, 1, 28, 28]</code>. Print shapes at each layer.</div>
+</div>
+
+<hr>
+
+<div id="activations">
+  <h2>Activation functions</h2>
+  <p><b>Why they exist:</b> stacking two linear layers gives <code>W2·(W1·x) = W·x</code> — still one linear layer. Depth adds nothing unless you put a non-linear "bend" between layers. That bend is the activation.</p>
+  <table>
+    <thead><tr><th>Activation</th><th>One-line intuition</th><th>Where you see it</th></tr></thead>
+    <tbody>
+      <tr><td><b>ReLU</b> <code>max(0, z)</code></td><td>Pass positives, zero out negatives. Cheap and keeps gradients alive.</td><td>Default hidden layer in CNNs and MLPs</td></tr>
+      <tr><td><b>GELU</b> / SwiGLU</td><td>A smooth ReLU: small negatives leak through softly.</td><td>Feed-forward layers of BERT, GPT and modern LLMs</td></tr>
+      <tr><td><b>Sigmoid</b></td><td>Squash any number to 0–1, read as a probability.</td><td>Binary / multi-label outputs, gates inside LSTMs</td></tr>
+      <tr><td><b>Softmax</b></td><td>Turn a list of scores into probabilities that sum to 1.</td><td>Multi-class output, LLM next-token choice, inside attention</td></tr>
+    </tbody>
+  </table>
+  <figure class="diagram">
+    <img src="/images/ai/nn-activations.svg" alt="Four panels: ReLU is flat for negatives and a straight line for positives, GELU is a smooth version of ReLU, sigmoid is an S-curve from 0 to 1, and softmax turns logits 2.0, 1.0, 0.1 into probabilities 0.66, 0.24, 0.10">
+    <figcaption><strong>Each activation is a different bend.</strong> ReLU and GELU go inside the network. Sigmoid and softmax sit at the output, where you need probabilities.</figcaption>
+  </figure>
+  <p><b>Example:</b> softmax of logits <code>[2.0, 1.0, 0.1]</code> gives <code>[0.66, 0.24, 0.10]</code>. The biggest score wins most of the probability, but not all of it.</p>
+  <div class="note-box"><b>Note:</b> LLM <b>temperature</b> divides the logits before softmax. Low temperature sharpens the distribution (more deterministic); high temperature flattens it (more creative). See <a href="/ai/large-language-models/">Large Language Models</a>.</div>
+  <div class="warn-box"><b>Common mistake:</b> sigmoid in hidden layers of deep networks. Its slope is at most 0.25, so gradients shrink layer after layer (vanishing gradients, covered below).</div>
+</div>
+
+<hr>
+
+<div id="loss">
+  <h2>Loss functions: measuring "how wrong"</h2>
+  <p><b>Definition:</b> the loss is one number that is high when predictions are bad and low when they are good. Training is just "make this number go down".</p>
+  <table>
+    <thead><tr><th>Loss</th><th>Use for</th><th>Intuition</th><th>Example</th></tr></thead>
+    <tbody>
+      <tr><td><b>MSE</b> (mean squared error)</td><td>Regression: predict a number</td><td>Average squared distance from the truth. Big misses hurt a lot.</td><td>Predict 80 ms, actual 100 ms → error² = 400</td></tr>
+      <tr><td><b>Cross-entropy</b></td><td>Classification, LLM next-token training</td><td>"How surprised were you by the right answer?" <code>-log(p_correct)</code></td><td>p = 0.66 → loss 0.42; p = 0.10 → loss 2.30</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>Cross-entropy punishes <b>confidently wrong</b> answers hard. That is exactly the behaviour you want.</li>
+    <li>LLM pretraining minimises cross-entropy on the next token. <b>Perplexity</b> = <code>e^loss</code>: a loss of 2.0 means the model is about as unsure as choosing among ~7 equally likely tokens.</li>
+  </ul>
+  <div class="warn-box"><b>Common mistake:</b> applying softmax before PyTorch's <code>CrossEntropyLoss</code>. It expects raw logits and applies log-softmax itself. Double softmax trains slowly and badly — a classic interview "spot the bug".</div>
+</div>
+
+<hr>
+
+<div id="gradient-descent">
+  <h2>Gradient descent: walking downhill in fog</h2>
+  <p><b>Definition:</b> repeatedly move every weight a small step in the direction that lowers the loss fastest.</p>
+  <figure class="diagram">
+    <img src="/images/ai/nn-gradient-descent.svg" alt="A ball rolling down a smooth bowl-shaped loss curve in shrinking steps from a high starting point to the minimum, with the slope drawn at the start and the update rule above">
+    <figcaption><strong>A ball rolling downhill in fog.</strong> At each step the model feels the slope (the gradient) and steps against it. Steps get shorter as the ground flattens near the minimum.</figcaption>
+  </figure>
+  <ul>
+    <li>You are on a foggy hill. You cannot see the valley, but you can feel the slope under your feet.</li>
+    <li>The <b>gradient</b> is that slope: how much the loss changes if this weight goes up a little.</li>
+    <li>Update rule: <code>w = w - learning_rate × gradient</code>. Same rule, applied to billions of weights in parallel.</li>
+    <li>Real loss surfaces have billions of dimensions, but the walking-downhill picture still holds.</li>
+  </ul>
+
+  <h3>Learning rate: the step size</h3>
+  <figure class="diagram">
+    <img src="/images/ai/nn-learning-rates.svg" alt="Three small loss-curve panels: too small takes many tiny steps, just right converges in a few steps, too big bounces from side to side climbing higher until the loss becomes NaN">
+    <figcaption><strong>The learning rate is the step size.</strong> Too small wastes GPU hours, too big jumps over the valley and blows up, and the right size gets to the bottom in a few confident steps.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Warmup:</b> start tiny for the first few hundred steps, then ramp up — avoids early blow-ups.</li>
+    <li><b>Decay</b> (cosine, linear): shrink the step later so the model settles into a good minimum.</li>
+    <li>Rules of thumb: AdamW <code>1e-3</code> for small nets from scratch; <code>1e-5</code>–<code>5e-5</code> for full fine-tuning of a pretrained transformer; around <code>1e-4</code>–<code>2e-4</code> for LoRA.</li>
+  </ul>
+  <p>Backend analogy: an autoscaler's step size. Too aggressive and it oscillates; too timid and it never catches up with load.</p>
+
+  <h3>Batches, iterations and epochs</h3>
+  <ul>
+    <li><b>Mini-batch:</b> compute the gradient on 32–1,024 examples at once. One example is too noisy; the full dataset is too slow and does not fit in memory. Like batching DB writes.</li>
+    <li><b>Iteration (step):</b> one forward + backward + update on one batch.</li>
+    <li><b>Epoch:</b> one full pass over the training set. Like one full table scan; an iteration is one page.</li>
+    <li><b>Example:</b> 60,000 images, batch 64 → <code>ceil(60,000 / 64) = 938</code> steps per epoch; 10 epochs = 9,380 steps.</li>
+    <li>LLM pretraining is measured in <b>tokens</b>, usually about one pass over a huge dataset, not many epochs.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> batch size is usually capped by GPU memory, not by what is optimal. <b>Gradient accumulation</b> (run 8 batches of 32, step once) gives an effective batch of 256 without more memory. Know this lever — it is the first answer to "we OOM at the batch size the paper used".</div>
+</div>
+
+<hr>
+
+<div id="backprop">
+  <h2>Backpropagation in plain words</h2>
+  <p><b>Definition:</b> backprop computes the gradient for every weight by passing "blame" for the error backwards from the output layer to the input layer.</p>
+  <figure class="diagram">
+    <img src="/images/ai/nn-backprop.svg" alt="A stack of layers from input to loss: blue arrows go up for the forward pass, orange arrows come down for the backward pass, where each layer multiplies the blame from above by its local slope">
+    <figcaption><strong>Up to predict, down to assign blame.</strong> The forward pass keeps its activations, because the backward pass needs them to work out how much each layer contributed to the error.</figcaption>
+  </figure>
+  <ul>
+    <li>Think of <b>distributed tracing in reverse</b>: a slow response is attributed back through each service according to how much it contributed.</li>
+    <li>Each layer multiplies the incoming blame by its own local slope and passes the result to the layer before it (the chain rule).</li>
+    <li>You never write this by hand: PyTorch <b>autograd</b> records the forward pass and replays it backwards on <code>loss.backward()</code>.</li>
+    <li><b>Tiny example:</b> prediction 1.0, target 3.0, input 2.0. The model is too low, so the gradient on the weight is negative ("increase me"). One step with lr 0.1 moves the weight from 0.5 to 1.3.</li>
+  </ul>
+  <p><b>Production note:</b> the forward pass must <b>store activations</b> for the backward pass. That is a big chunk of training memory. <b>Activation (gradient) checkpointing</b> throws some away and recomputes them: much less memory for roughly 20–30% more compute.</p>
+  <pre><code class="language-python">for x, y in train_loader:
+    logits = model(x)                 # 1. forward
+    loss = loss_fn(logits, y)         # 2. loss (raw logits, no softmax)
+    optimizer.zero_grad()             # 3. clear old gradients (PyTorch accumulates)
+    loss.backward()                   # 4. backprop
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    optimizer.step()                  # 5. update weights</code></pre>
+</div>
+
+<hr>
+
+<div id="optimizers">
+  <h2>Optimizers: SGD, Adam, AdamW</h2>
+  <table>
+    <thead><tr><th>Optimizer</th><th>One-line intuition</th><th>Memory per param (extra)</th></tr></thead>
+    <tbody>
+      <tr><td><b>SGD</b></td><td>Step straight downhill by <code>lr × gradient</code>.</td><td>0</td></tr>
+      <tr><td><b>SGD + momentum</b></td><td>A rolling ball: builds speed in consistent directions, smooths noise.</td><td>1 value</td></tr>
+      <tr><td><b>Adam</b></td><td>Momentum plus a per-weight speed limit: noisy weights take smaller steps.</td><td>2 values (m, v)</td></tr>
+      <tr><td><b>AdamW</b></td><td>Adam with weight decay applied directly to weights. Default for transformers.</td><td>2 values (m, v)</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Staff-level angle:</b> the optimizer is a memory line item, not just a hyperparameter. AdamW's two FP32 values per parameter are 8 bytes — often more than the weights themselves. 8-bit optimizers, Adafactor or LoRA (which only trains a tiny set of parameters) are the levers when memory is tight.</div>
+</div>
+
+<hr>
+
+<div id="stability">
+  <h2>Training stability: why deep networks are hard, and the fixes</h2>
+
+  <h3>Vanishing and exploding gradients</h3>
+  <p><b>Definition:</b> backprop multiplies one factor per layer. Many factors below 1 shrink to nothing (vanishing); many above 1 blow up (exploding).</p>
+  <figure class="diagram">
+    <img src="/images/ai/nn-gradient-product.svg" alt="Three rows of circles showing gradient size per layer: with sigmoid the circles shrink to nothing, with large weights they grow huge, with residual paths they stay the same size">
+    <figcaption><strong>Multiply many small numbers and you get zero; many big ones and you get infinity.</strong> Residual connections keep each factor close to 1, so the gradient reaches the first layer intact.</figcaption>
+  </figure>
+  <ul>
+    <li>Backend analogy: retry amplification across many hops — a small factor per hop compounds into a storm, or into nothing.</li>
+    <li><b>Fixes:</b> ReLU/GELU, sensible weight initialization, normalization layers, residual connections, <b>gradient clipping</b> (cap the gradient norm, e.g. at 1.0), lower learning rate.</li>
+    <li><b>Detect it:</b> log gradient norms per layer. A spike in gradient norm usually comes just before a loss spike.</li>
+  </ul>
+
+  <h3>Residual (skip) connections</h3>
+  <p>Instead of <code>out = f(x)</code>, each block computes <code>out = x + f(x)</code>. The <code>+ x</code> is a bypass lane: gradients flow straight through even when <code>f</code>'s slope is tiny. This is why ResNets reached 100+ layers and why every transformer block has two of them.</p>
+
+  <h3>Normalization</h3>
+  <table>
+    <thead><tr><th>Type</th><th>Normalises across</th><th>Used in</th></tr></thead>
+    <tbody>
+      <tr><td><b>Batch norm</b></td><td>The batch, per feature</td><td>CNNs. Depends on batch size; uses running stats at inference.</td></tr>
+      <tr><td><b>Layer norm</b></td><td>One example's features</td><td>Transformers. Independent of batch size and sequence length.</td></tr>
+      <tr><td><b>RMSNorm</b></td><td>Same as layer norm, no mean subtraction</td><td>Most modern LLMs. Cheaper, works as well.</td></tr>
+    </tbody>
+  </table>
+  <p>Intuition: rescale each layer's outputs to a stable range (mean 0, spread 1) so one layer's spikes do not overwhelm the next — like normalising message sizes between pipeline stages.</p>
+
+  <h3>Dropout</h3>
+  <figure class="diagram">
+    <img src="/images/ai/nn-dropout.svg" alt="Training: one of five hidden neurons is switched off and the values 1.0 to 5.0 become 1.25, 2.5, 0, 5.0, 6.25. Inference with model.eval(): all neurons are on and the values pass through unchanged">
+    <figcaption><strong>Random neurons off in training, all on in serving.</strong> Survivors are scaled by 1.25 so the expected total stays the same. That is why inference needs no scaling.</figcaption>
+  </figure>
+  <ul>
+    <li>Randomly switch off neurons during training so the network cannot lean on any single one. Chaos engineering for neurons.</li>
+    <li>Typical rate 0.1–0.5 in classic nets. Large LLMs use little or no dropout in pretraining (data is so big that overfitting is rare); LoRA fine-tuning often uses a small dropout.</li>
+  </ul>
+  <div class="warn-box"><b>Common mistake:</b> forgetting <code>model.eval()</code> at inference. Dropout stays on and batch norm uses the current batch's statistics, so the same input gives different answers depending on what else is in the batch.</div>
+</div>
+
+<hr>
+
+<div id="architectures">
+  <h2>Architectures at a glance: CNN, RNN, LSTM, and why transformers won</h2>
+  <table>
+    <thead><tr><th>Architecture</th><th>Core idea in one line</th><th>Still used for</th></tr></thead>
+    <tbody>
+      <tr><td><b>CNN</b></td><td>Slide small learned filters over an image; the same filter is reused everywhere (like a regex scanning a log).</td><td>Vision on edge devices, OCR, defect detection, medical imaging</td></tr>
+      <tr><td><b>RNN</b></td><td>Read a sequence one step at a time, carrying a hidden "memory" state.</td><td>Mostly historical</td></tr>
+      <tr><td><b>LSTM / GRU</b></td><td>RNN with gates that decide what to remember and forget, so memory lasts longer.</td><td>Some time-series and streaming/edge tasks</td></tr>
+      <tr><td><b>Transformer</b></td><td>Every token looks at every other token at once via attention.</td><td>LLMs, embeddings, vision (ViT), speech, almost everything new</td></tr>
+    </tbody>
+  </table>
+  <figure class="diagram">
+    <img src="/images/ai/nn-rnn-vs-transformer.svg" alt="Left: an RNN reads The, cat, sat, down one step at a time through hidden states h1 to h4. Right: a transformer takes all four tokens at once and self-attention arcs connect every pair">
+    <figcaption><strong>A queue versus a meeting.</strong> The RNN passes one hidden state along like a single queue consumer. In a transformer every token can look at every other token in the same parallel step.</figcaption>
+  </figure>
+  <h3>Why transformers replaced RNNs</h3>
+  <ul>
+    <li><b>Parallel training:</b> an RNN cannot compute step 100 before step 99. A transformer processes all positions together, which keeps thousands of GPU cores busy.</li>
+    <li><b>Long-range links:</b> in an RNN, word 1 must survive 99 updates to influence word 100. Attention connects them directly.</li>
+    <li><b>Scaling:</b> transformers keep improving predictably with more data and compute — the foundation of modern LLMs.</li>
+    <li><b>Trade-off:</b> attention cost grows with the <b>square</b> of sequence length; RNN cost grows linearly. See <a href="/ai/nlp-and-transformers/">NLP &amp; Transformers</a>.</li>
+  </ul>
+  <p>Backend analogy: RNN = consuming a Kafka partition strictly one message at a time. Transformer = loading the whole batch and letting every message look up any other.</p>
+  <div class="note-box"><b>Note:</b> generation is still one token at a time even in transformers — only training (and reading the prompt) is parallel. State-space models such as Mamba and hybrids revisit recurrence for linear-cost long context; treat them as an active area, not the mainstream.</div>
+</div>
+
+<hr>
+
+<div id="gpus">
+  <h2>GPUs and why matrix multiplication matters</h2>
+  <p><b>Definition:</b> nearly all neural-network compute is matrix multiplication. Every output cell is an independent dot product, so the work parallelises perfectly — and GPUs are built for exactly that.</p>
+  <figure class="diagram">
+    <img src="/images/ai/nn-matmul.svg" alt="Matrix multiply layout: X (1024 by 4096) and W (4096 by 4096) give Y (1024 by 4096); one orange row of X and one orange column of W meet in one cell of Y">
+    <figcaption><strong>Millions of independent dot products.</strong> Each output cell needs only one row and one column, so all cells can be computed at the same time. GPUs are built for exactly this.</figcaption>
+  </figure>
+  <ul>
+    <li>A CPU is a few brilliant senior engineers; a GPU is thousands of juniors doing the same multiply-add. For bulk arithmetic, the crowd wins.</li>
+    <li><b>Tensor cores</b> do low-precision (BF16, FP8, INT8) matrix math much faster than FP32 — another reason precision matters.</li>
+    <li>Work is limited by either <b>compute</b> (FLOPs/second) or <b>memory bandwidth</b> (bytes/second). Training with big batches is compute-bound; LLM decoding at small batch sizes is <b>memory-bandwidth-bound</b> — it reads every weight to produce one token.</li>
+    <li>Training compute rule of thumb: <code>≈ 6 × N × D</code> FLOPs (N = parameters, D = training tokens). Inference ≈ <code>2 × N</code> FLOPs per token.</li>
+  </ul>
+  <p><b>Example:</b> a 7B model trained on 1 trillion tokens needs <code>6 × 7e9 × 1e12 ≈ 4.2e22</code> FLOPs. Divide by (GPUs × peak FLOPs × 30–50% utilisation) to get wall-clock time, then multiply GPU-hours by the current price.</p>
+  <div class="tip-box"><b>Staff-level angle:</b> track <b>GPU utilisation</b> and <b>MFU</b> (achieved vs theoretical FLOPs) like you track CPU and p99 for a service. 30% utilisation on an expensive GPU usually means the data loader or network is the bottleneck, not the model — and it is money burning.</div>
+</div>
+
+<hr>
+
+<div id="precision-memory">
+  <h2>Mixed precision and parameter memory math</h2>
+  <table>
+    <thead><tr><th>Format</th><th>Bytes</th><th>Range vs precision</th><th>Use</th></tr></thead>
+    <tbody>
+      <tr><td><b>FP32</b></td><td>4</td><td>Wide range, high precision</td><td>Master weights, optimizer state, sensitive ops</td></tr>
+      <tr><td><b>FP16</b></td><td>2</td><td>Narrow range (max ~65,504): tiny gradients underflow to 0</td><td>Older GPUs; needs <b>loss scaling</b></td></tr>
+      <tr><td><b>BF16</b></td><td>2</td><td>Same range as FP32, fewer digits of precision</td><td>Default for LLM training and serving</td></tr>
+      <tr><td>INT8 / 4-bit</td><td>1 / 0.5</td><td>Quantized: small accuracy cost</td><td>Inference, QLoRA (see <a href="/ai/inference-and-serving/">Inference &amp; Serving</a>)</td></tr>
+    </tbody>
+  </table>
+  <p><b>Mixed precision</b> = do the heavy matrix math in 16-bit on tensor cores, but keep an FP32 master copy of weights and do softmax, normalization, loss and the optimizer update in FP32. Roughly half the activation memory and a big speedup. Like storing metrics at low resolution but keeping money totals in <code>BigDecimal</code>.</p>
+  <figure class="diagram">
+    <img src="/images/ai/nn-memory.svg" alt="Stacked bar of 16 bytes per parameter: BF16 weights 2, gradients 2, FP32 master copy 4, Adam m and v 8; below, bars for a 7B model: 3.5 GB in 4-bit, 14 GB in BF16 and 112 GB to fully fine-tune, past the 80 GB line of one GPU">
+    <figcaption><strong>Serving costs 2 bytes per parameter; full training costs 16.</strong> Most of the training cost is optimizer state, not the weights. That is why a full fine-tune of a 7B model does not fit on one 80 GB GPU.</figcaption>
+  </figure>
+  <ul>
+    <li>Quick formula: <b>memory (GB) ≈ params in billions × bytes per param</b>. 70B in BF16 ≈ 140 GB → at least two 80 GB GPUs just for weights.</li>
+    <li><b>Activations</b> grow with batch size × sequence length × layers. They are why long-context fine-tuning OOMs.</li>
+    <li><b>Levers when it does not fit:</b> smaller batch + gradient accumulation, activation checkpointing, 8-bit optimizers, sharding across GPUs (FSDP / ZeRO), or LoRA/QLoRA (see <a href="/ai/fine-tuning/">Fine-tuning</a>).</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> do this arithmetic <em>before</em> requesting hardware. A one-line memory estimate (weights + grads + optimizer + activations) separates "we need 8×H100 for a week" from "one GPU with QLoRA for a day" — a 10–50× cost difference decided in a design review, not after an OOM.</div>
+  <div class="warn-box"><b>Common mistake:</b> using FP16 without loss scaling. Small gradients round to zero and the model silently stops learning, or large values overflow to NaN. Prefer BF16 where the hardware supports it.</div>
+</div>
+
+<hr>
+
+<div id="debugging">
+  <h2>Debugging training: symptoms and first moves</h2>
+  <table>
+    <thead><tr><th>Symptom</th><th>Likely cause</th><th>First move</th></tr></thead>
+    <tbody>
+      <tr><td>Loss becomes NaN</td><td>LR too high, FP16 overflow, bad batch, no clipping</td><td>Resume from checkpoint, lower LR, switch to BF16, clip gradients, inspect the batch</td></tr>
+      <tr><td>Train loss falls, validation rises</td><td>Overfitting</td><td>Early stopping, more data/augmentation, dropout, weight decay</td></tr>
+      <tr><td>Both losses high and flat</td><td>Underfitting or LR too low</td><td>Bigger model, train longer, LR range test</td></tr>
+      <tr><td>CUDA out of memory</td><td>Batch/sequence too big, Adam state</td><td>Gradient accumulation, checkpointing, FSDP, LoRA</td></tr>
+      <tr><td>GPU utilisation ~30%</td><td>Data loader or communication bottleneck</td><td>Profile; more loader workers, preprocessed data, overlap comms</td></tr>
+      <tr><td>Same input, different outputs</td><td>Model left in training mode</td><td><code>model.eval()</code> + <code>torch.no_grad()</code>; add a CI test</td></tr>
+    </tbody>
+  </table>
+  <div class="qa-tip"><b>Interview tip:</b> answer every "how does X work" question in the same shape — one-line answer, mechanism in 2–3 points, a concrete number, the trade-off, and "in production we…". It sounds senior and keeps you from rambling.</div>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is an artificial <b>neuron</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a function that takes a weighted sum of inputs plus a bias and passes it through an activation: <code>a = f(w·x + b)</code>.</p>
+    <ul><li>Weights set how much each input matters; the bias shifts the threshold.</li><li>Example: inputs [2, 3], weights [0.5, -1], bias 1 → z = -1 → ReLU gives 0, sigmoid gives 0.27.</li><li>A layer computes thousands of neurons at once as one matrix multiply.</li></ul>
+    <p><b>Follow-up:</b> "How does this relate to logistic regression?" One neuron with sigmoid is logistic regression. <b>What they look for:</b> the formula and the link to matrix multiplication.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Why do neural networks need <b>non-linear activations</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> without them, stacked linear layers collapse into a single linear layer, so depth adds nothing.</p>
+    <ul><li><code>W2·(W1·x) = W·x</code> — one matrix.</li><li>A ReLU in between makes the composition impossible to simplify, so the network can model curves, XOR, images and language.</li><li>ReLU/GELU in hidden layers; sigmoid/softmax at the output.</li></ul>
+    <p><b>Follow-up:</b> "Why is ReLU popular?" Cheap, and its slope is 1 for positives, so gradients do not shrink. <b>What they look for:</b> the collapse argument.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What is the difference between an <b>epoch</b>, a <b>batch</b> and an <b>iteration</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a batch is the group processed together, an iteration is one update on one batch, an epoch is one full pass over the data.</p>
+    <ul><li>60,000 examples, batch 64 → 938 iterations per epoch.</li><li>10 epochs → 9,380 updates.</li><li>LLM pretraining is measured in tokens and is often about one pass over the data.</li></ul>
+    <p><b>Follow-up:</b> "Why not use the whole dataset per step?" Too slow and does not fit in memory; mini-batch noise also helps generalisation. <b>What they look for:</b> correct arithmetic.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">Explain <b>gradient descent</b> in simple terms.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> repeatedly nudge each weight in the direction that lowers the loss: <code>w = w - lr × gradient</code>.</p>
+    <ul><li>Analogy: walking down a foggy hill by feeling the slope under your feet.</li><li>The gradient is the slope; the learning rate is the step size.</li><li>Example: loss <code>(w - 3)²</code>, start w = 0, lr 0.1 → gradient -6 → w becomes 0.6, then 1.08, … approaching 3.</li></ul>
+    <p><b>Follow-up:</b> "What if the learning rate is too high?" It overshoots, bounces, and can diverge to NaN. <b>What they look for:</b> intuition plus the update rule.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text"><b>MSE vs cross-entropy</b>: when do you use each?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> MSE for predicting numbers (regression); cross-entropy for predicting classes, including the next token in LLMs.</p>
+    <ul><li>MSE = average squared error; big misses dominate.</li><li>Cross-entropy = <code>-log(p_correct)</code>: p = 0.66 → 0.42, p = 0.10 → 2.30. Confidently wrong is punished hard.</li><li>MSE on softmax outputs gives weak gradients when the model is badly wrong, so learning is slow.</li></ul>
+    <p><b>Follow-up:</b> "What is perplexity?" <code>e^loss</code>; lower is better. <b>What they look for:</b> pairing loss with task type.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">What does <b>softmax</b> do, and where does it appear in an LLM?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> it converts a list of scores (logits) into probabilities that are positive and sum to 1.</p>
+    <ul><li>Logits [2.0, 1.0, 0.1] → [0.66, 0.24, 0.10].</li><li>In an LLM: the final layer produces one logit per vocabulary token (often 100k+); softmax gives next-token probabilities. It also appears inside every attention layer.</li><li>Temperature divides logits before softmax: lower = sharper, higher = flatter.</li></ul>
+    <p><b>Follow-up:</b> "Why subtract the max logit first?" Numerical stability — avoids overflow in <code>e^x</code>. <b>What they look for:</b> knowing both places softmax shows up.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">What is a <b>learning rate schedule</b>, and why use warmup?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a plan for changing the step size during training — start small (warmup), go up, then decay.</p>
+    <ul><li>Warmup avoids huge, destabilising updates while the weights (and Adam's statistics) are still random.</li><li>Cosine or linear decay lets the model settle into a good minimum.</li><li>Typical: a few hundred to a few thousand warmup steps, then cosine decay.</li></ul>
+    <p><b>Follow-up:</b> "What LR for fine-tuning a pretrained transformer?" Roughly 1e-5 to 5e-5 for full fine-tuning; higher (~1e-4 to 2e-4) for LoRA. <b>What they look for:</b> why each phase exists.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">Explain <b>backpropagation</b> without equations.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> backprop passes blame for the error backwards from the output to every weight, so each weight knows which way to move.</p>
+    <ul><li>Forward pass computes predictions and stores intermediate activations.</li><li>Backward pass: each layer takes the blame from the layer above, multiplies by its own local slope (chain rule), and passes it down.</li><li>Example: prediction 1.0, target 3.0 → "too low" → weights that increase the output get pushed up.</li></ul>
+    <p><b>Follow-up:</b> "Why does training use so much more memory than inference?" Stored activations, gradients and optimizer state. <b>What they look for:</b> chain-rule intuition and the memory link.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Compare <b>SGD, Adam and AdamW</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> SGD takes plain downhill steps; Adam adapts the step size per weight; AdamW is Adam with weight decay done correctly and is the transformer default.</p>
+    <ul><li>Momentum smooths noisy gradients like a rolling ball.</li><li>Adam keeps a running mean (m) and mean-square (v) per weight; noisy weights get smaller steps.</li><li>AdamW applies decay directly to weights instead of mixing an L2 term into the gradient, which Adam would rescale unevenly.</li></ul>
+    <p><b>Follow-up:</b> "What does Adam cost in memory?" Two FP32 values per parameter = 8 bytes. <b>What they look for:</b> adaptive steps and the memory cost.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">What causes <b>vanishing and exploding gradients</b>, and how do you fix them?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> backprop multiplies one factor per layer; factors below 1 shrink to zero, factors above 1 blow up.</p>
+    <ul><li>Sigmoid's slope ≤ 0.25 → 0.25^10 ≈ one in a million at layer 1.</li><li>Fixes: ReLU/GELU, good initialization, normalization, residual connections, gradient clipping, lower LR; LSTMs or transformers instead of plain RNNs.</li><li>Detect by logging gradient norms per layer.</li></ul>
+    <p><b>Follow-up:</b> "What is gradient clipping?" Rescale the gradient if its overall norm exceeds a threshold such as 1.0. <b>What they look for:</b> the multiplicative cause and several practical fixes.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text"><b>Batch norm vs layer norm</b>: why do transformers use layer norm?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> batch norm normalises across the batch; layer norm normalises within each example, so it does not care about batch size or sequence length.</p>
+    <ul><li>Text batches have variable lengths and small per-GPU batches; generation processes one token at a time.</li><li>Batch statistics are unreliable there; per-example statistics are not.</li><li>Many LLMs use RMSNorm — layer norm without mean subtraction, cheaper.</li></ul>
+    <p><b>Follow-up:</b> "Where are norms in a transformer block?" Before (pre-norm) or after each attention and feed-forward sub-layer. <b>What they look for:</b> the axis and the practical reason.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text">What is <b>dropout</b>, and what goes wrong if you forget <code>model.eval()</code>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> dropout randomly zeroes neurons during training to prevent over-reliance on any one; in eval mode it is switched off.</p>
+    <ul><li>With p = 0.2, survivors are scaled by 1.25 so the expected value stays the same.</li><li>Forgetting <code>eval()</code> keeps dropout on and makes batch norm use batch statistics → random, batch-dependent predictions.</li><li>Big LLMs use little dropout in pretraining; LoRA often uses a little.</li></ul>
+    <p><b>Follow-up:</b> "How would you catch this in CI?" A test that the same input gives the same output alone and inside a batch. <b>What they look for:</b> train vs eval behaviour.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">13</span><span class="qa-q-text">Why did <b>transformers replace RNNs and LSTMs</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> transformers process all tokens in parallel and connect any two tokens directly, while RNNs go step by step and forget long-range context.</p>
+    <ul><li>Parallel training uses GPUs fully; an RNN's step 100 waits for step 99.</li><li>Attention links token 1 to token 100 in one hop instead of 99.</li><li>Trade-off: attention cost is quadratic in sequence length.</li></ul>
+    <p><b>Follow-up:</b> "Is generation parallel too?" No — still one token at a time, which is why the KV cache matters. <b>What they look for:</b> parallelism, long-range dependencies and the trade-off.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">14</span><span class="qa-q-text">What is <b>mixed precision</b>? Compare <b>FP16 and BF16</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> do heavy math in 16-bit for speed and memory, keep sensitive values in FP32; BF16 keeps FP32's range, FP16 keeps more precision but a tiny range.</p>
+    <ul><li>FP16 max ≈ 65,504; small gradients underflow → needs loss scaling.</li><li>BF16 has 8 exponent bits like FP32 → usually no loss scaling.</li><li>Benefits: tensor cores, about half the activation memory, large speedups.</li></ul>
+    <p><b>Follow-up:</b> "Why is BF16 preferred for LLMs?" Avoids overflow/underflow at scale with no extra tricks. <b>What they look for:</b> range vs precision.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">15</span><span class="qa-q-text">Why are <b>GPUs</b> so much faster than CPUs for deep learning?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> deep learning is mostly matrix multiplication, which is millions of independent multiply-adds, and GPUs have thousands of cores plus tensor cores built for exactly that.</p>
+    <ul><li>One 4096×4096 layer on 1,024 tokens ≈ 34 billion FLOPs.</li><li>CPUs excel at branching, serial logic; GPUs at the same simple op done in bulk.</li><li>GPUs also have very high memory bandwidth (HBM), which matters for LLM inference.</li></ul>
+    <p><b>Follow-up:</b> "Compute-bound vs memory-bound?" Training is usually compute-bound; small-batch LLM decoding is memory-bandwidth-bound. <b>What they look for:</b> the matmul link.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">16</span><span class="qa-q-text">Estimate GPU memory to <b>serve</b> and to <b>fully fine-tune</b> a 7B model.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> about 14 GB to serve in BF16, and about 112 GB plus activations to fully fine-tune with AdamW.</p>
+    <ul><li>Serve: 7e9 × 2 bytes = 14 GB, plus KV cache; 4-bit ≈ 3.5 GB.</li><li>Train: 2 (BF16 weights) + 2 (grads) + 4 (FP32 master) + 8 (Adam m, v) = 16 bytes/param → 112 GB.</li><li>Does not fit one 80 GB GPU → FSDP/ZeRO-3 across 8 GPUs (~14 GB each for states), 8-bit optimizers, or LoRA/QLoRA.</li></ul>
+    <p><b>Follow-up:</b> "And QLoRA?" ~3.5 GB 4-bit base + small adapters + activations — often one mid-range GPU. <b>What they look for:</b> a structured breakdown, not a guess.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">17</span><span class="qa-q-text">Training loss suddenly <b>spikes to NaN</b> after 20,000 steps. What do you do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> treat it like a production incident — restore from the last good checkpoint, then find whether it is the learning rate, numerics or data.</p>
+    <ul><li>Suspects: LR too high (schedule bug), FP16 overflow, a bad batch (NaN values, empty sequences), missing gradient clipping, unstable custom code (log 0).</li><li>Check gradient-norm logs: a spike before the NaN points to exploding gradients.</li><li>Replay the offending batch by ID; switch to BF16, lower LR, enable clipping.</li></ul>
+    <p><b>Follow-up:</b> "How do you find the bad batch?" Log batch IDs with loss and grad norm per step. <b>What they look for:</b> systematic diagnosis and checkpoint-based recovery.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">18</span><span class="qa-q-text">Training loss keeps falling but <b>validation stops improving</b> after epoch 3. Now what?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> that is overfitting — stop early at the best validation checkpoint, then regularise or add data.</p>
+    <ul><li>Keep the best checkpoint by validation metric, not the last one.</li><li>Cheap fixes: weight decay, dropout, augmentation, fewer trainable layers (or LoRA) when fine-tuning.</li><li>Check that validation matches the production distribution and labels are clean.</li></ul>
+    <p><b>Follow-up:</b> "Both losses high?" Underfitting: bigger model, train longer, check LR. <b>What they look for:</b> reading curves and choosing cheap fixes first.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">19</span><span class="qa-q-text">Your fine-tuning job hits <b>CUDA out of memory</b>. Walk through the options.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> estimate where memory goes (weights, grads, optimizer, activations), then pull the cheapest lever for the biggest bucket.</p>
+    <ul><li>Activations: smaller batch + gradient accumulation, activation checkpointing, shorter sequences.</li><li>Optimizer/grads: 8-bit optimizers, FSDP/ZeRO sharding across GPUs.</li><li>Everything: LoRA/QLoRA — freeze the base, train ~0.1–1% of parameters.</li></ul>
+    <p><b>Follow-up:</b> "Gradient accumulation vs checkpointing?" Accumulation splits the batch; checkpointing recomputes activations within a step. Often combined. <b>What they look for:</b> memory buckets mapped to levers.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">20</span><span class="qa-q-text"><b>GPU utilisation is 30%</b> during training. How do you find the bottleneck?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> profile before guessing — usually the GPU is waiting on data loading or communication.</p>
+    <ul><li>Quick test: feed random tensors instead of real data; if step time drops sharply, the data loader is the bottleneck.</li><li>Fixes: more loader workers, pinned memory, pre-tokenised/preprocessed data near the GPUs, larger batch, mixed precision, <code>torch.compile</code>.</li><li>Multi-node: overlap compute with gradient all-reduce, check interconnect.</li></ul>
+    <p><b>Follow-up:</b> "What metric proves the fix?" Tokens (or samples) per second and cost per epoch. <b>What they look for:</b> profiling discipline.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">21</span><span class="qa-q-text">A model gives <b>different predictions</b> for the same input alone vs in a batch. Why?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> most likely it is still in training mode — dropout is on and batch norm uses the current batch's statistics.</p>
+    <ul><li>Fix: <code>model.eval()</code> and <code>torch.no_grad()</code> in the serving path.</li><li>Other causes: missing padding/attention masks, different preprocessing paths, tiny non-deterministic kernel differences.</li><li>After the fix, differences should be at floating-point noise level.</li></ul>
+    <p><b>Follow-up:</b> "How do you prevent regressions?" A CI test comparing single vs batched outputs. <b>What they look for:</b> train/eval mode and turning the fix into a test.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">22</span><span class="qa-q-text">How many GPUs do you need just to <b>load a 70B model</b>, and why does decoding speed depend on memory bandwidth?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> 70B × 2 bytes = 140 GB in BF16 → at least two 80 GB GPUs before KV cache; decoding reads every weight per token, so bandwidth sets the speed.</p>
+    <ul><li>4-bit quantization: ~35 GB → fits one 80 GB GPU with room for KV cache.</li><li>At batch 1, tokens/second ≈ bandwidth ÷ bytes of weights read per token.</li><li>Batching many requests reuses each weight read across users, raising throughput.</li></ul>
+    <p><b>Follow-up:</b> "So how do you make it cheaper?" Quantize, batch (continuous batching), smaller or distilled model. See <a href="/ai/inference-and-serving/">Inference &amp; Serving</a>. <b>What they look for:</b> bytes-per-param math and the memory-bound insight.</p>
+  </div></details>
+
+  <h3>Staff / design &amp; leadership</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">23</span><span class="qa-q-text">A team wants to <b>train their own model</b>. How do you decide whether they should?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> default to a pretrained model with prompting or RAG; fine-tune only when an eval shows a gap; pretrain from scratch almost never.</p>
+    <ul><li>Ladder: prompt → RAG → LoRA fine-tune → full fine-tune → pretrain. Each step is roughly 10× more cost and effort.</li><li>Ask: what metric is failing, by how much, and does more data/context fix it?</li><li>Example: 2,000 labelled defect photos — fine-tune a pretrained vision model in hours rather than train from scratch.</li></ul>
+    <p><b>Follow-up:</b> "When is training from scratch justified?" Truly novel data modality at huge scale, or hard licensing/control needs. <b>What they look for:</b> cost-aware, eval-driven judgement. See <a href="/ai/fine-tuning/">Fine-tuning</a>.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">24</span><span class="qa-q-text">Estimate the <b>compute, time and cost</b> to train a 1B model on 100B tokens.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> use <code>6 × N × D</code>: 6 × 1e9 × 1e11 = 6e20 FLOPs, then divide by effective cluster throughput and multiply by price.</p>
+    <ul><li>Time = FLOPs ÷ (GPUs × peak FLOPs/GPU × utilisation of ~30–50%).</li><li>Cost = GPU-hours × current price; add 20–50% for evals, restarts and failed runs.</li><li>State assumptions explicitly instead of quoting memorised prices.</li></ul>
+    <p><b>Follow-up:</b> "Why is inference sized differently?" ~2N FLOPs per token and often memory-bound, so you size by tokens/second and latency. <b>What they look for:</b> a transparent method.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">25</span><span class="qa-q-text">Leadership asks why the <b>GPU training bill tripled</b> this quarter. What do you do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> attribute the cost, find the waste, then fix it with both technical and process levers.</p>
+    <ul><li>Tag every job by team/project; break GPU-hours down by sweeps, full runs, notebooks.</li><li>Usual waste: idle notebook GPUs, low-utilisation jobs, sweeps without early stopping, preempted spot jobs with no checkpoints.</li><li>Fixes: spot + checkpoint/auto-resume, BF16, LoRA instead of full fine-tunes, quotas, auto-shutdown of idle resources.</li></ul>
+    <p><b>Follow-up:</b> "One dashboard metric?" Cost-weighted GPU utilisation alongside cost per shipped model. <b>What they look for:</b> FinOps thinking applied to ML.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">26</span><span class="qa-q-text">How would you explain to a <b>non-ML stakeholder</b> why "bigger model" means "much bigger bill"?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> every parameter costs memory to hold and compute to use, on every request, so cost scales roughly with model size times traffic.</p>
+    <ul><li>Memory: 7B ≈ 14 GB, 70B ≈ 140 GB → 1 GPU vs 2+ GPUs per replica.</li><li>Compute: ~2 × params FLOPs per generated token, paid on every token for every user.</li><li>Framing: "Training is a one-off build cost; inference is rent we pay forever. We pick the smallest model that passes our quality bar."</li></ul>
+    <p><b>Follow-up:</b> "How do you pick that smallest model?" An eval set, then route easy requests to small models. <b>What they look for:</b> translating technical cost drivers into business terms.</p>
+  </div></details>
+</div>

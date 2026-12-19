@@ -184,6 +184,54 @@ class PaymentGatewayHealthIndicator implements HealthIndicator {
       <tr><td>Typical use</td><td>Deadlock or corrupted internal state the app cannot recover from</td><td>Startup warm-up, draining during shutdown, local overload</td></tr>
     </tbody>
   </table>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 396" style="--fig-max: 520px" role="img" aria-labelledby="obs-probe-t">
+        <title id="obs-probe-t">The kubelet calls the actuator health endpoints. The startup probe runs first; until it passes, the other probes wait. A failing liveness probe restarts the container. A failing readiness probe only stops new traffic and the pod keeps running. Both should check only the pod's own state.</title>
+        <defs>
+          <marker id="obs-probe-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="120" y="10" width="220" height="52" rx="10" class="f-box t-primary"/>
+          <text x="230" y="32" class="f-title">kubelet</text>
+          <text x="230" y="52" class="f-sub">calls /actuator/health/*</text>
+
+          <line x1="230" y1="62" x2="230" y2="90" class="f-line" marker-end="url(#obs-probe-a)"/>
+
+          <rect x="20" y="92" width="420" height="52" rx="10" class="f-box t-warn"/>
+          <text x="230" y="114" class="f-title">1 · Startup probe</text>
+          <text x="230" y="134" class="f-sub">until it passes, the other probes wait</text>
+
+          <line x1="120" y1="144" x2="120" y2="172" class="f-line" marker-end="url(#obs-probe-a)"/>
+          <line x1="340" y1="144" x2="340" y2="172" class="f-line" marker-end="url(#obs-probe-a)"/>
+
+          <rect x="20" y="174" width="200" height="52" rx="10" class="f-box t-info"/>
+          <text x="120" y="196" class="f-title">2 · Liveness</text>
+          <text x="120" y="216" class="f-sub">is the process broken?</text>
+          <rect x="240" y="174" width="200" height="52" rx="10" class="f-box t-info"/>
+          <text x="340" y="196" class="f-title">3 · Readiness</text>
+          <text x="340" y="216" class="f-sub">can it take traffic now?</text>
+
+          <line x1="120" y1="226" x2="120" y2="254" class="f-line s-danger" marker-end="url(#obs-probe-a)"/>
+          <text x="128" y="245" text-anchor="start" class="f-sub c-danger">fails</text>
+          <line x1="340" y1="226" x2="340" y2="254" class="f-line s-danger" marker-end="url(#obs-probe-a)"/>
+          <text x="348" y="245" text-anchor="start" class="f-sub c-danger">fails</text>
+
+          <rect x="20" y="256" width="200" height="52" rx="10" class="f-box t-danger"/>
+          <text x="120" y="278" class="f-title">Restart container</text>
+          <text x="120" y="298" class="f-sub">JVM is killed</text>
+          <rect x="240" y="256" width="200" height="52" rx="10" class="f-box t-warn"/>
+          <text x="340" y="278" class="f-title">No new traffic</text>
+          <text x="340" y="298" class="f-sub">pod keeps running</text>
+
+          <rect x="20" y="332" width="420" height="52" rx="10" class="f-box t-tip"/>
+          <text x="230" y="354" class="f-title">Check only this pod's own state</text>
+          <text x="230" y="374" class="f-sub">no shared DB: one blip would hit every pod at once</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>What each probe does when it fails.</b> Liveness failure means restart; readiness failure means "take me out of the load balancer for now". The startup probe protects a slow JVM from early liveness kills. Ask of every check: "would a restart or removing this pod fix it?" For a shared database the answer is no.</figcaption>
+  </figure>
   <p>The general Kubernetes probe concepts (probe types, timings, the kubelet's role) are on <a href="/microservices/liveness-and-readiness-probes/">Liveness and readiness probes</a>. What is specific to Spring Boot is below.</p>
 
   <h3>Availability states and the application lifecycle</h3>
@@ -435,6 +483,43 @@ management:
     span B (client: POST /reserve) --- HTTP ---&gt;     parent = B, same trace id
        traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
                        version   trace id (shared)        parent span  sampled</pre>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 450" style="--fig-max: 520px" role="img" aria-labelledby="obs-trace-t">
+        <title id="obs-trace-t">In order-service, span A handles POST /orders and its child span B calls inventory-service. The client adds a traceparent header with the trace id and span B's id. Inventory-service creates span C with parent B, and span D for its database query, all in the same trace.</title>
+        <defs>
+          <marker id="obs-trace-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="20" y="10" width="420" height="146" rx="12" class="f-group"/>
+          <text x="36" y="32" text-anchor="start" class="f-label">order-service</text>
+          <text x="424" y="32" text-anchor="end" class="f-mono c-primary">traceId 4bf9…</text>
+          <rect x="40" y="44" width="380" height="40" rx="8" class="f-box t-info"/>
+          <text x="230" y="69"><tspan class="f-title">Span A</tspan> · server: POST /orders</text>
+          <rect x="72" y="100" width="348" height="40" rx="8" class="f-box t-info"/>
+          <text x="246" y="125"><tspan class="f-title">Span B</tspan> · client call, parent A</text>
+
+          <line x1="246" y1="140" x2="246" y2="182" class="f-line" marker-end="url(#obs-trace-a)"/>
+
+          <rect x="40" y="184" width="380" height="56" rx="8" class="f-box t-warn"/>
+          <text x="230" y="208" class="f-title">HTTP header: traceparent</text>
+          <text x="230" y="228" class="f-mono">00-&lt;traceId&gt;-&lt;spanB&gt;-01</text>
+
+          <rect x="20" y="264" width="420" height="146" rx="12" class="f-group"/>
+          <line x1="246" y1="240" x2="246" y2="296" class="f-line" marker-end="url(#obs-trace-a)"/>
+          <text x="36" y="286" text-anchor="start" class="f-label">inventory-service</text>
+          <text x="424" y="286" text-anchor="end" class="f-mono c-primary">traceId 4bf9…</text>
+          <rect x="40" y="298" width="380" height="40" rx="8" class="f-box t-violet"/>
+          <text x="230" y="323"><tspan class="f-title">Span C</tspan> · server, parent B</text>
+          <rect x="72" y="354" width="348" height="40" rx="8" class="f-box t-violet"/>
+          <text x="246" y="379"><tspan class="f-title">Span D</tspan> · DB query, parent C</text>
+
+          <text x="230" y="438" class="f-sub">Same traceId in every span and in every log line (MDC)</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>One trace, many spans.</b> The instrumented client writes the trace id and its own span id into <code>traceparent</code>; the server reads it and starts a child span in the same trace. Indented boxes are child spans. If the client is not built from Boot's builder, no header is sent and the trace breaks into two.</figcaption>
+  </figure>
   <p>Boot instruments these automatically:</p>
   <ul>
     <li>Incoming requests in Spring MVC and WebFlux.</li>
@@ -573,10 +658,69 @@ class TenantMdcFilter extends OncePerRequestFilter {
 
 <div id="observability-stack">
   <h2>Putting it together: an observability stack</h2>
-  <pre>Spring Boot app --metrics--&gt; /actuator/prometheus &lt;--scrape-- Prometheus --&gt; Grafana
-               --traces (OTLP)--&gt; OTel Collector --&gt; Tempo / Jaeger / AWS X-Ray
-               --JSON logs (stdout)--&gt; Fluent Bit --&gt; Loki / OpenSearch / CloudWatch Logs
-                         (traceId links logs, traces and metric exemplars)</pre>
+  <p>Each signal leaves the app on its own path, and the trace id ties them back together:</p>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 480 410" style="--fig-max: 540px" role="img" aria-labelledby="obs-stack-t">
+        <title id="obs-stack-t">A Spring Boot app emits three signals. Prometheus scrapes metrics from it, traces are pushed over OTLP to an OpenTelemetry Collector and stored in Tempo, and JSON logs on stdout are shipped by Fluent Bit to Loki. Grafana shows all three, linked by the trace id.</title>
+        <defs>
+          <marker id="obs-stack-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="12" y="10" width="456" height="56" rx="10" class="f-box t-primary"/>
+          <text x="240" y="34" class="f-title">Spring Boot app</text>
+          <text x="240" y="54" class="f-sub">Micrometer · Micrometer Tracing · SLF4J</text>
+
+          <line x1="84" y1="66" x2="84" y2="94" class="f-line" marker-end="url(#obs-stack-a)"/>
+          <line x1="240" y1="66" x2="240" y2="94" class="f-line" marker-end="url(#obs-stack-a)"/>
+          <line x1="396" y1="66" x2="396" y2="94" class="f-line" marker-end="url(#obs-stack-a)"/>
+
+          <rect x="12" y="96" width="144" height="52" rx="8" class="f-box t-info"/>
+          <text x="84" y="118" class="f-title">1 · Metrics</text>
+          <text x="84" y="138" class="f-sub">scraped (pull)</text>
+          <rect x="168" y="96" width="144" height="52" rx="8" class="f-box t-violet"/>
+          <text x="240" y="118" class="f-title">2 · Traces</text>
+          <text x="240" y="138" class="f-sub">pushed over OTLP</text>
+          <rect x="324" y="96" width="144" height="52" rx="8" class="f-box t-tip"/>
+          <text x="396" y="118" class="f-title">3 · Logs</text>
+          <text x="396" y="138" class="f-sub">JSON on stdout</text>
+
+          <line x1="84" y1="148" x2="84" y2="174" class="f-line" marker-end="url(#obs-stack-a)"/>
+          <line x1="240" y1="148" x2="240" y2="174" class="f-line" marker-end="url(#obs-stack-a)"/>
+          <line x1="396" y1="148" x2="396" y2="174" class="f-line" marker-end="url(#obs-stack-a)"/>
+
+          <rect x="12" y="176" width="144" height="140" rx="8" class="f-box"/>
+          <text x="84" y="242" class="f-title">Prometheus</text>
+          <text x="84" y="262" class="f-sub">scrapes + stores</text>
+          <rect x="168" y="176" width="144" height="56" rx="8" class="f-box"/>
+          <text x="240" y="200" class="f-title">Collector</text>
+          <text x="240" y="220" class="f-sub">OpenTelemetry</text>
+          <rect x="324" y="176" width="144" height="56" rx="8" class="f-box"/>
+          <text x="396" y="200" class="f-title">Fluent Bit</text>
+          <text x="396" y="220" class="f-sub">log shipper</text>
+
+          <line x1="240" y1="232" x2="240" y2="258" class="f-line" marker-end="url(#obs-stack-a)"/>
+          <line x1="396" y1="232" x2="396" y2="258" class="f-line" marker-end="url(#obs-stack-a)"/>
+
+          <rect x="168" y="260" width="144" height="56" rx="8" class="f-box"/>
+          <text x="240" y="284" class="f-title">Tempo</text>
+          <text x="240" y="304" class="f-sub">or Jaeger, X-Ray</text>
+          <rect x="324" y="260" width="144" height="56" rx="8" class="f-box"/>
+          <text x="396" y="284" class="f-title">Loki</text>
+          <text x="396" y="304" class="f-sub">or OpenSearch</text>
+
+          <line x1="84" y1="316" x2="84" y2="342" class="f-line" marker-end="url(#obs-stack-a)"/>
+          <line x1="240" y1="316" x2="240" y2="342" class="f-line" marker-end="url(#obs-stack-a)"/>
+          <line x1="396" y1="316" x2="396" y2="342" class="f-line" marker-end="url(#obs-stack-a)"/>
+
+          <rect x="12" y="344" width="456" height="56" rx="10" class="f-box t-warn"/>
+          <text x="240" y="368" class="f-title">Grafana</text>
+          <text x="240" y="388" class="f-sub">dashboards + alerts · traceId links all three</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Three signals, three pipelines, one UI.</b> Metrics are pulled (Prometheus scrapes <code>/actuator/prometheus</code>); traces are pushed over OTLP; logs go to stdout and a shipper collects them. Say this in the interview: "metrics alert me, the trace id takes me to the slow trace, and the same trace id filters the logs."</figcaption>
+  </figure>
   <ul>
     <li><strong>Open-source stack:</strong> Prometheus + Grafana for metrics and alerts, Tempo or Jaeger for traces, Loki for logs; Grafana links them by trace id. <strong>Exemplars</strong> (a trace id attached to a histogram bucket) let you click from a latency spike to an example slow trace.</li>
     <li><strong>OpenTelemetry Collector</strong> as the single pipeline: the app exports OTLP once; the collector does batching, tail sampling, attribute filtering (drop PII) and fan-out to one or more vendors, so changing backends needs no code change.</li>

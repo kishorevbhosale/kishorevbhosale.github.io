@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Module 06 – Embeddings &amp; Vector Databases – Interview Notes</title>
+<style>
+  @page { size: A4; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font: 10.5pt/1.4 -apple-system, "Segoe UI", Arial, sans-serif; color: #111; max-width: 190mm; margin: 0 auto; padding: 10mm; }
+  h1 { font-size: 18pt; margin: 0 0 2px; border-bottom: 3px solid #1d4ed8; padding-bottom: 4px; }
+  .sub { color: #555; font-size: 9pt; margin-bottom: 10px; }
+  h2 { font-size: 12.5pt; background: #1d4ed8; color: #fff; padding: 3px 8px; margin: 14px 0 6px; border-radius: 3px; break-after: avoid; }
+  .q { border: 1px solid #cbd5e1; border-left: 4px solid #1d4ed8; border-radius: 3px; padding: 4px 8px; margin: 6px 0; break-inside: avoid; }
+  .q h3 { font-size: 10.5pt; margin: 0 0 2px; color: #1e3a8a; }
+  .q h3 span { font-size: 8pt; color: #fff; background: #64748b; padding: 0 5px; border-radius: 8px; margin-left: 4px; font-weight: normal; }
+  ul { margin: 2px 0 2px 16px; padding: 0; }
+  li { margin: 1px 0; }
+  .fu { font-size: 9.5pt; color: #7c2d12; background: #fff7ed; padding: 2px 6px; border-radius: 3px; margin-top: 3px; }
+  code { background: #f1f5f9; padding: 0 3px; border-radius: 2px; font-size: 9.5pt; }
+  table { border-collapse: collapse; width: 100%; font-size: 9.5pt; margin: 4px 0; }
+  th, td { border: 1px solid #94a3b8; padding: 2px 6px; text-align: left; vertical-align: top; }
+  th { background: #e2e8f0; }
+  .cheat { page-break-before: always; }
+  .cols { columns: 2; column-gap: 14px; }
+  .cols li { break-inside: avoid; }
+  .box { border: 2px dashed #1d4ed8; padding: 6px 10px; border-radius: 4px; }
+  @media print { body { padding: 0; } h2 { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
+</style>
+</head>
+<body>
+
+<h1>Module 06: Embeddings &amp; Vector Databases — Interview Notes</h1>
+<div class="sub">26 Q&amp;As grouped by topic · each answer = key points + one follow-up · cheat sheet on last page</div>
+
+<h2>A. Embedding fundamentals &amp; models</h2>
+
+<div class="q"><h3>Q1. What is an embedding and why is it useful? <span>Basic</span></h3>
+<ul>
+  <li>Fixed-length vector from a learned (contrastive) model; similar meaning → nearby vectors. Closeness = semantic similarity, not truth.</li>
+  <li>Turns "meaning" into geometry → similarity = distance, indexable by DBs.</li>
+  <li>Uses: semantic search, RAG, recommendations, clustering, dedup, classifier features, agent memory.</li>
+  <li>E.g. "charged twice" vs "duplicate transaction" ≈ 0.8 cosine with no shared words.</li>
+</ul>
+<div class="fu">Follow-up: Interpret single dimensions? No – meaning is distributed across all dims.</div></div>
+
+<div class="q"><h3>Q2. Cosine vs dot product vs Euclidean <span>Basic</span></h3>
+<table>
+<tr><th>Metric</th><th>Measures</th><th>Use</th></tr>
+<tr><td>Cosine</td><td>Angle only (ignores length)</td><td>Most text models</td></tr>
+<tr><td>Dot product</td><td>Angle + length</td><td>Normalized vectors (cheapest); raw when length carries meaning (some recsys)</td></tr>
+<tr><td>Euclidean (L2)</td><td>Straight-line distance</td><td>When model trained for it</td></tr>
+</table>
+<ul>
+  <li>L2-normalized: <code>dot = cos</code>, <code>L2² = 2 − 2cos</code> → identical ranking. Use the metric from the model card; index metric must match query metric.</li>
+</ul>
+<div class="fu">Follow-up: Index L2, query cosine? pgvector: index not used (operator mismatch) → slow scan; elsewhere wrong ranking if not normalized.</div></div>
+
+<div class="q"><h3>Q3. Embedding dimension – bigger always better? <span>Basic</span></h3>
+<ul>
+  <li>Length of vector (384/768/1024/3072). More nuance, but memory/storage/compute grow linearly.</li>
+  <li>Not always better: strong 768-d can beat weak 3072-d on your domain – measure.</li>
+  <li>E.g. 10M vectors float32: 3072-d = 123 GB vs 768-d = 31 GB.</li>
+</ul>
+<div class="fu">Follow-up: Cut cost without changing model? Matryoshka truncation, int8/binary quantization + rescoring, <code>halfvec</code>.</div></div>
+
+<div class="q"><h3>Q6. Why same embedding model for query and documents? <span>Basic</span></h3>
+<ul>
+  <li>Each model = its own vector space; not comparable even at same dimension. Mixing → meaningless similarity, <b>no error</b>.</li>
+  <li>Same for model versions and required prefixes (<code>query:</code> / <code>passage:</code>).</li>
+  <li>Fix: store <code>model_version</code> per vector/collection; assert query embedder matches at startup.</li>
+</ul>
+<div class="fu">Follow-up: Model upgrade? Full re-embed into new index → evaluate → atomic switch.</div></div>
+
+<div class="q"><h3>Q10. What are Matryoshka embeddings? <span>Intermediate</span></h3>
+<ul>
+  <li>Trained so prefixes (64/256/512 dims) are valid embeddings → choose dimension at use time; <b>re-normalize</b> after truncation.</li>
+  <li>Enables two-stage search: ANN on short vectors → rescore with full vectors.</li>
+  <li>E.g. OpenAI text-embedding-3 <code>dimensions</code>, nomic-embed v1.5. Only truncate models trained this way.</li>
+</ul>
+<div class="fu">Follow-up: Pick size? Sweep on eval set; smallest with recall drop &lt; 1–2 pts.</div></div>
+
+<div class="q"><h3>Q14. Choosing an embedding model for a new project <span>Intermediate</span></h3>
+<ul>
+  <li>Shortlist via MTEB retrieval scores filtered by language, size, max tokens, license.</li>
+  <li>Constraints: residency (API vs self-host), latency, cost, multilingual.</li>
+  <li>Build domain eval set (100+ queries, labelled docs); measure recall@10 / nDCG@10. Pick best quality/cost/latency; pin version.</li>
+  <li>E.g. 1024-d self-hosted @ 0.79 recall over 3072-d API @ 0.81: VPC requirement + 3× less RAM.</li>
+</ul>
+<div class="fu">Follow-up: Fine-tune? Only if eval shows vocabulary gaps and you have pairs (Module 08).</div></div>
+
+<h2>B. Retrieval paradigms &amp; fusion</h2>
+
+<div class="q"><h3>Q11. Dense vs sparse vs late interaction <span>Intermediate</span></h3>
+<table>
+<tr><th>Type</th><th>How</th><th>Strength / weakness</th></tr>
+<tr><td>Dense (bi-encoder)</td><td>1 vector per text</td><td>Paraphrase; weak on exact identifiers</td></tr>
+<tr><td>Sparse: BM25 / SPLADE</td><td>Inverted index; SPLADE = learned weights + term expansion</td><td>Exact terms, cheap, explainable</td></tr>
+<tr><td>Late interaction (ColBERT)</td><td>1 vector per token, MaxSim</td><td>High quality; large storage</td></tr>
+</table>
+<ul><li>Default in production: hybrid (BM25 + dense, RRF); ColBERT / cross-encoder as rerankers.</li></ul>
+<div class="fu">Follow-up: SPLADE vs BM25? Learns term importance and adds related terms absent from text.</div></div>
+
+<div class="q"><h3>Q13. Reciprocal Rank Fusion <span>Intermediate</span></h3>
+<ul>
+  <li><code>RRF(d) = Σ 1/(k + rank_d)</code> over lists, k≈60. Rank-based → no score normalization (BM25 unbounded vs cosine 0–1).</li>
+  <li>Docs liked by both retrievers rise. E.g. rank 1 BM25 + rank 5 vector = 1/61 + 1/65 = 0.0318.</li>
+  <li>Alternative: weighted score fusion – needs normalization/tuning, can win when tuned.</li>
+</ul>
+<div class="fu">Follow-up: Role of k? Larger k flattens top-rank advantage; smaller makes rank 1 dominate.</div></div>
+
+<div class="q"><h3>Q19. When is ColBERT worth the cost? <span>Advanced</span></h3>
+<ul>
+  <li>When single-vector recall is insufficient and cross-encoder reranking is too slow/costly for candidate count; token-level matching suits fine-grained/long queries.</li>
+  <li>Cost: 100s of vectors per chunk → need compression (ColBERTv2/PLAID) or multi-vector engines.</li>
+  <li>Compromise: rerank only top-100 from a cheaper first stage.</li>
+</ul>
+<div class="fu">Follow-up: Storage? 1M chunks × 200 tok × 128 d × 2 B ≈ 51 GB before compression.</div></div>
+
+<h2>C. ANN search &amp; indexes</h2>
+
+<div class="q"><h3>Q5. Exact kNN vs ANN <span>Basic</span></h3>
+<table>
+<tr><th></th><th>Exact kNN</th><th>ANN</th></tr>
+<tr><td>Method</td><td>Compare to every vector, O(N×D)</td><td>Index narrows to promising subset</td></tr>
+<tr><td>Recall</td><td>100%</td><td>Slightly &lt; 100%</td></tr>
+<tr><td>Use</td><td>≲100k vectors or very selective filter; ground truth</td><td>Millions+</td></tr>
+</table>
+<div class="fu">Follow-up: Measure ANN recall in prod? Sample queries, run exact offline, compare top-k overlap.</div></div>
+
+<div class="q"><h3>Q7. HNSW and its parameters <span>Intermediate</span></h3>
+<ul>
+  <li>Layered proximity graph (skip-list-like): sparse top layers for long jumps, dense layer 0. Greedy descent, then beam search width <code>efSearch</code> at layer 0.</li>
+  <li><code>M</code> links/node (memory, recall ↑) · <code>efConstruction</code> build candidates (quality ↑, slower build) · <code>efSearch</code> query candidates (recall ↑, latency ↑).</li>
+  <li>pgvector defaults m=16, ef_construction=64, ef_search=40; raise ef_search to 100–200 for recall.</li>
+  <li>Trade-offs: high RAM, slow builds, deletes = tombstones; great recall/latency, incremental inserts.</li>
+</ul>
+<div class="fu">Follow-up: Low recall – first knob? <code>efSearch</code> (no rebuild).</div></div>
+
+<div class="q"><h3>Q8. IVF and nlist/nprobe <span>Intermediate</span></h3>
+<ul>
+  <li>k-means → <code>nlist</code> clusters; query finds <code>nprobe</code> nearest centroids and scans only those lists.</li>
+  <li>↑nprobe = ↑recall &amp; latency. E.g. 1M vectors, nlist=1000, nprobe=10 → ~1% scanned.</li>
+  <li>Needs training on representative data; drift → rebuild. Less RAM, faster build than HNSW.</li>
+</ul>
+<div class="fu">Follow-up: Bad recall right after pgvector IVFFlat build? Default <code>probes=1</code>, or built on empty/small table.</div></div>
+
+<div class="q"><h3>Q9. Quantization – what and when <span>Intermediate</span></h3>
+<table>
+<tr><th>Scheme</th><th>Saving</th></tr>
+<tr><td>Scalar int8</td><td>4×</td></tr>
+<tr><td>Binary</td><td>32×</td></tr>
+<tr><td>Product quantization</td><td>often 32–64×+</td></tr>
+</table>
+<ul>
+  <li>Less RAM, faster distance; some recall loss → <b>oversample</b> (4–10× k) + <b>rescore</b> with full vectors.</li>
+  <li>E.g. 100M × 1024 float32 = 410 GB; binary = 12.8 GB RAM, full vectors on SSD.</li>
+  <li>Use when RAM/node count dominates cost; measure recall before/after.</li>
+</ul>
+<div class="fu">Follow-up: Best for binary? Higher-dimensional models generally; verify empirically.</div></div>
+
+<div class="q"><h3>Q20. DiskANN vs HNSW <span>Advanced</span></h3>
+<ul>
+  <li>Vamana graph for SSD: PQ-compressed vectors in RAM to navigate; full vectors + adjacency on SSD for rescoring; long-range edges → few hops/reads.</li>
+  <li>Use when too big for RAM economically (100s of millions–billions). Needs NVMe; slower than in-RAM HNSW but far cheaper/vector.</li>
+  <li>Impl: Microsoft DiskANN, Milvus DISKANN, pgvectorscale.</li>
+</ul>
+<div class="fu">Follow-up: Network-attached disks? Random reads slow → p99 explodes.</div></div>
+
+<div class="q"><h3>Q18. Why HNSW recall degrades over time <span>Advanced</span></h3>
+<ul>
+  <li>Deletes/updates → tombstones weaken connectivity, waste search budget.</li>
+  <li>Distribution drift: new clusters poorly linked to old graph. Filters getting more selective as tenants grow.</li>
+  <li>Fix: periodic reindex/compaction (<code>REINDEX CONCURRENTLY</code>, engine optimize), raise efSearch, weekly ANN-vs-exact recall monitoring.</li>
+</ul>
+<div class="fu">Follow-up: Detect? Scheduled job: ANN vs exact on sampled queries, alert on drop.</div></div>
+
+<h2>D. Vector DBs, filtering &amp; multi-tenancy</h2>
+
+<div class="q"><h3>Q4. Vector DB vs normal database <span>Basic</span></h3>
+<ul>
+  <li>Optimised for top-k nearest vectors + metadata filtering, using ANN indexes (HNSW, IVF, DiskANN) rather than B-trees.</li>
+  <li>Still needs CRUD, durability, replication, backups, auth, multi-tenancy.</li>
+  <li>pgvector, Elasticsearch, Atlas, Redis now support vectors → it's a <i>capability</i>, not always a separate product.</li>
+</ul>
+<div class="fu">Follow-up: When not dedicated? &lt; tens of millions of vectors and you already run Postgres/Elasticsearch.</div></div>
+
+<div class="q"><h3>Q12. Pre-filtering vs post-filtering <span>Intermediate</span></h3>
+<table>
+<tr><th>Approach</th><th>Behaviour</th></tr>
+<tr><td>Post-filter</td><td>ANN top-k, then drop non-matches → too few results on selective filters ("LIMIT before WHERE")</td></tr>
+<tr><td>Pre-filter</td><td>Restrict IDs first; correct, slow if naive</td></tr>
+<tr><td>Filtered ANN</td><td>Filter during traversal (Qdrant, Weaviate, ES); pgvector 0.8+ iterative scans</td></tr>
+</table>
+<ul><li>E.g. tenant = 0.2% of 10M chunks: post-filter top-40 ≈ 0 rows; exact over 20k rows = few ms, perfect recall.</li></ul>
+<div class="fu">Follow-up: 5,000 uneven tenants? Dedicated partitions for big, shared partitioned index for small, exact search when filtered set small.</div></div>
+
+<div class="q"><h3>Q21. Tenant isolation in a shared index <span>Advanced</span></h3>
+<ul>
+  <li>Mandatory server-side <code>tenant_id</code> filter in one service layer; clients never pass raw filters.</li>
+  <li>Guardrails: Postgres RLS, Pinecone namespaces, per-tenant collections for high-value customers; filtered ANN/partitions to keep recall.</li>
+  <li>Tests: every query path includes tenant predicate; canary tenant data must never leak. Audit logs of returned chunks.</li>
+</ul>
+<div class="fu">Follow-up: Per-user doc permissions? ACL metadata filtered at retrieval (Module 07).</div></div>
+
+<h2>E. Sizing, scaling &amp; lifecycle</h2>
+
+<div class="q"><h3>Q15. Memory for 50M × 1024-d in HNSW; how to cut <span>Advanced</span></h3>
+<ul>
+  <li>Raw: 50M × 1024 × 4 B = <b>204.8 GB</b>; HNSW links (M=16) +6–13 GB; 2 replicas ≈ <b>420–440 GB</b> RAM.</li>
+  <li>Cuts: int8 (51 GB), binary + disk rescoring (6.4 GB RAM), Matryoshka 512-d (102 GB), halfvec (102 GB), DiskANN-style SSD index.</li>
+  <li>Validate each option's recall@10 against exact search.</li>
+</ul>
+<div class="fu">Follow-up: Try first? int8 scalar – small loss, 4× saving, widely supported.</div></div>
+
+<div class="q"><h3>Q17. Sharded vector search &amp; latency <span>Advanced</span></h3>
+<ul>
+  <li>Scatter-gather: coordinator → all shards → local top-k → merge. Latency = slowest shard + merge; tail grows with shard count.</li>
+  <li>Shards may return k' &gt; k (e.g. 2k) to preserve global recall.</li>
+  <li>Tenant routing = one shard but hot-shard risk; hash routing balances but always fans out. Replicas ↑ QPS/availability; hedged requests cut tail.</li>
+</ul>
+<div class="fu">Follow-up: Huge tenant? Dedicated shards/collection; small tenants share.</div></div>
+
+<div class="q"><h3>Q16. Re-embed 100M chunks with zero downtime <span>Advanced</span></h3>
+<ul>
+  <li><b>Expand-and-contract:</b> new index (new dims, model version metadata) → throttled backfill from stored source text (rate limits, retries, checkpoints) + dual-write live changes.</li>
+  <li>Evaluate on golden set; shadow-read/A-B slice → flip alias/flag (query embedder switches together) → keep v1 for rollback, delete later.</li>
+  <li>Budget: 2× storage during migration; 100M × 300 tok = 30B tokens → days if API-limited.</li>
+</ul>
+<div class="fu">Follow-up: Guarantee version match at cutover? One config flag read by embedder and alias, flipped atomically + startup assertion.</div></div>
+
+<h2>F. Scenarios &amp; system design</h2>
+
+<div class="q"><h3>Q22. Product codes ("SKU 88-1192-B") return irrelevant results <span>Scenario</span></h3>
+<ul>
+  <li><b>Cause:</b> dense models fragment codes into tokens, capture topic not exact identity.</li>
+  <li><b>Confirm:</b> 30 code-heavy queries; BM25-only vs vector-only recall.</li>
+  <li><b>Fixes:</b> (1) hybrid BM25 (code-aware analyzer) + vector via RRF; (2) query routing – regex detects code → exact metadata lookup; (3) store codes as structured fields and filter.</li>
+  <li>Measure recall@10 before/after; keep eval in CI.</li>
+</ul>
+<div class="fu">Follow-up: Fine-tune embedder? Somewhat, but hybrid is cheaper, faster, more reliable for identifiers.</div></div>
+
+<div class="q"><h3>Q23. RAG quality dropped after "minor" deploy, no errors <span>Scenario</span></h3>
+<ul>
+  <li><b>Silent vector failures:</b> query model/version changed without re-embed; <code>query:</code> prefix altered; normalization dropped on one path; metric changed (index unused) or filter bug; ef_search/probes reset to default.</li>
+  <li><b>Diagnose:</b> embed a stored doc again – cosine should be ~1.0; run golden set; diff config; EXPLAIN.</li>
+  <li><b>Fix:</b> roll back; startup assertion (query model = index model); CI eval gate (Module 13).</li>
+</ul>
+<div class="fu">Follow-up: Single check? Re-embed known doc at startup, assert similarity to stored vector &gt; 0.99.</div></div>
+
+<div class="q"><h3>Q24. Embedding pipeline for 20M Confluence/Jira docs, 5-min freshness <span>Scenario</span></h3>
+<ul>
+  <li><b>Capture:</b> webhooks/connectors → <code>DocChanged</code> to Kafka keyed by doc_id (per-doc order). <b>Workers:</b> fetch, parse, chunk, content-hash diff.</li>
+  <li><b>Embed:</b> batch 64–256, backoff retries, circuit breaker, rate-limit aware. <b>Upsert</b> idempotently (<code>{doc_id}:{chunk_no}</code>), delete stale chunks, commit offsets after write.</li>
+  <li>Separate throttled backfill topic/group so live stays &lt; 5 min; DLQ for unparseable; dashboards for lag/throughput/DLQ; copy ACL metadata.</li>
+  <li>Backfill: 20M × ~5 chunks × 400 tok = 40B tokens – plan cost/throughput.</li>
+</ul>
+<div class="fu">Follow-up: Permission-only change? Emit permission event → metadata update, no re-embed.</div></div>
+
+<div class="q"><h3>Q25. Adopt a managed vector DB when on Postgres with 3M vectors? <span>Scenario</span></h3>
+<ul>
+  <li>Clarify growth, QPS, latency SLO, filter complexity, hybrid, compliance. Size: 3M × 1536 × 4 B = 18 GB → fits pgvector HNSW easily.</li>
+  <li>Benchmark both on real queries/filters: recall@10, p95, write freshness, monthly cost, ops effort.</li>
+  <li>Hidden costs: sync pipeline, Postgres↔vector DB consistency, backups, security review, on-call.</li>
+  <li>Likely: stay on pgvector; write ADR with revisit triggers (50M vectors, p95 &gt; 100 ms, filter recall issues).</li>
+</ul>
+<div class="fu">Follow-up: Switch immediately if? Residency/scale pgvector can't meet, or no Postgres tuning skill and managed removes real toil.</div></div>
+
+<div class="q"><h3>Q26. Small tenants get only 1–2 filtered results <span>Scenario</span></h3>
+<ul>
+  <li><b>Diagnosis:</b> post-filtering – HNSW returns ef_search global candidates, mostly big tenants', filter removes them. Confirm: exact search with filter returns 10 good rows.</li>
+  <li><b>Fixes:</b> filtered/iterative ANN (pgvector 0.8 <code>hnsw.iterative_scan</code>, native filtered HNSW); exact search for small sets; partition by tenant; raise ef_search (stopgap).</li>
+  <li>Add filtered queries to eval set.</li>
+</ul>
+<div class="fu">Follow-up: Exact vs ANN at query time? Estimate filtered row count (stats/cached per tenant); below ~50k rows → exact.</div></div>
+
+<div class="cheat">
+<h2>Cheat sheet</h2>
+<div class="box cols">
+<ul>
+  <li><b>Embedding</b> = learned fixed-length vector; close = similar meaning (not truth).</li>
+  <li><b>Normalized:</b> cos = dot; L2² = 2 − 2cos; same ranking. Match index metric to query metric.</li>
+  <li><b>Storage</b> = N × D × bytes; 10M × 1024 × 4 B ≈ 41 GB; int8 4× smaller; binary 32×.</li>
+  <li>Same <b>model + version + prefix</b> (<code>query:</code>/<code>passage:</code>) for queries and docs; store model version with vectors.</li>
+  <li>Pick model: MTEB shortlist → own eval set (recall@10, nDCG@10); pin version.</li>
+  <li><b>Matryoshka:</b> truncate prefix, re-normalize; short ANN + full rescore.</li>
+  <li><b>Dense</b> = paraphrase; <b>BM25</b> = exact terms; <b>SPLADE</b> = learned sparse; <b>ColBERT</b> = per-token MaxSim (rerank top-100).</li>
+  <li><b>Exact kNN</b> ≲100k or small filtered sets; ANN beyond. Recall@k vs exact = ANN quality.</li>
+  <li><b>HNSW:</b> M / efConstruction / efSearch; pgvector 16 / 64 / 40. Low recall → raise efSearch first. Deletes = tombstones → reindex.</li>
+  <li><b>IVF:</b> nlist clusters, nprobe probed; needs training data; <code>probes=1</code> default is a trap.</li>
+  <li><b>Quantization</b> (int8/PQ/binary) + oversample 4–10× + rescore = big RAM savings.</li>
+  <li><b>DiskANN:</b> graph on SSD, PQ in RAM; billion scale; needs NVMe.</li>
+  <li><b>Post-filter</b> + selective filter = too few results → filtered ANN, pre-filter, partitions, exact for small sets.</li>
+  <li><b>RRF</b> = Σ 1/(60 + rank); rank-based, no normalization.</li>
+  <li><b>Sharding:</b> scatter-gather; latency = slowest shard; k' &gt; k per shard; hedged requests.</li>
+  <li><b>Tenant isolation:</b> server-side mandatory filter, RLS/namespaces, canary tests, audit logs.</li>
+  <li><b>Re-embed</b> = blue/green index migration: backfill + dual-write → eval → atomic flip → rollback.</li>
+  <li><b>Pipeline:</b> CDC → Kafka → chunk → hash diff → batch embed → idempotent upsert → DLQ; separate backfill.</li>
+  <li><b>Silent failures:</b> model/prefix/normalization/metric/ef mismatch → startup assertion + CI eval gate.</li>
+  <li>Embedding API cost is usually small; RAM and re-indexing dominate.</li>
+  <li>Start with pgvector/Elasticsearch you already run; switch on measured need (ADR with triggers).</li>
+</ul>
+</div>
+
+<h2>Quick chooser</h2>
+<table>
+<tr><th>Need</th><th>Pick</th></tr>
+<tr><td>Best recall/latency, fits RAM</td><td>HNSW</td></tr>
+<tr><td>Lower RAM, fast build</td><td>IVF (+PQ)</td></tr>
+<tr><td>Billions of vectors, cheap</td><td>DiskANN / SSD index</td></tr>
+<tr><td>Exact IDs/codes + semantics</td><td>Hybrid BM25 + dense (RRF)</td></tr>
+<tr><td>Highest-quality rerank</td><td>Cross-encoder / ColBERT on top-100</td></tr>
+<tr><td>Cut RAM quickly</td><td>int8 scalar, then binary + rescore</td></tr>
+</table>
+</div>
+
+</body>
+</html>

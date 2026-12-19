@@ -1,0 +1,194 @@
+---
+title: "Kafka Consumers & Consumer Groups – Offsets, Commits, Rebalancing, Lag"
+description: "Kafka consumers explained: the poll loop, consumer groups and partition assignment, scaling limits, offsets and commits, auto.offset.reset, rebalancing (eager, cooperative, KIP-848, static membership), max.poll.interval.ms, lag and replay — with Java code and interview questions."
+heading: "Consumers & Consumer Groups"
+nav: "Consumers & Groups"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Consumers <b>pull</b> records with <code>poll()</code> in a loop. The broker does not push.</li>
+    <li>A <b>consumer group</b> (<code>group.id</code>) shares a topic's partitions: each partition goes to <b>exactly one</b> consumer in the group.</li>
+    <li>Max useful consumers in a group = number of partitions. Extra consumers sit idle.</li>
+    <li>Different groups are independent; each gets every record.</li>
+    <li><b>Committed offset</b> = the next offset the group will read after a restart. It is stored in <code>__consumer_offsets</code>.</li>
+    <li>Commit <b>after</b> processing → at-least-once. Auto-commit (every 5 s) can lose or duplicate records around crashes.</li>
+    <li><code>auto.offset.reset</code>: where a <i>new</i> group starts: <code>latest</code> (default) or <code>earliest</code>.</li>
+    <li><b>Rebalance</b> = reassigning partitions when members join or leave, or when a consumer is too slow (<code>max.poll.interval.ms</code>, 5 min).</li>
+    <li>Reduce rebalance pain with the cooperative assignor, static membership, and the new broker-side protocol (KIP-848, GA in Kafka 4.0).</li>
+    <li><b>Lag</b> = log end offset − committed offset. It is the #1 consumer health metric.</li>
+    <li><code>KafkaConsumer</code> is <b>not thread-safe</b>: use one consumer per thread.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="poll-loop">
+  <h2>The poll loop</h2>
+  <pre><code class="language-java">Properties p = new Properties();
+p.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, "broker1:9092");
+p.put(ConsumerConfig.GROUP_ID_CONFIG, "billing-service");
+p.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+p.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+p.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);          // we commit ourselves
+p.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");      // new group: read history
+p.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, 200);
+
+try (KafkaConsumer&lt;String, String&gt; consumer = new KafkaConsumer&lt;&gt;(p)) {
+    consumer.subscribe(List.of("orders"));
+    while (running) {
+        ConsumerRecords&lt;String, String&gt; records = consumer.poll(Duration.ofMillis(500));
+        for (ConsumerRecord&lt;String, String&gt; r : records) {
+            billing.handle(r.key(), r.value());        // must be idempotent
+        }
+        if (!records.isEmpty()) consumer.commitSync(); // at-least-once: commit AFTER processing
+    }
+}</code></pre>
+  <p><b>In simple words:</b> The consumer is like someone reading a long newspaper roll. They read a few articles (poll), act on them (process), then put a bookmark (commit). If they fall asleep, the next reader starts from the bookmark. Articles after the bookmark may be read twice, which is why processing must be safe to repeat.</p>
+  <ul>
+    <li>Heartbeats are sent by a background thread, but <code>poll()</code> is what proves your app is still making progress, and it is where rebalances are handled. If you don't call it within <code>max.poll.interval.ms</code> (5 min), the consumer is kicked out of the group.</li>
+    <li>Graceful shutdown: call <code>consumer.wakeup()</code> from another thread, catch <code>WakeupException</code>, commit, and close. This avoids an unnecessary wait for the session timeout.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="groups">
+  <h2>Consumer groups</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/cons-group.svg" alt="Group billing has two consumers sharing four partitions; group analytics has one consumer reading all four partitions">
+    <figcaption><strong>Inside a group the work is split; across groups the data is copied.</strong> Adding a new group never affects existing groups.</figcaption>
+  </figure>
+  <figure class="diagram">
+    <img src="/images/kafka/cons-scaling.svg" alt="With four partitions: two consumers read two each, four consumers read one each, six consumers leave two idle">
+    <figcaption><strong>Partitions cap parallelism.</strong> Scaling consumer pods beyond the partition count only adds idle pods.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Assignment strategies:</b> Range (default in older clients), RoundRobin, Sticky, and <b>CooperativeSticky</b> (recommended for classic groups). With the new protocol, the broker computes assignments (<code>uniform</code> or <code>range</code> assignors).</li>
+    <li><b>Need more parallelism than partitions?</b> Process records concurrently inside one consumer, keyed by record key to keep per-key order (for example, Confluent Parallel Consumer). Or add partitions.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="offsets">
+  <h2>Offsets and commits</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/cons-offsets.svg" alt="Offsets 0 to 4 committed, 5 to 7 in progress, 8 to 11 unread; committed offset 5, position 8, log end offset 12, lag 7">
+    <figcaption><strong>The committed offset is the restart point.</strong> Everything between it and the current position will be processed again after a crash.</figcaption>
+  </figure>
+  <table>
+    <thead><tr><th>Commit style</th><th>How</th><th>Trade-off</th></tr></thead>
+    <tbody>
+      <tr><td>Auto-commit</td><td><code>enable.auto.commit=true</code>, every <code>auto.commit.interval.ms</code> (5 s) during <code>poll()</code></td><td>Simple; duplicates after crashes, and loss if you hand records to other threads</td></tr>
+      <tr><td><code>commitSync()</code></td><td>After processing a batch; blocks and retries</td><td>Safe, slightly slower</td></tr>
+      <tr><td><code>commitAsync()</code></td><td>Non-blocking; no retry</td><td>Fast; use it in the loop plus <code>commitSync()</code> on shutdown</td></tr>
+      <tr><td>Per-partition offsets</td><td><code>commitSync(Map&lt;TopicPartition, OffsetAndMetadata&gt;)</code></td><td>Fine-grained control; commit <code>lastProcessed + 1</code></td></tr>
+      <tr><td>External store</td><td>Save offsets in your DB in the same transaction as the results</td><td>Exactly-once into that DB; more code</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-bash"># inspect lag of a group
+kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group billing-service
+# TOPIC  PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG  CONSUMER-ID ...
+
+# replay: reset a (stopped) group to a point in time
+kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group billing-service \
+  --topic orders --reset-offsets --to-datetime 2026-12-18T00:00:00.000 --execute</code></pre>
+  <div class="warn-box"><b>Pitfall:</b> <code>auto.offset.reset</code> applies <b>only</b> when the group has no committed offset (new group, or offsets expired after <code>offsets.retention.minutes</code>, 7 days). It does not mean "always start from the beginning".</div>
+</div>
+
+<hr>
+
+<div id="rebalancing">
+  <h2>Rebalancing</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/cons-rebalance.svg" alt="Eager rebalance revokes all partitions and stops the whole group; cooperative rebalance revokes only the partitions that move">
+    <figcaption><strong>Eager = stop the world. Cooperative = move only what must move.</strong> Rebalances are the main source of duplicate processing and latency spikes.</figcaption>
+  </figure>
+  <table>
+    <thead><tr><th>Setting</th><th>Default</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>session.timeout.ms</code></td><td>45 s</td><td>No heartbeat within this → consumer considered dead</td></tr>
+      <tr><td><code>heartbeat.interval.ms</code></td><td>3 s</td><td>Background heartbeat frequency</td></tr>
+      <tr><td><code>max.poll.interval.ms</code></td><td>5 min</td><td>Max time between <code>poll()</code> calls before the consumer leaves the group</td></tr>
+      <tr><td><code>max.poll.records</code></td><td>500</td><td>Records per poll. Lower it if processing each record is slow.</td></tr>
+      <tr><td><code>group.instance.id</code></td><td>none</td><td>Static membership: a restarted pod gets its partitions back without a rebalance</td></tr>
+      <tr><td><code>group.protocol</code></td><td><code>classic</code></td><td>Set to <code>consumer</code> for the new KIP-848 protocol (broker-driven, incremental)</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><b>Rebalance storm:</b> processing a poll batch takes longer than <code>max.poll.interval.ms</code> → the consumer is kicked out → rebalance → a different consumer gets the same slow batch → repeat. Fix: reduce <code>max.poll.records</code>, speed up the handler, or raise the interval.</li>
+    <li>Use a <code>ConsumerRebalanceListener</code> to commit offsets in <code>onPartitionsRevoked</code> so that the next owner does not repeat work.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="threading">
+  <h2>Threading models</h2>
+  <ul>
+    <li><b>One consumer per thread</b> (simplest): N threads = N consumers in the group. Spring's <code>concurrency</code> does exactly this.</li>
+    <li><b>One poller + worker pool:</b> higher parallelism, but you must track which offsets are done and commit carefully. Hash by key to keep per-key ordering.</li>
+    <li><b>pause/resume:</b> when a downstream is slow, <code>consumer.pause(partitions)</code> stops fetching while you keep calling <code>poll()</code> (so you stay in the group). This is how you apply backpressure.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is a <b>consumer group</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a set of consumers with the same <code>group.id</code> that share a topic's partitions, with each partition read by exactly one member.</p>
+    <ul><li>It gives horizontal scaling and failover; different groups each receive all data.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">10 partitions and 15 consumers in one group: what happens?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> 10 consumers get one partition each; 5 are idle (hot standbys).</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What is an <b>offset commit</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> saving "the next offset to read" for a group and partition in <code>__consumer_offsets</code>, so a restarted or new consumer continues from there.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">Auto-commit vs manual commit?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> auto-commit commits periodically regardless of processing; manual commit after processing gives at-least-once control.</p>
+    <ul><li>Auto-commit risk: a crash after the commit but before processing → loss (especially with async handoff); a crash before the commit → duplicates.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">What triggers a <b>rebalance</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a member joins or leaves, misses heartbeats for <code>session.timeout.ms</code>, exceeds <code>max.poll.interval.ms</code>, the subscription changes, or partitions are added.</p>
+    <p><b>Follow-up:</b> how do you reduce them? (Cooperative assignor, static membership, smaller poll batches, the KIP-848 protocol.)</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">What does <code>auto.offset.reset</code> do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> it decides where a group starts when it has no valid committed offset: <code>earliest</code>, <code>latest</code> (default), or <code>none</code> (throw an error).</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">How do you <b>replay</b> messages?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> stop the group and reset offsets (<code>--to-datetime</code>, <code>--to-offset</code>, <code>--shift-by</code>), or call <code>seek()</code> in code, or use a new group ID from earliest.</p>
+    <ul><li>Make sure processing is idempotent before replaying.</li></ul>
+  </div></details>
+
+  <h3>Senior / Staff</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">Consumers keep rebalancing every few minutes. Diagnose.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> usually processing a poll batch exceeds <code>max.poll.interval.ms</code>, or pods restart or miss heartbeats.</p>
+    <ul><li>Check logs for "member … left the group because … max.poll.interval.ms".</li><li>Fix: lower <code>max.poll.records</code>, speed up the slow downstream, move slow work async with pause/resume, use static membership for K8s deploys, and check GC and CPU throttling.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Processing is slow (200 ms per record, an LLM call) and you have 12 partitions. How do you get 200 records/s?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> 12 sequential consumers give only 60/s, so add concurrency inside each consumer (a keyed worker pool or async I/O) and commit only contiguous completed offsets.</p>
+    <ul><li>Need ~40 concurrent calls in flight; e.g. 12 consumers × 4 workers.</li><li>Respect the provider rate limit; use pause/resume for backpressure.</li><li>Alternatives: more partitions, or a parallel-consumer library.</li></ul>
+    <p><b>What they look for:</b> knowing the partition cap and how to go beyond it safely.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">How do you deploy consumers on Kubernetes without duplicate-processing spikes?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> static membership, cooperative (or KIP-848) rebalancing, graceful shutdown that commits, and idempotent handlers.</p>
+    <ul><li>Set <code>terminationGracePeriodSeconds</code> above the max processing time; handle SIGTERM with <code>wakeup()</code>.</li><li>Scale with KEDA on consumer lag, capped at the partition count.</li></ul>
+  </div></details>
+</div>

@@ -1,0 +1,288 @@
+---
+title: "Kubernetes Networking – Services, DNS, Ingress, Gateway API, NetworkPolicy"
+description: "Kubernetes networking explained simply: the pod network model and CNI, ClusterIP, NodePort, LoadBalancer, headless Services, kube-proxy, CoreDNS, Ingress and ingress controllers, Gateway API, TLS with cert-manager, NetworkPolicies, service mesh basics and interview questions."
+heading: "Kubernetes Networking"
+nav: "K8s Networking"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>Network model:</b> every pod gets its own IP; every pod can reach every other pod without NAT. A <b>CNI plugin</b> (AWS VPC CNI, Calico, Cilium) makes that happen.</li>
+    <li>Pod IPs change, so use a <b>Service</b>: a stable virtual IP and DNS name that load-balances to pods matched by a <b>label selector</b>.</li>
+    <li>Service types: <b>ClusterIP</b> (internal only, default) → <b>NodePort</b> (port 30000–32767 on every node) → <b>LoadBalancer</b> (cloud load balancer). Plus <b>Headless</b> (<code>clusterIP: None</code>, DNS returns pod IPs) and <b>ExternalName</b> (DNS alias).</li>
+    <li>DNS: <code>&lt;service&gt;.&lt;namespace&gt;.svc.cluster.local</code>; inside the same namespace just <code>http://orders</code>.</li>
+    <li><b>Ingress</b> = HTTP(S) routing rules (host and path → Service), executed by an <b>Ingress controller</b> (NGINX, AWS Load Balancer Controller, GKE). One load balancer for many services.</li>
+    <li><b>Gateway API</b> is the newer, more expressive successor to Ingress (Gateway + HTTPRoute, traffic splitting, role separation).</li>
+    <li><b>NetworkPolicy</b> = firewall for pods. By default all traffic is allowed; production starts with <b>default deny</b>, then allows only what is needed. Needs a CNI that enforces it.</li>
+    <li><b>Service mesh</b> (Istio, Linkerd) adds mTLS, retries, traffic splitting and per-request telemetry between services.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="network-model">
+  <h2>The Kubernetes network model</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Three kinds of addresses</div>
+    <pre>   NODE IPs      10.0.1.10, 10.0.2.11          (VPC subnet; the machines)
+   POD IPs       10.0.1.57, 10.0.2.93          (one per pod; change on every restart)
+   SERVICE IPs   172.20.14.8 "orders"          (virtual, stable; only exist in kube-proxy rules)
+
+   ┌──── Node A 10.0.1.10 ─────┐          ┌──── Node B 10.0.2.11 ─────┐
+   │ pod web   10.0.1.57  ─────┼── direct, no NAT ──►  pod orders 10.0.2.93 │
+   │ pod cache 10.0.1.58       │          │ pod orders 10.0.2.94      │
+   └───────────────────────────┘          └───────────────────────────┘
+             CNI plugin wires pods together across nodes</pre>
+  </div>
+  <ul>
+    <li><b>Container to container</b> in one pod: <code>localhost</code>.</li>
+    <li><b>Pod to pod:</b> directly by pod IP, across nodes, no NAT.</li>
+    <li><b>Pod to Service:</b> a virtual IP translated by kube-proxy to a pod IP.</li>
+    <li><b>Outside to Service:</b> NodePort, LoadBalancer or Ingress.</li>
+  </ul>
+  <div class="note-box"><b>EKS note:</b> the AWS VPC CNI gives pods real VPC IP addresses. That is great for performance, but large clusters can <b>run out of subnet IPs</b>. Plan big subnets (or a secondary CIDR) and use prefix delegation. GKE uses VPC-native alias IP ranges with the same planning concern.</div>
+</div>
+
+<hr>
+
+<div id="services">
+  <h2>Services</h2>
+  <p><b>One line:</b> a Service gives a changing set of pods one stable name and IP, and spreads traffic across the ready ones.</p>
+  <img src="/images/devops/k8s-services-iptables-overview.svg" class="img-narrow" alt="A client pod sends traffic to a Service IP; kube-proxy rules forward it to backend pods labelled app=MyApp">
+  <p><small>Image: <a href="https://kubernetes.io/docs/reference/networking/virtual-ips/" rel="noopener">kubernetes.io</a>, CC BY 4.0.</small></p>
+  <pre><code class="language-yaml">apiVersion: v1
+kind: Service
+metadata: { name: orders, namespace: prod }
+spec:
+  type: ClusterIP              # default
+  selector: { app: orders }    # pods with this label AND Ready
+  ports:
+    - name: http
+      port: 80                 # the Service's port (what clients call)
+      targetPort: 8080         # the container's port</code></pre>
+  <h3>Service types</h3>
+  <div class="diagram-box">
+    <div class="diagram-label">Each type builds on the previous one</div>
+    <pre>   ClusterIP     pod ──► orders:80 (172.20.14.8) ──► pods            internal only
+   NodePort      client ──► ANY-NODE-IP:31080 ──► ClusterIP ──► pods  dev/test, behind your own LB
+   LoadBalancer  client ──► cloud LB (NLB / GCP LB) ──► NodePort/pod IPs ──► pods
+                 one cloud LB per Service: simple, but costs ~$18+/month each
+   Ingress       client ──► ONE L7 LB ──► host/path rules ──► many ClusterIP Services</pre>
+  </div>
+  <table>
+    <thead><tr><th>Type</th><th>Reachable from</th><th>Use for</th></tr></thead>
+    <tbody>
+      <tr><td><b>ClusterIP</b></td><td>Inside the cluster</td><td>Service-to-service calls (most Services)</td></tr>
+      <tr><td><b>NodePort</b></td><td>Node IP + port 30000–32767</td><td>Testing, or an external load balancer you manage</td></tr>
+      <tr><td><b>LoadBalancer</b></td><td>Internet or VPC via a cloud LB</td><td>Non-HTTP (TCP/UDP) services, or one public endpoint</td></tr>
+      <tr><td><b>Headless</b> (<code>clusterIP: None</code>)</td><td>DNS returns pod IPs directly</td><td>StatefulSets, client-side load balancing (gRPC, Kafka)</td></tr>
+      <tr><td><b>ExternalName</b></td><td>DNS CNAME to an outside name</td><td>Point <code>db</code> at <code>mydb.rds.amazonaws.com</code></td></tr>
+    </tbody>
+  </table>
+  <ul class="key-points">
+    <li>Behind the scenes, the <b>EndpointSlice</b> controller keeps the list of ready pod IPs for each Service; kube-proxy turns it into iptables/IPVS rules on every node.</li>
+    <li>A Service with <b>no endpoints</b> (<code>kubectl get endpointslices -l kubernetes.io/service-name=orders</code> is empty) almost always means a selector/label mismatch or no ready pods.</li>
+    <li>Kubernetes Services balance per <b>connection</b>, not per request. Long-lived connections (gRPC, HTTP/2) can pin all traffic to one pod: use a headless Service with client-side balancing or a mesh.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="dns">
+  <h2>Cluster DNS (CoreDNS)</h2>
+  <table>
+    <thead><tr><th>Name</th><th>Resolves to</th></tr></thead>
+    <tbody>
+      <tr><td><code>orders</code></td><td>Service in the same namespace</td></tr>
+      <tr><td><code>orders.prod</code></td><td>Service <code>orders</code> in namespace <code>prod</code></td></tr>
+      <tr><td><code>orders.prod.svc.cluster.local</code></td><td>Fully qualified Service name</td></tr>
+      <tr><td><code>kafka-0.kafka.prod.svc.cluster.local</code></td><td>One StatefulSet pod via a headless Service</td></tr>
+    </tbody>
+  </table>
+  <p>Test from inside the cluster: <code>kubectl run tmp --rm -it --image=busybox:1.36 -- nslookup orders.prod</code>.</p>
+  <div class="note-box"><b>Production note:</b> DNS is a common hidden bottleneck. The default <code>ndots:5</code> setting makes every external lookup (<code>api.stripe.com</code>) try several cluster suffixes first. At high request rates, CoreDNS gets overloaded. Fixes: NodeLocal DNSCache, scale CoreDNS, use fully qualified names ending in a dot.</div>
+</div>
+
+<hr>
+
+<div id="ingress">
+  <h2>Ingress and ingress controllers</h2>
+  <p><b>One line:</b> an Ingress is a set of HTTP routing rules ("api.shop.com/orders goes to the orders Service"); an <b>ingress controller</b> is the actual proxy or load balancer that enforces them. An Ingress without a controller does nothing.</p>
+  <div class="diagram-box">
+    <div class="diagram-label">Request path from a user to a pod</div>
+    <pre>   user ──► DNS api.shop.com ──► Cloud L7 load balancer (ALB / GCP HTTPS LB) ── TLS terminated
+                                      │
+                                      ▼  (or NGINX ingress pods behind an NLB)
+                         ┌──── Ingress rules ─────────────┐
+                         │ /orders   ──► Service orders   │──► orders pods (ready only)
+                         │ /payments ──► Service payments │──► payments pods
+                         │ shop.com/ ──► Service web      │──► web pods
+                         └────────────────────────────────┘</pre>
+  </div>
+  <pre><code class="language-yaml">apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+  namespace: prod
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt      # auto TLS certificate
+spec:
+  ingressClassName: nginx                            # which controller handles it
+  tls:
+    - hosts: [api.shop.com]
+      secretName: api-shop-tls
+  rules:
+    - host: api.shop.com
+      http:
+        paths:
+          - path: /orders
+            pathType: Prefix
+            backend: { service: { name: orders, port: { number: 80 } } }
+          - path: /payments
+            pathType: Prefix
+            backend: { service: { name: payments, port: { number: 80 } } }</code></pre>
+  <table>
+    <thead><tr><th>Controller</th><th>How it works</th></tr></thead>
+    <tbody>
+      <tr><td><b>ingress-nginx</b></td><td>NGINX pods in the cluster behind one cloud LoadBalancer; very common, portable. (The community project is being retired in favour of Gateway API implementations, so check the current status before choosing it for new work.)</td></tr>
+      <tr><td><b>AWS Load Balancer Controller</b></td><td>Creates an ALB per Ingress (or a shared group) that sends traffic straight to pod IPs; also creates NLBs for Services</td></tr>
+      <tr><td><b>GKE Ingress</b></td><td>Creates a Google Cloud HTTP(S) load balancer with container-native load balancing (NEGs)</td></tr>
+      <tr><td><b>Traefik, HAProxy, Kong, Envoy-based</b></td><td>Alternatives with extra features (API gateway, plugins)</td></tr>
+    </tbody>
+  </table>
+  <p><b>TLS:</b> <b>cert-manager</b> requests and renews certificates automatically (Let's Encrypt or a private CA) and stores them as Secrets. On AWS, ACM certificates attach to the ALB through annotations.</p>
+</div>
+
+<hr>
+
+<div id="gateway-api">
+  <h2>Gateway API: the next generation of Ingress</h2>
+  <table>
+    <thead><tr><th></th><th>Ingress</th><th>Gateway API</th></tr></thead>
+    <tbody>
+      <tr><td>Resources</td><td>One Ingress object</td><td>GatewayClass (infra provider) → Gateway (platform team) → HTTPRoute/GRPCRoute (app team)</td></tr>
+      <tr><td>Features</td><td>Host and path routing; everything else via vendor annotations</td><td>Header matching, weighted traffic splitting (canary), redirects, rewrites, TCP/UDP/gRPC: all standard</td></tr>
+      <tr><td>Roles</td><td>Mixed in one object</td><td>Clear ownership split between platform and app teams</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-yaml">apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: orders, namespace: prod }
+spec:
+  parentRefs: [{ name: public-gateway, namespace: infra }]
+  hostnames: [api.shop.com]
+  rules:
+    - matches: [{ path: { type: PathPrefix, value: /orders } }]
+      backendRefs:
+        - { name: orders-v1, port: 80, weight: 90 }    # canary: 90 / 10 split
+        - { name: orders-v2, port: 80, weight: 10 }</code></pre>
+</div>
+
+<hr>
+
+<div id="network-policies">
+  <h2>NetworkPolicies: firewalls for pods</h2>
+  <p><b>One line:</b> by default every pod can talk to every pod in the cluster. NetworkPolicies restrict that, using labels and namespaces instead of IP addresses.</p>
+  <pre><code class="language-yaml"># 1. Deny all incoming traffic to every pod in the namespace
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: default-deny-ingress, namespace: prod }
+spec:
+  podSelector: {}                 # all pods
+  policyTypes: [Ingress]
+---
+# 2. Allow only the web pods (and the ingress controller) to call orders on 8080
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: orders-allow-web, namespace: prod }
+spec:
+  podSelector: { matchLabels: { app: orders } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: web } }
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: ingress-nginx } }
+      ports: [{ port: 8080, protocol: TCP }]</code></pre>
+  <ul>
+    <li>Policies are <b>additive</b> allow-lists: once any policy selects a pod, only the listed traffic is allowed.</li>
+    <li>If you add an <b>Egress</b> default deny, remember to allow DNS (UDP/TCP 53 to kube-dns), or everything breaks.</li>
+    <li>They only work if the CNI enforces them (Calico, Cilium, AWS VPC CNI with network policy enabled, GKE Dataplane V2).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="service-mesh">
+  <h2>Service mesh (abstract level is enough)</h2>
+  <p><b>One line:</b> a mesh puts a proxy next to every pod (sidecar, or node-level in Istio "ambient" mode) to handle service-to-service traffic without changing app code.</p>
+  <ul>
+    <li><b>Gives:</b> automatic mTLS between services, retries, timeouts, circuit breaking, traffic splitting for canaries, and golden metrics for every call.</li>
+    <li><b>Costs:</b> extra latency (around a millisecond per hop), memory per pod, and a complex control plane to upgrade and debug.</li>
+    <li><b>Options:</b> Istio (most features), Linkerd (simplest), Cilium service mesh (eBPF), AWS App Mesh (being retired).</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> adopt a mesh when you have a concrete need, such as a compliance requirement for mTLS everywhere or many services needing consistent retries and canaries, and a team that can operate it. "Because it's cool" is the wrong reason.</div>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is a <b>Service</b> and why do we need it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> pods come and go with new IPs; a Service gives them a stable virtual IP and DNS name and load-balances across ready pods selected by labels.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text"><b>ClusterIP vs NodePort vs LoadBalancer</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> ClusterIP is internal only; NodePort opens a port (30000–32767) on every node; LoadBalancer asks the cloud for an external load balancer that forwards to the nodes or pods. Each builds on the previous.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What is an <b>Ingress</b>? How is it different from a LoadBalancer Service?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> an Ingress is a set of L7 HTTP rules (host/path → Service) served by an ingress controller, so one load balancer and one TLS setup can front many services. A LoadBalancer Service is L4 and creates one cloud LB per Service.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">How does one pod find another <b>by name</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> through CoreDNS: a Service named <code>orders</code> in namespace <code>prod</code> resolves at <code>orders.prod.svc.cluster.local</code> (or just <code>orders</code> from the same namespace).</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">What is a <b>headless Service</b> and when do you use it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a Service with <code>clusterIP: None</code>: DNS returns the individual pod IPs instead of one virtual IP. Used with StatefulSets (stable per-pod names) and for client-side load balancing such as gRPC.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">What does <b>kube-proxy</b> do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> it watches Services and EndpointSlices and programs iptables or IPVS rules on each node so traffic to a Service IP is forwarded to one of its ready pods.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">How do you <b>restrict</b> which pods can call your database pods?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a NetworkPolicy: default-deny ingress in the namespace, then allow only pods with the right labels on the database port. The CNI must support NetworkPolicy.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">A Service returns <b>"connection refused"</b> or times out. How do you debug it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> walk the path: DNS → Service → endpoints → pod → container port.</p>
+    <ul><li><code>kubectl get svc orders -o wide</code> and check the selector.</li><li><code>kubectl get endpointslices -l kubernetes.io/service-name=orders</code>: empty means a label mismatch or no ready pods.</li><li>Check <code>targetPort</code> matches the container port, and that the app listens on <code>0.0.0.0</code>.</li><li>Test directly: <code>kubectl port-forward pod/x 8080</code>, or curl the pod IP from a debug pod.</li><li>Check NetworkPolicies that might block it.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">gRPC traffic all goes to <b>one pod</b> even with 5 replicas.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> gRPC uses long-lived HTTP/2 connections and Services balance per connection, so one connection pins to one pod. Use a headless Service with client-side round-robin, an L7 proxy or mesh that balances per request, or limit connection age on the server.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">New pods on EKS stay in ContainerCreating with <b>"failed to assign an IP address"</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the subnets ran out of IPs (the VPC CNI gives each pod a VPC IP) or the node hit its ENI/IP limit. Fix with larger or additional subnets, a secondary CIDR for pods, prefix delegation, or right-sized instance types.</p>
+  </div></details>
+
+  <h3>Staff / design</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">Design <b>north-south and east-west</b> traffic for 30 services.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> north-south: DNS → CDN/WAF → one shared L7 load balancer via Gateway API or Ingress with TLS from cert-manager/ACM → Services. East-west: ClusterIP Services, default-deny NetworkPolicies, and a mesh only if mTLS or advanced traffic control is required.</p>
+    <ul><li>Separate internal and external gateways.</li><li>Rate limiting and auth at the edge (API gateway).</li><li>Observability: request metrics at the gateway, tracing across services.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text">Ingress or <b>Gateway API</b> for a new platform?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Gateway API for new platforms: standard traffic splitting and header routing without vendor annotations, and a clean split where the platform team owns Gateways and app teams own Routes. Keep Ingress where existing tooling depends on it.</p>
+  </div></details>
+</div>

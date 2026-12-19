@@ -51,6 +51,41 @@ nav: "Production Readiness"
   </table>
   <p>Probes, metrics, tracing and logging are covered in depth in <a href="/spring-boot/actuator-observability/#health-probes">Actuator &amp; observability</a>; secrets in <a href="/spring-boot/externalized-configuration/#secrets">externalized configuration</a>; Actuator hardening in <a href="/spring-boot/spring-security/#headers-actuator">Spring Security</a>.</p>
   <div class="tip-box"><b>Interview tip:</b> group the list into three sentences: "it fails safely (timeouts, breakers, graceful shutdown), it is observable (metrics, traces, logs, alerts), and it is operable (probes, runbooks, safe deploys and migrations)". Then expand whichever part the interviewer picks.</div>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 490" style="--fig-max: 520px" role="img" aria-labelledby="prod-ready-t">
+        <title id="prod-ready-t">The production readiness checklist grouped into three promises. Fails safely: timeouts on calls, retries and circuit breakers, graceful shutdown, sized pools and JVM. Observable: RED metrics, distributed traces, JSON logs with trace id, SLO burn alerts. Operable: config and secrets, health probes, secured Actuator, safe migrations.</title>
+        <g text-anchor="middle">
+          <text x="230" y="26" class="f-title">Production-ready = three promises</text>
+
+          <rect x="20" y="44" width="420" height="134" rx="12" class="f-group"/>
+          <text x="36" y="66" text-anchor="start" class="f-label c-warn">1 · Fails safely</text>
+          <text x="424" y="66" text-anchor="end" class="f-sub">slow deps can't sink it</text>
+          <rect x="36" y="80" width="188" height="36" rx="8" class="f-box t-warn"/><text x="130" y="103">Timeouts on calls</text>
+          <rect x="236" y="80" width="188" height="36" rx="8" class="f-box t-warn"/><text x="330" y="103">Retries + breakers</text>
+          <rect x="36" y="126" width="188" height="36" rx="8" class="f-box t-warn"/><text x="130" y="149">Graceful shutdown</text>
+          <rect x="236" y="126" width="188" height="36" rx="8" class="f-box t-warn"/><text x="330" y="149">Sized pools + JVM</text>
+
+          <rect x="20" y="194" width="420" height="134" rx="12" class="f-group"/>
+          <text x="36" y="216" text-anchor="start" class="f-label c-info">2 · Observable</text>
+          <text x="424" y="216" text-anchor="end" class="f-sub">a failure is findable</text>
+          <rect x="36" y="230" width="188" height="36" rx="8" class="f-box t-info"/><text x="130" y="253">RED metrics</text>
+          <rect x="236" y="230" width="188" height="36" rx="8" class="f-box t-info"/><text x="330" y="253">Distributed traces</text>
+          <rect x="36" y="276" width="188" height="36" rx="8" class="f-box t-info"/><text x="130" y="299">JSON logs + traceId</text>
+          <rect x="236" y="276" width="188" height="36" rx="8" class="f-box t-info"/><text x="330" y="299">SLO burn alerts</text>
+
+          <rect x="20" y="344" width="420" height="134" rx="12" class="f-group"/>
+          <text x="36" y="366" text-anchor="start" class="f-label c-tip">3 · Operable</text>
+          <text x="424" y="366" text-anchor="end" class="f-sub">safe to run and change</text>
+          <rect x="36" y="380" width="188" height="36" rx="8" class="f-box t-tip"/><text x="130" y="403">Config + secrets</text>
+          <rect x="236" y="380" width="188" height="36" rx="8" class="f-box t-tip"/><text x="330" y="403">Health probes</text>
+          <rect x="36" y="426" width="188" height="36" rx="8" class="f-box t-tip"/><text x="130" y="449">Actuator secured</text>
+          <rect x="236" y="426" width="188" height="36" rx="8" class="f-box t-tip"/><text x="330" y="449">Safe migrations</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>The checklist in three groups.</b> Remember three promises instead of eleven rows: it fails safely, it is observable, and it is operable. For each box, be ready to say how you would prove it (for example "kill the DB: pods go unready, not restarted").</figcaption>
+  </figure>
 </div>
 
 <hr>
@@ -224,14 +259,67 @@ spring:
 
   <h3>The Kubernetes race and the preStop fix</h3>
   <p>When a pod is deleted, two things start <strong>in parallel</strong>: the kubelet begins termination (preStop hook, then SIGTERM), and the control plane removes the pod from Service endpoints. Endpoint removal is eventually consistent: kube-proxy rules on every node, ingress controllers and cloud load balancers take a few seconds to catch up. If the app stops accepting connections immediately on SIGTERM, those stale routes hit a closed port.</p>
-  <pre>Pod deleted (Terminating)
-  |-- kubelet: run preStop (sleep 10s) --------+   in parallel: endpoint removal
-  |   app still serving normally               |   propagates to kube-proxy, ingress,
-  |                                            |   ALB target deregistration
-  |-- kubelet: SIGTERM to PID 1 (java)
-  |-- Spring: readiness OUT_OF_SERVICE, stop accepting, drain in-flight (&lt;= 30s)
-  |-- Spring: lower phases stop, beans destroyed, exit 143
-  '-- still running at terminationGracePeriodSeconds? SIGKILL (exit 137)</pre>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 552" style="--fig-max: 520px" role="img" aria-labelledby="prod-stop-t">
+        <title id="prod-stop-t">When a pod is deleted, the kubelet runs the preStop sleep while, in parallel, endpoint removal propagates to kube-proxy, ingress and the load balancer. Then SIGTERM reaches Java, Spring stops accepting new requests, drains in-flight ones, destroys beans and exits with 143. If it is still running when the grace period ends, it is SIGKILLed with exit 137.</title>
+        <defs>
+          <marker id="prod-stop-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="20" y="10" width="420" height="40" rx="10" class="f-box t-primary"/>
+          <text x="230" y="35" class="f-title">Pod deleted: Terminating</text>
+
+          <line x1="145" y1="50" x2="145" y2="78" class="f-line" marker-end="url(#prod-stop-a)"/>
+          <line x1="365" y1="50" x2="365" y2="78" class="f-line" marker-end="url(#prod-stop-a)"/>
+
+          <rect x="20" y="80" width="250" height="52" rx="10" class="f-box t-warn"/>
+          <text x="145" y="102" class="f-title">1 · preStop sleep 10s</text>
+          <text x="145" y="122" class="f-sub">app still serves traffic</text>
+
+          <rect x="290" y="80" width="150" height="134" rx="10" class="f-box t-violet"/>
+          <text x="365" y="102" class="f-label">In parallel</text>
+          <text x="365" y="128" class="f-title">Endpoints</text>
+          <text x="365" y="150" class="f-title">removed</text>
+          <text x="365" y="176" class="f-sub">LB, kube-proxy</text>
+          <text x="365" y="198" class="f-sub">catch up 5-15 s</text>
+
+          <line x1="145" y1="132" x2="145" y2="160" class="f-line" marker-end="url(#prod-stop-a)"/>
+
+          <rect x="20" y="162" width="250" height="52" rx="10" class="f-box t-info"/>
+          <text x="145" y="184" class="f-title">2 · SIGTERM to java</text>
+          <text x="145" y="204" class="f-sub">exec-form entrypoint</text>
+
+          <line x1="145" y1="214" x2="145" y2="242" class="f-line" marker-end="url(#prod-stop-a)"/>
+          <line x1="365" y1="214" x2="365" y2="242" class="f-line f-dash" marker-end="url(#prod-stop-a)"/>
+
+          <rect x="20" y="244" width="420" height="52" rx="10" class="f-box t-info"/>
+          <text x="230" y="266" class="f-title">3 · Stop accepting new requests</text>
+          <text x="230" y="286" class="f-sub">readiness: OUT_OF_SERVICE</text>
+
+          <line x1="230" y1="296" x2="230" y2="324" class="f-line" marker-end="url(#prod-stop-a)"/>
+
+          <rect x="20" y="326" width="420" height="52" rx="10" class="f-box t-tip"/>
+          <text x="230" y="348" class="f-title">4 · Drain in-flight requests</text>
+          <text x="230" y="368" class="f-sub">up to timeout-per-shutdown-phase (30 s)</text>
+
+          <line x1="230" y1="378" x2="230" y2="406" class="f-line" marker-end="url(#prod-stop-a)"/>
+
+          <rect x="20" y="408" width="420" height="52" rx="10" class="f-box t-tip"/>
+          <text x="230" y="430" class="f-title">5 · Destroy beans, exit 143</text>
+          <text x="230" y="450" class="f-sub">@PreDestroy, executors and pools closed</text>
+
+          <line x1="230" y1="460" x2="230" y2="488" class="f-line f-dash s-danger" marker-end="url(#prod-stop-a)"/>
+          <text x="240" y="479" text-anchor="start" class="f-sub c-danger">only if too slow</text>
+
+          <rect x="20" y="490" width="420" height="52" rx="10" class="f-box t-danger"/>
+          <text x="230" y="512" class="f-title">Grace period over? SIGKILL (137)</text>
+          <text x="230" y="532" class="f-sub">clock starts at step 1: grace &gt; preStop + drain</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Graceful shutdown on Kubernetes.</b> The preStop sleep (step 1) covers the routing race on the right: old routes may still send requests until every router has forgotten the pod. Spring's graceful shutdown (steps 3-5) handles the requests already in flight. Say this in the interview: "preStop fixes new requests, graceful shutdown fixes in-flight requests, and the grace period must cover both."</figcaption>
+  </figure>
   <pre>spec:
   terminationGracePeriodSeconds: 45        # &gt; preStop (10) + drain (30) + margin
   containers:

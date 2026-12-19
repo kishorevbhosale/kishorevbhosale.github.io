@@ -6,10 +6,19 @@ nav: "Configuration Management"
 redirectFrom:
   - /design/pages/microservices/config_management.html
 ---
-<div class="story">
-    
-           
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>Build once, configure per environment:</b> the same jar/image goes to dev, qa and prod; only config changes.</li>
+    <li>Read config with <code>@Value</code> (single value), <code>@ConfigurationProperties</code> (typed group, preferred), or <code>Environment</code> (programmatic).</li>
+    <li><b>Profiles</b> (<code>application-prod.yml</code>) hold per-environment values; choose with <code>SPRING_PROFILES_ACTIVE</code>.</li>
+    <li><b>Spring Cloud Config Server</b> serves config from Git to all services; clients use <code>spring.config.import=configserver:http://...</code>.</li>
+    <li>Refresh without restart: <code>@RefreshScope</code> + <code>/actuator/refresh</code> (one instance) or <b>Spring Cloud Bus</b> + <code>/actuator/busrefresh</code> (all instances); auto-trigger with a Git webhook to <code>/monitor</code>.</li>
+    <li><b>Secrets never go in Git:</b> use Vault, AWS Secrets Manager, or Kubernetes Secrets.</li>
+  </ul>
 </div>
+
+<hr>
 
 <div>
         <h2>How to Read Properties in Spring Boot</h2>
@@ -171,6 +180,10 @@ redirectFrom:
 
         <div class="section">
             <h3>Environment-Specific Configuration Files</h3>
+            <figure class="diagram">
+              <img src="/images/microservices/spring-profiles.svg" alt="One accounts.jar runs in dev, qa and prod; the active Spring profile loads application.yml plus the matching application-dev, application-qa or application-prod file">
+            </figure>
+            <p><b>How it works:</b> Spring Boot always loads <code>application.yml</code>, then overlays <code>application-{profile}.yml</code>. If the same key exists in both, the profile file wins.</p>
             <p>Create <code><b>application.yml</b></code> for common settings and environment-specific files (<code>application-dev.yml</code>, <code>application-qa.yml</code>, <code>application-prod.yml</code>) for custom properties.</p>
             <div class="code">
                 <h4>Example:</h4>
@@ -215,6 +228,14 @@ logging:
         <div class="section">
             <h3>Centralized Configuration Management</h3>
             <p>Use Spring Cloud Config Server to pull properties from a Git repository:</p>
+            <figure class="diagram">
+              <img src="/images/microservices/config-server-bus.svg" alt="Config Server reads accounts and loans YAML files from Git and serves them to services at startup; a git push triggers the /monitor webhook, Spring Cloud Bus over RabbitMQ or Kafka broadcasts refresh, and @RefreshScope beans reload in every instance">
+            </figure>
+            <ul>
+                <li><b>Steps 1-2 (startup):</b> each service asks the Config Server for <code>{application}-{profile}.yml</code>; the server reads it from Git.</li>
+                <li><b>Steps 3-5 (runtime change):</b> a developer pushes to Git → the Git webhook calls <code>/monitor</code> → the Config Server publishes a refresh event on the Bus → every instance reloads its <code>@RefreshScope</code> beans.</li>
+                <li>Git gives you history, review and rollback for configuration, just like code.</li>
+            </ul>
             <div class="code">
                 <h4>Repository Structure:</h4>
                 <pre>config-repo/
@@ -345,72 +366,74 @@ public class SecretsConfig {
             To allow the application to refresh its configurations dynamically without redeploying:
         </p>
         <ul>
-            <li>Integrate Spring Cloud Bus to send refresh events across the environments.</li>
-            <li>Use Spring Cloud Config Monitor to trigger configuration refresh based on changes in the configuration repository.</li>
+            <li>Mark beans that should pick up new values with <code>@RefreshScope</code> (<code>@ConfigurationProperties</code> beans are rebound automatically).</li>
+            <li>Add <b>Spring Cloud Bus</b> (<code>spring-cloud-starter-bus-amqp</code> or <code>-kafka</code>) to every client so one refresh event reaches all instances.</li>
+            <li>Add <b>Spring Cloud Config Monitor</b> (<code>spring-cloud-config-monitor</code>) to the Config Server so a Git webhook on <code>/monitor</code> triggers the refresh automatically.</li>
         </ul>
         <div class="code">
-            <h4>Spring Cloud Bus Setup:</h4>
+            <h4>Config Server:</h4>
             <pre>@SpringBootApplication
 @EnableConfigServer
-@EnableDiscoveryClient
-@EnableAutoConfiguration
 public class ConfigServerApplication {
     public static void main(String[] args) {
         SpringApplication.run(ConfigServerApplication.class, args);
     }
 }
-            </pre>
 
-            <h4>Spring Cloud Bus Configuration:</h4>
-            <pre>@SpringBootApplication
-@EnableSpringCloudBus
-@EnableConfigServer
-@EnableDiscoveryClient
-public class AccountServiceApplication {
-    public static void main(String[] args) {
-        SpringApplication.run(AccountServiceApplication.class, args);
-    }
-}
-            </pre>
-
-            <h4>Application.yml for Config Refresh:</h4>
-            <pre>spring:
+# application.yml (config server)
+server:
+  port: 8071
+spring:
   cloud:
     config:
-      monitor:
-        enabled: true
-      bus:
-        refresh:
-          applications: account-service
-            </pre>
+      server:
+        git:
+          uri: https://github.com/bank/config-repo
+          default-label: main
+  rabbitmq:
+    host: rabbitmq</pre>
 
-            <h4>Runtime Refresh Controller:</h4>
-            <pre>@RestController
-public class ConfigRefreshController {
+            <h4>Client service (accounts) application.yml:</h4>
+            <pre>spring:
+  application:
+    name: accounts
+  config:
+    import: "optional:configserver:http://config-server:8071"
+  rabbitmq:
+    host: rabbitmq
+management:
+  endpoints:
+    web:
+      exposure:
+        include: refresh, busrefresh, health</pre>
 
-    private final ConfigurableApplicationContext context;
+            <h4>Bean that reloads on refresh:</h4>
+            <pre>@RefreshScope
+@RestController
+public class GreetingController {
 
-    @Autowired
-    public ConfigRefreshController(ConfigurableApplicationContext context) {
-        this.context = context;
+    @Value("${accounts.greeting}")
+    private String greeting;
+
+    @GetMapping("/greeting")
+    public String greeting() {
+        return greeting;
     }
+}</pre>
 
-    @GetMapping("/refresh")
-    public ResponseEntity<string> refreshConfig() {
-        context.publishEvent(new RefreshEvent(this));
-        return ResponseEntity.ok("Configuration refreshed!");
-    }
-}
-            </string></pre>
+            <h4>Trigger manually (if no webhook):</h4>
+            <pre># refresh every instance of every service through the Bus
+curl -X POST http://localhost:8080/actuator/busrefresh
+
+# refresh only this one instance (no Bus)
+curl -X POST http://localhost:8080/actuator/refresh</pre>
         </div>
 
-        <h3>Triggering /refresh Endpoint Automatically</h3>
-        <p>
-            The <code>/refresh</code> endpoint can be triggered manually via a Jenkins job or automatically upon detecting changes in the Git repository monitored by Spring Cloud Config Monitor:
-        </p>
+        <h3>Triggering the refresh automatically</h3>
         <ul>
-            <li><strong>Jenkins Integration:</strong> Configure Jenkins to periodically check for changes in the Git repository. If changes are detected, trigger the <code>/refresh</code> endpoint.</li>
-            <li><strong>Manual Trigger:</strong> Developers can manually trigger the <code>/refresh</code> endpoint by accessing the endpoint URL through a browser or a REST client.</li>
+            <li><strong>Git webhook (recommended):</strong> configure GitHub/GitLab to POST to <code>http://config-server:8071/monitor</code> on every push. The Config Server publishes a refresh event on the Bus for the changed applications.</li>
+            <li><strong>CI job:</strong> after config changes are merged, a pipeline step calls <code>/actuator/busrefresh</code>.</li>
+            <li><strong>On Kubernetes without Config Server:</strong> store config in ConfigMaps; Spring Cloud Kubernetes can reload on change, or simply roll the Deployment.</li>
         </ul>
     </div>
 
@@ -439,3 +462,27 @@ public class ConfigRefreshController {
             </ul>
         
     </div>
+
+<hr>
+
+<h2 id="interview">Interview questions</h2>
+
+<details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text"><code>@Value</code> vs <code>@ConfigurationProperties</code>?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> <code>@Value</code> injects one property at a time; <code>@ConfigurationProperties</code> binds a whole prefix into a typed class with validation and relaxed binding. Prefer <code>@ConfigurationProperties</code> for anything more than one or two values.</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">What is the order of precedence of Spring Boot properties?</span></summary><div class="qa-answer">
+  <p><b>One-line answer (highest first):</b> command-line arguments → OS environment variables → profile-specific files (<code>application-prod.yml</code>) → <code>application.yml</code> → defaults. Config imported from Config Server behaves like an external file and overrides the jar's packaged files. This is why <code>SPRING_DATASOURCE_URL</code> as an env var overrides the file.</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">How do you refresh config in 50 running instances without restarting?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> Spring Cloud Bus over RabbitMQ/Kafka plus <code>@RefreshScope</code>. One call to <code>/actuator/busrefresh</code>, or a Git webhook to the Config Server's <code>/monitor</code>, broadcasts the refresh to all instances.</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">What if the Config Server is down when a service starts?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> with <code>optional:configserver:</code> the service starts using local defaults; without <code>optional:</code> it fails fast. Run the Config Server with multiple replicas, enable client retry (<code>spring-retry</code>), and keep sensible defaults in the jar.</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Where do you keep secrets like database passwords?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> never in Git or the image. Use HashiCorp Vault, AWS Secrets Manager / GCP Secret Manager, or Kubernetes Secrets (ideally synced from a vault via External Secrets), injected at runtime as environment variables or mounted files.</p>
+</div></details>

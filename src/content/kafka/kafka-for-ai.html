@@ -1,0 +1,246 @@
+---
+title: "Kafka for AI Systems – Streaming RAG, LLM Queues, Agents, Features"
+description: "How Kafka powers production AI: event backbone for AI platforms, streaming RAG indexing, async LLM request queues with rate limits, event-driven multi-agent systems, real-time ML features, LLM telemetry and evals — staff AI engineer interview guide."
+heading: "Kafka for AI Systems"
+nav: "Kafka for AI"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>AI quality depends on <b>fresh, correct data</b>. Kafka moves that data in real time and keeps a replayable history.</li>
+    <li><b>Streaming RAG:</b> CDC → <code>docs.changes</code> (key = docId) → embedding workers (batched, rate-limited) → vector DB upserts. Deletes arrive as tombstones and remove vectors.</li>
+    <li><b>Re-embedding with a new model</b> = a new consumer group from offset 0 building a new index side by side, then switch (blue/green).</li>
+    <li><b>LLM request queue:</b> absorbs spikes, enforces provider token limits, retries 429s without losing requests, supports priorities (separate topics) and gives cost control. Don't use it for streaming tokens to a live chat.</li>
+    <li><b>Agents on Kafka:</b> each agent is a consumer group; tasks and results are topics; key = caseId keeps one case in order; the topics form an audit trail you can replay for debugging and evals.</li>
+    <li><b>Real-time features:</b> Flink/Streams compute windowed features into an online store; the same logic feeds the offline store to avoid training/serving skew.</li>
+    <li><b>Telemetry:</b> every prompt, response, token count, latency, cost and user rating is an event for dashboards, evals and fine-tuning data. Redact PII <i>before</i> publishing.</li>
+    <li>Staff-level concerns: idempotency (never pay for the same LLM call twice), backpressure, cost per event, PII governance, replay for backfills, and evaluation with shadow traffic.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="why">
+  <h2>Why AI platforms need an event backbone</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/ai-backbone.svg" alt="App events, CDC and clicks flow into Kafka; from Kafka, real-time features, RAG indexing, AI agents and telemetry to the lake are fed independently">
+    <figcaption><strong>One stream of business facts, many AI consumers.</strong> Each AI use case is just another consumer group, so adding one never disturbs the others.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> An AI assistant is only as smart as its latest information. If your product catalogue changes at 10:00 and the assistant still quotes yesterday's price at 10:05, users lose trust. Kafka is the pipe that carries every change to the assistant within seconds.</p>
+  <table>
+    <thead><tr><th>AI problem</th><th>How Kafka helps</th></tr></thead>
+    <tbody>
+      <tr><td>Stale RAG answers</td><td>CDC streams every document change to the indexer in seconds</td></tr>
+      <tr><td>LLM provider limits and outages</td><td>Requests wait safely in a topic; workers drain at the allowed rate</td></tr>
+      <tr><td>Expensive, slow model calls blocking APIs</td><td>Async processing; the user gets a job ID and a callback</td></tr>
+      <tr><td>Personalisation needs fresh behaviour</td><td>Clicks become features within seconds</td></tr>
+      <tr><td>Debugging agents is hard</td><td>Every step is an event: replay a case exactly</td></tr>
+      <tr><td>Need data to evaluate and fine-tune</td><td>Prompts, outputs and feedback stream into the lake</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="streaming-rag">
+  <h2>Streaming RAG indexing</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/ai-streaming-rag.svg" alt="CMS or DB changes are captured by Debezium into docs.changes; embedding workers chunk and embed in batches into docs.vectors; a sink connector upserts the vector database used by the RAG app">
+    <figcaption><strong>Index freshness in seconds, not nightly.</strong> The same pipeline handles inserts, updates and deletes.</figcaption>
+  </figure>
+  <pre><code class="language-python">from confluent_kafka import Consumer, Producer
+import json
+
+consumer = Consumer({
+    "bootstrap.servers": BS,
+    "group.id": "rag-embedder-v3",        # new embedding model → new group → full rebuild from offset 0
+    "enable.auto.commit": False,
+    "auto.offset.reset": "earliest",
+    "max.poll.interval.ms": 600_000,      # embedding batches can be slow
+})
+producer = Producer({"bootstrap.servers": BS, "enable.idempotence": True, "linger.ms": 20})
+consumer.subscribe(["docs.changes"])
+
+while True:
+    msgs = consumer.consume(num_messages=64, timeout=1.0)
+    if not msgs:
+        continue
+    chunks, deleted = [], []
+    for m in msgs:
+        if m.error():
+            continue
+        doc_id = m.key().decode()
+        if m.value() is None:                           # tombstone: the document was deleted
+            deleted.append(doc_id)
+            continue
+        doc = json.loads(m.value())
+        for i, text in enumerate(chunk(doc["body"])):
+            chunks.append({"id": f"{doc_id}#{i}", "doc_id": doc_id, "version": doc["version"],
+                           "acl": doc["acl"], "text": text})
+
+    vectors = embed_batch([c["text"] for c in chunks])  # one batched call; backs off on 429
+    for c, v in zip(chunks, vectors):
+        producer.produce("docs.vectors", key=c["id"], value=json.dumps({**c, "vector": v}))
+    for doc_id in deleted:
+        producer.produce("docs.deletes", key=doc_id, value=None)
+    producer.flush()                                     # outputs acknowledged ...
+    consumer.commit(asynchronous=False)                  # ... before we move the offset</code></pre>
+  <ul>
+    <li><b>Key = docId</b>, so all versions of a document are processed in order (v2 never overwrites v3).</li>
+    <li><b>Deterministic chunk IDs</b> (<code>docId#n</code>) make upserts idempotent. If a document shrinks from 10 chunks to 6, delete by <code>doc_id</code> before upserting, or filter on <code>version</code> at query time.</li>
+    <li><b>Carry ACLs and metadata</b> with every chunk, so retrieval can filter by permissions (<a href="/ai/rag/">RAG</a>).</li>
+    <li><b>Rate limits and cost:</b> batch 32–128 chunks per embedding call; scale workers up to the partition count; use pause/resume on 429s.</li>
+    <li><b>Failures:</b> unparseable documents (corrupt PDF) go to a DLT; a provider outage means pausing and letting lag build.</li>
+    <li><b>Model upgrade:</b> start <code>rag-embedder-v4</code> from the earliest offset (compacted topic = latest version of every doc) into a new index; run evals; switch the alias; delete the old index.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level framing:</b> "Freshness is an SLO. I'd define it as p95 source-change-to-searchable under 60 s, measure it with the change timestamp in a header, and alert on embedder lag. Replay from a compacted <code>docs.changes</code> topic makes re-embedding a routine operation, not a migration project."</div>
+</div>
+
+<hr>
+
+<div id="llm-queue">
+  <h2>Async LLM request queue</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/ai-llm-queue.svg" alt="API publishes requests to high and low priority topics and returns 202; rate-limited inference workers consume them and publish to llm.responses; a notifier pushes results back to the client">
+    <figcaption><strong>Kafka turns bursty demand into a steady, affordable flow</strong> that matches your provider's token-per-minute limit or GPU capacity.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Use it for:</b> batch summarisation, document extraction, report generation, offline evals, back-office agents, and any job taking seconds to minutes.</li>
+    <li><b>Priorities:</b> separate topics (<code>high</code>, <code>low</code>); workers poll high first and pause low when high has lag.</li>
+    <li><b>Rate limiting:</b> a shared token bucket (Redis) across workers, sized to the provider's TPM/RPM. On 429, pause partitions for <code>Retry-After</code>.</li>
+    <li><b>Deadlines:</b> put <code>expires_at</code> in a header; workers drop (or divert) expired requests instead of wasting tokens on answers nobody waits for.</li>
+    <li><b>Idempotency:</b> key = <code>requestId</code>; cache results by requestId so a redelivery never pays for the same call twice.</li>
+    <li><b>Per-tenant fairness:</b> quotas per tenant, or a topic per tier, so one customer's 100k-document batch does not starve everyone.</li>
+    <li><b>Fallbacks:</b> on repeated failures, route to a cheaper or secondary model, or to the DLT with the prompt hash (not the raw PII prompt).</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> Don't route interactive chat token streaming through Kafka. Users need the first token in under a second; stream over SSE/WebSocket directly from the model gateway. Use Kafka for the events <i>around</i> the chat: conversation logs, tool calls, feedback, and follow-up jobs.</div>
+</div>
+
+<hr>
+
+<div id="agents">
+  <h2>Event-driven agents</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/ai-agent-bus.svg" alt="A business event triggers an orchestrator agent that publishes tasks; support, refund and notify agents consume tasks and publish results that the orchestrator consumes for the next step">
+    <figcaption><strong>Agents as microservices that talk in events.</strong> Each scales, deploys and fails independently, and every decision is recorded.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Trigger on events, not only on chat:</b> <code>order.delayed</code>, <code>ticket.created</code>, <code>invoice.overdue</code> start agent workflows automatically.</li>
+    <li><b>Correlation:</b> every task and result carries <code>caseId</code> (as the key) and <code>stepId</code>; the orchestrator keeps state per case (DB or a Streams state store).</li>
+    <li><b>Human-in-the-loop:</b> "refund &gt; ₹10,000 needs approval" becomes an <code>approval.requested</code> event; the workflow continues on <code>approval.granted</code>.</li>
+    <li><b>Safety:</b> agents can only publish to topics their ACLs allow. Risky actions (payments) go through a deterministic service that validates the agent's request. The LLM never holds the credentials.</li>
+    <li><b>Replay for evals:</b> replay last week's <code>order.delayed</code> events into a shadow orchestrator running a new prompt or model, compare the decisions, and promote it only if it is better.</li>
+    <li><b>MCP and Kafka:</b> an MCP server can expose tools such as "list topics", "read recent events for order 991" or "publish a task" to an LLM agent. Put strict ACLs, read-only defaults and audit logging around it.</li>
+  </ul>
+  <div class="note-box"><b>Orchestration vs choreography for agents:</b> A central orchestrator (a planner agent or a workflow engine such as Temporal) is easier to reason about, debug and cap on cost. Pure choreography (agents reacting to each other's events) scales organisationally but can loop or explode in cost. Most teams use an orchestrator plus events for integration.</div>
+</div>
+
+<hr>
+
+<div id="features">
+  <h2>Real-time features for ML and LLM personalisation</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/ai-realtime-features.svg" alt="Events flow through Kafka to Flink, which writes windowed features to an online store for model and LLM lookups and to an offline store for training; predictions are logged back to Kafka">
+    <figcaption><strong>Fresh features, logged predictions.</strong> Logging every prediction with its features lets you monitor drift and build training sets with point-in-time correctness.</figcaption>
+  </figure>
+  <ul>
+    <li>Examples: "transactions by this card in the last 10 minutes" (fraud), "categories viewed in this session" (ranking), "open tickets of this customer" (support prompt context).</li>
+    <li><b>Training/serving skew:</b> compute features once (same code) for online and offline paths, or log served features and train on those.</li>
+    <li><b>Calling models inside a stream job:</b> use async I/O with a concurrency cap, batch requests, set timeouts and fallbacks, and cache results by input hash.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="telemetry">
+  <h2>LLM telemetry, evals and feedback loops</h2>
+  <pre><code class="language-json">{
+  "event": "llm.call.completed",
+  "requestId": "req-7f3a", "tenant": "acme", "feature": "support-reply",
+  "model": "gpt-x-mini", "promptVersion": "support-v12",
+  "inputTokens": 1830, "outputTokens": 212, "latencyMs": 1420, "costUsd": 0.0041,
+  "retrievedDocIds": ["kb-12#3", "kb-88#1"], "guardrail": "pass",
+  "promptHash": "sha256:…"          // raw prompt stored separately with PII redaction + retention rules
+}</code></pre>
+  <ul>
+    <li>Consumers: cost dashboards per tenant and feature, latency SLOs, online eval jobs (LLM-as-judge on a sample), drift and hallucination alerts.</li>
+    <li><code>user.feedback</code> events (thumbs up/down, edits) joined with calls become labelled data for evals and fine-tuning.</li>
+    <li>Governance: redact or tokenise PII before producing; keep raw prompts in a restricted topic with short retention; tag topics with data classification.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="staff">
+  <h2>Staff-level design principles for AI on Kafka</h2>
+  <ol>
+    <li><b>Events are the contract, models are replaceable.</b> Keep business events model-agnostic, so you can swap models and prompts without touching producers.</li>
+    <li><b>Replay is a feature.</b> Design retention (or compaction plus lake archive) so that any index, feature or eval set can be rebuilt.</li>
+    <li><b>Idempotency everywhere.</b> LLM calls cost money; redeliveries must hit a cache, not the provider.</li>
+    <li><b>Backpressure over failure.</b> When the model provider is slow, let lag grow and pause; don't retry-storm into the DLT.</li>
+    <li><b>Cost is a metric.</b> Cost per event, per tenant and per feature, visible on dashboards with budgets and alerts.</li>
+    <li><b>PII by design.</b> Classify topics, redact early, restrict raw-prompt topics, and honour deletion requests (tombstones through to the vector DB).</li>
+    <li><b>Measure freshness and quality as SLOs:</b> index freshness, feature freshness, eval scores over time.</li>
+  </ol>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">Why would an AI application need Kafka at all?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> to keep AI inputs fresh (RAG indexes, features), to decouple slow and expensive model calls from user-facing APIs, and to capture telemetry and feedback for evals.</p>
+    <ul><li>Example: the product catalogue updates reach the assistant's index in under a minute via CDC → Kafka → embedder.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">How do you keep a vector index in sync with a source database?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> CDC (Debezium) into a topic keyed by document ID; embedding workers upsert chunks by deterministic IDs; deletes arrive as tombstones and remove vectors.</p>
+    <ul><li>Ordering per document via the key; idempotent upserts; DLT for unparseable documents; freshness SLO on lag.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">Should chat responses stream through Kafka?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> no; token streaming needs sub-second first-token latency, so use SSE/WebSockets from the model gateway. Kafka carries the surrounding events (logs, tool calls, feedback, async jobs).</p>
+  </div></details>
+
+  <h3>Senior</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">Your embedding provider allows 1M tokens/min. Daily re-index spikes hit 429s and the DLT fills up. Fix it.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> treat 429 as backpressure, not failure: a shared token bucket sized below the limit, pause partitions on 429 for Retry-After, batch chunks, and let lag absorb the spike.</p>
+    <ul><li>Separate the bulk re-index (low priority topic or group) from live updates (high priority).</li><li>Replay the DLT after the fix; alert on lag-based freshness, not DLT size.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">How do you switch to a new embedding model with zero downtime?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> blue/green indexes: a new consumer group reads the compacted document topic from the beginning into a new index, evals compare retrieval quality, then the query alias switches.</p>
+    <ul><li>Both indexes stay live during the build (dual cost for a while); live changes keep flowing to both groups.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">A redelivered message caused the same 50-page document to be summarised twice (double cost). Prevent it.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> idempotency: key by requestId/docVersion, check a result cache before calling the model, and store the result atomically with the "done" marker.</p>
+    <ul><li>Also reduce redeliveries: commit on revoke, static membership, max.poll.interval above the longest call.</li></ul>
+  </div></details>
+
+  <h3>Staff</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">Design an event-driven platform where multiple AI agents handle customer escalations.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> business events trigger an orchestrator that publishes tasks keyed by caseId; specialist agents (consumer groups) use tools through validated services and publish results; approvals are events; everything is audited and replayable.</p>
+    <ul><li>Guardrails: ACLs per agent, budgets per case, max steps, and a human approval for risky actions.</li><li>Observability: trace ID across steps, cost per case, outcome metrics.</li><li>Evals: replay historical cases into a shadow version before rollout.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">Leadership asks: "What does our AI spend per customer and per feature?" How do you answer with data?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> every LLM and embedding call emits a telemetry event with tenant, feature, model, tokens and cost; a stream job aggregates it into cost dashboards and budget alerts.</p>
+    <ul><li>Add prompt and model versions to attribute regressions and savings; sample calls for quality evals so cost is shown next to quality.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">A user invokes the right to be forgotten. How does it propagate through your AI stack?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a deletion event triggers tombstones on compacted topics, vector deletions by user or document ID, feature-store deletes, and purge jobs on the lake and raw-prompt topics (short retention). Log proof of deletion.</p>
+    <ul><li>Design-time: avoid PII in long-retention topics; keep PII in tokenised form with a deletable key.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">When would you <b>not</b> put Kafka in an AI architecture?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> for a small RAG app over a few thousand documents updated daily, a scheduled batch re-index and a direct API call are simpler and cheaper. Add Kafka when freshness SLOs, many consumers, high volume or replay needs justify it.</p>
+    <p><b>What they look for:</b> judgement over hype.</p>
+  </div></details>
+</div>

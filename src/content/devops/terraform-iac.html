@@ -1,0 +1,276 @@
+---
+title: "Terraform & Infrastructure as Code – State, Modules, Workflow, CI/CD, Interview Q&A"
+description: "Infrastructure as code with Terraform explained simply: why IaC, Terraform vs CloudFormation vs Ansible, init/plan/apply, providers, resources, variables, outputs, state and remote backends with locking, modules, environments, count vs for_each, drift and import, Terraform in CI/CD, policy checks and interview questions."
+heading: "Terraform and Infrastructure as Code"
+nav: "Terraform (IaC)"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>Infrastructure as Code (IaC)</b> = define servers, networks, clusters and databases in code files, reviewed in Git and applied by tools, instead of clicking in a console.</li>
+    <li><b>Terraform</b> is declarative and cloud-agnostic: you describe the end state; it works out what to create, change or delete.</li>
+    <li>Workflow: <code>init</code> (download providers, set up backend) → <code>plan</code> (preview) → <code>apply</code> (make changes) → <code>destroy</code>.</li>
+    <li><b>State</b> (<code>terraform.tfstate</code>) maps code to real resources. Keep it in a <b>remote backend</b> (S3 or GCS) with <b>locking</b> and encryption; never commit it to Git (it can contain secrets).</li>
+    <li><b>Modules</b> are reusable building blocks (a VPC module, an EKS module), versioned like libraries.</li>
+    <li>Separate environments with <b>separate state</b>: one folder (or workspace) per environment, using the same modules.</li>
+    <li><b>Drift</b> = real infrastructure changed outside Terraform; <code>plan</code> shows it. <code>import</code> brings existing resources under Terraform.</li>
+    <li>In CI/CD: <code>fmt</code>, <code>validate</code>, security scan (Checkov, tfsec/Trivy), <code>plan</code> on PR (posted as a comment), <code>apply</code> after merge with approval.</li>
+    <li><b>Terraform</b> creates infrastructure; <b>Ansible</b> configures software on servers. They complement each other.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="why-iac">
+  <h2>Why infrastructure as code?</h2>
+  <table>
+    <thead><tr><th>Clicking in the console</th><th>Infrastructure as code</th></tr></thead>
+    <tbody>
+      <tr><td>Nobody remembers how prod was built</td><td>The code <i>is</i> the documentation</td></tr>
+      <tr><td>Staging and prod slowly drift apart</td><td>Same modules, different variables: environments match</td></tr>
+      <tr><td>Changes are not reviewed</td><td>Every change is a PR with a plan output</td></tr>
+      <tr><td>Disaster recovery means days of rebuilding</td><td><code>terraform apply</code> in a new region</td></tr>
+      <tr><td>No audit trail</td><td>Git history shows who changed what and why</td></tr>
+    </tbody>
+  </table>
+  <h3>IaC tools</h3>
+  <table>
+    <thead><tr><th>Tool</th><th>Type</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td><b>Terraform / OpenTofu</b></td><td>Declarative provisioning, multi-cloud</td><td>The industry default; HCL language; OpenTofu is the open-source fork</td></tr>
+      <tr><td><b>CloudFormation / CDK</b></td><td>AWS-only provisioning</td><td>State managed by AWS; CDK lets you write it in TypeScript/Python</td></tr>
+      <tr><td><b>Pulumi</b></td><td>Provisioning in general-purpose languages</td><td>Loops and tests in real code</td></tr>
+      <tr><td><b>Ansible</b></td><td>Configuration management (procedural, agentless over SSH)</td><td>Install packages, configure OS and apps on VMs</td></tr>
+      <tr><td><b>Crossplane</b></td><td>Provisioning through Kubernetes CRDs</td><td>Cloud resources managed like K8s objects, GitOps-friendly</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="workflow">
+  <h2>How Terraform works</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Code + state + real world</div>
+    <pre>   *.tf files (desired)        terraform.tfstate (what TF created)         Cloud (actual)
+   ┌──────────────────┐        ┌───────────────────────────────┐        ┌───────────────┐
+   │ resource "aws_s3_│        │ aws_s3_bucket.logs            │        │ S3 bucket     │
+   │ bucket" "logs"   │        │   id = "acme-logs-prod"       │ ◄────► │ acme-logs-prod│
+   └────────┬─────────┘        └───────────────┬───────────────┘ refresh└───────────────┘
+            │                                  │
+            └────────── terraform plan ────────┘  diff = + create  ~ update  - destroy  -/+ replace
+                              │
+                       terraform apply ──► provider calls cloud APIs ──► state updated</pre>
+  </div>
+  <pre><code class="language-bash">terraform init            # download providers and modules, configure the backend
+terraform fmt -recursive  # format code
+terraform validate        # syntax and type checks
+terraform plan -out=tfplan        # preview and save the exact plan
+terraform apply tfplan            # apply exactly what was reviewed
+terraform destroy                 # delete everything in this state (careful)
+terraform output                  # show outputs</code></pre>
+  <div class="tip-box"><b>Read every plan.</b> The most dangerous symbol is <code>-/+</code> (destroy and re-create). Changing an "immutable" attribute, such as an RDS identifier or a subnet's CIDR, replaces the resource. On a database, that means data loss.</div>
+</div>
+
+<hr>
+
+<div id="hcl">
+  <h2>HCL building blocks</h2>
+  <pre><code class="language-hcl">terraform {
+  required_version = "&gt;= 1.6"
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "~&gt; 5.0" }   # pin provider versions
+  }
+  backend "s3" {                         # remote state
+    bucket       = "acme-tf-state"
+    key          = "prod/network/terraform.tfstate"
+    region       = "ap-south-1"
+    encrypt      = true
+    use_lockfile = true                  # state locking (older setups use a DynamoDB table)
+  }
+}
+
+provider "aws" { region = var.region }
+
+variable "region"      { type = string }
+variable "environment" { type = string }
+
+locals {
+  tags = { env = var.environment, owner = "platform", managed_by = "terraform" }
+}
+
+data "aws_availability_zones" "available" {}          # read existing info
+
+resource "aws_s3_bucket" "logs" {
+  bucket = "acme-logs-${var.environment}"
+  tags   = local.tags
+}
+
+module "vpc" {                                         # reuse a module
+  source  = "terraform-aws-modules/vpc/aws"
+  version = "5.8.1"
+  name    = "main-${var.environment}"
+  cidr    = "10.0.0.0/16"
+  azs             = slice(data.aws_availability_zones.available.names, 0, 3)
+  private_subnets = ["10.0.0.0/19", "10.0.32.0/19", "10.0.64.0/19"]
+  public_subnets  = ["10.0.96.0/22", "10.0.100.0/22", "10.0.104.0/22"]
+}
+
+output "vpc_id" { value = module.vpc.vpc_id }</code></pre>
+  <table>
+    <thead><tr><th>Block</th><th>Purpose</th></tr></thead>
+    <tbody>
+      <tr><td><code>provider</code></td><td>Plugin that talks to an API (AWS, Google, Kubernetes, Helm, Datadog, GitHub)</td></tr>
+      <tr><td><code>resource</code></td><td>Something Terraform creates and manages</td></tr>
+      <tr><td><code>data</code></td><td>Read something that already exists (an AMI, a zone list, another stack's output)</td></tr>
+      <tr><td><code>variable</code> / <code>output</code></td><td>Inputs and return values of a configuration or module</td></tr>
+      <tr><td><code>locals</code></td><td>Named expressions to avoid repetition</td></tr>
+      <tr><td><code>module</code></td><td>Call a reusable group of resources</td></tr>
+    </tbody>
+  </table>
+  <h3>count vs for_each</h3>
+  <pre><code class="language-hcl"># count: indexed by number; removing the middle item shifts indexes and re-creates resources
+resource "aws_iam_user" "c" { count = length(var.users)  name = var.users[count.index] }
+
+# for_each: keyed by name; removing one key only removes that resource (preferred)
+resource "aws_iam_user" "f" { for_each = toset(var.users)  name = each.key }</code></pre>
+  <h3>lifecycle rules</h3>
+  <ul>
+    <li><code>prevent_destroy = true</code>: refuse to delete (production databases, state buckets).</li>
+    <li><code>create_before_destroy = true</code>: build the replacement first (zero-downtime replacements).</li>
+    <li><code>ignore_changes = [desired_capacity]</code>: ignore fields changed by something else (an autoscaler).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="state">
+  <h2>State: the most important concept</h2>
+  <ul>
+    <li>State maps <code>aws_s3_bucket.logs</code> in code to the real bucket ID. Without it, Terraform does not know what it owns.</li>
+    <li><b>Remote backend</b> (S3, GCS, Terraform Cloud): shared by the team and CI, versioned, encrypted.</li>
+    <li><b>Locking:</b> stops two applies at the same time from corrupting state.</li>
+    <li><b>Sensitive:</b> state can contain passwords and keys in plain text. Restrict access and encrypt it.</li>
+    <li><b>Split state</b> by layer and environment (network, cluster, apps; dev, prod). Smaller state = faster plans and a smaller blast radius.</li>
+  </ul>
+  <pre><code class="language-bash">terraform state list                                   # what is managed
+terraform state show aws_s3_bucket.logs                # details of one resource
+terraform state mv aws_s3_bucket.logs module.logging.aws_s3_bucket.this   # after refactoring
+terraform state rm aws_s3_bucket.old                   # stop managing (does not delete it)
+terraform import aws_s3_bucket.legacy acme-legacy-bucket   # adopt an existing resource
+terraform force-unlock &lt;LOCK_ID&gt;                        # only if a crashed run left a lock
+terraform plan -refresh-only                           # detect drift without changing anything</code></pre>
+  <p>Newer Terraform versions also support <code>import</code>, <code>moved</code> and <code>removed</code> blocks in code, so refactors and imports are reviewed in a PR instead of run by hand.</p>
+</div>
+
+<hr>
+
+<div id="structure">
+  <h2>Modules and environment layout</h2>
+  <pre><code class="language-text">infra/
+├── modules/                    # reusable, versioned building blocks
+│   ├── network/
+│   ├── eks-cluster/
+│   └── rds-postgres/
+└── live/                       # one folder = one state
+    ├── dev/
+    │   ├── network/main.tf     # module "network" { source = "../../../modules/network" cidr = "10.10.0.0/16" }
+    │   └── eks/main.tf
+    ├── staging/...
+    └── prod/
+        ├── network/
+        ├── eks/
+        └── rds/</code></pre>
+  <table>
+    <thead><tr><th>Approach</th><th>Pros</th><th>Cons</th></tr></thead>
+    <tbody>
+      <tr><td><b>Folder per environment</b> (above)</td><td>Clear, separate state and backends, different versions per env possible</td><td>Some repeated wiring (Terragrunt can remove it)</td></tr>
+      <tr><td><b>Workspaces</b> (<code>terraform workspace new prod</code>)</td><td>One code base, quick to set up</td><td>Same backend and credentials for all envs; easy to apply to the wrong one</td></tr>
+    </tbody>
+  </table>
+  <p>Good modules: a small, clear interface (variables with types, descriptions and validation), sensible secure defaults, outputs for what callers need, pinned versions, and examples plus tests (<code>terraform test</code>, Terratest).</p>
+</div>
+
+<hr>
+
+<div id="cicd">
+  <h2>Terraform in CI/CD</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">A safe Terraform pipeline</div>
+    <pre>  PR opened ─► fmt -check ─► validate ─► tflint ─► Checkov / Trivy (security) ─► plan
+                                                                                │
+                                         plan posted as a PR comment ◄──────────┘
+  reviewer reads the plan ─► approve ─► merge ─► apply the SAVED plan (prod: manual approval)
+  nightly: plan -refresh-only on every stack ─► alert on drift</pre>
+  </div>
+  <ul>
+    <li>CI authenticates with <b>OIDC</b> roles: a read-only role for <code>plan</code>, a write role for <code>apply</code> on main only.</li>
+    <li>Tools: GitHub Actions, <b>Atlantis</b> (plan/apply from PR comments), Terraform Cloud / HCP, Spacelift, env0.</li>
+    <li><b>Policy as code:</b> OPA/Conftest or Sentinel to block public buckets, unencrypted disks, open security groups, missing tags.</li>
+    <li><b>Cost estimates</b> in the PR with Infracost.</li>
+  </ul>
+  <div class="warn-box"><b>Common mistake:</b> engineers running <code>terraform apply</code> from laptops with admin credentials. State conflicts, unreviewed changes and "works on my machine" provider versions follow. Production applies should only run from the pipeline.</div>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is <b>Infrastructure as Code</b>? Benefits?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> managing infrastructure through version-controlled code instead of manual steps; it gives repeatability, consistent environments, review, audit history and fast disaster recovery.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Explain <b>terraform init, plan and apply</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> init downloads providers/modules and configures the backend; plan compares code with state and reality and shows the changes; apply executes those changes and updates state.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What is the <b>Terraform state file</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a JSON file mapping resources in code to real infrastructure IDs and attributes; Terraform uses it to calculate changes. Store it remotely with locking and encryption.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text"><b>Terraform vs Ansible</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Terraform provisions infrastructure declaratively and tracks state; Ansible configures software on existing machines with procedural playbooks over SSH. Often used together: Terraform creates VMs, Ansible configures them.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Why use a <b>remote backend with locking</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the team and CI share one source of truth, and the lock prevents two concurrent applies from corrupting state or making conflicting changes.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text"><b>count vs for_each</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> count creates indexed copies, so removing an item in the middle shifts indexes and can re-create resources; for_each keys resources by name, so changes affect only that key. Prefer for_each.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">How do you manage <b>multiple environments</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> shared modules, with a separate root configuration and separate state per environment (folders, optionally Terragrunt), and different variables; workspaces are an option for small setups.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">How do you handle <b>secrets</b> in Terraform?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> never hard-code them in .tf files or tfvars in Git; read them from a secret manager (data sources), mark variables as <code>sensitive</code>, generate them (random_password) into Secrets Manager, and protect state because it can store them.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Someone <b>changed a security group in the console</b>. What happens on the next plan?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Terraform detects the drift and plans to revert it to match the code. Decide whether the manual change should be kept (put it into code) or reverted; then prevent console changes with IAM and run scheduled drift detection.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">The plan shows your <b>production database will be replaced</b>. What do you do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> stop. Find the attribute forcing replacement (marked "forces replacement"), revert it or use a safe path (in-place modification, a <code>moved</code> block for a rename, a snapshot-and-migrate plan). Add <code>prevent_destroy</code> to critical resources.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">The state is <b>locked</b> and nobody is running Terraform.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a previous run crashed and left the lock. Confirm no job is running (CI history, ask the team), then <code>terraform force-unlock &lt;id&gt;</code>.</p>
+  </div></details>
+
+  <h3>Staff / design</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text">How would you structure Terraform for <b>50 AWS accounts and 20 teams</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a platform-owned library of versioned modules (account baseline, VPC, EKS, RDS) with secure defaults; small states per account, layer and environment; automated pipelines with OIDC, policy as code and cost estimates; account vending for new teams; and drift detection.</p>
+    <ul><li>Teams self-serve by composing approved modules; the platform team reviews module changes, not every stack.</li><li>Guardrails at the org level too (SCPs), so mistakes in code cannot break key rules.</li></ul>
+  </div></details>
+</div>

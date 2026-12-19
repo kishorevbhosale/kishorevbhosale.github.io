@@ -102,31 +102,56 @@ try {
     <li>The proxy delegates to <strong><code>TransactionInterceptor</code></strong>, which reads the attributes (<code>TransactionAttributeSource</code>), asks the <code>PlatformTransactionManager</code> for a transaction, invokes the target, then commits or rolls back.</li>
     <li>The manager binds the resource (JDBC <code>Connection</code> holder or <code>EntityManager</code> holder) to the thread via <strong><code>TransactionSynchronizationManager</code></strong>, a set of <code>ThreadLocal</code>s. <code>JdbcTemplate</code>, repositories and the shared <code>EntityManager</code> look it up there, which is how they all join the same transaction without passing a connection around.</li>
   </ul>
-  <pre>Caller (OrderController)
-   |  orderService.placeOrder(cmd)        orderService is the PROXY
-   v
-+---------------------------------+
-| OrderService$$SpringCGLIB$$0    |
-+---------------------------------+
-   |
-   v
-+---------------------------------+    getTransaction(def)
-| TransactionInterceptor          | -----------------------&gt; JpaTransactionManager
-|  1. read @Transactional attrs   |      opens EntityManager, borrows Connection,
-|  2. begin / join / suspend      |      setAutoCommit(false), binds both to the
-|                                 |      thread (TransactionSynchronizationManager)
-+---------------------------------+
-   |  invoke target
-   v
-+---------------------------------+
-| OrderService (target)           |   repositories / JdbcTemplate find the
-|  placeOrder() { ... }           |   thread-bound EntityManager / Connection
-+---------------------------------+
-   |  returns normally        |  throws
-   v                          v
- commit: flush + COMMIT     rollback rules match? ROLLBACK : COMMIT
-   |                          |
-   +------ unbind resources, return connection to pool ------+</pre>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 474" style="--fig-max: 520px" role="img" aria-labelledby="tx-flow-t">
+        <title id="tx-flow-t">The controller calls the OrderService proxy. Its TransactionInterceptor begins a transaction and binds the connection to the thread, calls the real placeOrder method, then commits if it returned normally or threw a checked exception, or rolls back on a RuntimeException or Error. Finally it unbinds and returns the connection to the pool.</title>
+        <defs>
+          <marker id="tx-flow-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="130" y="8" width="200" height="50" rx="10" class="f-box"/>
+          <text x="230" y="39"><tspan class="f-title">Caller</tspan> (controller)</text>
+          <line x1="200" y1="58" x2="200" y2="92" class="f-line" marker-end="url(#tx-flow-a)"/>
+          <text x="190" y="80" text-anchor="end" class="f-sub">call</text>
+          <line x1="260" y1="92" x2="260" y2="60" class="f-line" marker-end="url(#tx-flow-a)"/>
+          <text x="270" y="80" text-anchor="start" class="f-sub">return</text>
+
+          <rect x="20" y="94" width="420" height="370" rx="12" class="f-box t-primary"/>
+          <text x="230" y="120" class="f-label">Proxy · TransactionInterceptor</text>
+
+          <rect x="40" y="134" width="380" height="52" rx="8" class="f-box t-violet"/>
+          <text x="230" y="156" class="f-title">1 · Begin transaction</text>
+          <text x="230" y="176" class="f-sub">borrow a connection, bind it to the thread</text>
+          <line x1="230" y1="186" x2="230" y2="212" class="f-line" marker-end="url(#tx-flow-a)"/>
+
+          <rect x="40" y="214" width="380" height="52" rx="8" class="f-box t-tip"/>
+          <text x="230" y="236" class="f-title">2 · Call your method</text>
+          <text x="230" y="257" class="f-mono">orderService.placeOrder()</text>
+
+          <line x1="190" y1="266" x2="134" y2="296" class="f-line s-tip" marker-end="url(#tx-flow-a)"/>
+          <text x="142" y="282" text-anchor="end" class="f-sub">returns</text>
+          <line x1="270" y1="266" x2="326" y2="296" class="f-line s-danger" marker-end="url(#tx-flow-a)"/>
+          <text x="318" y="282" text-anchor="start" class="f-sub">throws</text>
+
+          <rect x="40" y="298" width="186" height="74" rx="8" class="f-box t-tip"/>
+          <text x="133" y="320" class="f-title">3 · Commit</text>
+          <text x="133" y="342" class="f-sub">returned normally</text>
+          <text x="133" y="362" class="f-sub c-warn">or checked exception</text>
+          <rect x="234" y="298" width="186" height="74" rx="8" class="f-box t-danger"/>
+          <text x="327" y="320" class="f-title">3 · Rollback</text>
+          <text x="327" y="342" class="f-sub">RuntimeException</text>
+          <text x="327" y="362" class="f-sub">or Error</text>
+
+          <line x1="133" y1="372" x2="133" y2="404" class="f-line" marker-end="url(#tx-flow-a)"/>
+          <line x1="327" y1="372" x2="327" y2="404" class="f-line" marker-end="url(#tx-flow-a)"/>
+          <rect x="40" y="406" width="380" height="40" rx="8" class="f-box"/>
+          <text x="230" y="431">4 · Unbind, return connection to pool</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>What the <code>@Transactional</code> proxy does on every call.</b> The transaction lives in the proxy, and the connection lives in a <code>ThreadLocal</code>, so repositories called inside your method join it automatically. Remember the default rule: <code>RuntimeException</code> and <code>Error</code> roll back, checked exceptions commit (unless you set <code>rollbackFor</code>).</figcaption>
+  </figure>
   <div class="tip-box"><b>Interview tip:</b> almost every "@Transactional doesn't work" bug follows from two facts: the transaction lives in the <strong>proxy</strong>, and the resource lives in a <strong>ThreadLocal</strong>. Any call that skips the proxy, or any work on another thread, is outside the transaction.</div>
 </div>
 
@@ -149,6 +174,41 @@ public class OrderService {
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void importOne(OrderCmd c) { ... }  // annotation is never evaluated on this path
 }</pre>
+    <figure class="fig">
+      <div class="fig-scroll">
+        <svg viewBox="0 0 460 300" style="--fig-max: 520px" role="img" aria-labelledby="tx-self-t">
+          <title id="tx-self-t">Top: inside OrderService, importOrders calls this.importOne, which stays inside the target object, so REQUIRES_NEW is ignored. Bottom: an importer bean calls importOne on a separate writer bean through its proxy, which begins a new transaction for each order.</title>
+          <defs>
+            <marker id="tx-self-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+          </defs>
+          <g text-anchor="middle">
+            <text x="230" y="24" class="f-title c-danger">Self-call: @Transactional ignored</text>
+            <rect x="20" y="38" width="420" height="108" rx="12" class="f-group"/>
+            <text x="230" y="60" class="f-label">OrderService (target, no proxy)</text>
+            <rect x="40" y="74" width="160" height="56" rx="8" class="f-box"/>
+            <text x="120" y="98" class="f-mono">importOrders()</text><text x="120" y="118" class="f-sub">loops over orders</text>
+            <text x="224" y="96" class="f-mono c-danger">this.</text>
+            <line x1="200" y1="104" x2="248" y2="104" class="f-line s-danger" marker-end="url(#tx-self-a)"/>
+            <rect x="250" y="74" width="170" height="56" rx="8" class="f-box t-danger"/>
+            <text x="335" y="98" class="f-mono">importOne()</text><text x="335" y="118" class="f-sub">REQUIRES_NEW ignored</text>
+
+            <line x1="20" y1="166" x2="440" y2="166" class="f-line f-dash"/>
+
+            <text x="230" y="194" class="f-title c-tip">Another bean: a new tx per order</text>
+            <rect x="20" y="210" width="126" height="56" rx="8" class="f-box"/>
+            <text x="83" y="234" class="f-title">Importer</text><text x="83" y="254" class="f-sub">for each order</text>
+            <line x1="146" y1="238" x2="165" y2="238" class="f-line s-tip" marker-end="url(#tx-self-a)"/>
+            <rect x="167" y="210" width="126" height="56" rx="8" class="f-box t-violet"/>
+            <text x="230" y="234" class="f-title">Writer proxy</text><text x="230" y="254" class="f-sub">begins new tx</text>
+            <line x1="293" y1="238" x2="312" y2="238" class="f-line s-tip" marker-end="url(#tx-self-a)"/>
+            <rect x="314" y="210" width="126" height="56" rx="8" class="f-box t-tip"/>
+            <text x="377" y="234" class="f-mono">importOne()</text><text x="377" y="254" class="f-sub">own commit</text>
+            <text x="230" y="292" class="f-sub">one bad order no longer rolls back the others</text>
+          </g>
+        </svg>
+      </div>
+      <figcaption><b>Self-invocation vs a call through another bean.</b> <code>this.importOne()</code> never leaves the target, so the transaction interceptor never runs and <code>REQUIRES_NEW</code> does nothing. Moving <code>importOne()</code> to a separate <code>OrderWriter</code> bean puts a proxy in the path, so each order gets its own transaction.</figcaption>
+    </figure>
     <p>The call goes from the target object to itself, never through the proxy, so the interceptor does not run. The annotation is silently ignored: no error, no warning. Transaction-specific consequences:</p>
     <ul>
       <li>If the caller has no transaction, each repository call inside <code>importOne</code> auto-commits on its own: no atomicity, and saved rows are not rolled back when a later step throws.</li>
@@ -301,14 +361,45 @@ class LoyaltyService {
       <tr><td><strong><code>NEVER</code></strong></td><td>Throw <code>IllegalTransactionStateException</code></td><td>Run non-transactionally</td></tr>
     </tbody>
   </table>
-  <pre>REQUIRED                     REQUIRES_NEW                 NESTED
-outer tx (conn A)            outer tx (conn A)            outer tx (conn A)
-|--- inner joins (conn A)    |  [A suspended]             |--- SAVEPOINT sp1
-|    throws -&gt; whole tx      |--- inner tx (conn B)       |    inner work fails
-|    marked rollback-only    |    commit/rollback B       |    -&gt; ROLLBACK TO sp1
-|                            |  [A resumed]               |    (outer continues)
-COMMIT or ROLLBACK A         COMMIT/ROLLBACK A            COMMIT A includes inner
-(all or nothing)             (B's commit survives)        work unless rolled back</pre>
+  <figure class="fig fig-wide">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 744 300" role="img" aria-labelledby="tx-prop-t">
+        <title id="tx-prop-t">Three propagation modes side by side. REQUIRED: the inner method joins the outer transaction on connection A, so an inner failure rolls everything back. REQUIRES_NEW: the outer transaction is paused and the inner method runs in its own transaction on connection B, so its commit survives an outer rollback. NESTED: the inner method runs after a savepoint in the same transaction, so a failure rolls back only to the savepoint.</title>
+        <g text-anchor="middle">
+          <text x="126" y="24" class="f-title">REQUIRED (default)</text>
+          <text x="126" y="44" class="f-sub">join the outer tx</text>
+          <rect x="10" y="58" width="232" height="160" rx="10" class="f-box t-primary"/>
+          <text x="126" y="80" class="f-label">outer tx · conn A</text>
+          <rect x="26" y="92" width="200" height="34" rx="6" class="f-box"/><text x="126" y="114">outer work</text>
+          <rect x="26" y="140" width="200" height="56" rx="6" class="f-box t-tip"/>
+          <text x="126" y="164" class="f-title">inner method</text><text x="126" y="184" class="f-sub">same tx · conn A</text>
+          <text x="126" y="250" class="f-title c-danger">All or nothing</text>
+          <text x="126" y="272" class="f-sub">inner failure rolls back all</text>
+
+          <text x="372" y="24" class="f-title">REQUIRES_NEW</text>
+          <text x="372" y="44" class="f-sub">pause outer, start a new tx</text>
+          <rect x="256" y="58" width="232" height="160" rx="10" class="f-box t-primary"/>
+          <text x="372" y="80" class="f-label">outer tx · conn A (paused)</text>
+          <rect x="272" y="92" width="200" height="34" rx="6" class="f-box"/><text x="372" y="114">outer work</text>
+          <rect x="272" y="140" width="200" height="56" rx="6" class="f-box t-warn"/>
+          <text x="372" y="164" class="f-title">inner tx · conn B</text><text x="372" y="184" class="f-sub">own commit / rollback</text>
+          <text x="372" y="250" class="f-title c-tip">Independent</text>
+          <text x="372" y="272" class="f-sub">inner commit survives outer</text>
+
+          <text x="618" y="24" class="f-title">NESTED</text>
+          <text x="618" y="44" class="f-sub">savepoint in the outer tx</text>
+          <rect x="502" y="58" width="232" height="160" rx="10" class="f-box t-primary"/>
+          <text x="618" y="80" class="f-label">outer tx · conn A</text>
+          <rect x="518" y="92" width="200" height="34" rx="6" class="f-box"/><text x="618" y="114">outer work</text>
+          <rect x="518" y="140" width="200" height="56" rx="6" class="f-box t-violet"/>
+          <text x="618" y="164" class="f-mono">SAVEPOINT sp1</text><text x="618" y="184" class="f-sub">same tx · conn A</text>
+          <text x="618" y="250" class="f-title c-violet">Partial rollback</text>
+          <text x="618" y="272" class="f-sub">only back to the savepoint</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>REQUIRED vs REQUIRES_NEW vs NESTED.</b> REQUIRED shares one transaction, so one failure undoes everything. REQUIRES_NEW pauses the outer transaction and uses a <em>second connection</em>, so its commit stays even if the outer one rolls back (good for audit logs). NESTED uses a savepoint in the same connection, so only the inner part is undone (JDBC only; limited with JPA).</figcaption>
+  </figure>
   <h3>NESTED in detail</h3>
   <ul>
     <li>Uses JDBC savepoints in the same physical transaction and connection; the inner work commits only if the outer one commits.</li>
@@ -342,6 +433,40 @@ COMMIT or ROLLBACK A         COMMIT/ROLLBACK A            COMMIT A includes inne
       <tr><td><strong>Write skew</strong></td><td>Two transactions read overlapping data, write different rows, and together break an invariant (two doctors both go off call)</td></tr>
     </tbody>
   </table>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 480" style="--fig-max: 520px" role="img" aria-labelledby="tx-iso-t">
+        <title id="tx-iso-t">Three timelines with a reader transaction T1 and a writer transaction T2. Dirty read: T1 reads a value T2 later rolls back. Non-repeatable read: T1 reads a row twice and gets a new value because T2 committed in between. Phantom read: T1 counts rows twice and gets a different count because T2 inserted a row.</title>
+        <g text-anchor="middle">
+          <text x="125" y="20" class="f-label">T1 · reader</text>
+          <text x="335" y="20" class="f-label">T2 · writer</text>
+
+          <text x="30" y="52" text-anchor="start" class="f-title">1 · Dirty read</text>
+          <text x="430" y="52" text-anchor="end" class="f-sub c-tip">fixed by READ COMMITTED</text>
+          <rect x="240" y="64" width="190" height="30" rx="6" class="f-box"/><text x="335" y="84" class="f-mono">UPDATE price = 90</text>
+          <rect x="30" y="100" width="190" height="30" rx="6" class="f-box t-danger"/><text x="125" y="120">reads 90</text>
+          <rect x="240" y="136" width="190" height="30" rx="6" class="f-box t-warn"/><text x="335" y="156" class="f-mono">ROLLBACK</text>
+
+          <line x1="20" y1="178" x2="440" y2="178" class="f-line f-dash"/>
+
+          <text x="30" y="204" text-anchor="start" class="f-title">2 · Non-repeatable read</text>
+          <text x="430" y="204" text-anchor="end" class="f-sub c-tip">fixed by REPEATABLE READ</text>
+          <rect x="30" y="216" width="190" height="30" rx="6" class="f-box"/><text x="125" y="236">reads 100</text>
+          <rect x="240" y="252" width="190" height="30" rx="6" class="f-box"/><text x="335" y="272" class="f-mono">UPDATE 120, COMMIT</text>
+          <rect x="30" y="288" width="190" height="30" rx="6" class="f-box t-danger"/><text x="125" y="308">reads again: 120</text>
+
+          <line x1="20" y1="330" x2="440" y2="330" class="f-line f-dash"/>
+
+          <text x="30" y="356" text-anchor="start" class="f-title">3 · Phantom read</text>
+          <text x="430" y="356" text-anchor="end" class="f-sub c-tip">fixed by SERIALIZABLE</text>
+          <rect x="30" y="368" width="190" height="30" rx="6" class="f-box"/><text x="125" y="388" class="f-mono">COUNT(*) = 5</text>
+          <rect x="240" y="404" width="190" height="30" rx="6" class="f-box"/><text x="335" y="424" class="f-mono">INSERT row, COMMIT</text>
+          <rect x="30" y="440" width="190" height="30" rx="6" class="f-box t-danger"/><text x="125" y="460" class="f-mono">COUNT(*) = 6</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>The three read anomalies, as timelines.</b> Time flows down. A dirty read sees data that is later rolled back; a non-repeatable read sees one row change; a phantom read sees new rows appear in a range. Each higher isolation level removes one more anomaly. Lost updates and write skew need locks, <code>@Version</code> or SERIALIZABLE.</figcaption>
+  </figure>
   <table>
     <thead>
       <tr><th>Level</th><th>Dirty read</th><th>Non-repeatable</th><th>Phantom</th><th>Lost update</th><th>Write skew</th></tr>

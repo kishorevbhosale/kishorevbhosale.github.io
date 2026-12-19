@@ -1,0 +1,298 @@
+---
+title: "Helm, Kustomize & GitOps with Argo CD – Charts, Values, Overlays, Promotion, Rollouts"
+description: "Packaging and deploying to Kubernetes explained simply: Helm charts, values, templates, releases and rollback, Helm hooks, Kustomize overlays, Helm vs Kustomize, GitOps principles, Argo CD applications, ApplicationSets, sync waves, promotion between environments, Argo Rollouts canary, and interview questions."
+heading: "Helm, Kustomize and GitOps"
+nav: "Helm & GitOps"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>Helm</b> = package manager for Kubernetes. A <b>chart</b> is templated YAML + <code>values.yaml</code>; installing it creates a <b>release</b> with revision history.</li>
+    <li>Key commands: <code>helm upgrade --install</code>, <code>helm list</code>, <code>helm history</code>, <code>helm rollback</code>, <code>helm template</code> (render locally), <code>helm diff</code> (plugin).</li>
+    <li><b>Kustomize</b> = template-free: a <b>base</b> of plain YAML plus <b>overlays</b> (dev, prod) with patches. Built into <code>kubectl apply -k</code>.</li>
+    <li>Helm for distributing reusable apps and complex parameterisation; Kustomize for simple per-environment tweaks. Many teams combine them.</li>
+    <li><b>GitOps:</b> Git is the single source of truth for what runs; an agent in the cluster (<b>Argo CD</b> or <b>Flux</b>) <b>pulls</b> and continuously reconciles; drift is detected and fixed.</li>
+    <li>Promotion = a pull request that changes the image tag in the environment folder. Rollback = <code>git revert</code>.</li>
+    <li>CI builds and pushes images; it does not need cluster credentials in a GitOps setup.</li>
+    <li><b>Argo Rollouts</b> adds canary and blue-green with automatic metric analysis and rollback.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="helm">
+  <h2>Helm</h2>
+  <p><b>One line:</b> instead of copying 10 YAML files per service and environment, you write them once as templates and fill in the differences with values.</p>
+  <table>
+    <thead><tr><th>Term</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><b>Chart</b></td><td>A package: templates + default values + metadata</td></tr>
+      <tr><td><b>Values</b></td><td>Inputs that customise the chart (image tag, replicas, resources)</td></tr>
+      <tr><td><b>Release</b></td><td>One installed instance of a chart in a cluster (for example <code>orders-prod</code>), with numbered revisions</td></tr>
+      <tr><td><b>Repository</b></td><td>Where charts are published (HTTP repo or an OCI registry such as ECR / Artifact Registry)</td></tr>
+    </tbody>
+  </table>
+  <h3>Chart structure</h3>
+  <pre><code class="language-text">orders/
+├── Chart.yaml            # name, version (chart), appVersion (app), dependencies
+├── values.yaml           # defaults
+├── values-prod.yaml      # environment overrides (often kept in a separate config repo)
+└── templates/
+    ├── deployment.yaml
+    ├── service.yaml
+    ├── ingress.yaml
+    ├── hpa.yaml
+    ├── _helpers.tpl      # reusable template snippets (names, labels)
+    └── NOTES.txt         # printed after install</code></pre>
+  <h3>Template and values</h3>
+  <pre><code class="language-yaml"># templates/deployment.yaml (excerpt)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "orders.fullname" . }}
+  labels: {{- include "orders.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  template:
+    spec:
+      containers:
+        - name: orders
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          {{- if .Values.env }}
+          env: {{- toYaml .Values.env | nindent 12 }}
+          {{- end }}</code></pre>
+  <pre><code class="language-yaml"># values-prod.yaml
+replicaCount: 6
+image:
+  repository: 123456789012.dkr.ecr.ap-south-1.amazonaws.com/orders
+  tag: "1.4.2"
+resources:
+  requests: { cpu: 500m, memory: 1Gi }
+  limits:   { memory: 1Gi }</code></pre>
+  <h3>Daily Helm commands</h3>
+  <pre><code class="language-bash">helm repo add bitnami https://charts.bitnami.com/bitnami &amp;&amp; helm repo update
+helm upgrade --install orders ./orders -n prod -f values-prod.yaml \
+     --set image.tag=1.4.3 --atomic --wait --timeout 5m   # install or upgrade; auto-rollback on failure
+helm list -n prod                         # releases
+helm history orders -n prod               # revisions
+helm rollback orders 7 -n prod            # back to revision 7
+helm template orders ./orders -f values-prod.yaml   # render YAML locally (review / debug)
+helm diff upgrade orders ./orders -f values-prod.yaml   # what would change (helm-diff plugin)
+helm get values orders -n prod            # values actually used
+helm lint ./orders
+helm uninstall orders -n prod</code></pre>
+  <ul class="key-points">
+    <li><b>Hooks</b> run Jobs at points in the release: <code>pre-install</code>, <code>pre-upgrade</code> (database migrations), <code>post-install</code>, <code>pre-delete</code>.</li>
+    <li><b>Dependencies</b> (subcharts) in <code>Chart.yaml</code>, for example a Redis chart for development.</li>
+    <li>Helm 3 has no server component (Tiller is gone); release state is stored as Secrets in the namespace.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="kustomize">
+  <h2>Kustomize</h2>
+  <p><b>One line:</b> keep plain, valid YAML as a base and apply small patches per environment, with no templating language.</p>
+  <pre><code class="language-text">orders/
+├── base/
+│   ├── kustomization.yaml     # resources: [deployment.yaml, service.yaml]
+│   ├── deployment.yaml
+│   └── service.yaml
+└── overlays/
+    ├── dev/kustomization.yaml
+    └── prod/
+        ├── kustomization.yaml
+        └── replicas-patch.yaml</code></pre>
+  <pre><code class="language-yaml"># overlays/prod/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: prod
+resources: [../../base]
+images:
+  - name: orders
+    newName: 123456789012.dkr.ecr.ap-south-1.amazonaws.com/orders
+    newTag: "1.4.2"
+patches:
+  - path: replicas-patch.yaml
+configMapGenerator:
+  - name: orders-config
+    literals: [LOG_LEVEL=INFO]      # name gets a hash suffix, so pods roll on change</code></pre>
+  <pre><code class="language-bash">kubectl kustomize overlays/prod      # render
+kubectl apply -k overlays/prod       # apply</code></pre>
+  <table>
+    <thead><tr><th></th><th>Helm</th><th>Kustomize</th></tr></thead>
+    <tbody>
+      <tr><td>Approach</td><td>Templates + values</td><td>Base + patches (overlays)</td></tr>
+      <tr><td>Learning curve</td><td>Go templates can get complex</td><td>Simple, plain YAML</td></tr>
+      <tr><td>Packaging and sharing</td><td>Excellent (versioned charts, repositories)</td><td>Not a package manager</td></tr>
+      <tr><td>Release history / rollback</td><td>Built in</td><td>Use Git (GitOps)</td></tr>
+      <tr><td>Best for</td><td>Third-party apps, a shared company chart for all services</td><td>Per-environment tweaks of your own YAML</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="gitops">
+  <h2>GitOps</h2>
+  <p><b>One line:</b> the desired state of every cluster lives in Git; an agent inside the cluster keeps the cluster matching Git. To change production, you change Git.</p>
+  <h3>The four GitOps principles</h3>
+  <ol>
+    <li><b>Declarative:</b> the whole system is described as YAML.</li>
+    <li><b>Versioned and immutable:</b> stored in Git, with full history.</li>
+    <li><b>Pulled automatically:</b> agents pull approved changes; nobody pushes to the cluster.</li>
+    <li><b>Continuously reconciled:</b> agents detect drift and correct it.</li>
+  </ol>
+  <div class="diagram-box">
+    <div class="diagram-label">Push-based CD vs pull-based GitOps</div>
+    <pre>  PUSH (classic CI/CD)                         PULL (GitOps)
+  CI ──kubectl/helm (needs cluster creds)──►   CI ──build, push image──► registry
+     cluster                                   CI ──PR: bump tag──► config repo (Git)
+                                                                         ▲ watch
+  - credentials live in CI                     cluster: Argo CD ─────────┘ pulls + applies
+  - drift (manual kubectl edits) unnoticed     - no cluster creds outside the cluster
+                                               - drift detected and reverted
+                                               - audit trail = Git history; rollback = git revert</pre>
+  </div>
+</div>
+
+<hr>
+
+<div id="argocd">
+  <h2>Argo CD</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Argo CD end to end</div>
+    <pre>   app repo ──► CI: test, build, push orders:a1b2c3 ──► opens PR in config repo:
+                                                         envs/staging/orders/values.yaml  tag: a1b2c3
+   config repo (Git)
+     envs/dev/...     ◄───────────────┐
+     envs/staging/... ◄──────┐        │ poll / webhook
+     envs/prod/...   ◄─┐     │        │
+                       │  ┌──┴────────┴─────────────────────────────┐
+                       └──│ Argo CD (in the cluster)                │
+                          │  repo-server: renders Helm/Kustomize    │
+                          │  app-controller: compares Git vs live   │──► apply ──► Kubernetes
+                          │  UI / CLI: Synced? Healthy? diff        │
+                          └─────────────────────────────────────────┘</pre>
+  </div>
+  <pre><code class="language-yaml">apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: { name: orders-prod, namespace: argocd }
+spec:
+  project: payments
+  source:
+    repoURL: https://github.com/my-org/k8s-config.git
+    targetRevision: main
+    path: envs/prod/orders
+    helm: { valueFiles: [values.yaml] }
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: prod
+  syncPolicy:
+    automated:
+      prune: true        # delete resources removed from Git
+      selfHeal: true     # revert manual changes (drift)
+    syncOptions: [CreateNamespace=true]</code></pre>
+  <ul class="key-points">
+    <li><b>Sync status:</b> Synced / OutOfSync (Git differs from the cluster). <b>Health:</b> Healthy / Progressing / Degraded.</li>
+    <li><b>App of Apps</b> and <b>ApplicationSets</b> generate many Applications from a template (one per service, cluster or environment).</li>
+    <li><b>Sync waves and hooks</b> order resources: namespaces and CRDs first, a migration Job as a PreSync hook, then the app.</li>
+    <li><b>Projects</b> restrict which repos, clusters and namespaces a team's apps may use (multi-tenancy).</li>
+    <li><b>Flux</b> is the other main GitOps tool: more Kubernetes-native and CLI-driven, without Argo CD's rich UI.</li>
+  </ul>
+  <div class="warn-box"><b>Common mistake:</b> fixing production with <code>kubectl edit</code> while self-heal is on. Argo CD reverts your change within minutes, and the incident comes back. In GitOps, emergency fixes are also Git commits (or you pause auto-sync explicitly and document it).</div>
+</div>
+
+<hr>
+
+<div id="promotion">
+  <h2>Promotion between environments</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Same image, promoted by pull requests</div>
+    <pre>   merge to main ─► CI builds orders:a1b2c3
+        │
+        ├─► auto-commit tag to envs/dev        ─► Argo CD syncs dev ─► smoke tests pass
+        ├─► auto-PR tag to envs/staging        ─► merged ─► e2e tests pass
+        └─► PR to envs/prod (needs approval)   ─► merged ─► Argo Rollouts canary 10% → 50% → 100%
+   Rollback: revert the prod PR ─► Argo CD syncs the previous tag</pre>
+  </div>
+  <p>Tools that automate the tag bump: <b>Argo CD Image Updater</b>, <b>Kargo</b>, Flux image automation, or a simple CI step that commits with <code>yq</code>.</p>
+</div>
+
+<hr>
+
+<div id="argo-rollouts">
+  <h2>Progressive delivery with Argo Rollouts</h2>
+  <pre><code class="language-yaml">apiVersion: argoproj.io/v1alpha1
+kind: Rollout                        # replaces the Deployment
+metadata: { name: orders }
+spec:
+  replicas: 10
+  strategy:
+    canary:
+      steps:
+        - setWeight: 10
+        - pause: { duration: 5m }
+        - analysis: { templates: [{ templateName: error-rate }] }   # query Prometheus
+        - setWeight: 50
+        - pause: { duration: 10m }
+  # selector + template: same as a Deployment</code></pre>
+  <p>The <code>AnalysisTemplate</code> runs a Prometheus query such as "5xx rate of the canary below 1%". If it fails, Argo Rollouts aborts and sends 100% of traffic back to the stable version automatically, with no human involved.</p>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is <b>Helm</b> and why use it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a package manager for Kubernetes: charts template your manifests so one chart deploys to many environments with different values, with versioned releases and one-command rollback.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Chart, release and values: what are they?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a chart is the package of templates, values are its inputs, and a release is one installed instance of the chart with a revision history.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What is <b>GitOps</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> managing deployments by declaring the desired state in Git and letting an in-cluster agent (Argo CD, Flux) pull and continuously reconcile it; changes and rollbacks are Git commits.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text"><b>Helm vs Kustomize</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Helm templates and packages apps with values and release history; Kustomize patches plain YAML with overlays and no templating. Helm for sharing and complex parameters, Kustomize for simple environment differences; Argo CD supports both.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">A <b>helm upgrade failed</b> halfway. What do you do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> check <code>helm history</code> and the failing resources (<code>kubectl describe</code>, events), then <code>helm rollback</code> to the last good revision. Use <code>--atomic</code> in pipelines so failed upgrades roll back automatically.</p>
+    <p>A release stuck in <code>pending-upgrade</code> may need a rollback before any new upgrade works.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text"><b>Push-based vs pull-based</b> deployment?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> push means CI runs kubectl/helm against the cluster with stored credentials; pull means an agent inside the cluster fetches desired state from Git. Pull removes cluster credentials from CI and detects drift.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">Argo CD shows an app as <b>OutOfSync</b> forever, even right after syncing.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> something keeps changing a field Argo CD compares: an HPA changing <code>replicas</code>, a mutating webhook adding defaults, or a controller writing fields. Remove <code>replicas</code> from Git when an HPA owns it, or configure <code>ignoreDifferences</code> for that field.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">How do you <b>roll back</b> in a GitOps setup?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> revert the commit or PR that changed the environment; Argo CD syncs the previous state. The Argo CD UI rollback works too, but auto-sync must be paused or it will re-apply Git.</p>
+  </div></details>
+
+  <h3>Staff / design</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Design a <b>GitOps repository structure</b> for 40 services, 3 environments and 2 regions.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> app code in service repos; one (or a few) config repos with a shared company Helm chart, per-service values, and per-environment/region folders; ApplicationSets generate Argo CD apps from the folder structure.</p>
+    <ul><li><code>envs/{dev,staging,prod}/{region}/{service}/values.yaml</code>.</li><li>CODEOWNERS: teams own their service folders; platform owns shared charts and cluster add-ons.</li><li>Promotion by automated PRs; prod requires approval and Rollouts analysis.</li><li>Separate repo for cluster add-ons (ingress, cert-manager, monitoring).</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">Should every team write its own Helm chart?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> no. Provide one well-tested company chart (or a small set) with secure defaults: probes, resources, PDB, HPA, security context, labels. Teams supply values. This removes copy-paste YAML, and a fix in the chart reaches every service.</p>
+  </div></details>
+</div>

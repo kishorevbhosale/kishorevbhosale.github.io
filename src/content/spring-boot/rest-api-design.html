@@ -102,6 +102,45 @@ nav: "REST API Design"
     </tbody>
   </table>
   <div class="warn-box"><b>Pitfall:</b> "safe" is a contract, not a guarantee the server enforces. A <code>GET /orders/42/cancel</code> will eventually be triggered by a crawler, a link prefetcher or a monitoring probe. Never change state on GET.</div>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 500" style="--fig-max: 520px" role="img" aria-labelledby="rad-map-t">
+        <title id="rad-map-t">Three URL shapes for orders. The collection /api/orders supports GET to list and POST to create. The item /api/orders/{id} supports GET, PUT, PATCH and DELETE. A non-CRUD action /api/orders/{id}/cancel uses POST. Colours mark safe, idempotent and non-idempotent methods.</title>
+        <g text-anchor="middle">
+          <rect x="20" y="10" width="420" height="124" rx="12" class="f-group"/>
+          <text x="40" y="36" text-anchor="start" class="f-label">Collection</text>
+          <text x="420" y="36" text-anchor="end" class="f-mono c-primary">/api/orders</text>
+          <rect x="40" y="46" width="84" height="34" rx="6" class="f-box t-tip"/><text x="82" y="68" class="f-mono">GET</text>
+          <text x="140" y="68" text-anchor="start">List (filter, page)</text><text x="420" y="68" text-anchor="end" class="f-sub">200</text>
+          <rect x="40" y="88" width="84" height="34" rx="6" class="f-box t-warn"/><text x="82" y="110" class="f-mono">POST</text>
+          <text x="140" y="110" text-anchor="start">Create one</text><text x="420" y="110" text-anchor="end" class="f-sub">201 + Location</text>
+
+          <rect x="20" y="150" width="420" height="208" rx="12" class="f-group"/>
+          <text x="40" y="176" text-anchor="start" class="f-label">Item</text>
+          <text x="420" y="176" text-anchor="end" class="f-mono c-primary">/api/orders/{id}</text>
+          <rect x="40" y="186" width="84" height="34" rx="6" class="f-box t-tip"/><text x="82" y="208" class="f-mono">GET</text>
+          <text x="140" y="208" text-anchor="start">Read one</text><text x="420" y="208" text-anchor="end" class="f-sub">200 / 404</text>
+          <rect x="40" y="228" width="84" height="34" rx="6" class="f-box t-info"/><text x="82" y="250" class="f-mono">PUT</text>
+          <text x="140" y="250" text-anchor="start">Replace whole</text><text x="420" y="250" text-anchor="end" class="f-sub">200 / 204</text>
+          <rect x="40" y="270" width="84" height="34" rx="6" class="f-box t-warn"/><text x="82" y="292" class="f-mono">PATCH</text>
+          <text x="140" y="292" text-anchor="start">Change some fields</text><text x="420" y="292" text-anchor="end" class="f-sub">200 / 204</text>
+          <rect x="40" y="312" width="84" height="34" rx="6" class="f-box t-info"/><text x="82" y="334" class="f-mono">DELETE</text>
+          <text x="140" y="334" text-anchor="start">Remove</text><text x="420" y="334" text-anchor="end" class="f-sub">204</text>
+
+          <rect x="20" y="374" width="420" height="82" rx="12" class="f-group"/>
+          <text x="40" y="400" text-anchor="start" class="f-label">Action</text>
+          <text x="420" y="400" text-anchor="end" class="f-mono c-primary">/api/orders/{id}/cancel</text>
+          <rect x="40" y="410" width="84" height="34" rx="6" class="f-box t-warn"/><text x="82" y="432" class="f-mono">POST</text>
+          <text x="140" y="432" text-anchor="start">Not CRUD</text><text x="420" y="432" text-anchor="end" class="f-sub">200 / 202</text>
+
+          <rect x="20" y="474" width="16" height="16" rx="3" class="f-box t-tip"/><text x="42" y="487" text-anchor="start" class="f-sub">safe (read-only)</text>
+          <rect x="172" y="474" width="16" height="16" rx="3" class="f-box t-info"/><text x="194" y="487" text-anchor="start" class="f-sub">idempotent</text>
+          <rect x="284" y="474" width="16" height="16" rx="3" class="f-box t-warn"/><text x="306" y="487" text-anchor="start" class="f-sub">not idempotent</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Nouns in the URL, verbs in the method.</b> A collection takes GET (list) and POST (create); an item takes GET, PUT, PATCH and DELETE. Anything that is not CRUD becomes a POST to a sub-resource. Green methods are safe, blue are idempotent, and amber (POST, PATCH) are not safe to retry blindly, which is why POST needs an Idempotency-Key.</figcaption>
+  </figure>
 
   <h3>PUT vs PATCH</h3>
   <ul>
@@ -148,6 +187,67 @@ PATCH /api/orders/42                          Content-Type: application/json-pat
 
 <div id="status-codes">
   <h2>HTTP status codes: what to return when</h2>
+  <p>First pick the class (2xx, 4xx or 5xx) by asking three questions, then pick the exact code. The table below is the full reference.</p>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 540" style="--fig-max: 520px" role="img" aria-labelledby="rad-status-t">
+        <title id="rad-status-t">Decision flow for status codes. If the request succeeded, return a 2xx code such as 200, 201, 202 or 204. If not, and the client caused it, return a 4xx code such as 400, 401, 403, 404, 409, 422 or 429. Otherwise the server or an upstream failed, so return a 5xx code such as 500, 502, 503 or 504.</title>
+        <defs>
+          <marker id="rad-status-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="12" y="50" width="156" height="56" rx="10" class="f-box t-primary"/>
+          <text x="90" y="74" class="f-title">1 · Success?</text><text x="90" y="94" class="f-sub">work was done</text>
+          <line x1="168" y1="78" x2="202" y2="78" class="f-line s-tip" marker-end="url(#rad-status-a)"/>
+          <text x="185" y="70" class="f-sub">yes</text>
+          <line x1="90" y1="106" x2="90" y2="240" class="f-line" marker-end="url(#rad-status-a)"/>
+          <text x="100" y="178" text-anchor="start" class="f-sub">no</text>
+
+          <rect x="12" y="242" width="156" height="56" rx="10" class="f-box t-primary"/>
+          <text x="90" y="266" class="f-title">2 · Client?</text><text x="90" y="286" class="f-sub">input, auth, state</text>
+          <line x1="168" y1="270" x2="202" y2="270" class="f-line" marker-end="url(#rad-status-a)"/>
+          <text x="185" y="262" class="f-sub">yes</text>
+          <line x1="90" y1="298" x2="90" y2="432" class="f-line" marker-end="url(#rad-status-a)"/>
+          <text x="100" y="370" text-anchor="start" class="f-sub">no</text>
+
+          <rect x="12" y="434" width="156" height="56" rx="10" class="f-box t-primary"/>
+          <text x="90" y="458" class="f-title">3 · Server</text><text x="90" y="478" class="f-sub">bug, down, upstream</text>
+          <line x1="168" y1="462" x2="202" y2="462" class="f-line s-danger" marker-end="url(#rad-status-a)"/>
+
+          <rect x="204" y="10" width="244" height="136" rx="10" class="f-box t-tip"/>
+          <text x="326" y="34" class="f-title c-tip">2xx · success</text>
+          <g text-anchor="start">
+            <text x="220" y="60"><tspan class="f-title">200</tspan> result in body</text>
+            <text x="220" y="84"><tspan class="f-title">201</tspan> created + Location</text>
+            <text x="220" y="108"><tspan class="f-title">202</tspan> accepted, async</text>
+            <text x="220" y="132"><tspan class="f-title">204</tspan> done, no body</text>
+          </g>
+
+          <rect x="204" y="166" width="244" height="208" rx="10" class="f-box t-warn"/>
+          <text x="326" y="190" class="f-title c-warn">4xx · client error</text>
+          <g text-anchor="start">
+            <text x="220" y="216"><tspan class="f-title">400</tspan> malformed / invalid</text>
+            <text x="220" y="240"><tspan class="f-title">401</tspan> not logged in</text>
+            <text x="220" y="264"><tspan class="f-title">403</tspan> no permission</text>
+            <text x="220" y="288"><tspan class="f-title">404</tspan> no such resource</text>
+            <text x="220" y="312"><tspan class="f-title">409</tspan> state conflict</text>
+            <text x="220" y="336"><tspan class="f-title">422</tspan> business rule broken</text>
+            <text x="220" y="360"><tspan class="f-title">429</tspan> too many requests</text>
+          </g>
+
+          <rect x="204" y="394" width="244" height="136" rx="10" class="f-box t-danger"/>
+          <text x="326" y="418" class="f-title c-danger">5xx · server error</text>
+          <g text-anchor="start">
+            <text x="220" y="444"><tspan class="f-title">500</tspan> bug in our code</text>
+            <text x="220" y="468"><tspan class="f-title">502</tspan> bad upstream reply</text>
+            <text x="220" y="492"><tspan class="f-title">503</tspan> overloaded / down</text>
+            <text x="220" y="516"><tspan class="f-title">504</tspan> upstream timed out</text>
+          </g>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Status code in three questions.</b> Did it work? Then 2xx. Did the client cause the failure? Then 4xx, so the client must change the request. Otherwise it is our side or a dependency: 5xx, which the client may retry. Say this in the interview: "4xx means fix your request, 5xx means try again later".</figcaption>
+  </figure>
   <table>
     <thead>
       <tr><th>Code</th><th>Meaning</th><th>Use when</th></tr>
@@ -250,6 +350,55 @@ PATCH /api/orders/42                          Content-Type: application/json-pat
       <tr><td>Processing failed with an exception</td><td>Release the key so the client can retry (don't cache transient 5xx)</td></tr>
     </tbody>
   </table>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 512" style="--fig-max: 520px" role="img" aria-labelledby="rad-idem-t">
+        <title id="rad-idem-t">A POST with an Idempotency-Key first tries to claim the key atomically. A new key runs the business logic, saves the response and returns 201. An existing key is checked: completed with the same hash replays the stored response, in progress returns 409, and a different body returns 422.</title>
+        <defs>
+          <marker id="rad-idem-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="80" y="8" width="300" height="56" rx="10" class="f-box"/>
+          <text x="230" y="31" class="f-mono">POST /api/orders</text>
+          <text x="230" y="52" class="f-mono c-primary">Idempotency-Key: 7c1e...</text>
+          <line x1="230" y1="64" x2="230" y2="94" class="f-line" marker-end="url(#rad-idem-a)"/>
+
+          <rect x="60" y="96" width="340" height="56" rx="10" class="f-box t-violet"/>
+          <text x="230" y="120" class="f-title">1 · Try to claim the key</text>
+          <text x="230" y="140" class="f-sub">SET clientId:key IN_PROGRESS NX</text>
+
+          <line x1="114" y1="152" x2="114" y2="206" class="f-line s-tip" marker-end="url(#rad-idem-a)"/>
+          <text x="122" y="184" text-anchor="start" class="f-sub">new key</text>
+          <line x1="346" y1="152" x2="346" y2="206" class="f-line" marker-end="url(#rad-idem-a)"/>
+          <text x="354" y="184" text-anchor="start" class="f-sub">exists</text>
+
+          <rect x="16" y="208" width="196" height="56" rx="10" class="f-box"/>
+          <text x="114" y="232" class="f-title">2 · Create order</text><text x="114" y="252" class="f-sub">insert + commit</text>
+          <line x1="114" y1="264" x2="114" y2="292" class="f-line" marker-end="url(#rad-idem-a)"/>
+          <rect x="16" y="294" width="196" height="56" rx="10" class="f-box"/>
+          <text x="114" y="318" class="f-title">3 · Save response</text><text x="114" y="338" class="f-sub">COMPLETED, TTL 24h</text>
+          <line x1="114" y1="350" x2="114" y2="378" class="f-line" marker-end="url(#rad-idem-a)"/>
+          <rect x="16" y="380" width="196" height="56" rx="10" class="f-box t-tip"/>
+          <text x="114" y="404" class="f-title">201 Created</text><text x="114" y="424" class="f-sub">the only order</text>
+          <text x="114" y="464" class="f-sub">On exception: release the key</text>
+          <text x="114" y="484" class="f-sub">so the client can retry</text>
+
+          <rect x="248" y="208" width="196" height="56" rx="10" class="f-box"/>
+          <text x="346" y="232" class="f-title">2 · Check record</text><text x="346" y="252" class="f-sub">state + request hash</text>
+          <line x1="346" y1="264" x2="346" y2="290" class="f-line" marker-end="url(#rad-idem-a)"/>
+          <rect x="248" y="292" width="196" height="212" rx="12" class="f-group"/>
+          <text x="346" y="314" class="f-label">One of</text>
+          <rect x="258" y="324" width="176" height="52" rx="8" class="f-box t-tip"/>
+          <text x="346" y="346" class="f-title">Done, same hash</text><text x="346" y="366" class="f-sub">replay stored 201</text>
+          <rect x="258" y="384" width="176" height="52" rx="8" class="f-box t-warn"/>
+          <text x="346" y="406" class="f-title">Still running</text><text x="346" y="426" class="f-sub">409 + Retry-After</text>
+          <rect x="258" y="444" width="176" height="52" rx="8" class="f-box t-danger"/>
+          <text x="346" y="466" class="f-title">Different body</text><text x="346" y="486" class="f-sub">422: key reused</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Idempotency-Key on the server.</b> An atomic "set if absent" decides who owns the key, so two concurrent retries cannot both create an order. The first request does the work and stores the response; every retry with the same key gets that stored response back instead of a new order. Say this in the interview: "exactly-once effect with at-least-once delivery".</figcaption>
+  </figure>
   <pre>Client                       API                               Redis / DB
   | POST /orders                |                                    |
   | Idempotency-Key: 7c1e...    |  SET idem:c42:7c1e {IN_PROGRESS,h} |
@@ -473,6 +622,38 @@ LIMIT 21;
     <li><strong>Stable under inserts:</strong> new rows appear before the cursor and don't shift later pages.</li>
     <li><strong>Trade-offs:</strong> no "jump to page N", no cheap total count, sorting is limited to indexed key combinations, and the cursor must be rebuilt if the sort changes.</li>
   </ul>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 332" style="--fig-max: 520px" role="img" aria-labelledby="rad-page-t">
+        <title id="rad-page-t">Top: offset pagination reads and discards one million rows before returning 20. Bottom: keyset pagination uses the index to seek straight to the last row seen and reads only 21 rows.</title>
+        <defs>
+          <marker id="rad-page-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <text x="230" y="24" class="f-title c-danger">Offset: LIMIT 20 OFFSET 1,000,000</text>
+          <rect x="20" y="40" width="340" height="40" rx="8" class="f-box t-danger"/>
+          <text x="190" y="65">skip 1,000,000 rows</text>
+          <rect x="364" y="40" width="76" height="40" rx="8" class="f-box t-tip"/>
+          <text x="402" y="65" class="f-title">20</text>
+          <text x="230" y="106" class="f-sub">The DB reads every skipped row, then throws it away.</text>
+          <text x="230" y="126" class="f-sub">Cost O(offset + size), plus count(*) for Page.</text>
+
+          <line x1="20" y1="146" x2="440" y2="146" class="f-line f-dash"/>
+
+          <text x="230" y="174" class="f-title c-tip">Keyset: WHERE (createdAt, id) &lt; cursor</text>
+          <path d="M40,228 Q210,176 380,226" class="f-line s-tip" marker-end="url(#rad-page-a)"/>
+          <text x="210" y="196" class="f-sub">index seek</text>
+          <rect x="20" y="230" width="340" height="40" rx="8" class="f-group"/>
+          <text x="190" y="255" class="f-sub">rows before the cursor: never read</text>
+          <rect x="364" y="230" width="76" height="40" rx="8" class="f-box t-tip"/>
+          <text x="402" y="255" class="f-title">21</text>
+          <text x="230" y="296" class="f-sub">Jumps straight to the last row seen.</text>
+          <text x="230" y="316" class="f-sub">Cost O(log n + size): the same for every page.</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Offset vs keyset.</b> Offset gets slower with every page because skipped rows are still read. Keyset remembers the last row's sort key and seeks to it through the index, so page 1 and page 1,000,000 cost the same (it fetches size + 1 rows to know if a next page exists). Interview answer: offset for small admin lists with page numbers, keyset for feeds, infinite scroll and big tables.</figcaption>
+  </figure>
 
   <h3>Opaque cursor and response envelope</h3>
   <pre>GET /api/v1/orders?limit=20

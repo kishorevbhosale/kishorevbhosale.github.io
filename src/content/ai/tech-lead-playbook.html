@@ -1,0 +1,613 @@
+---
+title: "Staff and Tech Lead Playbook for AI: Strategy and Interviews"
+description: "How Staff engineers lead AI work: picking use cases, build vs buy, ROI, pilot to production, quality bars, governance, design docs and STAR behavioural answers."
+heading: "Staff and Tech Lead Playbook for AI"
+nav: "Staff/Lead Playbook"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>AI projects fail more from <strong>wrong problem choice, no evals and unplanned production work</strong> than from weak models.</li>
+    <li>Good use case: frequent, language-heavy, measurable, and a partly-right draft still saves time.</li>
+    <li>First question for any idea: "What does an error cost, and who catches it?"</li>
+    <li>Prioritise on a value x feasibility matrix: 1–2 "do now" bets, at most one "invest and de-risk".</li>
+    <li>Buy commodity layers, build differentiating ones (your workflow, your data, your evals). Decide with a bake-off on your own data.</li>
+    <li>ROI = value of outcomes minus full cost (tokens, infra, <b>people</b>, review, evals). It is most sensitive to the real outcome rate.</li>
+    <li>Plan 2–4x the POC effort to reach GA. The eval set is deliverable number one.</li>
+    <li>Phases: discovery, POC, pilot, GA, each with written exit criteria and a kill option.</li>
+    <li>Quality bars = classic SLOs + statistical quality SLOs + hard safety limits, agreed with product before launch.</li>
+    <li>Governance: risk triage at intake, AI system inventory, paved road (approved gateway, models, guardrails).</li>
+    <li>Lock-in defence: gateway with logical model names, prompts and evals in your repos, one evaluated fallback model.</li>
+    <li>STAR answers for AI: the Action says how you measured quality; the Result has a number and a lesson.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="staff-shift">
+  <h2>What changes at Staff level</h2>
+  <p>A senior engineer delivers a well-built AI feature. A Staff engineer or tech lead decides <b>which</b> AI features deserve to exist, makes them repeatable across teams, and keeps them safe and affordable after launch.</p>
+  <table>
+    <thead><tr><th>Dimension</th><th>Senior</th><th>Staff / tech lead</th></tr></thead>
+    <tbody>
+      <tr><td>Scope</td><td>One feature or service</td><td>A portfolio of AI bets, shared platform, several teams</td></tr>
+      <tr><td>Ambiguity</td><td>Gets a defined problem ("build RAG over docs")</td><td>Starts from a vague goal ("we need an AI strategy") and turns it into measurable bets</td></tr>
+      <tr><td>Influence</td><td>Through code and reviews</td><td>Through design docs, quality bars, roadmaps and saying "not yet" with data</td></tr>
+      <tr><td>Time horizon</td><td>This quarter</td><td>1–3 years: model upgrades, vendor changes, regulation, maintenance</td></tr>
+      <tr><td>Success measure</td><td>Feature shipped, works well</td><td>Business outcome per dollar, safety record, teams able to ship without you</td></tr>
+      <tr><td>Typical artifacts</td><td>PRs, service design</td><td>AI design docs, ROI model, exit criteria, eval culture, governance process</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Staff-level angle:</b> Your job is to turn hype into a small portfolio of measurable bets, and to kill the weak ones quickly. Killing a project with clear exit criteria is a success of your process, not a failure.</div>
+</div>
+
+<hr>
+
+<div id="use-cases">
+  <h2>Picking AI use cases</h2>
+  <p><b>In one line:</b> good AI use cases are painful, frequent, language-heavy workflows where a partly-correct draft still saves time. Like choosing what to cache: you look for hot, repetitive paths that tolerate a little imperfection, not every endpoint.</p>
+
+  <h3>Where to find them</h3>
+  <ul>
+    <li>Ask users and ops teams where people read, write, search, summarise, classify or copy-paste between systems.</li>
+    <li>Mine data: ticket categories, searches with no clicks, time per workflow step, manual review backlogs.</li>
+    <li>Write each idea as: "For <em>user</em>, AI does <em>task</em> so that <em>outcome</em>, measured by <em>metric</em>."</li>
+    <li>Best first projects are <b>internal, assistive and measurable</b>: humans stay in control and you learn evals and operations before facing customers.</li>
+  </ul>
+
+  <h3>Value x feasibility matrix</h3>
+  <figure class="diagram">
+    <img src="/images/ai/lead-matrix.svg" alt="Two-by-two chart with feasibility on the horizontal axis and value on the vertical axis: high value and high feasibility is do now (support reply drafts, invoice extraction); high value and low feasibility is invest and de-risk (autonomous refunds, text-to-SQL for executives); low value and high feasibility is quick wins (meeting summaries); low value and low feasibility is avoid (CV screening without compliance work)">
+    <figcaption><strong>Start top-right, take at most one bet top-left.</strong> Score each idea on value (up) and feasibility (right). Pick 1–2 "do now" ideas, spike at most one "invest and de-risk" idea, buy the quick wins and skip the bottom-left.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Value:</b> hours saved x volume, revenue, risk reduction, customer experience. Put a rough number on it.</li>
+    <li><b>Feasibility:</b> data availability and quality, error tolerance, integration effort, latency and cost fit, regulatory risk, team skills.</li>
+    <li><b>Score 1–5</b> on volume, time per task, measurable outcome, data readiness, error tolerance, integration effort (inverse) and regulatory risk (inverse). Do not start five POCs at once.</li>
+  </ul>
+
+  <h3>Is the error rate acceptable?</h3>
+  <p>The question is not "is the model accurate?" but "what does an error cost, who catches it, and is that better than today?" Measure today's human error rate first; manual data entry is not perfect either.</p>
+  <table>
+    <thead><tr><th>Task</th><th>Error tolerance</th><th>Pattern</th></tr></thead>
+    <tbody>
+      <tr><td>Draft email or summary a human edits</td><td>High</td><td>AI assists, human always reviews</td></tr>
+      <tr><td>Internal Q&amp;A with citations</td><td>Medium</td><td>AI assists, user verifies via citations</td></tr>
+      <tr><td>Invoice fields feeding the ERP</td><td>Low after review</td><td>Automate with confidence thresholds and a review queue</td></tr>
+      <tr><td>Refunds, account changes</td><td>Very low</td><td>Automate within hard limits in code, approval above them</td></tr>
+      <tr><td>Credit, hiring, medical decisions</td><td>Very low, regulated</td><td>Decision support only; a human decides</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Where the human sits</h3>
+  <ul class="key-points">
+    <li><b>Human does, AI assists:</b> reply drafts, code suggestions.</li>
+    <li><b>AI does, human approves:</b> refund above a limit, production rollback.</li>
+    <li><b>AI does, human samples:</b> invoice auto-posting with a 1% audit.</li>
+    <li><b>AI does, human handles escalations:</b> support agent with handoff.</li>
+  </ul>
+  <div class="warn-box"><b>Common mistake:</b> Ignoring <b>automation bias</b>. Reviewers rubber-stamp when the AI is usually right. Seed known-bad items, track review time and override rate, and capture every correction as eval data.</div>
+</div>
+
+<hr>
+
+<div id="build-buy-finetune">
+  <h2>Build vs buy vs fine-tune</h2>
+  <p><b>Rule of thumb:</b> buy the commodity, build the differentiation, and only climb the ladder (fine-tune, self-host) when evals or numbers force you to.</p>
+  <figure class="diagram">
+    <img src="/images/ai/lead-ladder.svg" alt="Decision ladder: if the capability is a commodity, buy a product; otherwise build on a hosted model API; fine-tune or distil only when evals plateau on format or style or cost is too high at volume; self-host open weights only when data cannot leave your VPC or volume is very high and steady; each rung adds cost, effort and ownership">
+    <figcaption><strong>Each rung down costs more to own.</strong> Start as high as you can (buy, or build on an API) and move down only when evals or numbers prove the rung above is not enough.</figcaption>
+  </figure>
+
+  <table>
+    <thead><tr><th>Option</th><th>Good when</th><th>Watch out for</th></tr></thead>
+    <tbody>
+      <tr><td>Buy a SaaS product</td><td>Common use case (support bot, PR review, enterprise search), standard data sources, speed matters</td><td>Demo vs your data, data terms, export and exit</td></tr>
+      <tr><td>Build on hosted APIs</td><td>Custom workflow or UX; your data and systems are the edge</td><td>Token cost, provider changes, rate limits</td></tr>
+      <tr><td>Fine-tune / distil</td><td>Stable narrow task, strict format or style, cheaper small model at volume</td><td>Not for fast-changing facts; needs labelled data and re-training on model upgrades</td></tr>
+      <tr><td>Self-host open weights</td><td>Data must stay in your environment, high steady volume, need full control</td><td>GPU utilisation, ops burden, slower access to frontier quality</td></tr>
+      <tr><td>Partner</td><td>Skills gap and urgency</td><td>Insist on knowledge transfer</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Decision criteria</h3>
+  <ul>
+    <li><b>Differentiation:</b> core to your product, or a commodity?</li>
+    <li><b>Data and compliance:</b> zero retention, no training on your data, region choice, DPA, SOC 2 Type II report.</li>
+    <li><b>Quality on your data:</b> run a bake-off on your golden set; vendor demos use their best examples.</li>
+    <li><b>Total cost of ownership</b> over 2–3 years: licence or tokens + infra + people + evals + maintenance.</li>
+    <li><b>Time to value:</b> weeks (buy) vs months (build). <b>Team capability:</b> can you run GPUs and evals and handle incidents?</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> The usual winning pattern is "buy models, observability and maybe a gateway; build the workflow, retrieval over our data, tools into our systems, and the evals". Revisit every 6–12 months: the market moves, and a build can become a buy. See <a href="/ai/fine-tuning/">fine-tuning</a> for when tuning actually pays off.</div>
+</div>
+
+<hr>
+
+<div id="roi">
+  <h2>ROI and cost estimation</h2>
+
+  <h3>Cost components people forget</h3>
+  <ul>
+    <li><b>Model usage:</b> input, cached input, output and reasoning tokens; embeddings; or GPUs (including idle time).</li>
+    <li><b>Infrastructure:</b> vector store, gateway, observability, queues.</li>
+    <li><b>People:</b> engineers, product, data and eval work, security and legal reviews. <b>Usually the biggest line.</b></li>
+    <li><b>Evals and labelling,</b> human-in-the-loop reviewers, and <b>maintenance</b> (model deprecations, prompt regressions): roughly 20–30% of build effort per year.</li>
+  </ul>
+
+  <h3>Worked example: support assistant (illustrative numbers)</h3>
+  <ul>
+    <li>100,000 conversations/month; fully loaded human cost $6 per conversation.</li>
+    <li>AI truly resolves 35% (measured as no re-contact within 7 days). Benefit: 35,000 x $6 = <b>$210,000/month</b>.</li>
+    <li>Run cost: tokens 100,000 x $0.08 = $8k; infra $5k; team 5 FTE x $15k = $75k; QA sampling $5k; evals $5k; vendor licences $10k = <b>~$108,000/month</b>.</li>
+    <li>Net ≈ <b>$102,000/month</b>. Build: 6 months x 5 FTE x $15k = $450k, so payback ≈ <b>4.4 months</b> after GA.</li>
+  </ul>
+  <table>
+    <thead><tr><th>Containment</th><th>Monthly benefit</th><th>Net per month</th><th>Payback on $450k</th></tr></thead>
+    <tbody>
+      <tr><td>20%</td><td>$120,000</td><td>$12,000</td><td>~37 months</td></tr>
+      <tr><td>35%</td><td>$210,000</td><td>$102,000</td><td>~4.4 months</td></tr>
+      <tr><td>50%</td><td>$300,000</td><td>$192,000</td><td>~2.3 months</td></tr>
+    </tbody>
+  </table>
+  <figure class="diagram">
+    <img src="/images/ai/lead-roi.svg" alt="Bar chart of payback on a 450 thousand dollar build: about 37 months at 20 percent containment, 4.4 months at 35 percent and 2.3 months at 50 percent">
+    <figcaption><strong>One number decides the business case.</strong> The same project pays back in 3 years or in 2 months depending only on how many conversations it truly resolves, so the pilot must measure that honestly.</figcaption>
+  </figure>
+  <pre><code class="language-python">def roi(volume, human_cost, containment, token_cost, fixed_monthly, build_cost):
+    benefit = volume * containment * human_cost
+    net = benefit - (volume * token_cost + fixed_monthly)
+    payback = build_cost / net if net &gt; 0 else float("inf")
+    return round(benefit), round(net), round(payback, 1)
+
+for c in (0.20, 0.35, 0.50):
+    print(c, roi(100_000, 6.0, c, 0.08, 100_000, 450_000))</code></pre>
+  <ul class="key-points">
+    <li>Tokens are about 7% of run cost here. <b>People dominate.</b></li>
+    <li>ROI swings from 3 years to 2 months on one assumption: the real resolution rate. Measure it honestly (re-contact, not "chat ended").</li>
+    <li>Present a range, name the assumption the pilot will validate, and state a kill criterion: "If pilot containment is below 20% after 8 weeks, we stop or pivot to agent-assist."</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="prototype-to-production">
+  <h2>Prototype to pilot to production</h2>
+  <p><b>Why demos lie:</b> a demo proves something <em>can</em> work on chosen examples. Production must work on all inputs, all the time, safely and affordably. It is the gap between a Spring Boot endpoint on your laptop and a service with auth, retries, monitoring, on-call and capacity planning.</p>
+  <ul>
+    <li>80% success feels magical in a demo; at 100,000 requests/day it is 20,000 failures a day.</li>
+    <li>Going from 80% to 95% often takes longer than 0 to 80%. Some tasks never reach 99% without a human in the loop.</li>
+    <li>The gap holds: quality work (evals, error analysis), safety (injection, permissions, PII), integration, operations, compliance and user training.</li>
+    <li><b>Plan 2–4x the POC effort to reach GA</b> for a medium-risk feature, and say so upfront.</li>
+  </ul>
+
+  <figure class="diagram">
+    <img src="/images/ai/lead-phases.svg" alt="Discovery 1 to 2 weeks, POC 2 to 6 weeks with 100 to 300 examples, pilot 6 to 12 weeks with 100 to 500 real users, GA with staged 10, 50 and 100 percent rollout, then operate; exit gates sit between POC, pilot, GA and operate, and POC or pilot can end in kill or pivot">
+    <figcaption><strong>Every phase ends at a gate, and a gate can say stop.</strong> Moving on needs the written exit criteria to be true. Stopping at POC or pilot is the process working, not a failure.</figcaption>
+  </figure>
+
+  <h3>Exit criteria (example: internal RAG assistant)</h3>
+  <table>
+    <thead><tr><th>Gate</th><th>Must be true to move on</th></tr></thead>
+    <tbody>
+      <tr><td>POC exit</td><td>Golden set of 200+ questions built with users; correctness ≥ 70%, retrieval recall@20 ≥ 85%; no blocker in data access, privacy or provider terms; GA cost estimate within budget</td></tr>
+      <tr><td>Pilot exit</td><td>100–500 users for 4–8 weeks; correctness ≥ 85% on golden set and weekly traffic sample; zero ACL leaks; ~70% thumbs up and retained weekly users; runbook, kill switch, fallback; security and privacy sign-off</td></tr>
+      <tr><td>GA exit</td><td>Staged rollout without quality or SLO regressions; quality SLOs monitored; model upgrade process tested once; cost per request at target; named owners for support and feedback</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Staff-level angle:</b> Time-box every phase to avoid "POC purgatory". Expand by segment (one department, one intent, one language), keep a visible kill list, and do error analysis weekly: read 50 failures, cluster them, fix the biggest cluster.</div>
+</div>
+
+<hr>
+
+<div id="quality-bars">
+  <h2>Quality bars and success metrics with product</h2>
+  <p>Agree the bar <b>in writing, before launch</b>, with the product owner. Afterwards, every quality debate becomes a data question, not an opinion fight.</p>
+  <table>
+    <thead><tr><th>Layer</th><th>Example target</th><th>How it is measured</th></tr></thead>
+    <tbody>
+      <tr><td>Classic SLOs</td><td>99.9% availability; p95 first token under 1.5 s; p95 total under 8 s</td><td>Standard monitoring</td></tr>
+      <tr><td>Quality SLOs</td><td>≥ 90% of weekly sampled answers correct; citation accuracy ≥ 97%; extraction field accuracy ≥ 98% on auto-posted docs</td><td>~500 sampled requests/week, calibrated LLM judge plus human subset</td></tr>
+      <tr><td>Safety SLOs</td><td>Zero confirmed ACL leaks; zero refunds outside policy; PII redaction recall ≥ 99%</td><td>Test suites, audits, incident tracking</td></tr>
+      <tr><td>Business metrics</td><td>Containment, hours saved, conversion, adoption</td><td>Product analytics, A/B tests</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><b>Statistics:</b> about 400 samples gives roughly ±5 points at 95% confidence near 50% (narrower near 90%). Alert on meaningful drops, not single bad answers.</li>
+    <li><b>Error budgets:</b> when the quality budget is burned, freeze risky prompt and model changes.</li>
+    <li><b>Set the bar from the business,</b> not an arbitrary 95%: current human error rate, cost per error type, who catches errors, regulation.</li>
+  </ul>
+  <div class="qa-tip"><b>Interview tip:</b> If product wants to launch below the bar, do not just block. Offer narrower scope (only the intents above the bar), stronger human review, or a 5% rollout, and document the risk acceptance with a named owner.</div>
+</div>
+
+<hr>
+
+<div id="team">
+  <h2>Team shape and skills</h2>
+  <table>
+    <thead><tr><th>Role</th><th>Focus</th><th>When you need it</th></tr></thead>
+    <tbody>
+      <tr><td>AI engineer (applied LLM engineer)</td><td>RAG, agents, prompts, tools, evals on top of models</td><td>From day one; the core of most LLM product teams</td></tr>
+      <tr><td>ML engineer</td><td>Training, fine-tuning, serving and optimising models</td><td>When you fine-tune, distil or self-host at scale</td></tr>
+      <tr><td>Data engineer</td><td>Ingestion, pipelines, freshness and data quality for RAG</td><td>Part-time early; full-time when sources multiply</td></tr>
+      <tr><td>Eval / QA owner</td><td>Golden sets, judges, labelling guidelines, error analysis</td><td>At least one person with eval depth from the POC</td></tr>
+      <tr><td>MLOps / platform engineer</td><td>Gateway, registries, CI/CD for prompts and models, GPUs</td><td>Shared team once several product teams ship AI</td></tr>
+      <tr><td>AI product manager</td><td>Use cases, success metrics, quality bars</td><td>From discovery</td></tr>
+      <tr><td>Domain experts</td><td>Define "correct", label hard cases, review outputs</td><td>Part-time, but essential for the golden set</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><b>Typical first team:</b> 3–5 AI/backend engineers (one with eval depth), 1 PM, part-time data engineer and domain expert, plus a shared platform team.</li>
+    <li><b>Upskilling backend engineers</b> works well: APIs, reliability, pipelines, testing and security transfer directly. New skills are probabilistic quality, evals and token economics. Plan 8–12 weeks part-time while shipping a real low-risk feature.</li>
+    <li><b>Hiring signal:</b> "How would you know this works?" is the best single question. Red flags: notebook-only demos, no evals, framework name-dropping, cannot reason about tokens or security.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> In a hiring exercise (small RAG plus an eval script over 50 questions), score the eval design and error analysis more than the final accuracy number. That is the skill that compounds.</div>
+</div>
+
+<hr>
+
+<div id="roadmap">
+  <h2>Building an AI roadmap</h2>
+  <ul>
+    <li><b>Now (this quarter):</b> 1–2 "do now" use cases in pilot, eval sets built, gateway and tracing in place.</li>
+    <li><b>Next (2–3 quarters):</b> GA for winners, one "invest and de-risk" spike, shared platform pieces (retrieval with ACLs, eval service, guardrails).</li>
+    <li><b>Later:</b> wider automation where evals prove it, distilled small models for cost, more teams on the paved road.</li>
+    <li>Run a <b>monthly portfolio review</b>: metrics of live and planned bets; scale, pivot or kill.</li>
+  </ul>
+
+  <h3>30-60-90 days when you take over an AI initiative</h3>
+  <table>
+    <thead><tr><th>Days</th><th>Focus</th><th>Deliverable</th></tr></thead>
+    <tbody>
+      <tr><td>1–30</td><td>Meet stakeholders; inventory systems, models, prompts, vendors, costs; read 100 traces and 50 failures yourself; fix basics (kill switch, version pinning, tracing, cost alerts)</td><td>One-page "state of AI" with ranked risks</td></tr>
+      <tr><td>31–60</td><td>Build the golden set with domain experts; evals in CI; agree quality bars in writing; prioritise with the matrix</td><td>Roadmap with exit criteria, cost model, staffing plan</td></tr>
+      <tr><td>61–90</td><td>Ship one measurable improvement; set governance touchpoints; start upskilling or hiring</td><td>Quarterly review with metric movement and cost per outcome</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="governance">
+  <h2>Governance and risk review</h2>
+  <p><b>In one line:</b> governance shapes which use cases you pick and how you design them. It is not a checkbox in launch week.</p>
+  <ul>
+    <li><b>AI usage policy:</b> approved tools and vendors, what data may go into them (no customer PII in unapproved tools), disclosure rules.</li>
+    <li><b>Risk triage at intake:</b> a short form (purpose, users, data, autonomy, impact on people) sorted into low, medium and high risk.</li>
+    <li><b>AI system inventory:</b> every production AI system with owner, models, data, risk tier, eval results, last review. You cannot govern what you cannot list.</li>
+    <li><b>Frameworks to borrow:</b> NIST AI RMF (govern, map, measure, manage) and ISO/IEC 42001.</li>
+  </ul>
+  <table>
+    <thead><tr><th>Regulation / standard</th><th>What a tech lead must know</th></tr></thead>
+    <tbody>
+      <tr><td>EU AI Act</td><td>Risk tiers: prohibited (e.g. social scoring), high risk (hiring, credit, education), limited risk (tell users they talk to an AI), minimal risk. In force since Aug 2024 with staged dates; high-risk timelines may shift, so check current guidance. Fines up to EUR 35M or 7% of global turnover.</td></tr>
+      <tr><td>GDPR</td><td>Lawful basis, data minimisation, DPIA for high-risk processing, rights around solely automated decisions (Art. 22), deletion across indexes, logs and eval sets, 72-hour breach notification.</td></tr>
+      <tr><td>SOC 2</td><td>An audit attestation, not a law. Ask vendors for Type II. Your own prompts, models and logs fall under change management and access control like any code.</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Staff-level angle:</b> Governance that blocks delivery gets bypassed. Tier it: low-risk internal assistive tools get a one-page form and a one-week SLA; high-risk uses get full legal, privacy and security review. Offer a paved road (approved gateway, models, guardrails, eval templates) so the compliant path is also the fastest. Details in <a href="/ai/security-and-guardrails/">security and guardrails</a>.</div>
+</div>
+
+<hr>
+
+<div id="stakeholders">
+  <h2>Managing stakeholder expectations</h2>
+  <h3>Explaining non-determinism and hallucinations</h3>
+  <ul>
+    <li>"This system is like a very fast new hire: right most of the time, sometimes confidently wrong. We measure how often, design so mistakes get caught, and improve it every week."</li>
+    <li>"The model writes the most plausible text, not checked facts. We give it the right documents, make it cite them, check outputs and let it say 'I don't know'."</li>
+    <li>Use frequencies, not just percentages: "about 1 in 20 answers has an error; here are three examples and what the user sees."</li>
+    <li>Split errors into harmless, caught by review, and harmful. Leaders care most about the last one.</li>
+  </ul>
+  <h3>Explaining cost</h3>
+  <ul>
+    <li>Talk in unit economics: cost per successful outcome vs value per outcome.</li>
+    <li>"Cost grows with the amount of text we send and receive. Long documents and multi-step agents cost more. We control it with smaller models for easy questions and caching."</li>
+    <li>Give monthly ranges with assumptions and the levers if volume grows 10x.</li>
+  </ul>
+  <h3>Saying "not yet" well</h3>
+  <ul>
+    <li>"Yes, and here is the safe version": narrow scope, human approval, pilot with exit criteria.</li>
+    <li>Back it with a spike: 50 real examples beat an opinion.</li>
+    <li>Offer an alternative that meets the goal: "Better search plus a classifier solves 70% of this at a tenth of the cost and risk."</li>
+  </ul>
+  <div class="warn-box"><b>Common mistake:</b> Promising 100% accuracy. Trust dies at the first error. Promise a measured quality bar, a safety design for the remainder, and a weekly improvement loop.</div>
+</div>
+
+<hr>
+
+<div id="vendors">
+  <h2>Vendor and model selection, and lock-in</h2>
+  <h3>Vendor checklist</h3>
+  <ul>
+    <li><b>Data use:</b> no training on your data, retention period (zero-retention options), sub-processors, region.</li>
+    <li><b>Evidence:</b> SOC 2 Type II, ISO 27001 (increasingly ISO/IEC 42001), DPA for GDPR.</li>
+    <li><b>Reliability:</b> SLA, status history, rate limits and how to raise them, enterprise support.</li>
+    <li><b>Model lifecycle:</b> version pinning, deprecation notice periods.</li>
+    <li><b>Pricing:</b> batch and caching discounts, committed-use terms; review quarterly.</li>
+    <li><b>Exit:</b> can you export data, logs, fine-tuned weights or adapters?</li>
+  </ul>
+  <h3>Lock-in mitigation</h3>
+  <ul class="key-points">
+    <li><b>Gateway with logical model names</b> so switching is configuration, not a rewrite.</li>
+    <li><b>Own your portable assets:</b> prompts, eval sets and fine-tuning data live in your repos. Evals are your most portable asset; they let you switch providers in days.</li>
+    <li><b>One evaluated fallback model</b> per critical use case.</li>
+    <li><b>Open standards:</b> OpenAI-compatible APIs, <a href="/ai/model-context-protocol/">MCP</a> for tools, OpenTelemetry for traces.</li>
+    <li><b>Do not over-abstract:</b> a lowest-common-denominator layer blocks useful features like prompt caching and structured output. Abstract the interface, put provider features behind adapters.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="design-doc">
+  <h2>Writing an AI design doc</h2>
+  <p>An AI design doc is a normal RFC plus four things reviewers will ask for: an <b>eval plan</b> as concrete as a test plan, the <b>acceptable error rate</b> and what happens on errors, <b>cost per request and per month</b>, and an AI-specific <b>risk and compliance</b> section.</p>
+  <pre><code class="language-text">Title / Status / Owner / Reviewers (eng, product, security, privacy/legal, data)
+
+1. Summary (5 lines): problem, solution, impact, key risk, decision needed
+2. Problem and users: current workflow, volume, current error rate and cost
+3. Goals, non-goals, metrics: quality, business, operational (latency, cost)
+4. Is AI needed? Alternatives: rules, search, classic ML, buying a product
+5. Design: online + offline paths, retrieval, tools, model tiers, prompts,
+   structured output, human-in-the-loop points
+6. Data: sources, owners, PII classification, retention, licensing
+7. Evaluation: golden set (size, source, labels), metrics, judge calibration,
+   release gates (e.g. correctness &gt;= 85%, zero ACL leaks), online A/B plan
+8. Safety and compliance: threat model (injection, leakage, tool misuse),
+   guardrails, permissions, regulatory tier, DPIA?, provider terms
+9. Cost and capacity: tokens/request, volume, monthly range, levers
+10. Rollout: POC, pilot, GA with exit criteria, flags, kill switch, fallback
+11. Operations: tracing, on-call, quality SLOs, incident and upgrade playbooks
+12. Risks and open questions: top 5 with mitigations
+Appendix: 20-50 real prototype outputs INCLUDING failures, prompt v0</code></pre>
+  <ul>
+    <li>Reviewers learn more from real outputs (including failures) than from architecture diagrams.</li>
+    <li>Bring security and privacy in during week 1–2, not the week before launch.</li>
+    <li>Keep a decision log (model, provider, why). Someone will ask in six months.</li>
+  </ul>
+  <p>For the design side of the doc, reuse the framework on the <a href="/ai/ai-system-design/">AI system design</a> page.</p>
+</div>
+
+<hr>
+
+<div id="eval-culture">
+  <h2>Driving an eval culture</h2>
+  <p><b>In one line:</b> write the eval set and scoring before tuning prompts, the same way TDD writes tests before code.</p>
+  <figure class="diagram">
+    <img src="/images/ai/lead-eval-loop.svg" alt="A cycle: golden set of 50 to 200 real examples, change the prompt, model or RAG, CI eval run with scores and cost on the PR, canary with online metrics, weekly error analysis that clusters 50 failures and adds them back to the golden set">
+    <figcaption><strong>Like TDD: the test set comes first and keeps growing.</strong> Every change is scored before it ships, and every real failure found in production becomes a new test case for the next round.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Evals in CI:</b> a small smoke set on every PR (5–20 minutes, a few dollars), a larger set nightly. Results posted on the PR.</li>
+    <li><b>Prompts as code:</b> in version control, changed via PRs with eval results attached. Checklist: clear task, explicit output format, handling of unknowns, no secrets, data clearly delimited, static content first for caching.</li>
+    <li><b>Model upgrades:</b> pin versions; run full evals plus cost and latency benchmarks; read the cases where the new model is worse; canary 5–10%; keep rollback ready; record the decision.</li>
+    <li><b>Experiment tracking:</b> prompt version, model, retrieval config, dataset version, scores, cost. Without it, teams repeat experiments and cannot explain quality changes.</li>
+    <li><b>AI postmortems</b> ask extra questions: which prompt, model, index and tool versions? Was this failure type in the eval set? Why did the guardrail miss it? Did the system have excess permissions? Action items always include new eval cases.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> Culture comes from rituals, not slides. Make "read 50 failures" a weekly team habit, demo failures and fixes (not only wins) in brown-bags, and refuse to review prompt PRs without eval results. Deeper detail in <a href="/ai/evaluation-and-observability/">evaluation and observability</a>.</div>
+</div>
+
+<hr>
+
+<div id="behavioural">
+  <h2>Behavioural stories (STAR) for AI roles</h2>
+  <p><b>STAR</b> = Situation, Task, Action, Result. For AI stories, the Action must show <b>how you measured quality</b>, and the Result needs <b>a number and a lesson</b>. Prepare 6–8 stories you can bend to many questions.</p>
+  <table>
+    <thead><tr><th>Behavioural question</th><th>Strong answer outline</th></tr></thead>
+    <tbody>
+      <tr><td>Tell me about an AI feature that failed in production.</td><td><b>S:</b> policy RAG bot for 3,000 staff gave an outdated leave answer. <b>T:</b> fix it and restore HR's trust. <b>A:</b> traced requests, found two policy versions because archive events were not processed as deletes; fixed deletes, added freshness boost and doc dates, 40 HR questions to the golden set, alert on index lag. <b>R:</b> HR correctness 78% to 93%, no repeat in 6 months. <b>Lesson:</b> most RAG failures are pipeline failures.</td></tr>
+      <tr><td>Tell me about a time you killed an AI project.</td><td><b>S:</b> 3 months into an autonomous ticket-triage agent. <b>T:</b> decide on pilot. <b>A:</b> set criteria (80% correct on a 400-ticket golden set); it scored 61% because ownership data was stale; a simple classifier scored 74% at a fraction of the cost. <b>R:</b> shipped classifier plus "suggested owner" in 3 weeks, reassignments down about a third. <b>Lesson:</b> exit criteria make killing objective.</td></tr>
+      <tr><td>Tell me about explaining AI uncertainty to a non-technical stakeholder.</td><td><b>S:</b> finance wanted "100% accurate" invoice extraction. <b>A:</b> measured the manual baseline (~2% errors), showed the precision vs straight-through curve and real error examples, let finance pick the threshold. <b>R:</b> 85% straight-through with fewer errors than manual; go-live approved. <b>Lesson:</b> compare with the real baseline, not perfection.</td></tr>
+      <tr><td>How did you convince leadership not to use an LLM for something?</td><td><b>S:</b> leadership wanted an LLM to score every transaction for fraud. <b>A:</b> one-page comparison: latency (hundreds of ms vs a 50 ms budget), cost at peak, need for calibrated scores; proposed better features for the existing model plus an LLM for analyst case summaries. <b>R:</b> approved; fraud losses down, analyst handling time down. <b>Key:</b> do not say "no", offer a better yes.</td></tr>
+      <tr><td>Tell me about a disagreement between teams on a technical approach.</td><td><b>S:</b> one team wanted to fine-tune an open model, another to stay on a hosted API. <b>A:</b> agreed criteria up front (quality on a shared golden set, latency, cost at projected volume including GPU utilisation and people, ops burden); ran a 2–3 week bake-off. <b>R:</b> results were close, so we chose the simpler hosted option and logged a revisit date. <b>Lesson:</b> turn debates into experiments.</td></tr>
+      <tr><td>Tell me about pushing back on a launch date.</td><td><b>S:</b> product wanted full launch next week at 78% correctness. <b>A:</b> broke errors down by intent; launched only intents above 90% and routed the rest to humans; documented the risk with the product owner. <b>R:</b> launched on time for 60% of traffic with no incidents; weak intents followed 4 weeks later. <b>Lesson:</b> find the safe yes.</td></tr>
+      <tr><td>Tell me about growing a team's AI skills.</td><td><b>S:</b> backend team with no LLM experience, new AI mandate. <b>A:</b> 10-week plan while shipping a low-risk internal feature; paired each engineer with the eval owner; weekly "read 50 failures" ritual. <b>R:</b> feature shipped in one quarter; two engineers now lead AI work on other teams. <b>Lesson:</b> learn by shipping with an eval habit.</td></tr>
+      <tr><td>Tell me about handling an AI security incident.</td><td><b>S:</b> a coding agent pushed a secret to a public repo. <b>A:</b> rotated the secret immediately, checked access logs, removed it from history, involved security; root cause was an agent environment with secrets and no pre-push scanning. <b>R:</b> secret scanning on all pushes, sandboxed agents without production secrets, human review before merge; postmortem shared org-wide. <b>Lesson:</b> fix the process, not the tool.</td></tr>
+    </tbody>
+  </table>
+  <div class="qa-tip"><b>Interview tip:</b> End every story with what you would do differently. It shows reflection, which is a core Staff signal, and it gives the interviewer an easy follow-up you have already prepared.</div>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">How do you decide if a problem is a good fit for <b>AI</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Good fit when the task is frequent, language-heavy, measurable, and the cost of errors is acceptable given who catches them.</p>
+    <ul>
+      <li>Check volume and value, data availability, error tolerance, latency and cost fit, regulatory risk.</li>
+      <li>Compare with simpler options: rules, search, classic ML.</li>
+      <li>Example: support reply drafts (high volume, human reviews) fit; autonomous credit decisions do not.</li>
+    </ul>
+    <p><b>Follow-up:</b> "Your first question?" "What does an error cost, and who catches it?" <b>What they look for:</b> a structured filter, not enthusiasm.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">What is the difference between an <b>AI engineer</b> and an <b>ML engineer</b>, and who do you hire first?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> AI engineers build products on top of models (RAG, agents, evals); ML engineers train, tune and serve models. Hire AI engineers with strong backend skills first.</p>
+    <ul>
+      <li>Add ML engineers when you fine-tune, distil or self-host at scale.</li>
+      <li>Both need engineering rigour and eval skills.</li>
+    </ul>
+    <p><b>Follow-up:</b> "Who owns evals?" Name one owner with eval depth from the POC. <b>What they look for:</b> deliberate team design.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">Why do AI <b>prototypes</b> so often fail to reach production?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Demos prove possibility on easy examples; production needs reliability on all inputs plus safety, integration, operations and compliance.</p>
+    <ul>
+      <li>80% success at 100,000 requests/day is 20,000 failures a day.</li>
+      <li>Missing pieces: eval sets, error analysis, guardrails, permissions, observability, cost control, owners.</li>
+      <li>In production we plan 2–4x the POC effort for GA and make the eval set the first deliverable.</li>
+    </ul>
+    <p><b>Follow-up:</b> "How do you avoid POC purgatory?" Time-boxed phases with exit criteria and a kill list. <b>What they look for:</b> realism.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">What goes into an <b>AI design doc</b> that a normal design doc lacks?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> An eval plan with release gates, the acceptable error rate and its handling, a token cost model, model and prompt versioning, and AI-specific risk and compliance.</p>
+    <ul>
+      <li>Plus 20–50 real prototype outputs, including failures, in the appendix.</li>
+      <li>Reviewers: engineering, product, security, privacy/legal, data owners.</li>
+    </ul>
+    <p><b>Follow-up:</b> "When do you involve security?" Week 1–2. <b>What they look for:</b> evals and cost as first-class sections.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">How do you estimate <b>ROI</b> for an AI feature?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Volume x outcome rate x value per outcome, minus full run cost (tokens, infra, people, review, evals, licences), with payback on build cost and a sensitivity table.</p>
+    <ul>
+      <li>Example: 100k conversations, 35% real resolution, $6 each = $210k/month benefit; ~$108k run cost; payback ~4.4 months.</li>
+      <li>People usually dominate cost; the outcome rate is the most sensitive assumption.</li>
+      <li>Present a range and a kill criterion the pilot will test.</li>
+    </ul>
+    <p><b>Follow-up:</b> "What if containment is 20%?" Payback ~3 years; pivot to agent-assist or narrow intents. <b>What they look for:</b> total-cost thinking and honest assumptions.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">Build vs buy for an AI capability: how do you <b>decide</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Buy commodity, build differentiation, and decide with a time-boxed bake-off on your own data.</p>
+    <ul>
+      <li>Criteria: differentiation, data terms, quality on your golden set, integration depth, 2–3 year TCO, time to value, lock-in, team capability.</li>
+      <li>Common pattern: buy models and tooling; build workflow, retrieval, tools and evals.</li>
+    </ul>
+    <p><b>Follow-up:</b> "How do you test vendor claims?" Pilot on your data with your metrics, ideally written into the contract. <b>What they look for:</b> evidence over demos.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">How do you set a <b>quality bar</b> for launch?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Compare against the current process and the cost of errors, then agree a bar with product in writing before launch.</p>
+    <ul>
+      <li>Inputs: current human error rate, cost per error type, who catches errors, regulation.</li>
+      <li>Express as eval targets plus hard safety limits; launch to the segment where the bar is met.</li>
+    </ul>
+    <p><b>Follow-up:</b> "Product wants to launch below the bar?" Narrow scope or more review; document risk acceptance with an owner. <b>What they look for:</b> business-grounded bars, not an arbitrary 95%.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">How do you reduce <b>vendor lock-in</b> with model providers?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Own your portable assets (prompts, evals, data), call models through a gateway, and keep an evaluated fallback.</p>
+    <ul>
+      <li>Open interfaces: OpenAI-compatible APIs, MCP, OpenTelemetry.</li>
+      <li>Do not over-abstract; keep valuable provider features behind adapters.</li>
+      <li>Contract side: notice periods, data terms, price commitments; quarterly provider review.</li>
+    </ul>
+    <p><b>Follow-up:</b> "How fast could you switch?" Days to weeks with good evals and a gateway. <b>What they look for:</b> "evals are the most portable asset".</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">How do you <b>explain hallucinations</b> to a business leader?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> "It writes the most plausible text, not checked facts; we give it the right sources, make it cite them, check outputs and measure how often it is still wrong."</p>
+    <ul>
+      <li>Use frequencies and real examples: "about 1 in 20 answers needs the user to check the source".</li>
+      <li>Separate harmless, caught and harmful errors; show the design that catches the harmful ones.</li>
+    </ul>
+    <p><b>Follow-up:</b> "Will it ever be 100%?" No; we promise a measured bar and a safety net. <b>What they look for:</b> translating statistics into decisions.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">Product wants to launch to all customers next week. Evals show <b>78% correctness</b>. What do you do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Do not block blindly; find the safe launch that still meets the business goal.</p>
+    <ul>
+      <li>Break the 22% of errors down by intent and risk.</li>
+      <li>Launch intents above the bar, route others to humans; or agent-assist mode; or 5% traffic with close monitoring.</li>
+      <li>Write the risk decision down with the product owner and set a revisit date.</li>
+    </ul>
+    <p><b>Follow-up:</b> "If they insist on full launch?" Escalate with a written risk statement and expected errors per day. <b>What they look for:</b> pragmatic risk management and partnership.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">You inherit an AI project with <b>no evals, no prompt owner</b> and an unhappy sponsor. Plan?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Stabilise, measure, then improve, on a 30-60-90 plan.</p>
+    <ul>
+      <li>Days 1–30: meet the sponsor, read 100 traces, add version pinning, tracing and a kill switch, inventory prompts and owners.</li>
+      <li>Days 31–60: golden set with domain experts, evals in CI, quality bars in writing.</li>
+      <li>Days 61–90: fix the biggest error cluster and show a measured improvement.</li>
+    </ul>
+    <p><b>Follow-up:</b> "What do you tell the sponsor in week 1?" What you heard, what you will measure, and when they will see numbers. <b>What they look for:</b> calm, structured takeover.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text">The monthly LLM bill <b>doubled</b> with no traffic increase. How do you respond?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Break cost down by feature, model and token type from gateway logs, find the change, fix it, and add cost guardrails.</p>
+    <ul>
+      <li>Usual causes: broken prompt caching, more retrieved chunks, longer agent loops, a model with more reasoning tokens, batch work moved to real-time, an abusive client.</li>
+      <li>Add per-app budgets and alerts, tokens per request in CI evals, a monthly cost review.</li>
+    </ul>
+    <p><b>Follow-up:</b> "Prevent it organisationally?" Chargeback dashboards so teams see their own spend. <b>What they look for:</b> ownership of cost.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">13</span><span class="qa-q-text">Two teams disagree: <b>fine-tune an open model</b> or keep the hosted API. How do you decide?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Turn the debate into a time-boxed experiment with criteria agreed up front.</p>
+    <ul>
+      <li>Criteria: quality on a shared golden set, latency, cost at projected volume (realistic GPU utilisation plus people), data constraints, ops burden, time to deliver.</li>
+      <li>2–3 week bake-off, decision log entry with a revisit date.</li>
+    </ul>
+    <p><b>Follow-up:</b> "If results are close?" Pick the simpler operational option, usually the hosted API. <b>What they look for:</b> conflict resolution through evidence.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">14</span><span class="qa-q-text">How would you measure the <b>productivity impact</b> of AI coding tools?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> A staggered rollout measured on delivery, quality and developer-experience metrics against a baseline, not surveys or lines of code.</p>
+    <ul>
+      <li>DORA metrics, PR cycle time, escaped defects, revert rate, review load, plus surveys.</li>
+      <li>Perceived and measured speed-ups can differ: a 2025 METR study found experienced developers slower on their own repos with AI tools while believing they were faster.</li>
+      <li>Guardrails: approved tools, secret scanning, sandboxed agents, humans own merges.</li>
+    </ul>
+    <p><b>Follow-up:</b> "Where are gains biggest?" Boilerplate, tests, migrations, unfamiliar code. <b>What they look for:</b> honest measurement.</p>
+  </div></details>
+
+  <h3>Staff / design &amp; leadership</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">15</span><span class="qa-q-text">Leadership says "we need an <b>AI strategy</b>". Where do you start?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Start from painful, measurable workflows, not the technology, and turn them into a small portfolio of time-boxed bets.</p>
+    <ul>
+      <li>Collect candidates from users and data; score on value x feasibility and error tolerance.</li>
+      <li>Pick 1–2 "do now" items and one "invest and de-risk"; set exit criteria and kill criteria.</li>
+      <li>In parallel, lay foundations: gateway, tracing, eval templates, usage policy.</li>
+      <li>Report monthly on cost per outcome and kill or scale.</li>
+    </ul>
+    <p><b>Follow-up:</b> "What do you show after a quarter?" One shipped measurable improvement and a pruned portfolio. <b>What they look for:</b> turning ambiguity into a plan.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">16</span><span class="qa-q-text">How do you design <b>governance</b> that does not slow teams down?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Risk-tiered reviews with SLAs, plus a paved road that makes compliance the default.</p>
+    <ul>
+      <li>Low-risk internal assistive tools: one-page intake, approval in about a week. High-risk: full legal, privacy and security review.</li>
+      <li>Inventory of AI systems with owners and risk tiers; borrow from NIST AI RMF and ISO/IEC 42001.</li>
+    </ul>
+    <p><b>Follow-up:</b> "How do you find shadow AI?" Egress monitoring for AI API domains, expense reports, and a paved road easier than going around it. <b>What they look for:</b> balancing speed and control at org level.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">17</span><span class="qa-q-text">What does the <b>EU AI Act</b> mean for your roadmap?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Classify every use case by risk tier at intake, because high-risk uses (hiring, credit) carry heavy obligations and some practices are banned.</p>
+    <ul>
+      <li>Tiers: prohibited, high risk, limited risk (transparency, such as telling users they talk to an AI), minimal risk.</li>
+      <li>Applies to non-EU companies whose systems or outputs are used in the EU.</li>
+      <li>Dates are staged and partly under revision, so check current guidance and involve legal early.</li>
+    </ul>
+    <p><b>Follow-up:</b> "Would you build CV screening?" Only with a full compliance programme; think twice. <b>What they look for:</b> practical awareness, not legal advice.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">18</span><span class="qa-q-text">How do you build a <b>data flywheel</b> for an AI product?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Capture user and reviewer signals, link them to traces, turn them into eval cases and training data, and ship improvements that create more usage and signals.</p>
+    <ul>
+      <li>Signals: thumbs, edits, escalations, reviewer corrections, re-contacts.</li>
+      <li>Guardrails: consent and purpose limitation, label quality checks, feedback bias (only unhappy users rate).</li>
+      <li>Example: invoice reviewer corrections fine-tune a small model that lifts straight-through rate from 85% to 93%.</li>
+    </ul>
+    <p><b>Follow-up:</b> "Sparse feedback?" Sampled human review and implicit signals (copy, accept, rephrase). <b>What they look for:</b> long-term systems thinking.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">19</span><span class="qa-q-text">How do you run a <b>postmortem for an AI incident</b> differently?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Same blameless structure, plus AI-specific questions on versions, eval coverage, guardrails and permissions.</p>
+    <ul>
+      <li>Which prompt, model, index and tool versions? Was this failure type in the eval set? Why did the guardrail miss it? Excess permissions? Shipped without evals?</li>
+      <li>Action items always include new eval cases that reproduce the incident.</li>
+    </ul>
+    <p><b>Follow-up:</b> "Most common root cause?" Unevaluated changes: prompt edits, model upgrades, new data sources. <b>What they look for:</b> learning loops that make the system safer.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">20</span><span class="qa-q-text">How do you keep yourself and your team current in AI <b>without chasing hype</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Filter by "does this change a decision in the next 6 months?" and trust results on your own eval set over announcements.</p>
+    <ul>
+      <li>Evidence ladder: vendor announcement &lt; benchmark &lt; independent evaluation &lt; your own eval set.</li>
+      <li>Habits: fortnightly 30-minute "what changed" session, one-day spikes of new models on your evals, a shared log of tools tried and verdicts.</li>
+    </ul>
+    <p><b>Follow-up:</b> "Something you chose not to adopt?" A framework that added abstraction without improving evals. <b>What they look for:</b> a sustainable learning system.</p>
+  </div></details>
+</div>

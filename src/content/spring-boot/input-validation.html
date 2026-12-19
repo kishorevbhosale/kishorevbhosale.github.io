@@ -38,13 +38,56 @@ redirectFrom:
     <li>Spring applies them to request bodies (JSON), form/query data, path variables and request parameters, and to method calls on any Spring bean.</li>
     <li>Validate DTOs (request objects) at the edge of the system. Entities are also validated by Hibernate ORM before insert/update, but that is a late safety net, not an API error mechanism.</li>
   </ul>
-  <pre>Client-side checks      UX only, never trusted
-       |
-Controller (DTO)        @Valid @RequestBody, @PathVariable @Min(1)      -&gt; 400
-       |
-Service                 @Validated method validation, business rules    -&gt; 409 / 422
-       |
-Database                NOT NULL, UNIQUE, FK, CHECK constraints         -&gt; final guard, 409</pre>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 352" style="--fig-max: 520px" role="img" aria-labelledby="val-layers-t">
+        <title id="val-layers-t">Four validation layers from top to bottom: client-side checks (UX only, can be bypassed), controller DTO validation (400), service method validation and business rules (409 or 422), and database constraints as the final guard (409).</title>
+        <defs>
+          <marker id="val-layers-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <text x="165" y="20" class="f-label">Layer</text>
+          <text x="385" y="20" class="f-label">Fails with</text>
+
+          <rect x="20" y="32" width="290" height="56" rx="10" class="f-box t-info"/>
+          <text x="165" y="56" class="f-title">1 · Client (browser, app)</text>
+          <text x="165" y="76" class="f-sub">UX only, never trusted</text>
+          <line x1="310" y1="60" x2="330" y2="60" class="f-line f-dash"/>
+          <rect x="330" y="32" width="110" height="56" rx="8" class="f-box"/>
+          <text x="385" y="56" class="f-title">none</text>
+          <text x="385" y="76" class="f-sub c-danger">bypassable</text>
+          <line x1="165" y1="88" x2="165" y2="114" class="f-line" marker-end="url(#val-layers-a)"/>
+
+          <rect x="20" y="116" width="290" height="56" rx="10" class="f-box t-tip"/>
+          <text x="165" y="140" class="f-title">2 · Controller DTO</text>
+          <text x="165" y="160" class="f-sub">@Valid @RequestBody, @Min on params</text>
+          <line x1="310" y1="144" x2="330" y2="144" class="f-line f-dash"/>
+          <rect x="330" y="116" width="110" height="56" rx="8" class="f-box t-tip"/>
+          <text x="385" y="140" class="f-title">400</text>
+          <text x="385" y="160" class="f-sub">bad input</text>
+          <line x1="165" y1="172" x2="165" y2="198" class="f-line" marker-end="url(#val-layers-a)"/>
+
+          <rect x="20" y="200" width="290" height="56" rx="10" class="f-box t-violet"/>
+          <text x="165" y="224" class="f-title">3 · Service</text>
+          <text x="165" y="244" class="f-sub">@Validated methods, business rules</text>
+          <line x1="310" y1="228" x2="330" y2="228" class="f-line f-dash"/>
+          <rect x="330" y="200" width="110" height="56" rx="8" class="f-box t-violet"/>
+          <text x="385" y="224" class="f-title">409 / 422</text>
+          <text x="385" y="244" class="f-sub">rule broken</text>
+          <line x1="165" y1="256" x2="165" y2="282" class="f-line" marker-end="url(#val-layers-a)"/>
+
+          <rect x="20" y="284" width="290" height="56" rx="10" class="f-box t-warn"/>
+          <text x="165" y="308" class="f-title">4 · Database</text>
+          <text x="165" y="328" class="f-sub">NOT NULL, UNIQUE, FK, CHECK</text>
+          <line x1="310" y1="312" x2="330" y2="312" class="f-line f-dash"/>
+          <rect x="330" y="284" width="110" height="56" rx="8" class="f-box t-warn"/>
+          <text x="385" y="308" class="f-title">409</text>
+          <text x="385" y="328" class="f-sub">final guard</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Validation happens in layers.</b> Client checks only help the user; anyone can skip them. The controller rejects badly shaped input (400), the service rejects requests that break business rules (409/422), and database constraints catch whatever slips through, including races. Say this in the interview: "format at the edge, rules in the service, guarantees in the database".</figcaption>
+  </figure>
   <div class="note-box"><b>Note:</b> Spring Boot 3 uses Jakarta EE 10 namespaces. Code from Boot 2 with <code>javax.validation.*</code> imports must be migrated to <code>jakarta.validation.*</code>; the annotation names are unchanged.</div>
 </div>
 
@@ -648,6 +691,59 @@ class ValidationConfig {
 
 <div id="cheat-sheet">
   <h2>Cheat sheet: what triggers validation and what it throws</h2>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 426" style="--fig-max: 520px" role="img" aria-labelledby="val-where-t">
+        <title id="val-where-t">Validation happens at two points. First Spring MVC validates the @Valid @RequestBody argument; if it is invalid it throws MethodArgumentNotValidException, which becomes 400. If valid, the controller calls a @Validated service through its proxy; invalid parameters there throw ConstraintViolationException, which is a 500 unless your advice maps it to 400.</title>
+        <defs>
+          <marker id="val-where-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="20" y="10" width="180" height="40" rx="8" class="f-box t-info"/>
+          <text x="110" y="35" class="f-title">HTTP request</text>
+          <line x1="110" y1="50" x2="110" y2="78" class="f-line" marker-end="url(#val-where-a)"/>
+
+          <rect x="20" y="80" width="180" height="80" rx="10" class="f-box t-violet"/>
+          <text x="110" y="106" class="f-title">1 · Spring MVC</text>
+          <text x="110" y="128" class="f-sub">@Valid @RequestBody</text>
+          <text x="110" y="148" class="f-sub">DTO fields checked</text>
+          <line x1="200" y1="120" x2="258" y2="120" class="f-line s-danger" marker-end="url(#val-where-a)"/>
+          <text x="230" y="112" class="f-sub c-danger">invalid</text>
+          <rect x="260" y="80" width="180" height="80" rx="10" class="f-box t-danger"/>
+          <text x="350" y="104" class="f-mono">MethodArgument</text>
+          <text x="350" y="124" class="f-mono">NotValidException</text>
+          <text x="350" y="148" class="f-title">400 Bad Request</text>
+
+          <line x1="110" y1="160" x2="110" y2="190" class="f-line s-tip" marker-end="url(#val-where-a)"/>
+          <text x="122" y="180" text-anchor="start" class="f-sub c-tip">valid</text>
+          <rect x="20" y="192" width="180" height="40" rx="8" class="f-box"/>
+          <text x="110" y="217" class="f-title">Controller method</text>
+          <line x1="110" y1="232" x2="110" y2="260" class="f-line" marker-end="url(#val-where-a)"/>
+
+          <rect x="20" y="262" width="180" height="80" rx="10" class="f-box t-violet"/>
+          <text x="110" y="288" class="f-title">2 · Service proxy</text>
+          <text x="110" y="310" class="f-sub">@Validated on class</text>
+          <text x="110" y="330" class="f-sub">params, return value</text>
+          <line x1="200" y1="302" x2="258" y2="302" class="f-line s-danger" marker-end="url(#val-where-a)"/>
+          <text x="230" y="294" class="f-sub c-danger">invalid</text>
+          <rect x="260" y="262" width="180" height="80" rx="10" class="f-box t-danger"/>
+          <text x="350" y="286" class="f-mono">ConstraintViolation</text>
+          <text x="350" y="306" class="f-mono">Exception</text>
+          <text x="350" y="330" class="f-title">500 unless handled</text>
+
+          <line x1="110" y1="342" x2="110" y2="372" class="f-line s-tip" marker-end="url(#val-where-a)"/>
+          <text x="122" y="362" text-anchor="start" class="f-sub c-tip">valid</text>
+          <rect x="20" y="374" width="180" height="40" rx="8" class="f-box t-tip"/>
+          <text x="110" y="399" class="f-title">Service logic runs</text>
+
+          <line x1="350" y1="342" x2="350" y2="372" class="f-line f-dash" marker-end="url(#val-where-a)"/>
+          <rect x="260" y="374" width="180" height="40" rx="8" class="f-box t-tip"/>
+          <text x="350" y="399">advice maps to 400</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Two checkpoints, two exceptions.</b> Spring MVC validates the request body before your controller runs and throws <code>MethodArgumentNotValidException</code>, which is already a 400. A <code>@Validated</code> service is checked by an AOP proxy on every call and throws <code>ConstraintViolationException</code>, which Spring does <em>not</em> map, so add an <code>@ExceptionHandler</code> for it. (Constraints on <code>@PathVariable</code>/<code>@RequestParam</code> are checked at the first point too and throw <code>HandlerMethodValidationException</code>, also 400.)</figcaption>
+  </figure>
   <table>
     <thead>
       <tr><th>Where the constraint is</th><th>What triggers it</th><th>Exception</th><th>Default status</th></tr>

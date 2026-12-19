@@ -1,0 +1,206 @@
+---
+title: "Kafka Architecture – Brokers, Topics, Partitions, Offsets, KRaft"
+description: "Kafka architecture explained simply: brokers and clusters, topics and partitions, keys and ordering, offsets, records, segments and retention, log compaction, KRaft vs ZooKeeper and why Kafka is fast — with interview questions."
+heading: "Kafka Architecture: Brokers, Topics, Partitions"
+nav: "Architecture"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>Broker</b> = one Kafka server. <b>Cluster</b> = many brokers. <b>Controller</b> = the brain that keeps metadata and elects leaders (KRaft quorum; ZooKeeper was removed in Kafka 4.0).</li>
+    <li><b>Topic</b> = a named stream of records (<code>orders</code>). It is split into <b>partitions</b>, and each partition is an ordered, append-only log.</li>
+    <li><b>Offset</b> = the position of a record inside one partition. It is unique only within that partition.</li>
+    <li><b>Key</b> → <code>hash(key) % partitions</code> → partition. Same key, same partition, so events for that key stay in order.</li>
+    <li>Ordering is guaranteed <b>only within a partition</b>, never across a topic.</li>
+    <li>Partitions are the unit of <b>parallelism</b> (consumers) and <b>scaling</b> (spread across brokers).</li>
+    <li>Each partition has one <b>leader</b> (handles reads and writes) and follower replicas on other brokers.</li>
+    <li>On disk a partition is a folder of <b>segments</b>. Retention deletes whole old segments by time (<code>retention.ms</code>, default 7 days) or size.</li>
+    <li><b>Log compaction</b> keeps only the latest value per key. A tombstone (null value) deletes the key.</li>
+    <li>Kafka is fast because of sequential I/O, the OS page cache, batching, compression and zero-copy.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="cluster">
+  <h2>Brokers, cluster and controller</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/arch-cluster.svg" alt="A KRaft controller quorum manages metadata for three brokers; each broker leads one partition and follows the others; clients talk to partition leaders directly">
+    <figcaption><strong>Leaders are spread across brokers</strong>, so the load is shared. Clients learn who leads what from metadata and then go straight to that broker.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> Think of a library with several buildings (brokers). Each book series (topic) is split into volumes (partitions) stored in different buildings, with photocopies (replicas) in other buildings in case one burns down. The head librarian (controller) keeps the catalogue of which building has the original of each volume.</p>
+  <ul>
+    <li><b>Broker:</b> stores partitions and serves produce and fetch requests. Identified by <code>node.id</code>.</li>
+    <li><b>Controller (KRaft):</b> a small Raft quorum (usually 3 nodes) that stores metadata (topics, partitions, leaders, ISR, configs) in an internal log and elects partition leaders.</li>
+    <li><b>Bootstrap servers:</b> clients connect to any broker, fetch metadata, then talk directly to the leader of each partition they need.</li>
+    <li>Production: at least 3 brokers across 3 availability zones and 3 dedicated controllers.</li>
+  </ul>
+  <div class="note-box"><b>KRaft vs ZooKeeper (know the abstract only):</b> older Kafka stored metadata in an external ZooKeeper cluster. KRaft (Kafka Raft) moved it inside Kafka: one system to run, faster controller failover, and support for millions of partitions. Kafka 4.0 (2025) removed ZooKeeper completely. If asked, say "KRaft is the metadata quorum built into Kafka; ZooKeeper is gone since 4.0".</div>
+</div>
+
+<hr>
+
+<div id="partitions">
+  <h2>Topics, partitions and keys</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/arch-topic-partitions.svg" alt="The orders topic has three partitions; a record with key user-42 is hashed to partition 1 and appended at offset 8">
+    <figcaption><strong>The key decides the partition; the partition decides the order.</strong> All events of user-42 go to P1, in the order they were produced.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Why partitions?</b> One log on one machine cannot scale. Partitions spread data and load across brokers and let many consumers read in parallel.</li>
+    <li><b>Key choice is a design decision:</b> use the entity whose events must stay in order (<code>orderId</code>, <code>accountId</code>, <code>userId</code>).</li>
+    <li><b>Null key:</b> the sticky partitioner spreads records across partitions. Fine when order does not matter (logs, metrics).</li>
+    <li><b>Hot partition:</b> one huge key (a celebrity user, one big tenant) overloads one partition. Fix it by choosing a better key or salting the key.</li>
+  </ul>
+  <pre><code class="language-bash"># create a topic with 6 partitions and 3 replicas
+kafka-topics.sh --bootstrap-server localhost:9092 --create --topic orders \
+  --partitions 6 --replication-factor 3 --config min.insync.replicas=2
+
+kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders
+# Topic: orders  Partition: 0  Leader: 1  Replicas: 1,2,3  Isr: 1,2,3 ...
+
+# produce with keys, consume from the beginning showing keys
+kafka-console-producer.sh --bootstrap-server localhost:9092 --topic orders \
+  --property parse.key=true --property key.separator=:
+kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders \
+  --from-beginning --property print.key=true --property print.partition=true</code></pre>
+  <div class="warn-box"><b>Pitfall:</b> You can increase partitions later but never decrease them. Increasing changes <code>hash(key) % N</code>, so existing keys may move to a different partition and lose their ordering relative to old events. Pick a good count up front (see <a href="/kafka/performance-and-scaling/#partition-count">sizing</a>).</div>
+</div>
+
+<hr>
+
+<div id="record">
+  <h2>What is inside a record</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/arch-record.svg" alt="A Kafka record has key, value, headers, timestamp and an offset assigned by the broker">
+    <figcaption><strong>Kafka only sees bytes.</strong> Serialization (JSON, Avro, Protobuf) is the client's job; the schema lives in Schema Registry.</figcaption>
+  </figure>
+  <ul>
+    <li>Default max message size is about <b>1 MB</b> (<code>message.max.bytes</code>). For big payloads (PDFs, images), store them in S3 and send a pointer (claim-check pattern).</li>
+    <li>Use <b>headers</b> for trace IDs, event type and source. Consumers can route or filter without parsing the value.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="storage">
+  <h2>How data is stored: segments and retention</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/arch-segments.svg" alt="A partition is a folder of segment files with index files; retention deletes the oldest segments; new writes go to the active segment">
+    <figcaption><strong>Append-only files and whole-segment deletes</strong> make Kafka's disk access almost purely sequential.</figcaption>
+  </figure>
+  <table>
+    <thead><tr><th>Setting</th><th>Default</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>retention.ms</code></td><td>7 days</td><td>Delete segments older than this</td></tr>
+      <tr><td><code>retention.bytes</code></td><td>-1 (unlimited)</td><td>Cap size per partition</td></tr>
+      <tr><td><code>segment.bytes</code></td><td>1 GB</td><td>Roll to a new segment at this size</td></tr>
+      <tr><td><code>cleanup.policy</code></td><td><code>delete</code></td><td><code>delete</code>, <code>compact</code>, or both</td></tr>
+    </tbody>
+  </table>
+  <p><b>Why is Kafka fast?</b> (a favourite interview question)</p>
+  <ol>
+    <li><b>Sequential I/O:</b> appends only; no random writes.</li>
+    <li><b>OS page cache:</b> recent data is read from memory; Kafka does not keep its own heap cache.</li>
+    <li><b>Batching and compression:</b> producers send batches; brokers store them compressed.</li>
+    <li><b>Zero-copy:</b> brokers send bytes from the page cache straight to the network socket (<code>sendfile</code>) without copying them into the JVM.</li>
+    <li><b>Partitioning:</b> work is spread over many brokers and disks.</li>
+  </ol>
+  <div class="note-box"><b>Tiered storage (abstract):</b> since Kafka 3.9, old segments can move to object storage (S3) while recent data stays on local disk. This makes months of retention affordable. Managed services (Confluent, MSK) offer the same.</div>
+</div>
+
+<hr>
+
+<div id="compaction">
+  <h2>Log compaction</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/arch-compaction.svg" alt="Before compaction several values exist per key; after compaction only the latest per key remains; a null value is a tombstone">
+    <figcaption><strong>Compaction turns a topic into a "latest value per key" table</strong> while keeping original offsets.</figcaption>
+  </figure>
+  <ul>
+    <li>Use it for state: customer profile, product price, config, Kafka Streams changelogs, and <code>__consumer_offsets</code>.</li>
+    <li>A <b>tombstone</b> (key with null value) deletes the key after <code>delete.retention.ms</code>.</li>
+    <li>A new consumer reading a compacted topic from offset 0 rebuilds the full current state, which makes it a good way to bootstrap caches.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="internal-topics">
+  <h2>Internal topics you should recognise</h2>
+  <ul>
+    <li><code>__consumer_offsets</code>: committed offsets of every consumer group (compacted).</li>
+    <li><code>__transaction_state</code>: transaction coordinator state.</li>
+    <li><code>__cluster_metadata</code>: the KRaft metadata log.</li>
+    <li><code>connect-configs</code>, <code>connect-offsets</code>, <code>connect-status</code>: Kafka Connect state.</li>
+    <li><code>_schemas</code>: Schema Registry storage.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">Explain <b>broker, topic, partition and offset</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a broker is a Kafka server; a topic is a named stream; a partition is an ordered log that is a slice of the topic; an offset is a record's position inside a partition.</p>
+    <ul><li>Example: topic <code>orders</code> with 6 partitions on 3 brokers; "P2 offset 1042" identifies one record.</li></ul>
+    <p><b>What they look for:</b> offsets are per partition, not per topic.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Does Kafka guarantee <b>ordering</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> only within a partition. To order all events of an entity, use its ID as the key.</p>
+    <ul><li>Also need: idempotent producer (default) so retries do not reorder, and one consumer thread per partition (or a per-key thread pool).</li><li>Global order across a topic needs one partition, which means no parallelism.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What happens to a message after it is consumed?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> nothing; it stays until retention (time or size) or compaction removes it. The consumer only moves its offset.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">What is the role of the <b>key</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> it chooses the partition (<code>murmur2(key) % N</code>), which gives per-key ordering, and it is the identity used by compaction.</p>
+    <ul><li>Null key → sticky partitioning for an even spread.</li></ul>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Why is Kafka so <b>fast</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> sequential appends, OS page cache, batching plus compression, zero-copy network transfer, and partition-level parallelism.</p>
+    <p><b>Follow-up:</b> What is zero-copy? (The kernel sends file bytes to the socket directly, skipping the JVM user-space copy.)</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">What is <b>log compaction</b> and when do you use it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a cleanup policy that keeps only the latest record per key, so the topic becomes a snapshot of current state.</p>
+    <ul><li>Uses: changelogs, profiles, config, <code>__consumer_offsets</code>. Delete a key with a tombstone.</li><li>Not for event history where every event matters (payments).</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">Can you <b>reduce</b> the number of partitions? What about increasing?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> you cannot reduce; increasing is allowed but remaps keys, which breaks ordering for existing keys.</p>
+    <ul><li>To "reduce", create a new topic and migrate producers and consumers.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">What is <b>KRaft</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Kafka's built-in Raft-based metadata quorum that replaced ZooKeeper (ZooKeeper was removed in 4.0).</p>
+    <ul><li>Benefits: one system to operate, faster failover, far more partitions per cluster.</li></ul>
+  </div></details>
+
+  <h3>Senior / Staff</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">You need to send 20 MB documents through Kafka. How?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> don't; store the file in object storage and send a small event with the pointer (claim-check pattern).</p>
+    <ul><li>Large messages hurt broker memory, replication and consumer latency.</li><li>If you must, raise <code>message.max.bytes</code>, <code>max.request.size</code> and <code>fetch.max.bytes</code> together, and compress.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">One partition gets 60% of the traffic. Why, and what do you do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a skewed key (hot key); fix the key design.</p>
+    <ul><li>Options: a more granular key (<code>tenantId:orderId</code>), salting a hot key (<code>key#0..7</code>) if per-key order is not needed, or a dedicated topic for the giant tenant.</li><li>Check with per-partition bytes-in metrics.</li></ul>
+    <p><b>What they look for:</b> understanding that ordering and balance trade off against each other.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">Design topic naming and ownership for 40 teams.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a naming convention plus an owner, schema and SLA for every topic, created through a self-service pipeline (GitOps), not by hand.</p>
+    <ul><li>Name: <code>&lt;domain&gt;.&lt;entity&gt;.&lt;event&gt;.v1</code> (e.g. <code>payments.card.authorized.v1</code>).</li><li>Metadata: owner, PII flag, retention, partitions, compatibility mode, consumers.</li><li>Guardrails: quotas per client, ACLs per team, disable auto topic creation.</li></ul>
+  </div></details>
+</div>

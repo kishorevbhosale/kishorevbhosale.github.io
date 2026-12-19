@@ -1,0 +1,319 @@
+---
+title: "Kubernetes Workloads – Pods, Deployments, StatefulSets, DaemonSets, Jobs, Probes"
+description: "Kubernetes workloads explained simply: pods, sidecars and init containers, pod lifecycle, ReplicaSet, Deployment rolling updates and rollback, StatefulSet, DaemonSet, Job, CronJob, liveness/readiness/startup probes, graceful shutdown and a production Deployment YAML, with interview questions."
+heading: "Kubernetes Workloads: Pods to CronJobs"
+nav: "K8s Workloads"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>Pod</b> = smallest deployable unit: one or more containers sharing one IP, localhost and volumes. Pods are <b>disposable</b>; never create bare pods in production.</li>
+    <li><b>ReplicaSet</b> keeps N identical pods running. <b>Deployment</b> manages ReplicaSets to give rolling updates and rollback. You almost always use Deployments.</li>
+    <li>Rolling update knobs: <code>maxSurge</code> (extra pods allowed) and <code>maxUnavailable</code> (pods allowed down). Rollback: <code>kubectl rollout undo</code>.</li>
+    <li><b>StatefulSet</b>: stable names (<code>db-0</code>, <code>db-1</code>), stable storage per pod, ordered start. For databases, Kafka, ZooKeeper.</li>
+    <li><b>DaemonSet</b>: one pod on every node (log agents, monitoring, CNI). <b>Job</b>: run to completion. <b>CronJob</b>: Job on a schedule.</li>
+    <li>Probes: <b>startup</b> (has it finished starting?), <b>readiness</b> (send traffic? failure removes it from the Service), <b>liveness</b> (is it stuck? failure restarts it).</li>
+    <li><b>Init containers</b> run before the app (wait for DB, run migrations). <b>Sidecars</b> run alongside (proxy, log shipper).</li>
+    <li>Graceful shutdown: pod removed from endpoints + <code>preStop</code> + SIGTERM → app drains → SIGKILL after <code>terminationGracePeriodSeconds</code> (30 s default).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="pods">
+  <h2>Pods</h2>
+  <p><b>One line:</b> a pod is a wrapper around one or more containers that always run together on the same node and share a network identity and storage.</p>
+  <img src="/images/devops/k8s-pod.svg" class="img-narrow" alt="A pod with a file puller container and a web server container sharing a volume">
+  <p><small>Image: <a href="https://kubernetes.io/docs/concepts/workloads/pods/" rel="noopener">kubernetes.io</a>, CC BY 4.0.</small></p>
+  <ul>
+    <li>Containers in a pod share: <b>one IP address</b> (they talk over <code>localhost</code>), <b>volumes</b>, and the pod's lifecycle.</li>
+    <li>Most pods have <b>one main container</b>. Add more only when they must be tightly coupled (like the file puller and web server above).</li>
+    <li>Pods are <b>ephemeral</b>: when a pod dies, a new one with a new name and IP replaces it. That is why you use controllers (Deployment) and Services.</li>
+  </ul>
+  <h3>Multi-container patterns</h3>
+  <table>
+    <thead><tr><th>Pattern</th><th>What it does</th><th>Example</th></tr></thead>
+    <tbody>
+      <tr><td><b>Init container</b></td><td>Runs to completion <i>before</i> app containers start, in order</td><td>Wait for the database, run DB migrations, download config</td></tr>
+      <tr><td><b>Sidecar</b></td><td>Runs <i>alongside</i> the app for its whole life</td><td>Envoy/Istio proxy, Fluent Bit log shipper, Vault agent</td></tr>
+      <tr><td><b>Ambassador</b></td><td>Proxy for outbound connections</td><td>Local proxy to a sharded database</td></tr>
+      <tr><td><b>Adapter</b></td><td>Converts the app's output to a standard format</td><td>Exporter that turns app stats into Prometheus metrics</td></tr>
+    </tbody>
+  </table>
+  <p>Since Kubernetes 1.29, <b>native sidecars</b> are declared as init containers with <code>restartPolicy: Always</code>: they start before the app and stop after it, which fixes old problems like Jobs that never finished because the proxy sidecar kept running.</p>
+</div>
+
+<hr>
+
+<div id="pod-lifecycle">
+  <h2>Pod lifecycle</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Pod phases and common statuses</div>
+    <pre>   Pending ──────────► Running ──────────► Succeeded   (all containers exited 0: Jobs)
+   (not scheduled yet,    (at least one       Failed      (a container exited non-zero, no restart)
+    or pulling images)     container running)  Unknown     (node lost contact)
+
+   Statuses you will see in kubectl get pods (reasons, not phases):
+   ContainerCreating  ImagePullBackOff  CrashLoopBackOff  OOMKilled  Error  Completed  Terminating</pre>
+  </div>
+  <ul>
+    <li><b>restartPolicy:</b> <code>Always</code> (default, Deployments), <code>OnFailure</code> (Jobs), <code>Never</code>.</li>
+    <li><b>CrashLoopBackOff</b> = the container keeps crashing, and kubelet waits longer each time before restarting (10 s, 20 s, 40 s… up to 5 minutes). See <a href="/devops/kubernetes-troubleshooting/">Troubleshooting</a>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="deployments">
+  <h2>ReplicaSets and Deployments</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Deployment owns ReplicaSets, ReplicaSets own Pods</div>
+    <pre>   Deployment "orders"  (image: orders:1.5, replicas: 3)
+     ├── ReplicaSet orders-7d9f  (image 1.5)  replicas 3  ──► pod  pod  pod
+     └── ReplicaSet orders-5c4b  (image 1.4)  replicas 0      (kept for rollback)</pre>
+  </div>
+  <ul>
+    <li><b>ReplicaSet:</b> "always keep 3 pods with label <code>app=orders</code>". You rarely create one directly.</li>
+    <li><b>Deployment:</b> on every change to the pod template (new image, new env var), it creates a new ReplicaSet and gradually moves pods from the old one to the new one.</li>
+    <li>Old ReplicaSets are kept (default 10, <code>revisionHistoryLimit</code>) so you can roll back.</li>
+  </ul>
+  <h3>Rolling update</h3>
+  <pre><code class="language-yaml">spec:
+  replicas: 4
+  strategy:
+    type: RollingUpdate          # or Recreate (kill all, then start new: downtime)
+    rollingUpdate:
+      maxSurge: 25%              # up to 1 extra pod during the update (4 + 1 = 5)
+      maxUnavailable: 0          # never drop below 4 ready pods (safest)
+  minReadySeconds: 10            # a new pod must stay ready 10 s before it counts</code></pre>
+  <div class="diagram-box">
+    <div class="diagram-label">maxSurge 1, maxUnavailable 0, replicas 4</div>
+    <pre>   step 0:  v1 v1 v1 v1
+   step 1:  v1 v1 v1 v1 [v2 starting]    surge: 5 pods, wait for v2 READY
+   step 2:  v1 v1 v1 v2                  one v1 terminated
+   step 3:  v1 v1 v2 v2 ...   until  v2 v2 v2 v2
+   A v2 pod never becomes Ready? The rollout stops here and v1 keeps serving. Safe.</pre>
+  </div>
+  <pre><code class="language-bash">kubectl set image deploy/orders orders=repo/orders:1.5   # or change YAML and apply
+kubectl rollout status deploy/orders                     # watch progress (CI uses this)
+kubectl rollout history deploy/orders                    # revisions
+kubectl rollout undo deploy/orders                       # back to the previous revision
+kubectl rollout undo deploy/orders --to-revision=3
+kubectl rollout restart deploy/orders                    # restart all pods (e.g. pick up a new Secret)
+kubectl rollout pause|resume deploy/orders</code></pre>
+  <div class="tip-box"><b>Key insight:</b> readiness probes are what make rolling updates safe. Without one, Kubernetes treats a pod as ready the moment its container starts, kills old pods, and users hit a Java app that is still warming up.</div>
+</div>
+
+<hr>
+
+<div id="statefulsets">
+  <h2>StatefulSets</h2>
+  <p><b>One line:</b> like a Deployment, but each pod has a <b>stable identity</b>: a fixed name, a fixed DNS name and its own persistent disk that follows it.</p>
+  <table>
+    <thead><tr><th></th><th>Deployment</th><th>StatefulSet</th></tr></thead>
+    <tbody>
+      <tr><td>Pod names</td><td>Random: <code>orders-7d9f-x2k4p</code></td><td>Ordered: <code>kafka-0</code>, <code>kafka-1</code>, <code>kafka-2</code></td></tr>
+      <tr><td>Storage</td><td>Shared or none</td><td>One PVC per pod (<code>volumeClaimTemplates</code>); re-attached after restart</td></tr>
+      <tr><td>DNS</td><td>Through the Service only</td><td>Per pod: <code>kafka-0.kafka.prod.svc.cluster.local</code> (needs a headless Service)</td></tr>
+      <tr><td>Start/stop order</td><td>Any order, in parallel</td><td>0, 1, 2 in order; scale down in reverse</td></tr>
+      <tr><td>Use for</td><td>Stateless APIs and web apps</td><td>Databases, Kafka, ZooKeeper, Elasticsearch, Redis clusters</td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Production reality:</b> running databases on Kubernetes is possible (with operators like CloudNativePG or Strimzi for Kafka) but needs expertise in backups, failover and upgrades. Most teams use managed databases (RDS, Cloud SQL) and keep Kubernetes for stateless services.</div>
+</div>
+
+<hr>
+
+<div id="daemonsets-jobs">
+  <h2>DaemonSets, Jobs and CronJobs</h2>
+  <table>
+    <thead><tr><th>Workload</th><th>Runs</th><th>Typical use</th></tr></thead>
+    <tbody>
+      <tr><td><b>DaemonSet</b></td><td>One pod per node (or per selected node); new nodes get one automatically</td><td>Fluent Bit, Datadog/Prometheus node exporter, CNI and CSI drivers, kube-proxy</td></tr>
+      <tr><td><b>Job</b></td><td>Pods until a number of them complete successfully</td><td>DB migration, batch report, data import</td></tr>
+      <tr><td><b>CronJob</b></td><td>Creates a Job on a cron schedule</td><td>Nightly backup, cleanup, scheduled emails</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-yaml">apiVersion: batch/v1
+kind: CronJob
+metadata: { name: nightly-report }
+spec:
+  schedule: "30 2 * * *"            # 02:30 every day (cluster time zone, or set timeZone)
+  concurrencyPolicy: Forbid         # don't start if yesterday's run is still going
+  successfulJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 3               # retries before marking the Job failed
+      activeDeadlineSeconds: 3600   # kill if it runs longer than 1 hour
+      ttlSecondsAfterFinished: 86400
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: report
+              image: repo/report:2.1
+              args: ["--date=yesterday"]</code></pre>
+  <p>Make Jobs <b>idempotent</b>: a retry or a duplicate run (it can happen) must not double-charge customers or send emails twice.</p>
+</div>
+
+<hr>
+
+<div id="probes">
+  <h2>Health checks: startup, readiness, liveness</h2>
+  <table>
+    <thead><tr><th>Probe</th><th>Question</th><th>On failure</th><th>Typical check</th></tr></thead>
+    <tbody>
+      <tr><td><b>startupProbe</b></td><td>Has the app finished starting?</td><td>Keeps checking; liveness and readiness wait. If it never succeeds, restart.</td><td>Slow-starting apps (big Java apps)</td></tr>
+      <tr><td><b>readinessProbe</b></td><td>Can it serve traffic right now?</td><td>Removed from Service endpoints (no restart)</td><td><code>/actuator/health/readiness</code>: app warmed up, can reach critical dependencies</td></tr>
+      <tr><td><b>livenessProbe</b></td><td>Is it alive or stuck?</td><td>Container is <b>restarted</b></td><td><code>/actuator/health/liveness</code>: process responsive (no dependency checks)</td></tr>
+    </tbody>
+  </table>
+  <p>Probe types: <code>httpGet</code>, <code>tcpSocket</code>, <code>exec</code> (run a command), <code>grpc</code>. Tunables: <code>initialDelaySeconds</code>, <code>periodSeconds</code>, <code>timeoutSeconds</code>, <code>failureThreshold</code>.</p>
+  <div class="warn-box"><b>Classic outage:</b> the liveness probe checks the database. The database has a 30-second blip, every pod fails liveness, Kubernetes restarts <i>all</i> of them at once, and a small blip becomes a full outage with a thundering herd on restart. <b>Liveness checks only the process itself; dependency checks belong in readiness, if anywhere.</b></div>
+</div>
+
+<hr>
+
+<div id="graceful-shutdown">
+  <h2>Graceful shutdown</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">What happens when a pod is deleted (rollout, scale-down, node drain)</div>
+    <pre>   t=0   pod marked Terminating
+         ├── in parallel: removed from EndpointSlices ──► kube-proxy / ingress stop sending new traffic
+         │                (takes a few seconds to reach every node!)
+         └── preStop hook runs  (e.g. sleep 10: wait for routing to update)
+   t=10  SIGTERM sent to the container ──► app stops accepting, finishes in-flight requests
+   t=30  terminationGracePeriodSeconds reached ──► SIGKILL (forced)</pre>
+  </div>
+  <pre><code class="language-yaml">spec:
+  terminationGracePeriodSeconds: 45
+  containers:
+    - name: orders
+      lifecycle:
+        preStop:
+          exec: { command: ["sh", "-c", "sleep 10"] }   # or the native 'sleep' action</code></pre>
+  <p>Without the <code>preStop</code> delay, the app can shut down before every node has stopped routing to it, and users see a burst of 502 errors on every deployment. In Spring Boot, also set <code>server.shutdown=graceful</code>.</p>
+</div>
+
+<hr>
+
+<div id="production-deployment">
+  <h2>A production-ready Deployment</h2>
+  <pre><code class="language-yaml">apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+  namespace: prod
+  labels: { app: orders }
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector: { matchLabels: { app: orders } }
+  strategy:
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  template:
+    metadata:
+      labels: { app: orders, version: "1.4.2" }
+    spec:
+      serviceAccountName: orders              # its own identity (IRSA / Workload Identity)
+      terminationGracePeriodSeconds: 45
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, fsGroup: 10001 }
+      topologySpreadConstraints:              # spread replicas across zones
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: { matchLabels: { app: orders } }
+      containers:
+        - name: orders
+          image: 123456789012.dkr.ecr.ap-south-1.amazonaws.com/orders:1.4.2
+          ports: [{ name: http, containerPort: 8080 }]
+          envFrom:
+            - configMapRef: { name: orders-config }
+            - secretRef:    { name: orders-secrets }
+          resources:
+            requests: { cpu: 250m, memory: 512Mi }
+            limits:   { memory: 512Mi }        # memory limit = request; no CPU limit (see scheduling page)
+          startupProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 5
+            failureThreshold: 30               # up to 150 s to start
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop: { exec: { command: ["sh", "-c", "sleep 10"] } }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }</code></pre>
+  <p>Pair it with a Service, an Ingress, an HPA and a PodDisruptionBudget (covered in the next pages).</p>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is a <b>pod</b>? Why not just run containers?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the smallest unit Kubernetes schedules: one or more containers that share network and storage and are always placed together. It lets tightly coupled helpers (sidecars) share localhost and files with the main app.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text"><b>Deployment vs ReplicaSet</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a ReplicaSet keeps a number of identical pods running; a Deployment manages ReplicaSets to provide rolling updates, rollout history and rollback.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text"><b>Deployment vs StatefulSet</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Deployments are for interchangeable stateless pods; StatefulSets give each pod a stable name, DNS and its own persistent volume, with ordered startup, for stateful systems like databases and Kafka.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">What is a <b>DaemonSet</b>? Give an example.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> it runs one copy of a pod on every (or every selected) node, for example a log collector like Fluent Bit or a node monitoring agent.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text"><b>Liveness vs readiness vs startup</b> probes?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> startup waits for the app to boot; readiness decides whether the pod receives traffic (failure removes it from the Service); liveness decides whether the container is stuck (failure restarts it).</p>
+    <p><b>What they look for:</b> no dependency checks in liveness.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">How does a <b>rolling update</b> work, and what do maxSurge and maxUnavailable do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the Deployment creates a new ReplicaSet and shifts pods gradually; maxSurge limits how many extra pods can exist, maxUnavailable limits how many can be not-ready during the update. New pods must pass readiness before old ones are removed.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">How do you <b>roll back</b> a bad deployment?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> <code>kubectl rollout undo deploy/x</code> (or <code>--to-revision</code>), <code>helm rollback</code>, or in GitOps, revert the commit so Argo CD syncs the old version. In GitOps, avoid kubectl changes because Argo CD will undo them.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">What are <b>init containers</b> used for?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> setup steps that must finish before the app starts: waiting for a dependency, running migrations, fetching config or setting file permissions. They run in order, each to completion.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Users see <b>502 errors during every deployment</b>. Why, and how do you fix it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> pods are killed before traffic stops reaching them, or new pods get traffic before they are ready.</p>
+    <ul><li>Add a readiness probe so new pods only get traffic when ready.</li><li>Add a preStop sleep (5–15 s) so endpoint removal propagates before SIGTERM.</li><li>Handle SIGTERM gracefully in the app (exec-form ENTRYPOINT, graceful shutdown), and set <code>maxUnavailable: 0</code>.</li><li>Check load balancer deregistration delay (AWS target group) is aligned.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">A rollout is <b>stuck</b>: half the pods are new, half old. What do you check?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the new pods are not becoming Ready: check <code>kubectl rollout status</code>, <code>kubectl get pods</code>, <code>describe</code> and logs of the new pods (failing readiness, CrashLoopBackOff, image pull, Pending due to no capacity or quota).</p>
+    <p>The Deployment marks it failed after <code>progressDeadlineSeconds</code> (600 s default); the old version keeps serving, so roll back or fix forward.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">Where should <b>database migrations</b> run in Kubernetes?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> as a separate Job (a Helm pre-upgrade hook or an Argo CD PreSync hook) that runs once before the rollout, not inside every replica's startup, which causes races and lock contention. Migrations must be backward compatible with the running version.</p>
+  </div></details>
+
+  <h3>Staff</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text">Would you run <b>Postgres or Kafka on Kubernetes</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> by default, use managed services (RDS, Cloud SQL, MSK) because backups, failover and upgrades are the hard part. Run them on Kubernetes with a mature operator (CloudNativePG, Strimzi) when you need portability, on-premise deployment or cost control, and the team has the skills to operate them.</p>
+  </div></details>
+</div>

@@ -1,0 +1,240 @@
+---
+title: "Kubernetes Scheduling & Autoscaling – Requests, Limits, QoS, Affinity, Taints, HPA, Karpenter"
+description: "Kubernetes resources and scaling explained simply: requests vs limits, CPU throttling and OOMKilled, QoS classes, quotas, node affinity, anti-affinity, topology spread, taints and tolerations, PodDisruptionBudgets, HPA, VPA, KEDA, Cluster Autoscaler and Karpenter, with interview questions."
+heading: "Kubernetes Scheduling and Autoscaling"
+nav: "K8s Scheduling & Scaling"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>Requests</b> = what the scheduler reserves for a pod (used for placement). <b>Limits</b> = the maximum it may use at runtime.</li>
+    <li>Over the CPU limit → <b>throttled</b> (slow, not killed). Over the memory limit → <b>OOMKilled</b> (exit 137).</li>
+    <li>QoS classes: <b>Guaranteed</b> (requests = limits for CPU and memory), <b>Burstable</b> (some requests), <b>BestEffort</b> (none; evicted first).</li>
+    <li>Common practice: always set requests; set memory limit = memory request; many teams skip CPU limits to avoid throttling.</li>
+    <li>Placement controls: <b>nodeSelector</b> / <b>node affinity</b> (which nodes), <b>pod anti-affinity</b> / <b>topology spread</b> (spread replicas across nodes and zones), <b>taints + tolerations</b> (keep pods <i>off</i> nodes unless they tolerate it).</li>
+    <li><b>PodDisruptionBudget</b> limits how many pods voluntary disruptions (drains, upgrades) can take down at once.</li>
+    <li>Autoscaling layers: <b>HPA</b> (more pods), <b>VPA</b> (bigger pods), <b>KEDA</b> (scale on events like queue length, to zero), <b>Cluster Autoscaler / Karpenter</b> (more nodes).</li>
+    <li>HPA formula: <code>desired = ceil(current × currentMetric / target)</code>. 4 pods at 90% CPU with a 60% target → 6 pods.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="requests-limits">
+  <h2>Requests and limits</h2>
+  <pre><code class="language-yaml">resources:
+  requests:
+    cpu: 250m          # 0.25 CPU core reserved (1000m = 1 core)
+    memory: 512Mi      # reserved memory
+  limits:
+    cpu: "1"           # may burst to 1 core, then throttled
+    memory: 512Mi      # hard cap: exceed it and the container is OOMKilled</code></pre>
+  <div class="diagram-box">
+    <div class="diagram-label">What happens at each level</div>
+    <pre>   memory usage ──────────────────────────────────────────────────►
+   0 ─────────── request 512Mi ─────────── limit 512Mi ── OOMKilled (exit 137)
+                 (scheduler reserved this)
+
+   cpu usage ─────────────────────────────────────────────────────►
+   0 ─────────── request 250m ──── bursting if node is idle ──── limit 1 ── THROTTLED (slower, alive)</pre>
+  </div>
+  <table>
+    <thead><tr><th></th><th>CPU</th><th>Memory</th></tr></thead>
+    <tbody>
+      <tr><td>Type of resource</td><td>Compressible: can be shared and slowed</td><td>Incompressible: cannot be taken back</td></tr>
+      <tr><td>Exceeding the limit</td><td>Throttled (latency goes up)</td><td>Container killed (OOMKilled)</td></tr>
+      <tr><td>Node under pressure</td><td>Shared by request ratio</td><td>Kubelet evicts pods (BestEffort first)</td></tr>
+    </tbody>
+  </table>
+  <h3>QoS classes</h3>
+  <table>
+    <thead><tr><th>Class</th><th>Rule</th><th>Eviction order under node pressure</th></tr></thead>
+    <tbody>
+      <tr><td><b>Guaranteed</b></td><td>Every container has CPU and memory requests equal to limits</td><td>Last</td></tr>
+      <tr><td><b>Burstable</b></td><td>At least one request or limit set, but not Guaranteed</td><td>Middle (those using most above their request go first)</td></tr>
+      <tr><td><b>BestEffort</b></td><td>No requests or limits at all</td><td>First</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Practical defaults:</b> set requests from real usage (around p95 from Prometheus, or VPA recommendations); set memory limit = memory request so memory behaviour is predictable; skip CPU limits for latency-sensitive services, or set them generously, because CPU throttling causes mysterious latency spikes. For Java, set <code>-XX:MaxRAMPercentage=75</code> so the heap fits inside the memory limit.</div>
+  <h3>Namespace guardrails</h3>
+  <ul>
+    <li><b>ResourceQuota:</b> caps a namespace's total, for example 40 CPU, 80 Gi memory, 50 pods, 10 LoadBalancers.</li>
+    <li><b>LimitRange:</b> default requests/limits for containers that do not set them, plus min/max per container.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="placement">
+  <h2>Controlling where pods run</h2>
+  <table>
+    <thead><tr><th>Tool</th><th>Question it answers</th><th>Example</th></tr></thead>
+    <tbody>
+      <tr><td><b>nodeSelector</b></td><td>Run only on nodes with this label</td><td><code>nodeSelector: { node-type: gpu }</code></td></tr>
+      <tr><td><b>Node affinity</b></td><td>Same, with rules (required or preferred, In/NotIn)</td><td>Prefer spot nodes, require amd64</td></tr>
+      <tr><td><b>Pod affinity</b></td><td>Run <i>near</i> certain pods</td><td>Put the cache in the same zone as the API</td></tr>
+      <tr><td><b>Pod anti-affinity</b></td><td>Run <i>away</i> from certain pods</td><td>Never two replicas of orders on one node</td></tr>
+      <tr><td><b>Topology spread</b></td><td>Spread evenly across zones or nodes</td><td>3 replicas → one per zone</td></tr>
+      <tr><td><b>Taints / tolerations</b></td><td>Keep pods <i>off</i> a node unless they tolerate the taint</td><td>GPU nodes only for ML pods</td></tr>
+      <tr><td><b>PriorityClass</b></td><td>Who wins when the cluster is full</td><td>Payments can preempt batch jobs</td></tr>
+    </tbody>
+  </table>
+  <h3>Taints and tolerations</h3>
+  <div class="diagram-box">
+    <div class="diagram-label">A taint repels; a toleration lets a pod ignore the taint</div>
+    <pre>   kubectl taint nodes gpu-node-1 gpu=true:NoSchedule
+
+   gpu-node-1  [taint gpu=true:NoSchedule]
+       ▲                   ✗ normal pod (no toleration): scheduler skips this node
+       └──── ML pod with  tolerations: [{key: gpu, value: "true", effect: NoSchedule}]  ✓ allowed
+
+   Effects:  NoSchedule (no new pods)  PreferNoSchedule (avoid)  NoExecute (evict running pods too)</pre>
+  </div>
+  <p>A toleration only <i>allows</i> a pod on the tainted node; it does not <i>force</i> it there. To dedicate nodes, combine a <b>taint</b> (keep others off) with <b>node affinity</b> (pull these pods on).</p>
+  <h3>High availability across zones</h3>
+  <pre><code class="language-yaml">topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone       # spread across zones
+    whenUnsatisfiable: DoNotSchedule
+    labelSelector: { matchLabels: { app: orders } }
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname            # and across nodes
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector: { matchLabels: { app: orders } }</code></pre>
+</div>
+
+<hr>
+
+<div id="disruptions">
+  <h2>Disruptions, drains and PodDisruptionBudgets</h2>
+  <ul>
+    <li><b>Involuntary disruptions:</b> node crash, kernel panic, zone outage, OOM. You survive these with replicas spread across nodes and zones.</li>
+    <li><b>Voluntary disruptions:</b> <code>kubectl drain</code> for upgrades, autoscaler scale-down, spot reclaim notices handled as drains. These respect PDBs.</li>
+  </ul>
+  <pre><code class="language-yaml">apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: orders-pdb, namespace: prod }
+spec:
+  minAvailable: 2            # or maxUnavailable: 1
+  selector: { matchLabels: { app: orders } }</code></pre>
+  <pre><code class="language-bash">kubectl cordon node-1                       # no new pods on node-1
+kubectl drain node-1 --ignore-daemonsets --delete-emptydir-data   # evict pods, respecting PDBs
+kubectl uncordon node-1                     # back in service</code></pre>
+  <div class="warn-box"><b>Common mistake:</b> a PDB with <code>minAvailable: 1</code> on a Deployment with 1 replica, or <code>maxUnavailable: 0</code>. No pod can ever be evicted, so node drains hang forever and cluster upgrades get stuck. Run at least 2 replicas for anything with a PDB.</div>
+</div>
+
+<hr>
+
+<div id="autoscaling">
+  <h2>Autoscaling: four layers</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Who scales what</div>
+    <pre>   traffic ▲
+           │   HPA          adds pods       (CPU, memory, requests/sec, custom metrics)
+           │   KEDA         adds pods       (Kafka lag, SQS depth, cron; can scale to ZERO)
+           │   VPA          resizes pods    (recommends or sets requests)
+           │   Cluster Autoscaler / Karpenter adds NODES when pods are Pending for lack of room
+           ▼
+   HPA wants 10 pods ─► only room for 7 ─► 3 Pending ─► Karpenter launches a node (~60 s) ─► scheduled</pre>
+  </div>
+  <h3>Horizontal Pod Autoscaler (HPA)</h3>
+  <pre><code class="language-yaml">apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: orders, namespace: prod }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: orders }
+  minReplicas: 3
+  maxReplicas: 30
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 60 } }  # % of REQUEST
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300      # wait 5 min before scaling down (no flapping)</code></pre>
+  <ul class="key-points">
+    <li>Needs <b>metrics-server</b> for CPU/memory, or Prometheus Adapter / KEDA for custom metrics.</li>
+    <li>Utilization is a percentage of the <b>request</b>. No CPU request = the HPA cannot work.</li>
+    <li>Formula: <code>desired = ceil(currentReplicas × currentValue / targetValue)</code>, checked about every 15 seconds.</li>
+    <li>CPU is a poor signal for I/O-bound apps. Scale on requests per second, latency or queue depth instead.</li>
+  </ul>
+  <h3>VPA, KEDA, Cluster Autoscaler, Karpenter</h3>
+  <table>
+    <thead><tr><th>Tool</th><th>Does</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td><b>VPA</b></td><td>Recommends or applies better CPU/memory requests</td><td>Use "recommendation only" mode for right-sizing. Do not combine with an HPA on the same CPU/memory metric.</td></tr>
+      <tr><td><b>KEDA</b></td><td>Event-driven scaling (Kafka lag, SQS, RabbitMQ, Prometheus, cron), including to zero</td><td>Great for queue workers</td></tr>
+      <tr><td><b>Cluster Autoscaler</b></td><td>Adds/removes nodes in predefined node groups (ASGs, MIGs)</td><td>Works everywhere; GKE has it built in</td></tr>
+      <tr><td><b>Karpenter</b></td><td>Launches the best-fitting instance type directly for Pending pods; consolidates under-used nodes</td><td>Faster and cheaper on AWS (EKS Auto Mode is built on it); handles spot well</td></tr>
+    </tbody>
+  </table>
+  <p><b>Real example:</b> an e-commerce API ran 40 fixed on-demand nodes for peak traffic. With HPA (3–60 pods on requests per second), Karpenter (mixed spot and on-demand, consolidation) and VPA-guided requests, it averaged 14 nodes and cut compute cost by about 55%, while p99 latency stayed within the SLO.</p>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text"><b>Requests vs limits</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> requests are the guaranteed amount the scheduler reserves when placing a pod; limits are the maximum a container may use at runtime.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">What happens when a container exceeds its <b>CPU limit vs memory limit</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> CPU is throttled (the app slows down); memory over the limit gets the container OOMKilled and restarted.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What is the <b>HPA</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the Horizontal Pod Autoscaler changes the replica count of a Deployment or StatefulSet based on metrics such as CPU utilisation (as a % of requests) or custom metrics.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">Explain <b>QoS classes</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Guaranteed (requests equal limits for CPU and memory), Burstable (some set), BestEffort (none); under memory pressure the kubelet evicts BestEffort first, then Burstable pods using the most above their requests.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text"><b>Taints/tolerations vs node affinity</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> taints push pods away from nodes (unless they tolerate it); node affinity pulls pods toward nodes. To dedicate nodes to a workload, use both.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">What is a <b>PodDisruptionBudget</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a rule that limits how many pods of an app can be voluntarily evicted at once (drains, upgrades, autoscaler), for example "keep at least 2 available".</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text"><b>HPA vs VPA vs Cluster Autoscaler</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> HPA adds or removes pods, VPA changes pod CPU/memory requests, Cluster Autoscaler (or Karpenter) adds or removes nodes when pods cannot be scheduled or nodes are under-used.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">Pods are <b>Pending</b> with "0/12 nodes are available: insufficient cpu", but nodes look idle.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> scheduling uses <b>requests</b>, not usage. Requests are inflated, so nodes are "full" on paper. Right-size requests (VPA recommendations, Prometheus usage), and let the autoscaler add nodes meanwhile.</p>
+    <p>Check with <code>kubectl describe node</code> (Allocated resources) vs <code>kubectl top nodes</code>.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">p99 latency spikes but CPU usage averages only 30%. What could it be?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> CPU throttling from a CPU limit: the app bursts above its quota within each 100 ms period and gets paused, even though the average is low. Check the <code>container_cpu_cfs_throttled_periods_total</code> metric; remove or raise CPU limits, and tune thread pools and GC threads.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">The HPA shows <b>&lt;unknown&gt;/60%</b> and never scales.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> it cannot read metrics: metrics-server is missing or broken, or the pods have no CPU request, so utilisation cannot be calculated.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">A cluster upgrade is <b>stuck draining a node</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a PodDisruptionBudget cannot be satisfied (single replica with minAvailable 1, or pods not Ready), or pods without a controller, or local storage. Find it with the drain output and <code>kubectl get pdb -A</code>; scale up or fix the PDB, never just force-delete in production without understanding why.</p>
+  </div></details>
+
+  <h3>Staff / design</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text">How would you <b>cut Kubernetes compute cost by 40%</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> right-size requests, scale with demand, pack nodes better and pay less per node.</p>
+    <ul><li>Right-size: VPA recommendations vs actual usage; most clusters request 2–3x what they use.</li><li>Autoscale: HPA/KEDA on real signals, scale non-prod to zero at night.</li><li>Nodes: Karpenter consolidation, spot for stateless and batch workloads (with PDBs and spread), Graviton/ARM instances, Savings Plans or committed-use discounts for the baseline.</li><li>Visibility: Kubecost/OpenCost per namespace and team, showback reports.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">13</span><span class="qa-q-text">Design autoscaling for a service with <b>10x traffic spikes</b> in 2 minutes (flash sales).</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> reactive autoscaling alone is too slow (new nodes take 1–2 minutes, Java apps take time to warm up), so combine scheduled pre-scaling, headroom and fast signals.</p>
+    <ul><li>Scheduled scale-up before known events (KEDA cron or a pipeline).</li><li>Overprovisioning with low-priority placeholder pods that get preempted instantly.</li><li>HPA on requests per second with an aggressive scale-up policy; slow scale-down.</li><li>Faster startup: smaller images, CDS/AppCDS for Java, warm pools.</li><li>Protect the backend: rate limiting and queues.</li></ul>
+  </div></details>
+</div>

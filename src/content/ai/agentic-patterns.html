@@ -1,0 +1,575 @@
+---
+title: "Agentic Patterns and Multi-Agent Systems: Interview Guide"
+description: "Workflows vs agents, chaining, routing, parallelization, orchestrator-workers, evaluator loops, supervisor and swarm topologies, frameworks, A2A, reliability."
+heading: "Agentic Patterns and Multi-Agent Systems"
+nav: "Agentic Patterns"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Workflow</strong> = code decides the path. <strong>Agent</strong> = the model decides the path. Most production "agents" are workflows with one or two agentic steps.</li>
+    <li>Start simple: single call + RAG → workflow → single agent → multi-agent. Move up only when evals prove the simpler design fails.</li>
+    <li><strong>Prompt chaining</strong>: fixed steps with cheap code <em>gates</em> between them.</li>
+    <li><strong>Routing</strong>: classify, then dispatch to a specialised prompt/model/flow. Biggest cost lever (cheap model for easy traffic).</li>
+    <li><strong>Parallelization</strong>: <em>sectioning</em> (different subtasks at once) or <em>voting</em> (same task N times). Latency = slowest branch, cost = sum.</li>
+    <li><strong>Orchestrator-workers</strong>: an LLM decides the subtasks at runtime; the brief is the interface.</li>
+    <li><strong>Evaluator-optimizer</strong>: generate → check → revise, 2–4 rounds max, keep the best draft. Grounded checks (tests, schemas) beat vague judges.</li>
+    <li>Topologies: <strong>supervisor</strong> (orchestration, keeps control), <strong>hierarchical</strong> (supervisors of supervisors), <strong>handoff</strong> (control moves), <strong>swarm</strong> (peers, choreography).</li>
+    <li>Multi-agent wins on broad, parallel work and context isolation; it costs many times the tokens (Anthropic reported ~15x a chat) and is hard to debug.</li>
+    <li>Agents talk via shared state, messages, handoffs or agents-as-tools. Pass structured JSON and references, not blobs.</li>
+    <li>Reliability = guardrails + budgets + timeouts + idempotent tools + durable execution. An agent run is a saga with dynamic steps.</li>
+    <li>Evaluate outcomes first, then trajectories and components, plus cost and variance across repeated runs.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="workflows-vs-agents">
+  <h2>Workflows vs agents</h2>
+  <p><b>One line:</b> a workflow runs LLM calls along code paths you wrote; an agent lets the LLM choose its next step and when to stop.</p>
+  <p>Backend analogy: a workflow is a Temporal or Step Functions process you coded. An agent is the same process where the "what next?" node is an LLM that can jump to any task.</p>
+
+  <figure class="diagram">
+    <img src="/images/ai/agentic-spectrum.svg" alt="Five steps rising from left to right: single LLM call plus RAG, workflow chain or router, workflow plus one agent, single ReAct agent, multi-agent system; a bar underneath goes from code decides to model decides">
+    <figcaption><strong>Climb only when you must.</strong> Each step to the right gives the model more control over the path. You gain flexibility but pay in cost, latency and testability.</figcaption>
+  </figure>
+
+  <ul class="key-points">
+    <li><b>Workflow:</b> control flow is <code>if</code>, loops and fan-out in your code. The LLM only fills in content at each step.</li>
+    <li><b>Agent:</b> control flow is in the model output: which tool next, and when it is done.</li>
+    <li><b>Hybrids are normal:</b> a workflow with one agentic step, or an agent whose tools are themselves workflows.</li>
+  </ul>
+  <p><b>Example:</b> "Extract invoice fields, validate against the PO, draft an approval email" is a workflow (same 3 steps every time). "Find out why invoice INV-778 was paid twice" is an agent task (the next step depends on what you find).</p>
+
+  <h3>The building block: the augmented LLM</h3>
+  <p>One LLM call that can retrieve, call tools and read memory. Every pattern below is just a way of wiring these blocks together, like composing service endpoints. Give each block a typed contract, for example <code>classify_ticket(text) → {category, urgency, language}</code>, and validate it at every boundary like an API.</p>
+
+  <h3>Start simple</h3>
+  <ol>
+    <li>Build an eval set first (50–200 real cases).</li>
+    <li>Try a single call, then single call + RAG + few-shot examples.</li>
+    <li>If inputs need <em>different steps</em>, add routing or chaining.</li>
+    <li>If tasks need <em>open-ended exploration</em>, try one agent with tools.</li>
+    <li>Consider multi-agent only for parallel breadth or context overload.</li>
+  </ol>
+  <div class="tip-box"><b>Staff-level angle:</b> in design reviews ask one question: "Which part of this really needs model-directed control flow?" Every extra LLM step adds latency, cost and a failure point. If each step succeeds 95% of the time, a 10-step chain succeeds only about 60% of the time (0.95<sup>10</sup>). This is the same argument as "modular monolith before microservices".</div>
+  <figure class="diagram">
+    <img src="/images/ai/agentic-compound.svg" alt="Line chart of end-to-end success against number of chained LLM steps: at 99 percent per step success is 82 percent after 20 steps, at 95 percent per step it is about 60 percent after 10 steps and 36 percent after 20, at 90 percent per step it is 12 percent after 20">
+    <figcaption><strong>Reliability compounds: success = p<sup>n</sup>.</strong> Every extra step multiplies in its own chance of failure, so even a 95%-reliable step drops a 10-step chain to about 60%. Fewer, better steps beat more steps.</figcaption>
+  </figure>
+</div>
+
+<hr>
+
+<div id="core-patterns">
+  <h2>The core workflow patterns</h2>
+  <p>These five come from Anthropic's "Building effective agents" and are now the shared vocabulary in design docs. Learn the shape, the trigger for using it, and the main risk.</p>
+
+  <h3>1. Prompt chaining (with gates)</h3>
+  <p><b>One line:</b> a fixed sequence of LLM steps, each consuming the previous output, with programmatic checks (gates) in between.</p>
+  <figure class="diagram">
+    <img src="/images/ai/agentic-chain.svg" alt="Input goes to LLM 1 which writes an outline, a gate checks if it is valid, yes continues to LLM 2 draft then LLM 3 translate then output, no loops back to LLM 1 with feedback or stops early">
+    <figcaption><strong>Fixed steps, cheap checks in between.</strong> Read left to right on the top row, then right to left on the bottom row. The amber gate is plain code that stops bad output before more tokens are spent.</figcaption>
+  </figure>
+  <ul>
+    <li>Analogy: a Unix pipeline <code>extract | validate | transform | load</code> with a filter that drops bad records.</li>
+    <li>Gates are cheap code: schema check, regex, rule, or a tiny classifier. They catch errors before you spend more tokens.</li>
+    <li><b>Use when:</b> the task splits cleanly into fixed subtasks and you will trade latency for accuracy.</li>
+    <li><b>Production note:</b> use a small model for easy steps (translation) and a big one for hard steps (reasoning).</li>
+  </ul>
+
+  <h3>2. Routing</h3>
+  <p><b>One line:</b> classify the input, then send it to a specialised prompt, model or workflow.</p>
+  <figure class="diagram">
+    <img src="/images/ai/agentic-routing.svg" alt="A support ticket goes to a router, which sends billing tickets to a billing chain, technical tickets to a tech agent, refunds to a refund workflow and unclear tickets to a human queue">
+    <figcaption><strong>Classify once, then send each ticket to the right specialist.</strong> Easy routes can use a small cheap model; the unclear route is the safety net for low confidence.</figcaption>
+  </figure>
+  <ul>
+    <li>Analogy: an API gateway routing by path, or a Kafka consumer group per message type.</li>
+    <li>Router options: LLM with structured output, a fine-tuned classifier, embedding similarity to labelled examples, or plain rules.</li>
+    <li>Always have a fallback route for "unknown" or low confidence.</li>
+    <li><b>Use when:</b> inputs fall into distinct categories that are better handled separately, so one prompt is not overloaded with every rule.</li>
+    <li><b>Production note:</b> misrouting is the #1 bug. Log route + confidence, keep a confusion matrix on an eval set, and watch route distribution drift.</li>
+  </ul>
+<pre><code class="language-python">class Route(BaseModel):
+    category: Literal["billing", "technical", "refund"]
+    confidence: float
+
+def route(ticket: str) -&gt; str:
+    r = llm.structured(ROUTER_PROMPT, ticket, schema=Route)   # small, cheap model
+    return r.category if r.confidence &gt;= 0.7 else "human"</code></pre>
+
+  <h3>3. Parallelization: sectioning and voting</h3>
+  <p><b>One line:</b> run several LLM calls at once and merge them. Sectioning splits work into different parts; voting repeats the same task for confidence.</p>
+  <figure class="diagram">
+    <img src="/images/ai/agentic-parallel.svg" alt="Two fan-out diagrams: sectioning sends one input to three different LLM calls (answer, policy check, PII scan) merged by code; voting sends one code diff to three reviewer prompts and flags it if 2 of 3 agree">
+    <figcaption><strong>Sectioning splits the work; voting repeats it.</strong> In both, branches run at the same time, so latency is the slowest branch and cost is the sum of all branches.</figcaption>
+  </figure>
+  <ul>
+    <li>Analogy: scatter-gather with <code>CompletableFuture.allOf</code>, or a quorum read.</li>
+    <li>Running the guardrail as a <em>separate</em> parallel call usually beats one prompt that both answers and polices.</li>
+    <li>Voting threshold trades precision for recall: "any 1 of 3" catches more, "2 of 3" has fewer false alarms.</li>
+    <li><b>Use when:</b> subtasks are independent (speed) or errors are costly and outputs are comparable (voting on yes/no, labels).</li>
+    <li><b>Production note:</b> latency = slowest branch, cost = sum of branches. Bound fan-out with a semaphore so you do not hit provider rate limits.</li>
+  </ul>
+<pre><code class="language-python">sem = asyncio.Semaphore(5)                      # protect tokens-per-minute quota
+
+async def bounded(coro):
+    async with sem:
+        return await coro
+
+answer, policy, pii = await asyncio.gather(
+    bounded(answer_llm(q)), bounded(policy_llm(q)), bounded(pii_llm(q)))</code></pre>
+
+  <h3>4. Orchestrator-workers</h3>
+  <p><b>One line:</b> an orchestrator LLM decides at runtime which subtasks are needed, hands them to workers, then merges the results.</p>
+  <figure class="diagram">
+    <img src="/images/ai/agentic-orchestrator.svg" alt="A task goes to an orchestrator LLM that plans subtasks, hands them to workers 1, 2 to N, and a synthesizer merges results into the final result or starts another round">
+    <figcaption><strong>The LLM decides the subtasks at runtime.</strong> Unlike sectioning, the number and kind of workers change with every input. Each worker gets its own brief, tools and clean context.</figcaption>
+  </figure>
+  <ul>
+    <li>Difference from sectioning: in sectioning <em>code</em> fixes the subtasks; here the <em>LLM</em> picks them per input.</li>
+    <li>Analogy: a map-reduce job where a planner decides the map tasks dynamically.</li>
+    <li><b>Example:</b> a repo-wide change. The orchestrator decides "edit <code>OrderService</code>, update the controller, add a migration, fix tests"; workers take one file each; the synthesizer runs the build.</li>
+    <li><b>Use when:</b> you cannot predict subtasks up front (research, multi-file changes).</li>
+    <li><b>Production note:</b> vague briefs cause duplicated or missing work. A brief = objective, scope, tools, output format, budget, what <em>not</em> to do. Cap workers and rounds.</li>
+  </ul>
+
+  <h3>5. Evaluator-optimizer (and reflection)</h3>
+  <p><b>One line:</b> one LLM writes, another checks against criteria and gives feedback, looping until it passes or hits a limit.</p>
+  <figure class="diagram">
+    <img src="/images/ai/agentic-evaluator.svg" alt="A task goes to a generator LLM that writes a draft, an evaluator checks it with tests or a rubric, pass goes to the output, fail sends specific feedback back to the generator">
+    <figcaption><strong>Write, check, fix, like a CI loop.</strong> The red dashed loop runs at most 2–4 times. Keep the best-scoring draft, because a later round can get worse.</figcaption>
+  </figure>
+  <ul>
+    <li>Analogy: a CI loop. Push, tests fail, fix, rerun until green.</li>
+    <li><b>Reflection</b> is the same loop where one agent plays both roles (self-review before raising the PR).</li>
+    <li>Best evaluators are grounded: run the SQL, run the tests, validate the schema. LLM judges need a rubric and calibration against human labels.</li>
+    <li><b>Use when:</b> clear criteria exist and feedback measurably helps. Without a concrete checklist, gains are small.</li>
+    <li><b>Production note:</b> watch for oscillation (fixing A breaks B). Track the best score across rounds.</li>
+  </ul>
+<pre><code class="language-python">def evaluator_loop(task: str, max_rounds: int = 3) -&gt; str:
+    best, best_score, feedback = None, -1.0, ""
+    for _ in range(max_rounds):
+        draft = llm.generate(task, feedback=feedback)
+        review = run_checks(draft)            # tests, schema, then rubric judge
+        if review.score &gt; best_score:
+            best, best_score = draft, review.score
+        if review.passed:
+            break
+        feedback = review.feedback
+    return best</code></pre>
+
+  <h3>Plan-and-execute (one line)</h3>
+  <p>A strong model writes a plan (steps + dependencies), cheaper executors run the steps, and a replanner adjusts after each result. Show the plan to the user before risky work: it is a natural approval point. See <a href="/ai/ai-agents/">AI agents</a> for ReAct and planning loops.</p>
+
+  <h3>Choosing a pattern</h3>
+  <table>
+    <thead><tr><th>Pattern</th><th>Who controls</th><th>Use when</th><th>Main risk</th></tr></thead>
+    <tbody>
+      <tr><td>Prompt chaining</td><td>Code</td><td>Fixed subtasks</td><td>Errors flow downstream without gates</td></tr>
+      <tr><td>Routing</td><td>Code + classifier</td><td>Distinct input types</td><td>Misrouting</td></tr>
+      <tr><td>Parallelization</td><td>Code</td><td>Independent parts, or need consensus</td><td>Cost x N, rate limits</td></tr>
+      <tr><td>Orchestrator-workers</td><td>LLM plans, code runs</td><td>Subtasks unknown in advance</td><td>Bad briefs, over-spawning</td></tr>
+      <tr><td>Evaluator-optimizer</td><td>Code loop</td><td>Clear pass/fail criteria</td><td>Oscillation, judge bias</td></tr>
+      <tr><td>Single agent (ReAct)</td><td>LLM</td><td>Open-ended, few tools</td><td>Loops, drift</td></tr>
+      <tr><td>Multi-agent</td><td>LLMs</td><td>Broad parallel work, many domains</td><td>Token cost, coordination bugs</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Staff-level angle:</b> patterns compose. A real support system is often routing (code) → per-intent chains → one agentic path for hard cases → evaluator for tone and policy → human approval for refunds. Draw your system as a graph of these named patterns in the design doc; reviewers understand it in seconds.</div>
+</div>
+
+<hr>
+
+<div id="multi-agent-topologies">
+  <h2>Multi-agent topologies</h2>
+  <p>Once you have more than one agent, the question is: who is in charge, and does control <em>return</em> or <em>move</em>?</p>
+
+  <h3>Supervisor</h3>
+  <p><b>One line:</b> a supervisor agent calls specialist sub-agents like tools, collects their answers, and writes the final response.</p>
+  <figure class="diagram">
+    <img src="/images/ai/agentic-supervisor.svg" alt="The user talks to a supervisor agent, which calls billing, shipping and returns agents like tools, with results always coming back to the supervisor">
+    <figcaption><strong>Control always comes back to the centre.</strong> Double-headed arrows show call and return: the supervisor asks a specialist, gets the result and stays the only voice the user hears.</figcaption>
+  </figure>
+  <ul>
+    <li>Analogy: orchestration. A tech lead assigns work and integrates results; an API composition layer calls domain services.</li>
+    <li><b>Use when:</b> many domains with their own tools, and you need a consistent voice, audit and control.</li>
+    <li><b>Cost:</b> one extra hop (latency + tokens) for every delegation; the supervisor can become the bottleneck.</li>
+  </ul>
+
+  <h3>Hierarchical</h3>
+  <p><b>One line:</b> supervisors of supervisors, for large domains, like an org chart.</p>
+  <figure class="diagram">
+    <img src="/images/ai/agentic-hierarchy.svg" alt="A top supervisor manages a finance supervisor and an ops supervisor; finance manages AP and tax agents, ops manages infra and on-call agents">
+    <figcaption><strong>Supervisors of supervisors, like an org chart.</strong> Use a second level only when one supervisor has too many tools or too much context.</figcaption>
+  </figure>
+  <p>Each level adds latency and summarisation loss. Use it only when one supervisor's tool list or context overflows; two levels is usually the practical maximum.</p>
+
+  <h3>Handoff</h3>
+  <p><b>One line:</b> one agent transfers the conversation to another, which then talks to the user directly. Control moves; it does not come back.</p>
+  <figure class="diagram">
+    <img src="/images/ai/agentic-handoff.svg" alt="In turn 1 the user talks to a triage agent, which calls transfer_to_billing; from turn 2 on the user talks directly to the billing agent and triage is out of the loop">
+    <figcaption><strong>Control moves and does not come back.</strong> Like a call-centre transfer: triage passes the history (full, summarised or filtered) and the billing agent owns the rest of the conversation.</figcaption>
+  </figure>
+<pre><code class="language-python"># OpenAI Agents SDK style
+billing = Agent(name="Billing", instructions="Handle invoices and payments.")
+tech = Agent(name="Tech", instructions="Troubleshoot login and app errors.")
+triage = Agent(name="Triage",
+               instructions="Work out what the user needs and hand off.",
+               handoffs=[billing, tech])
+result = Runner.run_sync(triage, "I was charged twice for November.")</code></pre>
+  <ul>
+    <li><b>Use when:</b> specialists should own the dialogue (support, IT helpdesk, sales).</li>
+    <li><b>Production note:</b> decide what history to pass, to avoid leaking data across domains. Cap handoffs per run (for example 3) to stop ping-pong, then fall back to a human.</li>
+  </ul>
+
+  <h3>Swarm (network)</h3>
+  <p><b>One line:</b> peer agents hand off to any other peer with no central boss; the last active agent picks up the next turn.</p>
+  <figure class="diagram">
+    <img src="/images/ai/agentic-swarm.svg" alt="Flight, hotel and visa agents connected to each other by two-way handoff arrows, with no central supervisor">
+    <figcaption><strong>Peers hand off to peers; nobody is in charge.</strong> Every agent can pass the conversation to any other. Flexible and cheap, but nobody has the global view, so it is the hardest to debug.</figcaption>
+  </figure>
+  <p>Analogy: event-driven choreography between microservices. Flexible and cheap (no supervisor hop), but nobody has the global view, so it is the hardest to debug. Trace every handoff with one <code>run_id</code>.</p>
+
+  <table>
+    <thead><tr><th>Topology</th><th>Control</th><th>Best for</th><th>Watch out for</th></tr></thead>
+    <tbody>
+      <tr><td>Supervisor</td><td>Returns to centre</td><td>Many domains, one voice, auditability</td><td>Extra hop, bottleneck</td></tr>
+      <tr><td>Hierarchical</td><td>Tree of supervisors</td><td>Very large domains</td><td>Latency, lossy summaries</td></tr>
+      <tr><td>Handoff</td><td>Moves to the next agent</td><td>Specialist-owned conversations</td><td>Ping-pong, history leaks</td></tr>
+      <tr><td>Swarm</td><td>Emergent between peers</td><td>Fluid conversations across specialists</td><td>Hard to trace and reason about</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="when-multi-agent">
+  <h2>When is multi-agent worth it?</h2>
+  <p><b>One line:</b> split into multiple agents when one agent's prompt, tool list or context window is overloaded, or when work is broad and parallel.</p>
+
+  <h3>What you gain</h3>
+  <ul>
+    <li><b>Specialisation:</b> focused prompts and 5 tools instead of 40, so tool selection is more accurate.</li>
+    <li><b>Parallelism:</b> "research 5 vendors" runs 5 sub-agents at once, cutting wall-clock time.</li>
+    <li><b>Context isolation:</b> a sub-agent reads 40 files and returns 10 lines; the parent context stays clean.</li>
+    <li><b>Permission separation:</b> the agent reading untrusted web pages holds no credential to send email.</li>
+  </ul>
+
+  <h3>What you pay</h3>
+  <ul>
+    <li><b>Tokens:</b> every agent carries its own system prompt, tools and context, and results are re-read. Anthropic reported multi-agent research using ~15x the tokens of a chat.</li>
+    <li><b>Coordination bugs:</b> duplicated work, gaps, and conflicting decisions. Classic example: two parallel agents build parts of one UI, one picks a dark theme and one a light theme, because neither saw the other's choice.</li>
+    <li><b>Debugging:</b> interleaved, non-deterministic traces; a prompt tweak in one agent changes the whole system.</li>
+  </ul>
+
+  <table>
+    <thead><tr><th>Signal</th><th>Single agent + more tools</th><th>Multi-agent</th></tr></thead>
+    <tbody>
+      <tr><td>Task coupling</td><td>Tightly coupled decisions (most coding)</td><td>Independent sub-questions (research, broad search)</td></tr>
+      <tr><td>Tool count</td><td>Up to ~10–20 well-described tools</td><td>Dozens across distinct domains</td></tr>
+      <tr><td>Context</td><td>Fits comfortably in one window</td><td>Exploration would flood one window</td></tr>
+      <tr><td>Trust levels</td><td>Same data sensitivity everywhere</td><td>Untrusted input must be separated from write tools</td></tr>
+      <tr><td>Budget</td><td>Cost per task matters most</td><td>Speed or coverage justifies N x tokens</td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Common mistake:</b> building a 5-agent "crew" by default. In one real case a router + 3 prompt chains beat a 5-agent crew on accuracy at about one-tenth of the cost, and was debuggable. Before adding agents, try fewer, better-described tools or tool retrieval.</div>
+  <div class="tip-box"><b>Staff-level angle:</b> justify multi-agent with numbers: "success rate rose from 71% to 86% on our 150-case eval set, cost per <em>successful</em> task rose 4x, and research time fell from hours to minutes." If you cannot fill in that sentence, stay with one agent.</div>
+</div>
+
+<hr>
+
+<div id="shared-state">
+  <h2>Shared state and communication</h2>
+  <p><b>One line:</b> agents coordinate through a shared state (blackboard), message passing, handoffs, or call/return as tools.</p>
+  <figure class="diagram">
+    <img src="/images/ai/agentic-blackboard.svg" alt="The lead agent writes the plan to a shared state, sub-agents A, B and C append findings to it, and the citation agent reads all of it">
+    <figcaption><strong>Everyone reads and writes one shared board.</strong> The green box is the single source of truth: plan, findings, sources, decisions and run budget. Agents coordinate through it instead of chatting.</figcaption>
+  </figure>
+  <table>
+    <thead><tr><th>Style</th><th>Backend analogy</th><th>Strength</th><th>Risk</th></tr></thead>
+    <tbody>
+      <tr><td>Shared state / blackboard</td><td>Shared database row</td><td>Simple, inspectable</td><td>Conflicting writes: define field ownership or reducers</td></tr>
+      <tr><td>Message passing / group chat</td><td>Kafka, RPC</td><td>Decoupled, scalable</td><td>No global picture; chats that never end</td></tr>
+      <tr><td>Handoff</td><td>Call transfer</td><td>Low overhead</td><td>History leaks, ping-pong</td></tr>
+      <tr><td>Agents as tools</td><td>Function call with a DTO</td><td>Clear contract, most debuggable</td><td>Extra hop per call</td></tr>
+    </tbody>
+  </table>
+  <ul class="key-points">
+    <li>Use structured JSON messages between agents. Free text between "role-playing" agents is an untyped API.</li>
+    <li>Pass references, not payloads: store big artifacts in S3 or a DB and pass the key, like you would on a Kafka topic.</li>
+    <li>Write <em>decisions</em> (not just findings) to shared state so parallel agents do not contradict each other.</li>
+    <li>Treat inter-agent messages as untrusted: prompt injection can hop from a web-reading agent to an email agent.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="frameworks">
+  <h2>Frameworks: overview and how to choose</h2>
+  <p>APIs change every few months; the concepts do not. Know what each framework is good at and what it hides.</p>
+  <table>
+    <thead><tr><th>Option</th><th>Mental model</th><th>Strengths</th><th>Trade-offs</th></tr></thead>
+    <tbody>
+      <tr><td><b>LangGraph</b></td><td>State machine: nodes, edges, shared typed state</td><td>Explicit control flow, cycles, checkpointer per thread, human interrupts, streaming</td><td>Lower level, more code; learn reducers and "node re-runs on resume"</td></tr>
+      <tr><td><b>OpenAI Agents SDK</b></td><td>Few primitives: agents, tools, handoffs, guardrails, sessions</td><td>Small, readable, tracing on by default, MCP support</td><td>No built-in durability; pair with a workflow engine</td></tr>
+      <tr><td><b>CrewAI</b></td><td>A crew of role-playing agents working on tasks; Flows for control</td><td>Fastest to prototype role pipelines</td><td>Role prompts hide behaviour; weaker for strict control and checkpointing</td></tr>
+      <tr><td><b>AutoGen / Microsoft Agent Framework</b></td><td>Agents in group chats, event-driven core</td><td>Conversational multi-agent, .NET support</td><td>Unbounded chats unless you set termination rules</td></tr>
+      <tr><td><b>LlamaIndex Workflows</b></td><td>Async steps that consume and emit events</td><td>Great for RAG-heavy pipelines</td><td>Best value only if already on LlamaIndex</td></tr>
+      <tr><td><b>Google ADK</b></td><td>LLM agents + Sequential / Parallel / Loop workflow agents</td><td>Built-in workflow blocks, A2A and MCP support, dev UI</td><td>Best fit on Google Cloud / Gemini stacks</td></tr>
+      <tr><td><b>Plain code</b></td><td>Provider SDK + your own loop (~50 lines)</td><td>Full visibility, no hidden prompts, easy upgrades</td><td>You build streaming, checkpoints, tracing yourself</td></tr>
+    </tbody>
+  </table>
+  <p>Java teams: Spring AI (<code>ChatClient</code>, <code>@Tool</code>) and LangChain4j implement the same patterns in plain Java: chaining is method calls, routing is a <code>switch</code> on a classified record, parallelization is <code>CompletableFuture</code> or virtual threads.</p>
+
+  <h3>Questions to ask before adopting one</h3>
+  <ol>
+    <li>Does it support our models, and switching providers?</li>
+    <li>Persistence and resume? Human-in-the-loop?</li>
+    <li>Can we see every raw prompt and response, and export OpenTelemetry?</li>
+    <li>Can we unit-test nodes and replay a run?</li>
+    <li>Release cadence, breaking changes, licence, language fit for the team.</li>
+  </ol>
+  <div class="tip-box"><b>Staff-level angle (build vs framework):</b> frameworks help you start; plain code often wins for a few well-understood flows. My default: prototype with a framework, but wrap it behind our own interfaces (ports and adapters) so it can be swapped. Reuse the workflow engine we already run (Temporal, Step Functions, Camunda) for durability, retries and human tasks instead of rebuilding those inside an agent framework. Read the framework's built-in prompts; hidden prompts and magic retries are the usual source of "it works in the notebook but not in prod".</div>
+</div>
+
+<hr>
+
+<div id="a2a">
+  <h2>A2A: the agent-to-agent protocol</h2>
+  <p><b>Agent2Agent (A2A)</b>, started by Google and now under the Linux Foundation, standardises how independent agents built by different teams or vendors find each other and delegate work. A remote agent publishes an <b>Agent Card</b> (JSON at a well-known URL: name, endpoint, skills, auth needs, streaming support). A client agent sends it a <b>task</b> over HTTP with JSON-RPC; the task moves through states like <code>submitted → working → input-required → completed / failed</code>, and results come back as <b>artifacts</b>, with progress via SSE streaming or webhooks. The remote agent stays opaque: you see its skills, not its prompts or tools. Think "service registry entry + async job API between teams". Rule of thumb: <a href="/ai/model-context-protocol/">MCP</a> connects an agent to its tools; A2A connects an agent to <em>another agent</em>. Inside one codebase, a function call or sub-agent is simpler.</p>
+</div>
+
+<hr>
+
+<div id="reliability">
+  <h2>Reliability: guardrails, budgets, timeouts, idempotency, durability</h2>
+  <p><b>One line:</b> an agent is an unreliable planner calling real systems, so wrap it in the same safety nets you use for distributed transactions.</p>
+  <figure class="diagram">
+    <img src="/images/ai/agentic-safety.svg" alt="A request passes an input guardrail, the agent loop with budgets, an output guardrail and becomes a response; the agent loop also sends risky tools to an approval gate and saves state to a checkpoint store">
+    <figcaption><strong>Wrap the agent in safety nets.</strong> Guardrails sit on the way in and out, budgets and timeouts sit inside the loop, and approvals plus checkpoints sit beside it for risky actions and crash recovery.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Guardrails:</b> input checks (off-topic, injection, PII) and output checks (policy, grounding, schema), ideally run in parallel. See <a href="/ai/security-and-guardrails/">security and guardrails</a>.</li>
+    <li><b>Budgets:</b> max steps (for example 10), max tokens, max cost per run, max sub-agents, max handoffs. Scale effort to task difficulty.</li>
+    <li><b>Timeouts:</b> per tool call (5–30 s), per LLM call (30–60 s) and per run. A tool with no timeout eventually hangs a worker.</li>
+    <li><b>Idempotent tools:</b> derive a key from <code>run_id + step + args</code> so a retried or replayed "send email" or "refund" happens once.</li>
+    <li><b>Durable execution:</b> persist state after each step so runs survive crashes, deploys and multi-day approval waits.</li>
+  </ul>
+
+  <h3>An agent run is a saga</h3>
+  <table>
+    <thead><tr><th>Saga concept</th><th>Agent equivalent</th></tr></thead>
+    <tbody>
+      <tr><td>Orchestrator</td><td>Agent loop or supervisor</td></tr>
+      <tr><td>Local transaction</td><td>Tool call</td></tr>
+      <tr><td>Compensation</td><td>Undo tool (cancel booking, revert PR), coded, not "remembered" by the model</td></tr>
+      <tr><td>Idempotency key</td><td>Per tool call, from run id and arguments</td></tr>
+      <tr><td>Saga log</td><td>Checkpoints, event history, trace</td></tr>
+      <tr><td>Manual intervention</td><td>Human-in-the-loop interrupt</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><b>Temporal:</b> the loop is the workflow (deterministic); LLM and tool calls are activities with retries. Completed activities are recorded, so replay does not call the model again. Approvals arrive as signals.</li>
+    <li><b>Queue + state store:</b> one message per step (<code>{run_id, step}</code>); a worker loads the checkpoint, runs one step, saves, enqueues the next. Use the outbox pattern. See <a href="/system-design/message-queues/">message queues</a>.</li>
+    <li><b>Framework checkpointers:</b> LangGraph with Postgres gives resume per <code>thread_id</code>; you still add workers and queues.</li>
+  </ul>
+  <div class="warn-box"><b>Common mistake:</b> putting a side effect <em>before</em> an interrupt in the same LangGraph node. On resume the node re-runs from the top and the side effect repeats. Put side effects after the approval and make them idempotent. Also: never run long agent tasks inside an HTTP request; return <code>202</code> with a <code>run_id</code> and stream progress over SSE.</div>
+  <div class="tip-box"><b>Staff-level angle:</b> checkpointed execution is at-least-once. "Exactly once" across systems is not achievable; "effectively once" is, through idempotent side effects. Keep a kill switch per agent ("disable agent X, route to human queue") in the incident runbook.</div>
+</div>
+
+<hr>
+
+<div id="evaluation">
+  <h2>Evaluating multi-agent systems</h2>
+  <p><b>One line:</b> judge the outcome first, then the path, then each component, and always track cost and variance.</p>
+  <table>
+    <thead><tr><th>Layer</th><th>Question</th><th>Example metric</th></tr></thead>
+    <tbody>
+      <tr><td>Outcome</td><td>Did the task succeed?</td><td>Tests pass, correct answer, DB in the right end state</td></tr>
+      <tr><td>Trajectory</td><td>Was the path reasonable?</td><td>Tool-call correctness, handoff accuracy, redundant steps</td></tr>
+      <tr><td>Component</td><td>Is each part good on its own?</td><td>Router confusion matrix, specialist eval sets, judge-vs-human agreement</td></tr>
+      <tr><td>Efficiency</td><td>Was it worth it?</td><td>Tokens and cost per successful task, per agent; p95 latency; agents spawned</td></tr>
+      <tr><td>Robustness</td><td>Is it stable?</td><td>Run each case 3–5 times; report mean and variance</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>Do not compare exact trajectories only: agents can reach the right answer by different valid paths.</li>
+    <li>LLM-as-judge needs a rubric (factuality, citation accuracy, completeness) and calibration against human ratings.</li>
+    <li>Start with 20 cases (they catch big regressions) and grow the set from production failures.</li>
+    <li>Flag outliers like "spawned 20 sub-agents for a one-line fact".</li>
+  </ul>
+  <p>More in <a href="/ai/evaluation-and-observability/">evaluation and observability</a>.</p>
+  <div class="tip-box"><b>Staff-level angle:</b> make prompt and graph changes go through an eval gate in CI, exactly like code. Report "cost per successful task" to leadership, not "cost per call"; it is the number that makes multi-agent decisions honest.</div>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+  <div class="qa-tip"><b>Interview tip:</b> answer in five beats: one-line answer → how it works (2–3 points) → concrete example with a number → trade-off → "in production we…".</div>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is the difference between a <b>workflow</b> and an <b>agent</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> in a workflow, code decides the path; in an agent, the model decides the next step and when to stop.</p>
+    <ul><li>Workflow: predefined LLM steps wired with <code>if</code>, loops and fan-out; predictable and unit-testable.</li><li>Agent: the LLM picks tools in a loop; flexible for open-ended tasks, but costlier and harder to verify.</li><li>Example: invoice extraction is a 3-step workflow; "why was INV-778 paid twice?" is an agent task.</li><li>In production most systems are workflows with one or two agentic steps.</li></ul>
+    <p><b>Follow-up:</b> "Can you mix them?" Yes, an agent's tool can be a workflow and vice versa. <b>What they look for:</b> a clear "who owns control flow" distinction and a bias to the simplest design.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Explain <b>prompt chaining</b> and what a <b>gate</b> is.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a fixed sequence of LLM steps where each uses the previous output, with code checks (gates) between steps.</p>
+    <ul><li>Gate = schema check, rule or small classifier that retries or stops on bad output.</li><li>Each step is easier, so accuracy rises at the cost of latency.</li><li>Example: outline → gate "3 sections and mentions pricing" → write copy → translate.</li><li>If a gate keeps failing: retry with feedback 1–2 times, then fall back or escalate.</li></ul>
+    <p><b>Follow-up:</b> "Why not one big prompt?" Big prompts mix concerns and fail silently; gates catch errors early and cheaply. <b>What they look for:</b> gates prevent error propagation.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What is <b>routing</b> and how would you build the router?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> classify the input and dispatch it to a specialised prompt, model or workflow.</p>
+    <ul><li>Router options: LLM with structured output, fine-tuned classifier, embedding similarity to labelled examples, or rules.</li><li>Always include a low-confidence fallback route (human or general agent).</li><li>Example: 70% of FAQ traffic to a small model + RAG, complex tickets to a large-model agent: a large cost saving.</li><li>Measure it with a labelled set and a confusion matrix.</li></ul>
+    <p><b>Follow-up:</b> "What breaks first?" Misroutes and drift in route distribution. <b>What they look for:</b> router as both a quality and a cost lever.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">What are <b>sectioning</b> and <b>voting</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> two kinds of parallelization: sectioning runs different subtasks at once; voting runs the same task N times and aggregates.</p>
+    <ul><li>Sectioning example: answer the user while a parallel call checks policy.</li><li>Voting example: three security-review prompts; flag if 2 of 3 agree.</li><li>Latency = slowest branch; cost = sum of branches.</li><li>Bound concurrency with a semaphore to respect rate limits.</li></ul>
+    <p><b>Follow-up:</b> "When is voting worth 3x cost?" When errors are expensive and outputs are comparable (labels, yes/no). <b>What they look for:</b> both variants plus the cost/latency maths.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">How is <b>orchestrator-workers</b> different from sectioning?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> in sectioning, code fixes the subtasks; in orchestrator-workers, an LLM decides the subtasks at runtime for each input.</p>
+    <ul><li>Orchestrator emits a list of subtasks as structured output; workers run them, often in parallel; a synthesizer merges.</li><li>Example: multi-file code change where the orchestrator picks which files need edits.</li><li>Risks: vague briefs, duplicated work, over-spawning.</li><li>Controls: cap workers and rounds, per-worker budgets, structured briefs.</li></ul>
+    <p><b>Follow-up:</b> "What goes in a brief?" Objective, scope, tools, output format, budget, what not to do. <b>What they look for:</b> dynamic decomposition.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">What is the <b>evaluator-optimizer</b> pattern, and how is <b>reflection</b> related?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a generator writes, an evaluator checks against criteria and returns feedback, looping until pass or a round limit; reflection is the same loop with one agent playing both roles.</p>
+    <ul><li>Best evaluators are grounded: run the SQL, run tests, validate schemas.</li><li>LLM judges need a rubric and calibration.</li><li>Stop after 2–4 rounds and keep the best-scoring draft.</li><li>Example: text-to-SQL where the evaluator executes the query and checks errors and row counts.</li></ul>
+    <p><b>Follow-up:</b> "What if it oscillates?" Track best score, stop at N rounds. <b>What they look for:</b> clear criteria and bounded loops.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">Compare <b>supervisor</b>, <b>handoff</b> and <b>swarm</b> topologies.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> supervisor keeps control and calls sub-agents as tools; handoff moves control to another agent; swarm lets peers hand off freely with no centre.</p>
+    <ul><li>Supervisor = orchestration: consistent voice, auditable, one extra hop per delegation.</li><li>Handoff = call transfer: low overhead, but you must filter the history you pass.</li><li>Swarm = choreography: flexible, hardest to trace.</li><li>Default to supervisor for control; handoffs for specialist-owned dialogue; swarm rarely.</li></ul>
+    <p><b>Follow-up:</b> "How do you stop handoff ping-pong?" Max handoffs per run (for example 3), then a human or triage agent. <b>What they look for:</b> the orchestration vs choreography mapping.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">When is a <b>multi-agent</b> system justified over a single agent with more tools?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> when one agent is overloaded (too many tools, instructions or context) or the task is broad and parallel, and evals show the gain pays for the extra tokens.</p>
+    <ul><li>Gains: specialisation, parallelism, context isolation, permission separation.</li><li>Costs: ~15x chat tokens reported by Anthropic, coordination bugs, hard debugging.</li><li>Good fits: research, broad search, multi-domain assistants. Weak fits: tightly coupled work such as most coding.</li><li>Try tool retrieval or fewer, better tools first.</li></ul>
+    <p><b>Follow-up:</b> "How would you prove it?" Same eval set, compare success rate and cost per successful task. <b>What they look for:</b> evidence-based decision.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">What are the main <b>failure modes</b> of multi-agent systems?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the distributed-systems tax: coordination, communication, control and cost failures.</p>
+    <ul><li>Coordination: duplicate work, gaps, conflicting decisions by parallel agents.</li><li>Communication: lossy summaries, misread briefs, free-text contracts.</li><li>Control: endless group chats, ping-pong handoffs, over-spawning.</li><li>Cost: fan-out and re-reading results blow budgets.</li><li>Fixes: structured briefs and outputs, shared decision state, termination rules, budgets, one trace per run.</li></ul>
+    <p><b>Follow-up:</b> "Most common in practice?" Poor delegation briefs. <b>What they look for:</b> failure-first thinking.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text"><b>Shared state</b> vs <b>message passing</b> for agent communication?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> shared state is a common blackboard all agents read and write; message passing sends messages between agents; it is shared DB vs Kafka.</p>
+    <ul><li>Shared state: simple and inspectable; needs field ownership or reducers to avoid conflicting writes (LangGraph uses typed state + reducers).</li><li>Message passing: decoupled and scalable; harder to see the global picture.</li><li>Agents-as-tools (call/return) is the most debuggable of all.</li><li>Pass references to large artifacts, not content.</li></ul>
+    <p><b>Follow-up:</b> "Which do you default to?" Agents-as-tools plus a small shared state for decisions. <b>What they look for:</b> practical, contract-first guidance.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">What is <b>context isolation</b> with sub-agents and why does it help?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a sub-agent starts with a fresh context and a brief, does the heavy exploration, and returns a compact summary so the parent's context stays clean.</p>
+    <ul><li>Example: an "explore" sub-agent reads 40 files and returns 10 lines naming the functions that compute order totals.</li><li>Improves parent quality and cost; enables parallel exploration.</li><li>Risk: details lost in the summary; the output format must be precise (for example under 1–2k tokens with references).</li><li>Sub-agents should not take irreversible actions without approval.</li></ul>
+    <p><b>Follow-up:</b> "Analogy?" A microservice returning a summary DTO instead of streaming its database. <b>What they look for:</b> context treated as a scarce resource.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text">How do you choose an agent <b>framework</b>, or decide to use none?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> start from requirements (control flow, persistence, human-in-the-loop, language), then check observability, testability and maturity.</p>
+    <ul><li>LangGraph for explicit graphs, checkpoints and interrupts; OpenAI Agents SDK for simple primitives and handoffs; CrewAI for quick role prototypes; ADK on Google Cloud; AutoGen / Agent Framework for .NET; Spring AI or LangChain4j on the JVM.</li><li>Must-have: see raw prompts, export OpenTelemetry, replay runs.</li><li>Plain code wins for a few simple flows (~50-line loop).</li><li>Wrap whichever you choose behind your own interfaces.</li></ul>
+    <p><b>Follow-up:</b> "Why avoid a framework?" Hidden prompts and abstractions slow debugging. <b>What they look for:</b> criteria-driven choice, not hype.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">13</span><span class="qa-q-text">Compare <b>MCP</b> and <b>A2A</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> MCP connects an agent to tools and data; A2A connects an agent to another, opaque agent.</p>
+    <ul><li>MCP: short, transparent function calls and resource reads.</li><li>A2A: tasks with a lifecycle (submitted, working, input-required, completed), artifacts, streaming or webhooks; discovery via Agent Cards.</li><li>Complementary: an agent uses MCP for its tools and A2A to delegate to a partner team's agent.</li><li>Inside one codebase, neither is needed for agent-to-agent; use function calls.</li></ul>
+    <p><b>Follow-up:</b> "When would you expose an API as an agent rather than a tool?" When the owning team wants to own reasoning and policy, not just expose functions. <b>What they look for:</b> a clean boundary.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">14</span><span class="qa-q-text">Explain <b>LangGraph</b>'s core ideas and its main gotcha.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a state machine: typed shared state, nodes that return partial updates, normal and conditional edges (cycles allowed), a checkpointer per <code>thread_id</code>, and interrupts for humans.</p>
+    <ul><li>Checkpointer (memory, SQLite, Postgres) enables resume, multi-turn memory and time travel.</li><li><code>interrupt()</code> pauses and returns a payload; resume with <code>Command(resume=...)</code>.</li><li>Gotcha: on resume the interrupted node re-runs from its start, so side effects before the interrupt repeat.</li><li>Fix: side effects after approval, idempotent.</li></ul>
+    <p><b>Follow-up:</b> "Why does a notebook demo fail in prod?" <code>MemorySaver</code> loses state on restart and is not shared across pods. <b>What they look for:</b> hands-on depth.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">15</span><span class="qa-q-text">How do you make a long-running agent <b>durable</b>? Map it to sagas.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> checkpoint after every step on a durable engine, persist waits instead of holding threads, and make every side effect idempotent; the run is a saga with dynamic steps.</p>
+    <ul><li>Options: Temporal (loop = workflow, LLM and tools = activities, approval = signal), Step Functions with task tokens, queue-per-step with a state store, LangGraph + Postgres.</li><li>Saga map: orchestrator = loop, step = tool call, compensation = undo tool, saga log = checkpoints.</li><li>Example: a procurement agent waits 2 days for approval, survives a deploy, sends the PO exactly once.</li></ul>
+    <p><b>Follow-up:</b> "Why are LLM calls activities in Temporal?" They are non-deterministic; recorded results mean replay does not re-call the model. <b>What they look for:</b> transfer of workflow-engine experience.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">16</span><span class="qa-q-text">Scenario: a support graph sometimes <b>sends replies twice after deploys</b>. Diagnose and fix.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> checkpointed execution is at-least-once; a run resumed from a checkpoint taken before <code>send</code> finished, so <code>send</code> ran again.</p>
+    <ul><li>Confirm: two send spans with the same thread id around a worker restart.</li><li>Other cause: side effect placed before an interrupt in the same node.</li><li>Fix: idempotency key (<code>thread_id + "reply" + draft hash</code>) enforced by the ticketing API, record the send result in state, graceful shutdown that drains in-flight steps.</li><li>Test: chaos test that kills workers mid-step.</li></ul>
+    <p><b>Follow-up:</b> "Can you get exactly-once?" Effectively-once via idempotency, not true exactly-once across systems. <b>What they look for:</b> delivery-semantics thinking.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">17</span><span class="qa-q-text">Scenario: your <b>5-agent CrewAI prototype</b> is expensive and flaky. What do you do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> measure, then simplify into a workflow and keep agents only where evals show they win.</p>
+    <ul><li>Measure: per-agent tokens, steps and failures from traces; baseline eval score.</li><li>Diagnose: redundant agents, free-text handoffs losing detail, unbounded turns.</li><li>Simplify: router + 2 chains + one agent for the open-ended step; replace deterministic "agents" with code.</li><li>Add structured contracts, gates, max turns and budgets; compare cost per successful task.</li></ul>
+    <p><b>Follow-up:</b> "Stakeholders love the demo?" Show success rate and cost per success side by side. <b>What they look for:</b> "start simple" applied with data.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">18</span><span class="qa-q-text">Design a <b>research agent</b> that writes market reports with citations.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> orchestrator-workers with parallel search sub-agents, a shared findings store, and a citation-verification pass.</p>
+    <ul><li>Lead agent plans sub-questions and effort level; 3–5 search sub-agents (web, internal docs) with budgets.</li><li>Findings with source URL and exact quote go to shared state; lead synthesises.</li><li>Citation agent checks that each quote really exists in the fetched text.</li><li>Async job, progress over SSE, cost cap per report, cached fetches.</li><li>Fetched pages are untrusted; research agents get no write tools.</li></ul>
+    <p><b>Follow-up:</b> "Hallucinated citations?" Require verbatim quotes and verify them programmatically. <b>What they look for:</b> parallelism, isolation, integrity, budgets.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">19</span><span class="qa-q-text">Single strong agent or multi-agent for a <b>coding assistant</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> usually a single strong agent, because coding decisions are tightly coupled and need shared context.</p>
+    <ul><li>Use sub-agents for read-only exploration ("find where totals are computed") that return summaries.</li><li>Parallel writers risk conflicting edits and inconsistent decisions.</li><li>Evaluator = tests and CI, not only an LLM reviewer.</li><li>Parallel coding works for clearly separate tasks in isolated branches, merged with tests.</li></ul>
+    <p><b>Follow-up:</b> "What metric?" PR merge rate, CI pass rate, reverts. <b>What they look for:</b> architecture matched to task coupling.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">20</span><span class="qa-q-text">How do you <b>evaluate</b> a multi-agent system?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> outcome first, then trajectory, then components, plus cost and variance.</p>
+    <ul><li>Outcome: task success against references or end-state checks.</li><li>Trajectory: tool and handoff correctness, redundant steps, agents spawned.</li><li>Components: router confusion matrix, specialist eval sets, judge agreement with humans.</li><li>Repeat each case 3–5 times; report mean and variance; review sampled traces.</li></ul>
+    <p><b>Follow-up:</b> "Why not match exact trajectories?" Different valid paths would fail. <b>What they look for:</b> multi-level evaluation and non-determinism awareness.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">21</span><span class="qa-q-text">How do you add <b>human-in-the-loop</b> approvals in a distributed agent system?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> pause durably at risky actions, release the worker, and resume on an approval event.</p>
+    <ul><li>Policy marks risky actions (refund above a threshold, deletes, external email).</li><li>Checkpoint, set <code>awaiting_approval</code>, send an approval task with action, args and evidence (UI, Slack).</li><li>Resume via LangGraph <code>Command(resume)</code>, a Temporal signal, or a Step Functions task token.</li><li>Support approve, edit, reject (reason fed back); reminders and escalation on timeout; audit log.</li></ul>
+    <p><b>Follow-up:</b> "Approval fatigue?" Gate only high-impact actions, show clear diffs, track approval rates. <b>What they look for:</b> async, durable, auditable.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">22</span><span class="qa-q-text">What breaks when agent workflows run at <b>high concurrency</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> tokens-per-minute quotas, downstream tools and queues break first.</p>
+    <ul><li>429 storms from provider limits; fan-out overloads internal APIs.</li><li>Long runs starve interactive ones; checkpoints grow large.</li><li>Fixes: gateway token buckets, per-tenant quotas, per-tool bulkheads, priority queues, external payload storage.</li><li>Capacity estimate: tasks/min x LLM calls per task x tokens per call vs provider TPM.</li></ul>
+    <p><b>Follow-up:</b> "Example?" 200 runs x 8 calls x 4k tokens = 6.4M tokens per wave; check your TPM limit. <b>What they look for:</b> tokens as the capacity unit.</p>
+  </div></details>
+
+  <h3>Staff / design &amp; leadership</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">23</span><span class="qa-q-text">Design a <b>ticket-resolution system</b> handling 20k tickets a day.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a durable graph of patterns: router → FAQ chain or specialist agents → evaluator → approval for risky actions → send.</p>
+    <ul><li>Kafka event starts a durable run per ticket; LangGraph or Temporal with Postgres checkpoints.</li><li>Small model for routing and simple checks, larger model for specialists; fallback provider via the gateway.</li><li>Evaluator max 2 rounds, then human; low-confidence routes to a human queue.</li><li>Idempotent send, scoped tools per agent, filtered history.</li><li>One trace per ticket; dashboards for containment, evaluator pass rate, cost per ticket.</li></ul>
+    <p><b>Follow-up:</b> "Ticket spike during an outage?" Queue backpressure, per-tenant quotas, degrade to acknowledgement replies. <b>What they look for:</b> patterns composed with production controls.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">24</span><span class="qa-q-text">Build an <b>incident-response assistant</b> for on-call engineers.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a supervisor fanning out to read-only specialists in parallel, producing ranked hypotheses, with every remediation human-approved.</p>
+    <ul><li>Alert webhook starts a durable run; specialists for logs, metrics, recent deploys, dependency health, runbooks (RAG).</li><li>Output within minutes: hypotheses with evidence links and suggested runbook steps.</li><li>Rollback or flag toggles only via approval and existing automation, with audit.</li><li>Eval by replaying past incidents against postmortem root causes; track time to first useful hypothesis.</li></ul>
+    <p><b>Follow-up:</b> "Confidently wrong hypotheses?" Show evidence and rank several; never auto-remediate. <b>What they look for:</b> read-only by default, eval from history.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">25</span><span class="qa-q-text">Two teams (procurement and finance, different stacks) want their <b>agents to collaborate</b>. How?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> use A2A: finance publishes an Agent Card with skills; procurement delegates tasks and treats finance like an external service.</p>
+    <ul><li>Skills like <code>check_budget</code>, <code>approve_spend</code>; tasks return artifacts; <code>input-required</code> when more data is needed.</li><li>OAuth service identity, skill-level authorisation, rate limits, audit, contract versioning.</li><li>Timeouts, retries with idempotent task ids, fallback to a human workflow.</li><li>If finance logic is deterministic, expose an API or MCP tool instead of an agent.</li></ul>
+    <p><b>Follow-up:</b> "Why not just MCP?" Finance wants to own the reasoning and policy, not expose raw functions. <b>What they look for:</b> protocol choice treated as a service contract.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">26</span><span class="qa-q-text">Leadership says <b>"add agents everywhere"</b>. How do you respond and plan?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> reframe to outcomes, pick a few use cases, climb the complexity ladder only as needed, and build a shared platform.</p>
+    <ul><li>Score candidate use cases on value, feasibility, risk and data readiness.</li><li>For each, start with a single call or chain; agentic only where variability demands; multi-agent rarely.</li><li>Platform: LLM gateway, tool layer (MCP), eval harness, tracing, approval service, sandbox.</li><li>Governance: risk tiers per action, security review, cost budgets; pilot 1–2 use cases with clear metrics.</li></ul>
+    <p><b>Follow-up:</b> "Progress in one quarter?" One shipped use case with before/after metrics plus reusable platform pieces. <b>What they look for:</b> outcome-driven leadership. See also <a href="/ai/tech-lead-playbook/">tech lead playbook</a> and <a href="/ai/ai-system-design/">AI system design</a>.</p>
+  </div></details>
+</div>

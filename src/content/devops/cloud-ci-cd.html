@@ -1,0 +1,346 @@
+---
+title: "CI/CD on AWS and GCP – CodePipeline, CodeBuild, Cloud Build, Cloud Deploy, EKS, GKE"
+description: "How CI/CD is managed in the cloud: AWS CodePipeline, CodeBuild, CodeDeploy, ECR, EKS and ECS; GCP Cloud Build, Artifact Registry, Cloud Deploy, GKE and Cloud Run; GitHub Actions with OIDC; multi-account setups and interview questions."
+heading: "CI/CD on AWS and GCP"
+nav: "Cloud CI/CD (AWS & GCP)"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Three common patterns: <b>(1) cloud-native</b> services end to end, <b>(2) GitHub Actions / GitLab / Jenkins + cloud</b> via OIDC (the most common), <b>(3) GitOps</b>: CI pushes an image, Argo CD deploys it to EKS/GKE.</li>
+    <li><b>AWS:</b> CodePipeline (orchestrator) → CodeBuild (build/test, <code>buildspec.yml</code>) → ECR (images) → CodeDeploy (EC2, ECS, Lambda; blue-green) or EKS/ECS.</li>
+    <li><b>GCP:</b> Cloud Build (build/test, <code>cloudbuild.yaml</code>, triggers) → Artifact Registry (images) → Cloud Deploy (promotion, approvals, canary) → GKE or Cloud Run.</li>
+    <li>Never store cloud keys in CI. Use <b>OIDC federation</b>: AWS IAM role with a GitHub trust policy, or GCP <b>Workload Identity Federation</b>.</li>
+    <li>Separate <b>accounts (AWS) / projects (GCP)</b> per environment. Build once in a shared tooling account, promote the same image.</li>
+    <li>Supply chain: image scanning (ECR + Inspector, GCP Artifact Analysis), signing, and <b>Binary Authorization</b> on GKE/Cloud Run to allow only trusted images.</li>
+    <li>AWS CodeCommit and GCP Cloud Source Repositories are closed to new customers, so code normally lives in GitHub, GitLab or Bitbucket.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="patterns">
+  <h2>Three ways to do CI/CD in the cloud</h2>
+  <table>
+    <thead><tr><th>Pattern</th><th>How it works</th><th>Pros</th><th>Cons</th></tr></thead>
+    <tbody>
+      <tr><td><b>1. Cloud-native</b></td><td>CodePipeline + CodeBuild + CodeDeploy, or Cloud Build + Cloud Deploy</td><td>No servers, IAM-native, runs inside your VPC, pay per minute</td><td>Cloud lock-in, less pleasant developer experience</td></tr>
+      <tr><td><b>2. External CI + cloud</b></td><td>GitHub Actions / GitLab CI / Jenkins build and deploy using OIDC roles</td><td>One tool for all clouds, great marketplace, devs already use it</td><td>Runner networking to private clusters, need OIDC setup</td></tr>
+      <tr><td><b>3. GitOps</b></td><td>CI builds and pushes an image and updates a config repo; Argo CD/Flux inside the cluster pulls and applies</td><td>Git is the audit trail, easy rollback, no cluster credentials in CI</td><td>One more system to run; non-Kubernetes targets need other tools</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview tip:</b> most real companies mix patterns: "GitHub Actions for CI, images in ECR, Argo CD deploys to EKS, Terraform in a separate pipeline." Saying this sounds like real experience.</div>
+</div>
+
+<hr>
+
+<div id="service-map">
+  <h2>Service map: AWS vs GCP vs Azure</h2>
+  <table>
+    <thead><tr><th>Job</th><th>AWS</th><th>GCP</th><th>Azure</th></tr></thead>
+    <tbody>
+      <tr><td>Orchestrate the pipeline</td><td>CodePipeline</td><td>Cloud Build triggers + Cloud Deploy</td><td>Azure Pipelines</td></tr>
+      <tr><td>Build and test</td><td>CodeBuild</td><td>Cloud Build</td><td>Azure Pipelines</td></tr>
+      <tr><td>Container registry</td><td>ECR</td><td>Artifact Registry</td><td>ACR</td></tr>
+      <tr><td>Deploy / release</td><td>CodeDeploy</td><td>Cloud Deploy</td><td>Azure Pipelines releases</td></tr>
+      <tr><td>Managed Kubernetes</td><td>EKS</td><td>GKE</td><td>AKS</td></tr>
+      <tr><td>Serverless containers</td><td>ECS Fargate, App Runner</td><td>Cloud Run</td><td>Container Apps</td></tr>
+      <tr><td>Functions</td><td>Lambda</td><td>Cloud Run functions</td><td>Azure Functions</td></tr>
+      <tr><td>Secrets</td><td>Secrets Manager, SSM Parameter Store</td><td>Secret Manager</td><td>Key Vault</td></tr>
+      <tr><td>Identity for CI</td><td>IAM OIDC provider + role</td><td>Workload Identity Federation</td><td>Federated credentials</td></tr>
+      <tr><td>Infrastructure as code</td><td>CloudFormation, CDK, Terraform</td><td>Terraform, Infrastructure Manager</td><td>Bicep, Terraform</td></tr>
+      <tr><td>Monitoring</td><td>CloudWatch, X-Ray</td><td>Cloud Monitoring, Logging, Trace</td><td>Azure Monitor</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="aws">
+  <h2>CI/CD on AWS</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">AWS native pipeline to EKS or ECS</div>
+    <pre>  ┌────────┐ webhook ┌──────────────────────────── CodePipeline ─────────────────────────────────┐
+  │ GitHub │────────►│  SOURCE         BUILD              APPROVAL         DEPLOY                │
+  └────────┘ (Code-  │ ┌────────┐    ┌────────────┐      ┌─────────┐     ┌───────────────────┐   │
+             Star    │ │ commit │──► │ CodeBuild  │────► │ manual  │───► │ ECS: CodeDeploy   │   │
+             connec- │ │ a1b2c3 │    │ test+build │      │ or SNS  │     │   blue/green      │   │
+             tion)   │ └────────┘    │ push ECR   │      └─────────┘     │ EKS: kubectl/helm │   │
+                     │               └─────┬──────┘                      │ Lambda: CodeDeploy│   │
+                     └─────────────────────┼─────────────────────────────└─────────┬─────────┘───┘
+                                           ▼                                       ▼
+                                  ┌──────────────────┐                 ┌────────────────────────┐
+                                  │ ECR  orders:a1b2c3│ ◄── pull ───── │ EKS / ECS in private   │
+                                  │ scan on push      │                │ subnets, ALB in front  │
+                                  └──────────────────┘                 └───────────┬────────────┘
+                                                                                   ▼
+                                                                      CloudWatch alarms ─► rollback</pre>
+  </div>
+  <h3>The services</h3>
+  <ul>
+    <li><b>CodePipeline:</b> the orchestrator. Defines stages (Source, Build, Test, Approval, Deploy) and passes artifacts between them through S3.</li>
+    <li><b>CodeBuild:</b> runs your build in a fresh container. Instructions come from <code>buildspec.yml</code>. It can run inside your VPC to reach private resources.</li>
+    <li><b>ECR:</b> private Docker registry. Turn on <b>scan on push</b> (Amazon Inspector), <b>tag immutability</b> and <b>lifecycle rules</b> to delete old images.</li>
+    <li><b>CodeDeploy:</b> deploys to EC2/on-prem (in-place or blue-green), <b>ECS</b> (blue-green with two target groups and test traffic) and <b>Lambda</b> (canary/linear traffic shifting with aliases). Rolls back automatically on CloudWatch alarms.</li>
+    <li><b>EKS:</b> managed Kubernetes. Deploy with Helm/kubectl from CodeBuild, or with Argo CD inside the cluster.</li>
+  </ul>
+  <h3>buildspec.yml (CodeBuild)</h3>
+  <pre><code class="language-yaml">version: 0.2
+env:
+  variables:
+    REPO: 123456789012.dkr.ecr.ap-south-1.amazonaws.com/orders
+phases:
+  pre_build:
+    commands:
+      - aws ecr get-login-password | docker login --username AWS --password-stdin ${REPO%/*}
+      - TAG=${CODEBUILD_RESOLVED_SOURCE_VERSION:0:7}
+  build:
+    commands:
+      - mvn -B verify
+      - docker build -t $REPO:$TAG .
+  post_build:
+    commands:
+      - docker push $REPO:$TAG
+      - printf '[{"name":"orders","imageUri":"%s"}]' $REPO:$TAG > imagedefinitions.json
+artifacts:
+  files: [imagedefinitions.json]       # used by the ECS deploy stage
+cache:
+  paths: ['/root/.m2/**/*']</code></pre>
+  <h3>ECS blue-green with CodeDeploy</h3>
+  <div class="diagram-box">
+    <div class="diagram-label">Two target groups behind one ALB</div>
+    <pre>             ALB listener :443 (prod)         ALB listener :8443 (test)
+                 │ 100% ──► Target group BLUE  (task set v1)
+                 │                                   │
+                 └ after tests pass, shift ──►  Target group GREEN (task set v2) ◄── test traffic
+                   (all at once, canary 10%, or linear 10% per minute)
+             CloudWatch alarm fires ─► CodeDeploy shifts traffic back to BLUE automatically</pre>
+  </div>
+  <h3>GitHub Actions → AWS with OIDC (no keys)</h3>
+  <p>Create an IAM OIDC identity provider for <code>token.actions.githubusercontent.com</code>, then a role that trusts only your repository and branch:</p>
+  <pre><code class="language-json">{
+  "Effect": "Allow",
+  "Principal": { "Federated": "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com" },
+  "Action": "sts:AssumeRoleWithWebIdentity",
+  "Condition": {
+    "StringEquals": { "token.actions.githubusercontent.com:aud": "sts.amazonaws.com" },
+    "StringLike":   { "token.actions.githubusercontent.com:sub": "repo:my-org/orders:ref:refs/heads/main" }
+  }
+}</code></pre>
+  <p>The workflow uses <code>aws-actions/configure-aws-credentials</code> with <code>role-to-assume</code> (see the example on <a href="/devops/ci-cd-pipeline/">CI/CD Pipeline</a>). Credentials last about an hour and are never stored.</p>
+  <div class="warn-box"><b>Common mistake:</b> a trust policy with <code>"sub": "repo:my-org/*"</code>. Any repository in the organisation, including a fork-triggered workflow, can then assume your production deploy role. Pin the repository, and the branch or environment.</div>
+  <h3>Deploying to EKS: who can talk to the cluster?</h3>
+  <ul>
+    <li>EKS uses <b>access entries</b> (or the older <code>aws-auth</code> ConfigMap) to map an IAM role to Kubernetes permissions. The CI role needs an entry, scoped to a namespace if possible.</li>
+    <li>For private clusters, run CodeBuild in the VPC or use self-hosted runners in the VPC, or avoid the problem with GitOps (Argo CD pulls from inside).</li>
+    <li>Pods get AWS permissions through <b>IRSA</b> or <b>EKS Pod Identity</b>, never through node instance roles or keys in Secrets.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="gcp">
+  <h2>CI/CD on GCP</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">GCP native pipeline to GKE or Cloud Run</div>
+    <pre>  ┌────────┐ trigger ┌───────────────────┐ push ┌────────────────────┐ release ┌──────────────────────────┐
+  │ GitHub │───────► │ Cloud Build       │────► │ Artifact Registry  │───────► │ Cloud Deploy             │
+  └────────┘ (push / │ cloudbuild.yaml   │      │ asia-south1-docker │         │ delivery pipeline:       │
+             PR / tag)│ test, build, scan│      │ .pkg.dev/proj/app  │         │  dev ─► staging ─► prod  │
+                     └───────────────────┘      │ + Artifact Analysis│         │  approval on prod,       │
+                                                └────────────────────┘         │  canary 25% ► 50% ► 100% │
+                                                                               └────────────┬─────────────┘
+                                                Binary Authorization checks ◄───────────────┤
+                                                the image is signed/attested                ▼
+                                                                               ┌──────────────────────────┐
+                                                                               │ GKE (Autopilot/Standard) │
+                                                                               │ or Cloud Run             │
+                                                                               └──────────────────────────┘</pre>
+  </div>
+  <h3>The services</h3>
+  <ul>
+    <li><b>Cloud Build:</b> serverless builds. Each step runs in a container; steps share a <code>/workspace</code>. Triggers on push, PR or tag from GitHub, GitLab or Bitbucket. Private pools run builds inside your VPC.</li>
+    <li><b>Artifact Registry:</b> stores Docker images, Maven, npm and Python packages (it replaced Container Registry). Vulnerability scanning via Artifact Analysis.</li>
+    <li><b>Cloud Deploy:</b> managed continuous delivery for GKE, Cloud Run and GKE Enterprise. You define a <b>delivery pipeline</b> of <b>targets</b> (dev, staging, prod), create a <b>release</b>, and <b>promote</b> it through targets with approvals, canary and one-click rollback. It uses Skaffold to render manifests.</li>
+    <li><b>GKE:</b> managed Kubernetes. <b>Autopilot</b> mode manages nodes for you (pay per pod); Standard mode gives you node pools.</li>
+    <li><b>Cloud Run:</b> run a container without managing a cluster; scales to zero; supports traffic splitting between revisions for canary releases.</li>
+  </ul>
+  <h3>cloudbuild.yaml</h3>
+  <pre><code class="language-yaml">steps:
+  - id: test
+    name: maven:3.9-eclipse-temurin-21
+    entrypoint: mvn
+    args: ['-B', 'verify']
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    args: ['build', '-t', '${_IMAGE}:$SHORT_SHA', '.']
+  - id: push
+    name: gcr.io/cloud-builders/docker
+    args: ['push', '${_IMAGE}:$SHORT_SHA']
+  - id: release
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args: ['deploy', 'releases', 'create', 'rel-$SHORT_SHA',
+           '--delivery-pipeline=orders', '--region=asia-south1',
+           '--images=orders=${_IMAGE}:$SHORT_SHA']
+substitutions:
+  _IMAGE: asia-south1-docker.pkg.dev/my-proj/apps/orders
+options:
+  logging: CLOUD_LOGGING_ONLY</code></pre>
+  <h3>clouddeploy.yaml (delivery pipeline)</h3>
+  <pre><code class="language-yaml">apiVersion: deploy.cloud.google.com/v1
+kind: DeliveryPipeline
+metadata:
+  name: orders
+serialPipeline:
+  stages:
+    - targetId: dev
+    - targetId: staging
+    - targetId: prod
+      strategy:
+        canary:
+          runtimeConfig:
+            kubernetes:
+              serviceNetworking: { service: orders, deployment: orders }
+          canaryDeployment:
+            percentages: [25, 50]
+            verify: true
+---
+apiVersion: deploy.cloud.google.com/v1
+kind: Target
+metadata:
+  name: prod
+requireApproval: true
+gke:
+  cluster: projects/my-proj-prod/locations/asia-south1/clusters/prod</code></pre>
+  <h3>GitHub Actions → GCP with Workload Identity Federation</h3>
+  <ul>
+    <li>Create a <b>workload identity pool</b> and an OIDC provider for GitHub, with an attribute condition such as <code>assertion.repository == 'my-org/orders'</code>.</li>
+    <li>Allow that identity to impersonate a deploy service account with only the roles it needs (Artifact Registry writer, Cloud Deploy releaser).</li>
+    <li>In the workflow: <code>google-github-actions/auth</code> with <code>workload_identity_provider</code> and <code>service_account</code>. No JSON key files.</li>
+    <li>Pods on GKE use <b>Workload Identity</b> to act as Google service accounts, again with no keys.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="environments">
+  <h2>Environments, accounts and promotion</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Multi-account (AWS) / multi-project (GCP) layout</div>
+    <pre>  ┌───────────────────────────── Tooling / shared account ─────────────────────────────┐
+  │  CI runners, ECR / Artifact Registry (single source of images), Terraform state    │
+  └─────────────┬──────────────────────────┬───────────────────────────┬───────────────┘
+                │ pull (cross-account      │                           │
+                ▼  read-only policy)       ▼                           ▼
+       ┌────────────────┐         ┌────────────────┐          ┌────────────────┐
+       │ DEV account    │         │ STAGING account│          │ PROD account   │
+       │ EKS/GKE dev    │ promote │ EKS/GKE stage  │ approve  │ EKS/GKE prod   │
+       │ auto-deploy    │───────► │ e2e tests      │────────► │ canary, alarms │
+       └────────────────┘         └────────────────┘          └────────────────┘
+   Blast radius: a mistake in dev cannot touch prod; separate IAM, billing and quotas</pre>
+  </div>
+  <ul>
+    <li>Use AWS Organizations with SCPs (guardrails like "no public S3", "only approved regions"), or GCP folders with organisation policies.</li>
+    <li>Production deploy permissions belong to the pipeline role, not to people. Humans get read-only plus break-glass access.</li>
+    <li>Infrastructure (Terraform) usually has its own pipeline: <code>plan</code> on PR (posted as a comment), <code>apply</code> after merge with approval.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="choosing-target">
+  <h2>Choosing where to deploy</h2>
+  <table>
+    <thead><tr><th>Target</th><th>Choose when</th><th>Deploy with</th></tr></thead>
+    <tbody>
+      <tr><td><b>EKS / GKE</b></td><td>Many services, need Kubernetes features, multi-cloud skills, platform team exists</td><td>Helm + Argo CD, or Cloud Deploy (GKE)</td></tr>
+      <tr><td><b>ECS Fargate</b></td><td>AWS-only, want containers without Kubernetes complexity</td><td>CodeDeploy blue-green, GitHub Actions ECS deploy action</td></tr>
+      <tr><td><b>Cloud Run / App Runner</b></td><td>Stateless HTTP services, spiky traffic, small team</td><td>Cloud Deploy, <code>gcloud run deploy</code>, revision traffic split</td></tr>
+      <tr><td><b>Lambda / Cloud Run functions</b></td><td>Event-driven, short tasks</td><td>SAM/CDK/Serverless + CodeDeploy traffic shifting</td></tr>
+      <tr><td><b>EC2 / Compute Engine</b></td><td>Legacy apps, special OS needs</td><td>CodeDeploy, Ansible, golden AMIs + autoscaling group refresh</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Staff-level angle:</b> do not default to Kubernetes. For 3 stateless services and a team of 5, Cloud Run or ECS Fargate is cheaper to run and needs no platform team. Kubernetes pays off when you have many services, need its ecosystem, and can staff its operation.</div>
+</div>
+
+<hr>
+
+<div id="security">
+  <h2>Securing cloud pipelines</h2>
+  <ul>
+    <li><b>Identity:</b> OIDC/WIF for CI; IRSA, Pod Identity or Workload Identity for pods. Zero long-lived keys.</li>
+    <li><b>Least privilege:</b> the CI role can push to one repository and deploy to one cluster namespace, nothing else.</li>
+    <li><b>Supply chain:</b> scan images, generate SBOMs, sign images (cosign, or Binary Authorization attestations), and admit only signed images.</li>
+    <li><b>Network:</b> private clusters, builds in private pools/VPC, VPC endpoints for ECR/S3 to avoid NAT costs and public paths.</li>
+    <li><b>Audit:</b> CloudTrail / Cloud Audit Logs record who deployed what and when.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What do <b>CodePipeline, CodeBuild and CodeDeploy</b> each do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> CodePipeline orchestrates the stages, CodeBuild compiles and tests code and builds images, CodeDeploy rolls the new version out to EC2, ECS or Lambda.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">What are <b>Cloud Build, Artifact Registry and Cloud Deploy</b> in GCP?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Cloud Build runs build steps in containers, Artifact Registry stores images and packages, Cloud Deploy promotes releases through targets like dev, staging and prod on GKE or Cloud Run.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What is <b>ECR</b> and how does a cluster pull from it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> ECR is AWS's private container registry. EKS nodes pull using their node IAM role (with the ECR read policy); other accounts need a repository policy allowing cross-account pull.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">How does <b>GitHub Actions authenticate to AWS</b> without access keys?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> through OIDC: GitHub issues a signed token for the workflow run, AWS STS verifies it against the IAM OIDC provider, and the role's trust policy checks the repository and branch before returning temporary credentials.</p>
+    <p><b>Follow-up:</b> What goes wrong? A wildcard <code>sub</code> condition lets other repositories assume the role.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">How does <b>ECS blue-green</b> with CodeDeploy work?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> CodeDeploy starts a new task set in a second target group, sends test traffic to it via a test listener, then shifts production traffic (all at once, canary or linear) and keeps the old task set until the wait time ends. A CloudWatch alarm triggers automatic rollback.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">How would you do a <b>canary on Cloud Run</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> deploy a new revision with no traffic, then split traffic (for example 10% new, 90% old) and increase it while watching error rate and latency; or let Cloud Deploy run the canary phases with verification.</p>
+    <pre><code class="language-bash">gcloud run deploy orders --image=$IMG --no-traffic --tag=canary
+gcloud run services update-traffic orders --to-tags=canary=10</code></pre>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">How does a pod on EKS get <b>permission to read S3</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> IRSA or EKS Pod Identity: a Kubernetes service account is linked to an IAM role, and the AWS SDK in the pod receives temporary credentials for that role only.</p>
+    <p>Not with the node's instance role (every pod on the node would get it) and not with keys in a Secret.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">Your CodeBuild job <b>cannot reach the private EKS API</b>. How do you fix it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> run CodeBuild inside the VPC (with subnets and a security group allowed on the cluster's API security group), give its role an EKS access entry, or switch to GitOps so nothing outside needs cluster access.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Image pulls in production fail with <b>"no basic auth credentials"</b> after moving to a new account.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> cross-account ECR access is missing: add a repository policy allowing the prod account (or its node role) to pull, and make sure the node role has ECR read permissions.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">How do you make sure <b>only images built by your pipeline</b> run in production?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> sign or attest images in CI and enforce the signature at admission: Binary Authorization on GKE/Cloud Run, or Kyverno/Sigstore policy controller on EKS; also restrict registries to your own.</p>
+  </div></details>
+
+  <h3>Staff / design</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">Design CI/CD for <b>30 services on AWS</b> with dev, staging and prod accounts.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> GitHub Actions (reusable workflows) for CI with OIDC into a tooling account; one ECR with immutable tags and scanning; Argo CD per cluster pulling from an environment config repo; promotion by PR; Argo Rollouts canary in prod; Terraform pipelines separate from app pipelines.</p>
+    <ul><li>Guardrails: SCPs, Kyverno policies, required checks.</li><li>Observability: DORA metrics, deployment markers in Grafana.</li><li>Cost: lifecycle rules on ECR, spot runners, VPC endpoints.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text"><b>Cloud-native CI/CD or GitHub Actions</b>: which would you standardise on?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> usually GitHub Actions (or GitLab) for CI because developers already live there and it works across clouds, plus cloud-native deploy tools where they add real value (CodeDeploy for ECS/Lambda traffic shifting, Cloud Deploy for GKE/Cloud Run promotion).</p>
+    <p>Choose fully cloud-native when builds must stay inside a regulated VPC or the company is all-in on one cloud and wants IAM-only access.</p>
+  </div></details>
+</div>

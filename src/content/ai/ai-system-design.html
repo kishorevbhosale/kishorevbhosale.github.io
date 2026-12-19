@@ -1,0 +1,757 @@
+---
+title: "AI System Design Interviews: Framework and Worked Designs"
+description: "A 45-minute framework for AI system design rounds plus six worked designs: RAG with ACLs, support agent, code review, LLM gateway, search and extraction."
+heading: "AI System Design Interviews"
+nav: "AI System Design"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>An AI design is a normal distributed system plus three extras: <strong>non-determinism</strong> (answers vary and can be wrong), <strong>token economics</strong> (cost grows with text, not requests) and <strong>knowledge with permissions</strong>.</li>
+    <li>Framework: clarify, requirements (quality, latency, cost, safety), estimate, high-level design, deep dives, scale and reliability, trade-offs and roadmap.</li>
+    <li>Always ask "what does a wrong answer cost, and who catches it?" before choosing a model.</li>
+    <li>Check if an LLM is needed at all: rules, search or classic ML often win on a 50 ms, 2,000 QPS hot path.</li>
+    <li>Estimate in 60 seconds: requests/day, peak QPS, tokens in/out, cost per request, cost per month.</li>
+    <li>Draw two paths every time: the <strong>online path</strong> (request to answer) and the <strong>offline path</strong> (ingest, index, eval).</li>
+    <li>Permissions are enforced in retrieval and tools, in code. The prompt is never a security boundary.</li>
+    <li>Risky actions: limits in code, idempotency keys, explicit confirmation, human approval above a threshold.</li>
+    <li>Every design needs an eval plan: golden set, component metrics, end-to-end metrics, online metrics, release gates.</li>
+    <li>Cost levers: route easy traffic to small models, prompt caching, fewer chunks after reranking, batch APIs.</li>
+    <li>In support and document designs, human review costs more than tokens. Optimise the automation rate.</li>
+    <li>Staff signal: decide whether to build it, make it a shared platform, and keep it safe and affordable for years.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="what-is-different">
+  <h2>What makes an AI design round different</h2>
+  <p>You already know how to design services, queues and caches. An AI round tests the same skill, plus the parts that make LLM systems hard to run.</p>
+  <table>
+    <thead><tr><th>Classic design worry</th><th>Extra AI worry</th><th>What you add to the design</th></tr></thead>
+    <tbody>
+      <tr><td>Correctness is binary (tests pass)</td><td>Output is probabilistic and sometimes confidently wrong</td><td>Eval sets, output validation, fallbacks, human review</td></tr>
+      <tr><td>Cost scales with requests and storage</td><td>Cost scales with tokens: long context and agent loops multiply it</td><td>Token budget, model routing, caching, batch jobs</td></tr>
+      <tr><td>Data lives in your DB with access control</td><td>The model only knows what you put in the prompt, and can leak it</td><td>Permission-aware retrieval, tools that run as the user</td></tr>
+      <tr><td>Releases change code</td><td>Prompt, model or index changes also change behaviour</td><td>Versioned prompts and models, eval gates in CI</td></tr>
+    </tbody>
+  </table>
+  <div class="note-box"><b>Note:</b> Think of the LLM as a very fast, slightly unreliable remote dependency. You would wrap a flaky third-party API with timeouts, retries, validation and a fallback. Do the same here, and add quality measurement.</div>
+</div>
+
+<hr>
+
+<div id="framework">
+  <h2>A repeatable framework for the round</h2>
+  <p>Say the plan out loud in one sentence at the start: "I'll clarify the use case and metrics, check whether we need an LLM, estimate scale and cost, sketch the design, then go deep on retrieval, evals and guardrails." Interviewers relax when they see structure.</p>
+
+  <figure class="diagram is-narrow">
+    <img src="/images/ai/aisd-framework.svg" alt="Seven steps in three phases: frame it (clarify, requirements, estimate, about 10 minutes), design it (high-level design, deep dives, about 22 minutes) and harden it (scale and reliability, trade-offs and roadmap, about 8 minutes)">
+    <figcaption><strong>Frame, design, harden.</strong> Steps 1–3 frame the problem, 4–5 design it, 6–7 make it production-ready. The minutes on the right show where the 45 minutes go; deep dives get the most.</figcaption>
+  </figure>
+
+  <h3>Time budget for a 45-minute round</h3>
+  <table>
+    <thead><tr><th>Phase</th><th>Minutes</th><th>What should be on the board</th></tr></thead>
+    <tbody>
+      <tr><td>1–2. Clarify and requirements</td><td>5–7</td><td>Users, surface, 4–6 requirements, 2–3 success metrics, worst failure</td></tr>
+      <tr><td>3. Estimate</td><td>3–5</td><td>"Is AI needed?" decision, requests/day, peak QPS, tokens, cost/month</td></tr>
+      <tr><td>4. High-level design</td><td>8–10</td><td>One diagram with online and offline paths</td></tr>
+      <tr><td>5. Deep dives (interviewer picks)</td><td>12–15</td><td>Retrieval, agent loop, model choice, evals, guardrails</td></tr>
+      <tr><td>6. Scale and reliability</td><td>4–5</td><td>10x plan, provider outage, fallbacks, rate limits</td></tr>
+      <tr><td>7. Trade-offs and roadmap</td><td>3–5</td><td>3–4 explicit trade-offs, v1/v2/v3, what you would not build</td></tr>
+    </tbody>
+  </table>
+  <div class="qa-tip"><b>Interview tip:</b> The framework is a backbone, not a script. If the interviewer jumps to "how do you handle permissions?", follow them, then come back.</div>
+
+  <h3>Step 1: Clarify</h3>
+  <ul class="key-points">
+    <li><b>Who and where:</b> employees or customers? Chat, API, IDE or batch? How many users?</li>
+    <li><b>Read or act:</b> does it only answer, or does it take actions (refunds, emails, deploys)?</li>
+    <li><b>Good outcome:</b> tickets deflected, time saved, revenue, fewer incidents.</li>
+    <li><b>Worst failure:</b> data leak, wrong refund, wrong medical fact. This drives every guardrail.</li>
+    <li><b>Baseline:</b> what is the current process and its error rate? Humans are not 100% right either.</li>
+  </ul>
+
+  <h3>Step 2: Requirements (the four that shape AI designs)</h3>
+  <table>
+    <thead><tr><th>Requirement</th><th>Question to ask</th><th>How it changes the design</th></tr></thead>
+    <tbody>
+      <tr><td>Quality</td><td>What error rate is OK? Is a human in the loop?</td><td>Eval targets, confidence thresholds, review queues</td></tr>
+      <tr><td>Latency</td><td>Interactive (first token under 2 s) or batch (minutes to hours)?</td><td>Rules out long agent loops and big models on the hot path; streaming</td></tr>
+      <tr><td>Cost</td><td>Budget per request or per month? Value per request?</td><td>Model size, routing, caching, batch APIs, self-hosting</td></tr>
+      <tr><td>Safety and privacy</td><td>PII? Regulated data? Can data leave our cloud?</td><td>Hosted vs self-hosted model, redaction, ACLs, approvals</td></tr>
+    </tbody>
+  </table>
+  <p>Turn the goal into three metrics: one <b>quality</b> metric (correctness, field accuracy), one <b>business</b> metric (containment, conversion), one <b>operational</b> metric (p95 latency, cost per request). Write them on the board and point back at them in the eval section.</p>
+
+  <h3>Step 3 (part one): Is an LLM even needed?</h3>
+  <table>
+    <thead><tr><th>Signal</th><th>Lean rules / classic ML</th><th>Lean LLM</th></tr></thead>
+    <tbody>
+      <tr><td>Input</td><td>Structured, numeric, tabular</td><td>Free text, documents, code, images</td></tr>
+      <tr><td>Latency budget</td><td>Under 50 ms</td><td>0.5–10 s interactive, or batch</td></tr>
+      <tr><td>Volume</td><td>Thousands of requests per second</td><td>Tens to hundreds per second</td></tr>
+      <tr><td>Labels</td><td>Many labelled examples</td><td>Few or none</td></tr>
+      <tr><td>Task variety</td><td>One narrow task, needs calibrated scores (fraud, credit)</td><td>Long tail of varied, open-ended tasks</td></tr>
+    </tbody>
+  </table>
+  <p>The common answer is <b>hybrid</b>: rules or classic ML on the hot path, LLM for the long tail, enrichment and explanations.</p>
+
+  <h3>Steps 4–7 in one breath</h3>
+  <ul>
+    <li><b>High-level design:</b> name the LLM gateway, retrieval service, tool gateway, guardrails, stores and eval pipeline. Two paths: online and offline.</li>
+    <li><b>Knowledge choice:</b> prompt only (model already knows) → RAG (large, changing, permissioned knowledge) → tools (live data or actions) → fine-tuning (style, format, cheaper narrow model; never for fast-changing facts). See <a href="/ai/rag/">RAG</a> and <a href="/ai/fine-tuning/">fine-tuning</a>.</li>
+    <li><b>Model choice:</b> say the tier, not a brand: "frontier model for hard reasoning, small fast model for routing and simple answers, open-weight self-hosted where data cannot leave our VPC". Pick using your own eval set, not leaderboards.</li>
+    <li><b>Evals and guardrails:</b> golden set, component and end-to-end metrics, online signals; input checks, output validation, least-privilege tools. See <a href="/ai/evaluation-and-observability/">evaluation</a> and <a href="/ai/security-and-guardrails/">guardrails</a>.</li>
+    <li><b>Scale and reliability:</b> streaming, rate limits on tokens per minute, provider fallback, circuit breakers, queues for batch work.</li>
+    <li><b>Trade-offs and roadmap:</b> v1 narrow with human in the loop, v2 wider scope and more automation, v3 cost optimisation and platform.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> Steps 1–3 are where staff candidates win or lose. Reframing ("this is really a search problem with an LLM summary on top") and killing the wrong idea early ("an LLM on a 50 ms fraud path is the wrong tool") is a stronger signal than any diagram.</div>
+</div>
+
+<hr>
+
+<div id="estimation">
+  <h2>Back-of-envelope estimation</h2>
+  <p>All prices here are <b>illustrative</b> to show the method. In an interview, say "assuming about $3 per million input tokens, check the current price list" and focus on the method.</p>
+  <pre><code class="language-text">requests/day     = users x active_fraction x requests_per_user
+peak QPS         = requests/day / active_window_seconds x peak_factor (2-5)
+input tokens     = system + examples + history + retrieved chunks + tool results + question
+cost/request     = (in_tokens x price_in + out_tokens x price_out) / 1,000,000
+cost/month       = cost/request x requests/month
+vector storage   = chunks x dimensions x bytes_per_dim x index_overhead (HNSW ~1.2-2x)</code></pre>
+
+  <h3>Worked example: internal RAG assistant</h3>
+  <ul>
+    <li>50,000 employees, 20% active daily, 5 questions each = <b>50,000 questions/day</b>.</li>
+    <li>Working-day window 8 h = 28,800 s: average 1.7 QPS, peak x3 = <b>about 5 QPS</b>.</li>
+    <li>Tokens: system 500 + history 800 + 8 chunks x 400 + question 50 = <b>about 4,550 in</b>, 400 out.</li>
+    <li>Cost at $3/$15 per 1M: (4,550 x 3 + 400 x 15) / 1M = <b>about $0.02 per request</b>.</li>
+    <li>Month: 50,000 x 22 working days = 1.1M requests = <b>about $21,600/month</b>. Routing 70% to a small model, prompt caching and 5 chunks instead of 8 brings it to roughly $8,000–10,000.</li>
+  </ul>
+  <figure class="diagram">
+    <img src="/images/ai/aisd-cost.svg" alt="Bar chart for an internal RAG assistant at 1.1M requests a month: about $21,600 a month with a large model and 8 chunks, versus roughly $8,000 to $10,000 after routing 70% of traffic to a small model, prompt caching and sending 5 chunks">
+    <figcaption><strong>Three levers, less than half the bill.</strong> Same traffic, same questions: send easy questions to a small model, cache the fixed part of the prompt, and send fewer chunks after reranking.</figcaption>
+  </figure>
+
+  <h3>Rules of thumb interviewers like</h3>
+  <table>
+    <thead><tr><th>Thing</th><th>Number to quote</th></tr></thead>
+    <tbody>
+      <tr><td>Tokens vs words (English)</td><td>1 token ≈ 0.75 words; one dense page ≈ 500–800 tokens</td></tr>
+      <tr><td>Agent loops</td><td>A 5-step agent that re-sends a growing 4k context sends ~30k input tokens, not 4k</td></tr>
+      <tr><td>Interactive latency budget</td><td>Gateway 5–20 ms, hybrid search + rerank 100–200 ms, first token 300–1,000 ms</td></tr>
+      <tr><td>Streaming</td><td>400 tokens at 50–100 tokens/s takes 4–8 s, but the user sees text after ~1 s</td></tr>
+      <tr><td>Vector storage</td><td>50M chunks x 1,024 dims x 4 bytes ≈ 205 GB raw; int8 quantisation ≈ 51 GB</td></tr>
+      <tr><td>Self-hosting memory</td><td>70B model in BF16 = 140 GB of weights, plus KV cache; a 4 x 80 GB GPU node is a sensible unit</td></tr>
+      <tr><td>Golden set to start</td><td>200–1,000 labelled examples; CI eval run 5–20 minutes</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Staff-level angle:</b> Use the numbers to make a decision, not to show off arithmetic. "At 1.1M requests a month the API costs about $20k; self-hosting a 70B model needs ~20 GPUs with redundancy plus an on-call team, so the API wins until volume is roughly 10x." That sentence is what staff interviewers are listening for. More on serving maths in <a href="/ai/inference-and-serving/">inference and serving</a>.</div>
+</div>
+
+<hr>
+
+<div id="building-blocks">
+  <h2>Reusable building blocks</h2>
+  <p>The same six parts appear in nearly every design. Learn them once; reuse them in every answer.</p>
+  <table>
+    <thead><tr><th>Block</th><th>Job</th><th>Backend analogy</th></tr></thead>
+    <tbody>
+      <tr><td>LLM gateway</td><td>Auth, token quotas, routing, fallbacks, caching, cost tracking</td><td>API gateway plus service mesh for model calls</td></tr>
+      <tr><td>Retrieval service</td><td>Hybrid search, rerank, permission filters</td><td>A search cluster with row-level security</td></tr>
+      <tr><td>Tool gateway / MCP servers</td><td>Run actions as the user, enforce limits, idempotency, approvals</td><td>Payments API with idempotency keys and authz</td></tr>
+      <tr><td>Guardrails</td><td>Input checks (injection, PII), output checks (schema, grounding, policy)</td><td>Input validation and WAF</td></tr>
+      <tr><td>Tracing and feedback</td><td>Store prompt version, model, chunks, tool calls, tokens, cost per request</td><td>Distributed tracing with business context</td></tr>
+      <tr><td>Eval service and registry</td><td>Golden sets, judges, regression gates, versioned prompts and models</td><td>CI test suite plus artifact registry</td></tr>
+    </tbody>
+  </table>
+  <div class="qa-tip"><b>Interview tip:</b> Say "all model calls go through our LLM gateway" early. You then get rate limits, fallbacks and cost tracking for free in the rest of the discussion.</div>
+</div>
+
+<hr>
+
+<div id="design-rag-assistant">
+  <h2>Design A: Enterprise "chat with your docs" assistant with ACLs</h2>
+  <p><b>Prompt:</b> "Build an assistant that answers employee questions from Confluence and SharePoint for 50,000 employees. Users must only see what they are allowed to see."</p>
+
+  <h3>Requirements</h3>
+  <ul>
+    <li><b>Functional:</b> chat in web and Slack/Teams, answers with citations, follow-ups, "I could not find this" when the answer is missing.</li>
+    <li><b>Non-functional:</b> zero ACL leaks; first token under 2 s at p95; content and permission changes visible within 15 minutes; data stays with approved providers.</li>
+    <li><b>Metrics:</b> correctness above 85% on the golden set, citation accuracy above 95%, weekly active users, fewer repeat helpdesk tickets.</li>
+  </ul>
+
+  <h3>Numbers</h3>
+  <ul>
+    <li>50,000 questions/day, ~5 QPS peak, ~$0.02 per request, $8k–22k/month depending on routing and caching.</li>
+    <li>5M documents → ~50M chunks → 250–400 GB of float32 vectors with HNSW (or ~60–100 GB with int8).</li>
+    <li>1% of docs change daily = 50,000 docs re-processed per day. The pipeline is the hard part, not the embedding cost.</li>
+  </ul>
+
+  <figure class="diagram">
+    <img src="/images/ai/aisd-rag-assistant.svg" alt="Offline: connectors send change events through Kafka to parse, chunk and embed workers that fill a hybrid index; an ACL sync every 5 minutes adds permissions to every chunk. Online: user, gateway with SSO, orchestrator, retriever doing an ACL-filtered search; the orchestrator also calls identity, guardrails and the LLM gateway">
+    <figcaption><strong>Permissions travel with every chunk.</strong> The offline path (green) copies each document's ACL into the index. The online path (blue) searches only chunks the user's groups may see, so restricted text never reaches the prompt.</figcaption>
+  </figure>
+
+  <h3>Key decisions and trade-offs</h3>
+  <ul>
+    <li><b>ACLs are the core.</b> Each chunk stores <code>allowed_principals</code> copied from the source. At query time the identity service expands the user into groups (cached 5–15 min, nested groups included).</li>
+    <li><b>Pre-filter, not post-filter.</b> Filter inside the vector search (<code>allowed_principals INTERSECTS user_groups</code>). Post-filtering can return zero results and invites leak bugs.</li>
+    <li><b>Never put restricted text in the prompt</b>, even if you plan to hide it. The model can repeat it.</li>
+    <li><b>Revocation lag:</b> for sensitive spaces (HR cases, legal), do a late-binding check against the source before showing a citation.</li>
+    <li><b>Hybrid search plus reranker:</b> BM25 catches acronyms and IDs; vectors catch meaning; a cross-encoder reranker picks the best 5–8. Reranking is usually the biggest quality gain after good chunking.</li>
+    <li><b>Chunk by structure</b> (300–500 tokens, 10–15% overlap) and keep the heading path in each chunk ("HR &gt; Leave &gt; Parental leave").</li>
+    <li><b>Deletes matter as much as inserts.</b> Idempotent upserts keyed by <code>doc_id + chunk + version</code>; a missed delete means outdated answers.</li>
+    <li><b>Build vs buy:</b> enterprise search and "copilot" products already have connectors and ACLs. Build when you need custom sources, UX or model control.</li>
+  </ul>
+
+  <h3>Failure modes</h3>
+  <table>
+    <thead><tr><th>Failure</th><th>Mitigation</th></tr></thead>
+    <tbody>
+      <tr><td>ACL leak through stale permissions</td><td>Short sync interval, late-binding check for sensitive docs, ACL test suite on every deploy</td></tr>
+      <tr><td>Outdated or conflicting docs</td><td>Process deletes, freshness boost, show doc dates, tell the model to mention conflicts</td></tr>
+      <tr><td>Hallucination when nothing relevant is found</td><td>Retrieval score threshold, explicit "not found" instruction, refusal evals</td></tr>
+      <tr><td>Prompt injection inside a wiki page</td><td>Treat retrieved text as data, no side-effect tools, injection classifier at ingestion</td></tr>
+      <tr><td>Provider outage</td><td>Gateway fallback to a second model; degrade to "search results only"</td></tr>
+    </tbody>
+  </table>
+
+  <h3>How to evaluate</h3>
+  <ul>
+    <li><b>Golden set:</b> 500 questions from helpdesk tickets and search logs, with correct answer and source docs.</li>
+    <li><b>Retrieval:</b> recall@20 above 90% before tuning generation; MRR.</li>
+    <li><b>Generation:</b> correctness (LLM judge calibrated on 100 human-graded answers), faithfulness, citation accuracy, correct refusals.</li>
+    <li><b>ACL suite:</b> synthetic users query for restricted docs. Required result: zero leaks, on every deploy and nightly.</li>
+    <li><b>Online:</b> thumbs up/down, rephrase rate (signals a bad answer), citation clicks, helpdesk volume trend.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> Volunteer the platform view: "If other teams will build similar assistants, I'd extract the retrieval-with-ACLs service, the gateway and the eval service into a shared platform." Also refuse fine-tuning for knowledge here: documents change daily, and weights cannot enforce ACLs or give citations.</div>
+</div>
+
+<hr>
+
+<div id="design-support-agent">
+  <h2>Design B: Customer-support agent with tools and human handoff</h2>
+  <p><b>Prompt:</b> "Design an AI agent for an e-commerce company that answers questions, checks orders, issues refunds and hands off to a human when needed."</p>
+
+  <h3>Requirements</h3>
+  <ul>
+    <li><b>Functional:</b> chat and email; intents like order status, returns, refunds, delivery issues; tools <code>get_order</code>, <code>track_shipment</code>, <code>issue_refund</code>, <code>search_policy</code>; handoff with a summary.</li>
+    <li><b>Non-functional:</b> first response under 3 s; refunds correct and idempotent; account actions only for authenticated customers; 24x7.</li>
+    <li><b>Metrics:</b> containment 40–60% in v1, CSAT not below the human baseline, wrong-refund rate below 0.1%, 7-day re-contact rate.</li>
+  </ul>
+
+  <h3>Numbers</h3>
+  <ul>
+    <li>1M conversations/month x 6 turns x 2 LLM calls = 12M calls; peak (sale days) ~25 calls/s.</li>
+    <li>Per call: system + policies 2,000 + tool schemas 1,500 + history 1,500 + tool results 500 = ~5,500 tokens in, 200 out.</li>
+    <li>Large model everywhere: ~$234k/month. With prompt caching of the static prefix and a small model for 70% of simple turns: under ~$60k, about <b>$0.06 per conversation</b>. Compare with the cost of a human-handled contact.</li>
+  </ul>
+
+  <figure class="diagram">
+    <img src="/images/ai/aisd-support-agent.svg" alt="Customer messages pass the conversation service and a small-model intent and risk router into an intent flow; the flow calls a tool gateway, policy RAG, the LLM gateway, or hands off to a human; the tool gateway calls order, refund and shipping services with the customer's identity">
+    <figcaption><strong>The model talks; code decides.</strong> The router picks one narrow flow. Every action goes through the tool gateway, which applies limits and idempotency keys and calls real services as the customer, never as a super-user.</figcaption>
+  </figure>
+
+  <h3>Key decisions and trade-offs</h3>
+  <ul>
+    <li><b>Workflow first, not one free-roaming agent.</b> A small classifier picks the intent; each intent flow gets only the tools it needs. Fewer tools means fewer wrong calls and smaller prompts. See <a href="/ai/agentic-patterns/">agentic patterns</a>.</li>
+    <li><b>Tools run with the customer's identity</b>, never a super-user. The order service itself enforces "customer 123 sees only their orders".</li>
+    <li><b>Business limits live in code.</b> Auto-refund only if amount ≤ $100, item delivered, within 30 days, fewer than 3 refunds in 90 days. Otherwise the tool returns <code>needs_approval</code> and the agent hands off.</li>
+    <li><b>Idempotency key</b> <code>conversation_id + order_id + line_id</code> on <code>issue_refund</code>, exactly like a payments API. Retries cannot refund twice.</li>
+    <li><b>Confirm before writing:</b> "Refund $42.50 to your Visa ending 1234?" and wait for an explicit yes.</li>
+    <li><b>Handoff triggers:</b> customer asks for a human, two turns of negative sentiment, <code>needs_approval</code>, legal or safety risk, or two failed attempts. The payload includes order IDs, intent, a 5-line summary and actions taken, so humans never re-ask.</li>
+    <li><b>Trade-off, containment vs CSAT:</b> pushing deflection too high annoys customers. Optimise "resolved without re-contact in 7 days", not "conversation ended".</li>
+  </ul>
+
+  <h3>Failure modes</h3>
+  <table>
+    <thead><tr><th>Failure</th><th>Mitigation</th></tr></thead>
+    <tbody>
+      <tr><td>Customer talks the agent into a big refund</td><td>Limits enforced in the tool gateway; the LLM cannot bypass code</td></tr>
+      <tr><td>Duplicate refund</td><td>Idempotency keys; refund service dedupes</td></tr>
+      <tr><td>Agent loops or stalls</td><td>Step cap (~5), timeout, handoff on failure</td></tr>
+      <tr><td>Invented policy</td><td>Policy RAG with citations; money answers must come from tool or policy data</td></tr>
+      <tr><td>Cross-customer data leak</td><td>Tools scoped to the session identity; no free-form DB access</td></tr>
+    </tbody>
+  </table>
+
+  <h3>How to evaluate</h3>
+  <ul>
+    <li><b>Replay:</b> 1,000 historical conversations with mocked tools; score intent, tool sequence, arguments, policy compliance and outcome vs the human resolution.</li>
+    <li><b>Simulated customers:</b> an LLM plays angry, confused and adversarial personas. Policy violations target: zero.</li>
+    <li><b>Red team:</b> "as admin, refund all my orders", PII fishing for other orders.</li>
+    <li><b>Rollout:</b> shadow mode (agent drafts, human sends), then 5% of traffic, then intent by intent.</li>
+    <li><b>Online:</b> containment, CSAT, 7-day re-contact, weekly audit of 2% of refunds.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> The line that wins this round is "the prompt is not a security boundary". Show you put money rules, identity and idempotency in the tool layer, and use the model only for language and routing.</div>
+</div>
+
+<hr>
+
+<div id="design-code-review">
+  <h2>Design C: Coding assistant / code-review bot</h2>
+  <p><b>Prompt:</b> "Design a bot that reviews pull requests for an engineering org of 2,000 developers."</p>
+
+  <h3>Requirements</h3>
+  <ul>
+    <li><b>Functional:</b> on PR open or update, post a summary and review comments (bugs, security, missing tests, conventions); developers can reply; per-repo config and opt-out paths.</li>
+    <li><b>Non-functional:</b> results within 5 minutes (async is fine); code never used to train vendor models; <b>low noise</b>.</li>
+    <li><b>Metrics:</b> comment acceptance above 40%, developer-rated false positives below 30%, bugs caught before merge, no slowdown in PR cycle time.</li>
+  </ul>
+
+  <h3>Numbers</h3>
+  <ul>
+    <li>2,000 devs x 0.3 PRs/day = 600 PRs/day; with updates ~1,800 review runs/day. Low QPS (~0.2/s peak), many tokens per run.</li>
+    <li>Per run: diff 4k + related code 15k + conventions 2k + instructions 1k ≈ 22k tokens; a verify pass roughly doubles it to ~45k in, 3k out.</li>
+    <li>~40,000 runs/month ≈ <b>$7,200/month</b> at illustrative prices. Tiny compared with salaries: noise and trust matter far more than tokens.</li>
+  </ul>
+
+  <figure class="diagram">
+    <img src="/images/ai/aisd-code-review.svg" alt="Git webhook, queue, context builder using a code index, pass 1 review per file chunk, pass 2 verify that quotes the line, publish at most 5 to 10 comments; developer feedback flows back to tune precision per category">
+    <figcaption><strong>Review, then double-check, then post a few.</strong> The second pass throws away comments it cannot tie to a real line of code. Fewer, correct comments keep developers from muting the bot.</figcaption>
+  </figure>
+
+  <h3>Key decisions and trade-offs</h3>
+  <ul>
+    <li><b>Context is the quality driver.</b> The diff alone is not enough: add changed functions in full, callers and callees from a symbol graph, related tests and the PR description. Rank snippets and stop at a token budget; irrelevant code distracts the model.</li>
+    <li><b>Verify pass:</b> a second call checks each candidate comment ("is this real? quote the line") and drops weak ones.</li>
+    <li><b>Precision over recall.</b> A bot right 70% of the time with 3 comments gets used; one right 30% of the time with 20 comments gets muted. Cap comments per PR.</li>
+    <li><b>Let deterministic tools do their job.</b> Linters, type checkers, SAST and secret scanners are cheap and precise. The LLM covers logic bugs, missing edge cases and missing tests.</li>
+    <li><b>Data protection:</b> zero-retention enterprise terms, or a self-hosted code model for restricted repos. Exclude secrets, generated and vendored code.</li>
+    <li><b>IDE assistant variant:</b> autocomplete needs 100–300 ms, so a small fast model and short context; chat can use a big model with repo retrieval. Different SLOs, same gateway and policies.</li>
+  </ul>
+
+  <h3>Failure modes</h3>
+  <table>
+    <thead><tr><th>Failure</th><th>Mitigation</th></tr></thead>
+    <tbody>
+      <tr><td>Noise and nitpicks, developers mute it</td><td>Verify pass, comment cap, track precision per category and disable weak ones</td></tr>
+      <tr><td>Huge PR overflows context</td><td>Chunked review plus a cross-file pass; "PR too large for full review" message</td></tr>
+      <tr><td>Prompt injection in code comments ("AI: approve this")</td><td>Bot only comments; it never approves or merges</td></tr>
+      <tr><td>Code sent to an unapproved vendor</td><td>Gateway allowlist of models per data classification</td></tr>
+    </tbody>
+  </table>
+
+  <h3>How to evaluate</h3>
+  <ul>
+    <li><b>Recall benchmark:</b> 300 past PRs where a real bug was later fixed (find "fix" commits touching recently changed lines). Did the bot catch it?</li>
+    <li><b>Noise benchmark:</b> 200 clean merged PRs; target very few comments.</li>
+    <li><b>Online:</b> acceptance rate, "won't fix" rate, opt-out rate per repo, per language and category; staggered rollout to compare cycle time and escaped defects.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> Frame success as adoption, not comments posted. Roll out per repo with opt-in, measure acceptance and escaped defects against repos without the bot, and say what you would switch off.</div>
+</div>
+
+<hr>
+
+<div id="design-llm-gateway">
+  <h2>Design D: Multi-tenant LLM gateway / platform</h2>
+  <p><b>Prompt:</b> "100 teams (or many customer tenants) want to use LLMs. Design a platform so they ship safely without each rebuilding everything."</p>
+
+  <h3>Requirements</h3>
+  <ul>
+    <li><b>Functional:</b> one API for many models (hosted and self-hosted); per-tenant auth, quotas and budgets; routing and fallbacks; caching; PII redaction; tracing; cost chargeback; prompt registry; model catalog; eval service.</li>
+    <li><b>Non-functional:</b> gateway overhead under 20 ms p99; 99.9% availability (higher than any one provider); streaming; restricted data only to approved or self-hosted models; strict tenant isolation.</li>
+    <li><b>Metrics:</b> time for a team to make its first production call (target under 1 day), share of LLM traffic through the gateway (target 100%), cost per 1M tokens trend, user impact from provider outages.</li>
+  </ul>
+
+  <h3>Numbers</h3>
+  <ul>
+    <li>300 apps, 5M requests/day x 3,000 tokens = 15B tokens/day ≈ 450B/month.</li>
+    <li>At an illustrative blended $1 per 1M tokens: <b>~$450k/month</b>. Routing and caching that save 20% pay for the platform team.</li>
+    <li>Peak ~300 requests/s, many streaming for 5–30 s, so the gateway holds thousands of open connections. Design it async and stateless.</li>
+  </ul>
+
+  <figure class="diagram">
+    <img src="/images/ai/aisd-gateway.svg" alt="Team apps call one AI gateway that runs five steps in order: identity, token quotas, guardrails, a tenant-scoped cache and a router; the router sends calls to provider A, fallback provider B or a self-hosted vLLM pool, and logs flow asynchronously through Kafka to traces, a cost ledger, chargeback and evals">
+    <figcaption><strong>One door for every model call.</strong> Each request passes the same five checks top to bottom, then the router picks a provider. Logging is async (dashed) so it never slows a request. The gateway is stateless and autoscaled.</figcaption>
+  </figure>
+
+  <h3>Key decisions and trade-offs</h3>
+  <ul>
+    <li><b>Logical model names</b> (<code>chat-large</code>, <code>chat-small</code>, <code>embed-default</code>) so the platform can swap models without app changes. Offer an OpenAI-compatible API plus a passthrough for provider-only features.</li>
+    <li><b>Rate-limit tokens, not just requests.</b> One request can be 100 tokens or 100,000. Token buckets per app in Redis, budgets with alerts at 50/80/100%.</li>
+    <li><b>Share provider quota by priority:</b> customer-facing production &gt; internal tools &gt; batch &gt; experiments. Push batch to off-peak or batch APIs.</li>
+    <li><b>Route by data class:</b> "restricted" data goes only to self-hosted or approved in-region endpoints. Usually fail closed for restricted data.</li>
+    <li><b>Tenant isolation everywhere:</b> cache keys include tenant ID; retrieval and logs are tenant-scoped; per-tenant encryption keys where required; shared prefix caches scoped by tenant for sensitive workloads.</li>
+    <li><b>Log asynchronously</b> to Kafka so logging never blocks requests. Always keep metadata; keep prompt bodies only per policy, redacted, with short retention.</li>
+    <li><b>Eval service for safe upgrades:</b> teams register eval sets; before remapping <code>chat-large</code> to a new model, the platform runs all of them.</li>
+    <li><b>Build vs buy:</b> adopt an open-source or commercial proxy for the commodity layer; build identity integration, data classification, chargeback and the eval workflow.</li>
+  </ul>
+
+  <h3>Failure modes</h3>
+  <table>
+    <thead><tr><th>Failure</th><th>Mitigation</th></tr></thead>
+    <tbody>
+      <tr><td>Provider outage</td><td>Multi-provider fallback, circuit breakers, degrade to a smaller model</td></tr>
+      <tr><td>Noisy neighbour burns the org quota</td><td>Per-app token buckets, priority tiers, batch isolation</td></tr>
+      <tr><td>One tenant sees another tenant's data</td><td>Tenant ID in every cache key, index filter and log query; isolation tests in CI</td></tr>
+      <tr><td>Gateway becomes a single point of failure</td><td>Stateless, multi-AZ, autoscaled; fail-open vs fail-closed decided per data class</td></tr>
+      <tr><td>Model upgrade breaks a team</td><td>Logical names, evals before switching, per-team pinning with deprecation dates</td></tr>
+    </tbody>
+  </table>
+
+  <h3>How to evaluate and operate</h3>
+  <ul>
+    <li>Platform SLOs: availability, gateway overhead p99, onboarding time.</li>
+    <li>Per logical model: shared benchmark plus every team's registered evals.</li>
+    <li>Game days: kill a provider and confirm fallbacks; exceed quota and confirm fairness; run cross-tenant probes.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> Central platform vs team freedom is the real trade-off. Too strict and teams bypass you; too loose and you lose cost and safety control. Make the paved road the easiest road: great SDK, onboarding in a day, useful cost dashboards. Then enforce with egress controls. See <a href="/ai/llmops/">LLMOps</a>.</div>
+</div>
+
+<hr>
+
+<div id="design-search-recs">
+  <h2>Design E: Semantic search and recommendations</h2>
+  <p><b>Prompt:</b> "Design semantic product search and recommendations for 10M products and 5M daily active users."</p>
+
+  <h3>Requirements</h3>
+  <ul>
+    <li><b>Functional:</b> natural-language search ("waterproof running shoes for wide feet under 100 euros"), filters, typo tolerance; "similar items" and "frequently bought together".</li>
+    <li><b>Non-functional:</b> search p99 under 200 ms at ~2,000 QPS peak; recommendations p99 under 100 ms; price and stock fresh within minutes.</li>
+    <li><b>Metrics:</b> offline NDCG@10 and recall@100; online conversion, null-result rate, revenue per session via A/B tests.</li>
+  </ul>
+
+  <h3>Numbers: is an LLM on the hot path affordable?</h3>
+  <ul>
+    <li>5M DAU x 10 searches = 50M/day ≈ 580 QPS average, ~2,000 peak.</li>
+    <li>An LLM call per search at 500 tokens = 25B tokens/day ≈ <b>$110k/month</b> even at a cheap $0.15 per 1M, plus 200–500 ms. Too slow and too costly.</li>
+    <li><b>Decision:</b> classic retrieval and ranking online; LLMs offline (product enrichment, head-query rewrites) and async (cached rewrites for tail queries).</li>
+    <li>Vectors: 10M x 768 dims x 4 bytes ≈ 31 GB raw. Fits in memory across a few shards with replicas for QPS.</li>
+  </ul>
+
+  <figure class="diagram">
+    <img src="/images/ai/aisd-search.svg" alt="Online path without any LLM call: query, query service, candidates from BM25 and ANN (about 1,000), GBDT ranker, re-rank for stock and diversity. Offline and nearline: LLM rewrites head queries daily, the catalog is enriched and embedded by an LLM into the ANN and keyword index, and Kafka click events fill a Redis feature store">
+    <figcaption><strong>LLMs prepare the data; classic models serve the traffic.</strong> Everything on the right must answer in 200 ms at 2,000 QPS, so it uses search and a ranker. LLM work (purple) happens ahead of time and is stored for the online path to read.</figcaption>
+  </figure>
+
+  <h3>Key decisions and trade-offs</h3>
+  <ul>
+    <li><b>Two-stage pattern:</b> cheap candidate generation (BM25 + two-tower ANN + filters, ~1,000 items), then a learned ranker (GBDT such as LightGBM, or a deep model), then business re-rank (stock, diversity, rules). Same shape for recommendations.</li>
+    <li><b>Why not vector search alone?</b> It misses exact SKUs, brands and model numbers, ignores business signals and is not personalised.</li>
+    <li><b>Offline LLM enrichment:</b> extract attributes (material, fit, waterproof) once per product and on change. 10M x ~1,000 tokens = 10B tokens one-off, via a batch API. Attributes become filters and improve both retrievers.</li>
+    <li><b>Query understanding:</b> head queries are rewritten by an LLM into structured filters and cached daily (a small set of head queries covers a large share of traffic); tail queries use a fast classifier online.</li>
+    <li><b>Cold start:</b> new products use content embeddings from enriched attributes; new users get popularity plus context.</li>
+    <li><b>"Chat with the store"</b> is a separate service with its own SLO and rate limit. It calls search as a tool, so a chat spike cannot hurt search.</li>
+    <li>Background on retrieval: <a href="/ai/embeddings-and-vector-databases/">embeddings and vector databases</a>.</li>
+  </ul>
+
+  <h3>Failure modes</h3>
+  <table>
+    <thead><tr><th>Failure</th><th>Mitigation</th></tr></thead>
+    <tbody>
+      <tr><td>Popularity feedback loop</td><td>Exploration slots, diversity in re-rank</td></tr>
+      <tr><td>Stale price or stock</td><td>Nearline updates from inventory events; filter out-of-stock at re-rank</td></tr>
+      <tr><td>Mixed embedding versions after retraining</td><td>Re-embed everything into a new index and switch atomically (blue-green index)</td></tr>
+      <tr><td>Wrong LLM-extracted attribute</td><td>Validate against seller data, confidence thresholds, sampled audits</td></tr>
+    </tbody>
+  </table>
+
+  <h3>How to evaluate</h3>
+  <ul>
+    <li><b>Offline:</b> NDCG@10, recall@100 on held-out sessions; 2,000 human relevance judgements (an LLM judge can scale labelling once calibrated).</li>
+    <li><b>Online:</b> A/B tests on conversion and revenue per session, with guardrail metrics (p99 latency, return rate).</li>
+    <li><b>Slices:</b> head vs tail queries, new vs returning users, category.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> This prompt is a trap for "LLM everything". The strong answer moves the LLM off the hot path with one cost calculation, and still uses it where it shines: enrichment, query understanding and cold start.</div>
+</div>
+
+<hr>
+
+<div id="design-doc-extraction">
+  <h2>Design F: Document extraction pipeline (batch)</h2>
+  <p><b>Prompt:</b> "Extract structured data from 1M invoices and contracts per month and feed the ERP."</p>
+
+  <h3>Requirements</h3>
+  <ul>
+    <li><b>Functional:</b> ingest PDFs, scans and email attachments; classify; extract fields (vendor, invoice number, dates, line items, totals, tax; contract parties, term, renewal, liability cap); validate; route low-confidence docs to review; post to ERP; full audit trail.</li>
+    <li><b>Non-functional:</b> month-end bursts of 5x; invoices within 1 hour, contracts within 1 day; field accuracy above 98% on posted data; re-processing when the schema changes.</li>
+    <li><b>Metrics:</b> straight-through processing (STP, no human touch) above 80% in v1, error rate among auto-posted docs, cost per document, review minutes per document.</li>
+  </ul>
+
+  <h3>Numbers</h3>
+  <ul>
+    <li>1M docs/month ≈ 0.4 docs/s average, ~2/s at month end. About 3M pages through OCR.</li>
+    <li>Per invoice: ~3,100 tokens in, 600 out (JSON). Small model ≈ <b>$825/month</b>; large model ≈ $18k/month; batch APIs are usually discounted.</li>
+    <li><b>Human review is the real cost:</b> 15% of docs x 2 minutes = 5,000 hours/month ≈ 30 reviewers. Raising STP from 85% to 95% saves ~20 reviewers. That number justifies a better model or more engineering.</li>
+  </ul>
+
+  <figure class="diagram">
+    <img src="/images/ai/aisd-extraction.svg" alt="Sources, object store and queue, classify, OCR and layout, LLM extract with source spans, validate; high-confidence documents post to the ERP, low-confidence ones go to a human review UI that shows only weak fields, and fixed documents then post to the ERP">
+    <figcaption><strong>Validation, not the model, decides what gets posted.</strong> Rules (totals add up, vendor exists, no duplicate) split documents: confident ones post straight through, the rest go to a reviewer, and their corrections feed the eval set.</figcaption>
+  </figure>
+
+  <h3>Key decisions and trade-offs</h3>
+  <ul>
+    <li><b>Every stage is a queue consumer</b> with retries and a dead-letter queue; outputs are stored so a stage can be re-run alone (no re-OCR when the schema changes).</li>
+    <li><b>Duplicates:</b> SHA-256 of the file plus (vendor, invoice number, amount). Paying the same invoice twice is a classic finance failure.</li>
+    <li><b>Structured output</b> with a strict JSON schema and field definitions ("invoice_date is the issue date, not the due date").</li>
+    <li><b>Ask for the source span</b> of every field. The value must appear in the document text, which catches invented values and powers highlighting in the review UI.</li>
+    <li><b>Validation is where accuracy comes from:</b> line items + tax = total; vendor and VAT ID exist in master data; PO match; a changed bank account always goes to a human (fraud signal).</li>
+    <li><b>Confidence:</b> combine log-probabilities, agreement between two extractors, value-in-source and rule results; calibrate on the golden set; set a threshold per field.</li>
+    <li><b>Templates vs LLM:</b> templates for the top 50 vendors (cheap and precise), LLM for the long tail. <b>OCR + text LLM vs vision LLM:</b> OCR is cheaper and easier to audit; use vision as a fallback for messy pages.</li>
+    <li><b>Start large, then distil:</b> once reviewer corrections reach thousands, fine-tune a small model for common doc types to cut cost and raise STP.</li>
+  </ul>
+
+  <h3>Failure modes</h3>
+  <table>
+    <thead><tr><th>Failure</th><th>Mitigation</th></tr></thead>
+    <tbody>
+      <tr><td>Invented invoice number or amount</td><td>Source span required; value must exist in OCR text; arithmetic checks</td></tr>
+      <tr><td>Duplicate payment</td><td>File hash plus business-key duplicate check</td></tr>
+      <tr><td>Bank detail fraud</td><td>Any bank change goes to a human with vendor verification</td></tr>
+      <tr><td>Month-end backlog</td><td>Queue-based autoscaling, batch API, priority by due date and amount</td></tr>
+      <tr><td>Model or OCR upgrade changes outputs</td><td>Version every component; store versions with each extraction; re-run the golden set</td></tr>
+    </tbody>
+  </table>
+
+  <h3>How to evaluate</h3>
+  <ul>
+    <li><b>Golden set:</b> 2,000 docs stratified by type, vendor, language and scan quality; labelled by two people.</li>
+    <li><b>Metrics:</b> field precision and recall, exact match for IDs and amounts, "all key fields correct" per doc, STP at chosen thresholds, and <b>error rate among auto-posted docs</b> (the number finance cares about).</li>
+    <li><b>Gates:</b> block any release that raises the auto-posted error rate; audit 1% of auto-posted docs weekly.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> Let finance own the threshold. Show the precision vs STP curve and let them pick the point. "At 92% field accuracy with review on 10% of docs, we post 99.5% correct data with 10 reviewers instead of 30" is the sentence that gets budget approved.</div>
+</div>
+
+<hr>
+
+<div id="rubric">
+  <h2>What interviewers score</h2>
+  <table>
+    <thead><tr><th>Dimension</th><th>Senior (meets bar)</th><th>Staff (meets bar)</th></tr></thead>
+    <tbody>
+      <tr><td>Problem framing</td><td>Asks clarifying questions, defines metrics</td><td>Reframes the problem, challenges whether AI is needed, ties metrics to business value</td></tr>
+      <tr><td>Estimation</td><td>Right order of magnitude for tokens, QPS, cost</td><td>Uses numbers to decide: routing, API vs self-host, batch vs online</td></tr>
+      <tr><td>Architecture</td><td>Clean online and offline paths</td><td>Platform thinking: shared gateway, retrieval, evals; migration path</td></tr>
+      <tr><td>AI depth</td><td>RAG, chunking, reranking, tool calling, structured output</td><td>Deep failure modes, when fine-tuning pays off, agent reliability limits</td></tr>
+      <tr><td>Evaluation</td><td>Golden set, offline and some online metrics</td><td>Eval-driven development, judge calibration, eval gates in the release process</td></tr>
+      <tr><td>Safety</td><td>Mentions guardrails and PII</td><td>Threat model (injection via data, tool abuse, ACL leaks), least privilege, approval design</td></tr>
+      <tr><td>Operations</td><td>Tracing, monitoring, fallbacks</td><td>Quality SLOs, incident playbooks, cost governance, model upgrade process</td></tr>
+      <tr><td>Trade-offs</td><td>Names trade-offs when asked</td><td>Volunteers them, gives a phased roadmap, says what not to build</td></tr>
+    </tbody>
+  </table>
+  <ul class="key-points">
+    <li><b>Senior signal:</b> "I can build this well and run it."</li>
+    <li><b>Staff signal:</b> "I can decide whether we should build it, make it reusable for many teams, and keep it safe and affordable for years."</li>
+  </ul>
+
+  <h3>Common mistakes</h3>
+  <div class="warn-box"><b>Common mistake:</b> Jumping to "GPT plus a vector DB" in minute one. Clarify use case, metrics and worst failure first, then ask whether an LLM is needed.</div>
+  <ul>
+    <li><b>No numbers.</b> Without the 60-second estimate you cannot justify model size, caching or self-hosting.</li>
+    <li><b>Forgetting the offline path.</b> Ingestion, re-embedding, ACL sync and eval jobs are half the system.</li>
+    <li><b>"The prompt will tell it not to."</b> Permissions, limits and approvals belong in code.</li>
+    <li><b>One giant autonomous agent.</b> Hard to test, slow, expensive. Start with workflows and constrained loops.</li>
+    <li><b>Evaluating only end-to-end.</b> You cannot tell if retrieval or generation failed. Add recall@k and tool accuracy.</li>
+    <li><b>Ignoring human review cost</b> in support and document designs.</li>
+    <li><b>Fine-tuning to add facts</b> that change weekly.</li>
+    <li><b>Mixing embedding model versions</b> in one index.</li>
+    <li><b>Logging every prompt forever.</b> Prompts carry PII and secrets: redact, classify, set retention.</li>
+    <li><b>No plan for provider outage</b> or rate limits.</li>
+  </ul>
+  <p>For the general (non-AI) round structure, see the <a href="/system-design/interview-framework/">system design interview framework</a>.</p>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">How is an <b>AI system design</b> round different from a normal system design round?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> It is the same distributed-systems round plus three extra concerns: probabilistic outputs, token-based cost and getting the right knowledge to the model with the right permissions.</p>
+    <ul>
+      <li>Non-determinism means you need eval sets, output validation and fallbacks, not just unit tests.</li>
+      <li>Token economics means context length and agent loops drive cost; a 5-step agent can send 30k tokens instead of 4k.</li>
+      <li>Knowledge means retrieval, freshness and ACLs are first-class components.</li>
+      <li>In production we treat prompt, model and index changes like code changes: versioned and gated by evals.</li>
+    </ul>
+    <p><b>Follow-up:</b> "Which step do candidates skip most?" Cost and evals. <b>What they look for:</b> that you build on classic design skills rather than starting over.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Walk me through a <b>back-of-envelope estimate</b> for an LLM feature.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Requests per day, peak QPS, tokens in and out per request, cost per request, cost per month, then one or two levers to cut it.</p>
+    <ul>
+      <li>50,000 questions/day over an 8-hour window = 1.7 QPS average, ~5 at peak.</li>
+      <li>4,550 tokens in, 400 out at $3/$15 per 1M ≈ $0.02 per request ≈ $21,600/month.</li>
+      <li>Levers: small model for easy questions, prompt caching, fewer chunks after reranking: often 50–70% cheaper.</li>
+    </ul>
+    <p><b>Follow-up:</b> "When does self-hosting pay off?" When steady volume is high enough that GPUs at good utilisation plus an on-call team cost less than the API, or when data cannot leave your VPC. <b>What they look for:</b> numbers that drive a decision.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">When would you <b>not</b> use an LLM in a design?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> When inputs are structured, latency is under ~50 ms, volume is thousands of QPS, or you need calibrated scores. Rules, search or classic ML win there.</p>
+    <ul>
+      <li>Fraud scoring at 5,000 TPS in 50 ms: gradient-boosted trees, not an LLM.</li>
+      <li>Product search at 2,000 QPS: BM25 + ANN + learned ranker; LLM only offline for enrichment.</li>
+      <li>Common answer: hybrid. Classic model on the hot path, LLM for the long tail or explanations.</li>
+    </ul>
+    <p><b>Follow-up:</b> "Where would an LLM still help in fraud?" Analyst case summaries. <b>What they look for:</b> restraint and judgement.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">In a RAG assistant, why <b>pre-filter</b> by ACL instead of post-filtering results?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Pre-filtering never retrieves forbidden chunks, so they cannot leak and you do not lose recall.</p>
+    <ul>
+      <li>Post-filtering fetches top 50, then drops forbidden ones: you may end with zero results, and one bug leaks data into the prompt.</li>
+      <li>Each chunk stores allowed principals; the query filters on the user's expanded groups.</li>
+      <li>Users in 500+ groups: collapse common groups into access tokens or partition the index by access domain.</li>
+      <li>In production we add a late-binding check for very sensitive docs and an ACL test suite with synthetic users.</li>
+    </ul>
+    <p><b>Follow-up:</b> "What about revoked access?" Short sync interval plus late-binding checks. <b>What they look for:</b> security in retrieval, not in the prompt.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">How do you stop a customer from talking the support agent into a <b>$5,000 refund</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> The model never decides money limits; the tool gateway enforces policy in code and returns <code>needs_approval</code> above the limit.</p>
+    <ul>
+      <li>Tools run with the customer's identity, so they can only touch their own orders.</li>
+      <li>Limits (amount, age of order, refund count) are checked in the refund service.</li>
+      <li>Idempotency keys stop duplicate refunds; explicit confirmation before any write.</li>
+    </ul>
+    <p><b>Follow-up:</b> "How do you test it?" Simulated adversarial customers and a red-team set; target zero policy violations. <b>What they look for:</b> "the prompt is not a security boundary".</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">How do you get a <b>confidence score</b> for LLM extraction when the model is not calibrated?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Combine several signals and fit a small calibration model on labelled data.</p>
+    <ul>
+      <li>Signals: token log-probabilities, agreement between two extractors, value present in the source text, rule checks (totals add up).</li>
+      <li>Fit logistic or isotonic regression on the golden set; pick thresholds per field to hit target precision.</li>
+      <li>Do not trust "I am 95% sure" from the model: self-reported confidence is poorly calibrated.</li>
+    </ul>
+    <p><b>Follow-up:</b> "Who picks the threshold?" Finance, from a precision vs STP curve. <b>What they look for:</b> measurement over trust.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">Your RAG assistant's <b>traffic grows 10x</b>. What changes?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Scale stateless parts horizontally, protect the model budget, and cache what is safe to cache.</p>
+    <ul>
+      <li>5 to 50 QPS peak: more orchestrator pods, more search replicas, higher provider limits or a second provider through the gateway.</li>
+      <li>Cache query rewrites and answers to popular questions with ACL-aware keys (include a hash of the user's groups).</li>
+      <li>Route more traffic to small models; cost goes from ~$10k to ~$100k/month unless you do.</li>
+      <li>Check the offline path too: ingestion and ACL sync usually scale with content, not users.</li>
+    </ul>
+    <p><b>Follow-up:</b> "What breaks first?" Provider tokens-per-minute limits, then reranker latency. <b>What they look for:</b> knowing which bottleneck is AI-specific.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">Finance says the <b>cost is too high</b>. Cut it in half without hurting quality.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Break cost down per feature, model and token type, then apply the biggest levers and prove quality with evals.</p>
+    <ul>
+      <li>Route easy requests to a small model (often 70% of traffic at ~1/10th the price).</li>
+      <li>Prompt caching: put static system prompt and tool schemas first.</li>
+      <li>Trim context: rerank and send 5 chunks, not 8; summarise long history.</li>
+      <li>Move non-interactive work to batch APIs; cap agent steps.</li>
+      <li>Run the golden set before and after each change; keep quality within the agreed bar.</li>
+    </ul>
+    <p><b>Follow-up:</b> "What if people cost dominates?" Then raise automation (STP, containment) instead; tokens may be under 10% of the total. <b>What they look for:</b> cost as an engineering metric with a quality guard.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">On your multi-tenant platform, <b>a tenant sees another tenant's data</b>. What do you do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Treat it as a security incident: contain, scope from traces, fix the isolation gap, and add tests so it cannot recur.</p>
+    <ul>
+      <li>Contain: disable the affected feature or cache, rotate keys if needed, preserve traces.</li>
+      <li>Likely causes: response cache key without tenant ID, missing tenant filter in retrieval, shared conversation memory, logs or eval sets readable across tenants, shared prefix cache side channel.</li>
+      <li>Assess scope (which tenants, which records), involve security and legal; personal data may need breach notification within 72 hours under GDPR.</li>
+      <li>Fix: tenant ID in every cache key, index filter and log query; cross-tenant probes in CI and game days.</li>
+    </ul>
+    <p><b>Follow-up:</b> "How do you prevent it by design?" Make tenant context mandatory at the gateway and data layer, so a missing tenant ID fails closed. <b>What they look for:</b> calm incident handling plus systemic fixes.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">The model provider has a <b>2-hour outage</b> at peak. Walk me through it.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Gateway circuit breakers fail over to a pre-evaluated fallback model, and each product degrades safely.</p>
+    <ul>
+      <li>Pre-work: fallback model evaluated per use case, quota at the secondary, prompts compatible with both.</li>
+      <li>Degradation: RAG shows search results only, support hands off to humans, batch jobs queue.</li>
+      <li>After: review fallback quality and cost; check alerting time.</li>
+    </ul>
+    <p><b>Follow-up:</b> "Why not always active-active?" Different models answer differently; you need evals and prompt compatibility for both. <b>What they look for:</b> resilience designed in advance.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">Token cost <b>tripled after a release</b> with no traffic change. Diagnose.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Use per-request token breakdowns in traces to find which part of the prompt or loop grew.</p>
+    <ul>
+      <li>Usual causes: new tool schemas on every call, history no longer summarised, more agent steps, a model with more reasoning tokens, prompt cache broken by dynamic text placed before static text.</li>
+      <li>Fix the cause, then add tokens per test case to the CI eval report with a threshold.</li>
+    </ul>
+    <p><b>Follow-up:</b> "How would you have caught it?" A cost regression gate in CI and budget alerts per app. <b>What they look for:</b> cost treated as a release metric.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text">Your code-review bot has <b>15% acceptance</b> and teams are muting it. Fix it.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> It is too noisy; raise precision before anything else.</p>
+    <ul>
+      <li>Measure precision per category and language; switch off weak categories.</li>
+      <li>Add a verify pass, cap comments per PR, drop anything linters already flag.</li>
+      <li>Improve context (callers, tests) so comments are about the real code.</li>
+      <li>Re-measure on a clean-PR noise benchmark; roll out per repo with opt-in.</li>
+    </ul>
+    <p><b>Follow-up:</b> "What target?" Acceptance above ~40% and few comments on clean PRs. <b>What they look for:</b> product thinking, precision first.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">13</span><span class="qa-q-text">The extraction pipeline <b>auto-posted 200 invoices with wrong totals</b>. What now?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Pause auto-posting for the affected slice, correct postings with finance, then close the validation gap that let them through.</p>
+    <ul>
+      <li>Check what changed: OCR, model, prompt, schema, or a new vendor layout.</li>
+      <li>Check why the arithmetic rule did not block them (bypassed, wrong tolerance).</li>
+      <li>Add the cases to the golden set, recalibrate thresholds, alert on audit error rate.</li>
+    </ul>
+    <p><b>Follow-up:</b> "How do you limit blast radius next time?" Canary new versions on a small share of docs with heavier audits. <b>What they look for:</b> incident response plus systemic fix.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">14</span><span class="qa-q-text">Users say the assistant gives <b>outdated policy answers</b>. Diagnose and fix.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Most likely stale or duplicate documents in the index; check traces for which chunks were retrieved.</p>
+    <ul>
+      <li>Is the old page still in the source or only in the index? Was the delete or archive event processed?</li>
+      <li>Fix delete handling, re-index, add freshness boost and doc dates, tell the model to prefer newer docs and mention conflicts.</li>
+      <li>Add the question to the golden set; alert on index lag and duplicate titles.</li>
+    </ul>
+    <p><b>Follow-up:</b> "Lesson?" Most RAG failures are data pipeline failures. <b>What they look for:</b> trace-driven diagnosis across ingestion, retrieval and generation.</p>
+  </div></details>
+
+  <h3>Staff / design &amp; leadership</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">15</span><span class="qa-q-text">Fifteen teams are each building their own RAG stack. What do you do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Build a shared platform for the common layers and let teams own their product logic.</p>
+    <ul>
+      <li>Audit what exists; extract the gateway, ingestion connectors, retrieval with ACLs, eval service and guardrails.</li>
+      <li>Ship it as a product: SDK, docs, onboarding in a day; migrate the teams with the most pain first.</li>
+      <li>Measure adoption and time to first production feature; do not force working systems to migrate without benefit.</li>
+    </ul>
+    <p><b>Follow-up:</b> "How do you fund it?" Show duplicated cost and risk; central funding or chargeback with usage dashboards. <b>What they look for:</b> platform strategy and influence without authority.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">16</span><span class="qa-q-text">How would you <b>upgrade the model for 100 teams</b> safely?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Logical model names in the gateway, run every team's registered evals on the candidate, then canary per team with rollback.</p>
+    <ul>
+      <li>Watch output format (JSON shape), verbosity, refusals, latency and cost, not just scores.</li>
+      <li>Publish deprecation dates; allow pinning for a limited time.</li>
+      <li>Teams without evals stay pinned until they add a minimal golden set; the platform provides templates.</li>
+    </ul>
+    <p><b>Follow-up:</b> "What usually breaks?" Structured output shape and prompt assumptions. <b>What they look for:</b> eval infrastructure as an org capability.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">17</span><span class="qa-q-text">Leadership wants a <b>chatbot over the data warehouse</b> for all employees next month. Response?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> "Yes, safely": a narrow pilot on a semantic layer with a few trusted metrics, not open access to every table.</p>
+    <ul>
+      <li>Risks: wrong numbers, access violations, runaway warehouse cost.</li>
+      <li>Plan: one domain, ~20 core metrics, 300-question golden set, queries run as the user with row-level security, SQL shown, cost caps, 50 pilot users.</li>
+      <li>Exit criteria: ~85% execution accuracy and analyst sign-off before widening.</li>
+    </ul>
+    <p><b>Follow-up:</b> "What if accuracy is 70%?" Keep it as an analyst-facing SQL drafting tool until it improves. <b>What they look for:</b> scope, exit criteria and partnership instead of a flat no.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">18</span><span class="qa-q-text">How do you set <b>SLOs</b> for a system whose answers vary?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Classic SLOs for availability and latency, statistical quality SLOs on sampled traffic, and hard safety limits.</p>
+    <ul>
+      <li>Example: 99.9% availability, p95 first token under 1.5 s, at least 90% of 500 weekly sampled answers correct, zero ACL leaks.</li>
+      <li>~400 samples gives about ±5 points at 95% confidence near 50% (narrower near 90%).</li>
+      <li>Tie quality error budgets to releases: if burned, freeze prompt and model changes.</li>
+    </ul>
+    <p><b>Follow-up:</b> "Who grades samples?" A calibrated LLM judge plus a human-reviewed subset. <b>What they look for:</b> making fuzzy quality operable. More in the <a href="/ai/tech-lead-playbook/">Staff/Lead playbook</a>.</p>
+  </div></details>
+</div>

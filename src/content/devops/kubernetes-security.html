@@ -1,0 +1,261 @@
+---
+title: "Kubernetes Security – RBAC, Service Accounts, IRSA, Pod Security, Kyverno, Supply Chain"
+description: "Kubernetes security explained simply: the 4C model, authentication, RBAC Roles and ClusterRoles, service accounts, IRSA and Workload Identity, Pod Security Standards, securityContext, admission policies with Kyverno and OPA, image signing, runtime security, audit logs and interview questions."
+heading: "Kubernetes Security"
+nav: "K8s Security"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Think in <b>4 Cs</b>: Cloud → Cluster → Container → Code. Each layer protects the next.</li>
+    <li>Every API request goes through <b>authentication</b> (who are you?) → <b>authorization</b> (RBAC: may you?) → <b>admission</b> (is this object allowed?).</li>
+    <li><b>RBAC:</b> a <b>Role</b> (namespace) or <b>ClusterRole</b> (cluster-wide) lists allowed verbs on resources; a <b>RoleBinding</b> / <b>ClusterRoleBinding</b> grants it to users, groups or service accounts. Least privilege, no wildcards.</li>
+    <li>Pods authenticate to the API as a <b>ServiceAccount</b>. To the cloud, they use <b>IRSA / EKS Pod Identity</b> (AWS) or <b>Workload Identity</b> (GKE). No cloud keys in Secrets.</li>
+    <li><b>Pod Security Standards:</b> <code>privileged</code>, <code>baseline</code>, <code>restricted</code>, enforced per namespace with labels (Pod Security Admission).</li>
+    <li>Secure pod defaults: <code>runAsNonRoot</code>, <code>readOnlyRootFilesystem</code>, <code>allowPrivilegeEscalation: false</code>, drop ALL capabilities, no hostPath/hostNetwork.</li>
+    <li><b>Policy engines</b> (Kyverno, OPA Gatekeeper) block bad configs: <code>:latest</code> tags, missing limits, untrusted registries, unsigned images.</li>
+    <li>Supply chain: scan images, sign them (cosign), verify at admission. Runtime: Falco. Plus NetworkPolicies, encrypted Secrets, private API endpoint and audit logs.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="four-cs">
+  <h2>The 4C security model</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Defence in depth</div>
+    <pre>  ┌──────────────────────────────────────────────────────────────────────┐
+  │ CLOUD      IAM least privilege, private VPC, private API endpoint,   │
+  │            encrypted disks, KMS for etcd, security groups            │
+  │  ┌────────────────────────────────────────────────────────────────┐  │
+  │  │ CLUSTER   RBAC, admission policies, Pod Security, NetworkPolicy│  │
+  │  │           audit logs, upgrades, CIS benchmark (kube-bench)     │  │
+  │  │  ┌──────────────────────────────────────────────────────────┐  │  │
+  │  │  │ CONTAINER  minimal signed images, non-root, read-only FS,│  │  │
+  │  │  │            no privileged, CVE scanning, runtime (Falco)  │  │  │
+  │  │  │  ┌────────────────────────────────────────────────────┐  │  │  │
+  │  │  │  │ CODE  dependency scanning, secrets not in code,    │  │  │  │
+  │  │  │  │       TLS, input validation, SAST                  │  │  │  │
+  │  │  │  └────────────────────────────────────────────────────┘  │  │  │
+  │  │  └──────────────────────────────────────────────────────────┘  │  │
+  │  └────────────────────────────────────────────────────────────────┘  │
+  └──────────────────────────────────────────────────────────────────────┘</pre>
+  </div>
+</div>
+
+<hr>
+
+<div id="api-access">
+  <h2>How an API request is checked</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Three gates</div>
+    <pre>  kubectl / pod / CI ──► ① AUTHENTICATION ──► ② AUTHORIZATION ──► ③ ADMISSION ──► etcd
+                         who are you?         may you do this?      is this object OK?
+                         client cert, OIDC,   RBAC rules            mutating: add defaults,
+                         SA token, AWS IAM    (also Node, Webhook)  inject sidecars
+                         (EKS), Google IAM                          validating: PSA, Kyverno,
+                         (GKE)                                      Gatekeeper, quotas</pre>
+  </div>
+  <ul>
+    <li>Kubernetes has <b>no user database</b>. Humans come from an identity provider (OIDC: Okta, Azure AD, Google) or cloud IAM (EKS access entries map IAM roles; GKE uses Google identities).</li>
+    <li><b>Service accounts</b> are identities for pods; they get short-lived, automatically rotated tokens.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="rbac">
+  <h2>RBAC: who can do what</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Role + Binding = permission</div>
+    <pre>   SUBJECT (who)                BINDING (link)                ROLE (what)
+   ┌────────────────────┐      ┌─────────────────────┐      ┌──────────────────────────────┐
+   │ user: priya@co.com │      │ RoleBinding          │      │ Role "deployer" (ns: orders) │
+   │ group: dev-team    │◄────►│ (namespace-scoped)   │◄────►│ deployments: get,list,patch  │
+   │ ServiceAccount: ci │      │ ClusterRoleBinding   │      │ pods, pods/log: get,list     │
+   └────────────────────┘      │ (cluster-wide)       │      └──────────────────────────────┘
+                               └─────────────────────┘       ClusterRole = same, cluster-wide
+                                                             or reusable across namespaces</pre>
+  </div>
+  <pre><code class="language-yaml">apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: deployer, namespace: orders }
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: dev-team-deployer, namespace: orders }
+subjects:
+  - { kind: Group, name: dev-team, apiGroup: rbac.authorization.k8s.io }
+roleRef: { kind: Role, name: deployer, apiGroup: rbac.authorization.k8s.io }</code></pre>
+  <pre><code class="language-bash">kubectl auth can-i delete pods -n orders                         # can I?
+kubectl auth can-i list secrets -n prod --as=system:serviceaccount:prod:orders   # can this SA?
+kubectl get rolebindings,clusterrolebindings -A -o wide | grep dev-team</code></pre>
+  <ul class="key-points">
+    <li>RBAC is <b>allow-only</b>: there are no deny rules. Everything not granted is denied.</li>
+    <li>Built-in ClusterRoles: <code>view</code>, <code>edit</code>, <code>admin</code>, <code>cluster-admin</code>. Bind <code>view</code>/<code>edit</code> per namespace with a RoleBinding.</li>
+    <li>Dangerous permissions: <code>*</code> verbs, <code>secrets</code> get/list, <code>pods/exec</code>, creating pods (can mount any Secret or run privileged pods), <code>escalate</code>/<code>bind</code>/<code>impersonate</code>.</li>
+  </ul>
+  <div class="warn-box"><b>Common mistake:</b> giving the CI pipeline <code>cluster-admin</code> "to make it work". If CI is compromised, the attacker owns the cluster. Give CI a namespace-scoped Role, or use GitOps so CI has no cluster access at all.</div>
+</div>
+
+<hr>
+
+<div id="workload-identity">
+  <h2>Service accounts and cloud identity for pods</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">IRSA / EKS Pod Identity / GKE Workload Identity</div>
+    <pre>   Pod (serviceAccountName: orders)
+     │ projected, short-lived SA token (OIDC JWT)
+     ▼
+   AWS STS / Google IAM ── verifies token: "prod/orders SA" ──► temporary credentials
+     │                                                         for role "orders-s3-read" only
+     ▼
+   S3 bucket / SQS / Secrets Manager / GCS / Pub/Sub
+   ✓ no keys stored   ✓ per-app permissions   ✓ auto-rotated   ✓ audit shows which app</pre>
+  </div>
+  <pre><code class="language-yaml">apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: orders
+  namespace: prod
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/orders-s3-read      # IRSA
+    # GKE: iam.gke.io/gcp-service-account: orders@my-proj.iam.gserviceaccount.com
+automountServiceAccountToken: false      # turn on only for pods that call the K8s API</code></pre>
+  <p>Never use the <b>node's</b> instance role for app permissions (every pod on the node would share it), and block pod access to the instance metadata endpoint (IMDSv2 with hop limit 1 on EKS).</p>
+</div>
+
+<hr>
+
+<div id="pod-security">
+  <h2>Pod Security Standards and securityContext</h2>
+  <table>
+    <thead><tr><th>Level</th><th>Allows</th><th>Use for</th></tr></thead>
+    <tbody>
+      <tr><td><b>privileged</b></td><td>Everything</td><td>System namespaces only (CNI, CSI, monitoring agents)</td></tr>
+      <tr><td><b>baseline</b></td><td>Blocks known escalations (privileged, hostNetwork, hostPath…)</td><td>Minimum for all app namespaces</td></tr>
+      <tr><td><b>restricted</b></td><td>Baseline + must run as non-root, drop ALL capabilities, seccomp RuntimeDefault</td><td>Target for app namespaces</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-yaml">apiVersion: v1
+kind: Namespace
+metadata:
+  name: orders
+  labels:
+    pod-security.kubernetes.io/enforce: restricted     # reject violating pods
+    pod-security.kubernetes.io/warn: restricted        # warn on kubectl apply</code></pre>
+  <pre><code class="language-yaml"># A pod that passes "restricted"
+securityContext:                       # pod level
+  runAsNonRoot: true
+  runAsUser: 10001
+  seccompProfile: { type: RuntimeDefault }
+containers:
+  - name: app
+    securityContext:                   # container level
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true     # mount an emptyDir for /tmp if needed
+      capabilities: { drop: ["ALL"] }</code></pre>
+  <div class="tip-box"><b>Why it matters:</b> a <code>privileged: true</code> pod, or one with a <code>hostPath: /</code> mount, is effectively root on the node. From there an attacker can read every other pod's secrets on that node. Pod Security blocks this by default.</div>
+</div>
+
+<hr>
+
+<div id="policy-engines">
+  <h2>Policy as code: Kyverno and OPA Gatekeeper</h2>
+  <p><b>One line:</b> admission webhooks that check (and optionally fix) every object before it is stored, so company rules are enforced automatically instead of in code review.</p>
+  <pre><code class="language-yaml">apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata: { name: disallow-latest-tag }
+spec:
+  validationFailureAction: Enforce
+  rules:
+    - name: require-pinned-image
+      match: { any: [{ resources: { kinds: [Pod] } }] }
+      validate:
+        message: "Use a pinned image tag, not :latest."
+        pattern:
+          spec:
+            containers:
+              - image: "!*:latest"</code></pre>
+  <p>Typical policies: allowed registries only, no <code>:latest</code>, resources required, required labels (<code>team</code>, <code>cost-center</code>), signed images only, no LoadBalancer Services in some namespaces. <b>Kyverno</b> policies are YAML; <b>Gatekeeper</b> uses Rego. Kubernetes also has built-in <b>ValidatingAdmissionPolicy</b> (CEL expressions) for simple rules.</p>
+  <div class="note-box"><b>Rollout tip:</b> start policies in <b>Audit</b> mode, report violations per team, fix them, then switch to <b>Enforce</b>. Turning on Enforce on day one breaks deployments and the platform team loses trust.</div>
+</div>
+
+<hr>
+
+<div id="supply-chain-runtime">
+  <h2>Supply chain, runtime and cluster hardening</h2>
+  <table>
+    <thead><tr><th>Area</th><th>Controls</th></tr></thead>
+    <tbody>
+      <tr><td>Images</td><td>Private registry, minimal bases, Trivy/Grype scans in CI and continuously in the registry, SBOMs</td></tr>
+      <tr><td>Provenance</td><td>Sign with cosign (Sigstore), SLSA provenance, verify at admission (Kyverno verifyImages, Binary Authorization on GKE)</td></tr>
+      <tr><td>Runtime</td><td>Falco or a cloud equivalent (GuardDuty EKS Runtime Monitoring, GKE Security Posture) to alert on shells in containers, crypto miners, unexpected network calls</td></tr>
+      <tr><td>Network</td><td>Default-deny NetworkPolicies, private nodes, private or IP-restricted API endpoint</td></tr>
+      <tr><td>Data</td><td>Secrets encrypted with KMS, external secret managers, encrypted volumes</td></tr>
+      <tr><td>Audit</td><td>API audit logs to CloudWatch / Cloud Logging; alert on <code>exec</code> into prod pods and RBAC changes</td></tr>
+      <tr><td>Hygiene</td><td>Regular upgrades (supported versions only), kube-bench (CIS), kubescape, remove unused RBAC</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is <b>RBAC</b> in Kubernetes?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> role-based access control: Roles/ClusterRoles define allowed verbs on resources, and RoleBindings/ClusterRoleBindings grant them to users, groups or service accounts.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text"><b>Role vs ClusterRole</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a Role applies inside one namespace; a ClusterRole applies cluster-wide or to cluster-scoped resources (nodes, PVs), and can also be reused in many namespaces through RoleBindings.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What is a <b>ServiceAccount</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> an identity for pods (and automation) to authenticate to the Kubernetes API, and, with IRSA or Workload Identity, to cloud services.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">How does a pod on EKS or GKE <b>access cloud services securely</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> by linking its ServiceAccount to a cloud IAM role (IRSA or EKS Pod Identity on AWS, Workload Identity on GKE); the SDK swaps the SA token for short-lived credentials scoped to that role.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">How do you make sure containers <b>don't run as root</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> build images with a non-root USER, set <code>runAsNonRoot: true</code> in securityContext, and enforce it cluster-wide with Pod Security Admission (restricted) or Kyverno.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">What is an <b>admission controller</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a plug-in that intercepts API requests after authentication and authorization, and can modify (mutating) or reject (validating) objects before they are stored; for example Pod Security Admission, ResourceQuota, Kyverno, Istio sidecar injection.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">A developer needs to <b>debug production</b>. What access do you give?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> read-only by default (view role: pods, logs, events, no Secrets), with time-limited, audited elevation for exec or port-forward through a break-glass or just-in-time access process.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">Falco alerts: <b>"shell spawned in container"</b> in a production pod. What do you do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> treat it as a possible compromise: check the audit log for a legitimate <code>kubectl exec</code>; if none, isolate the pod with a NetworkPolicy, capture evidence, rotate the credentials it could reach, replace the pod from a clean image, and find the entry point.</p>
+  </div></details>
+
+  <h3>Staff / design</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">How would you <b>secure a multi-tenant cluster</b> shared by 10 teams?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> namespace per team with RBAC from IdP groups, ResourceQuotas and LimitRanges, default-deny NetworkPolicies, Pod Security "restricted", Kyverno guardrails (registries, labels, no privileged), workload identity per service, and audit logging; dedicated node pools or clusters for sensitive tenants.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">How do you guarantee only <b>trusted images</b> run in production?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> build in CI, scan, sign with cosign (keyless via OIDC) and attach provenance; at admission, verify signatures and allowed registries (Kyverno verifyImages or Binary Authorization), and block everything else.</p>
+  </div></details>
+</div>

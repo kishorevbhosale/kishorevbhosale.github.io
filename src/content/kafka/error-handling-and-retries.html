@@ -1,0 +1,144 @@
+---
+title: "Kafka Error Handling – Retries, Retry Topics, DLQ, Poison Pills"
+description: "How to handle failures in Kafka consumers: transient vs permanent errors, blocking vs non-blocking retries, retry topics with delays, dead-letter topics (DLT), poison pills and deserialization errors, ordering trade-offs and replaying from a DLQ — with interview questions."
+heading: "Error Handling, Retries & DLQ"
+nav: "Errors, Retries & DLQ"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Kafka has no built-in "redeliver later". If your handler throws, <b>you</b> decide: retry, skip, or park the record.</li>
+    <li><b>Transient errors</b> (timeouts, 503s, DB deadlocks) → retry with backoff. <b>Permanent errors</b> (bad JSON, failed validation, bugs) → dead-letter topic (DLT) immediately.</li>
+    <li><b>Blocking retry:</b> retry in place; the partition waits. Keeps ordering; blocks everything behind it.</li>
+    <li><b>Non-blocking retry:</b> publish to retry topics with delays (<code>orders-retry-10s</code>, <code>orders-retry-1m</code>) and then the DLT. The main flow keeps moving, but the retried record's ordering is lost.</li>
+    <li>A <b>poison pill</b> is a record that always fails (often a deserialization error). Without handling, it blocks the partition forever.</li>
+    <li>DLT records should carry headers: original topic, partition, offset, exception and timestamp. Alert on DLT traffic and build a replay tool.</li>
+    <li>Spring Kafka: <code>DefaultErrorHandler</code> (blocking) and <code>@RetryableTopic</code> (non-blocking) implement these patterns.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="why">
+  <h2>Why error handling is hard in Kafka</h2>
+  <p>A partition is a sequence. The consumer can only commit "everything up to offset N". If record 42 fails and you move on to 43, you must either retry 42 <i>now</i> (blocking) or put it somewhere else (retry topic or DLT) before committing past it. Otherwise it is lost.</p>
+  <p><b>In simple words:</b> Imagine a supermarket queue. If one customer's card is declined, you can make everyone wait while they retry (blocking), or ask them to step aside to a side counter and serve the next person (non-blocking). If their card is simply invalid, you send them to customer service (DLT) without any retry.</p>
+</div>
+
+<hr>
+
+<div id="decide">
+  <h2>Choosing a strategy</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/err-decision.svg" alt="Decision flow: permanent errors go to the dead-letter topic; transient errors with strict ordering use blocking retry; otherwise retry topics, then the DLT when exhausted">
+    <figcaption><strong>Classify the error first.</strong> Retrying a validation error 10 times only wastes time and hides the bug.</figcaption>
+  </figure>
+  <table>
+    <thead><tr><th>Error</th><th>Type</th><th>Action</th></tr></thead>
+    <tbody>
+      <tr><td>Downstream API 503 / timeout</td><td>Transient</td><td>Retry with exponential backoff</td></tr>
+      <tr><td>DB deadlock / connection reset</td><td>Transient</td><td>Retry a few times quickly</td></tr>
+      <tr><td>LLM provider 429 (rate limit)</td><td>Transient</td><td>Back off per <code>Retry-After</code>; pause partitions</td></tr>
+      <tr><td>Invalid JSON / schema mismatch</td><td>Permanent</td><td>DLT immediately</td></tr>
+      <tr><td>Business validation failed</td><td>Permanent</td><td>DLT or a "rejected" event</td></tr>
+      <tr><td>Bug (NullPointerException)</td><td>Permanent until deployed</td><td>DLT, fix, replay</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="retry-topics">
+  <h2>Non-blocking retries with retry topics</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/err-retry-topics.svg" alt="Failed records move from orders to orders-retry-10s to orders-retry-1m to orders-dlt, each with its own consumer that waits before retrying">
+    <figcaption><strong>Failed records step aside.</strong> Each retry topic's consumer waits until the record's due time, then runs the same handler again.</figcaption>
+  </figure>
+  <ul>
+    <li>The delay is implemented by the retry consumer: it reads the "due at" header and pauses the partition until then. Kafka has no native per-message delay.</li>
+    <li>Use exponential delays (10 s, 1 min, 10 min) and a cap on attempts.</li>
+    <li><b>Ordering trade-off:</b> if order #991 "paid" goes to retry and "shipped" succeeds first, the consumer sees them out of order. When order matters, use blocking retries, or park all later events of that key until the failed one succeeds (more complex).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="blocking">
+  <h2>Blocking retries</h2>
+  <ul>
+    <li>Retry in place with backoff (e.g. 3 attempts: 1 s, 2 s, 4 s), then send to the DLT and move on.</li>
+    <li>Keep the total retry time well below <code>max.poll.interval.ms</code>, or pause the partition and keep polling. Otherwise you trigger a rebalance.</li>
+    <li>Good for short outages and when ordering per key is mandatory (account ledgers).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="poison-pills">
+  <h2>Poison pills and deserialization errors</h2>
+  <p>If the value cannot be deserialized, the exception happens inside <code>poll()</code>, before your code even sees the record. The consumer retries the same offset forever.</p>
+  <ul>
+    <li><b>Plain Java client:</b> catch <code>RecordDeserializationException</code>, log it, send the raw bytes to the DLT, then <code>seek()</code> past its offset.</li>
+    <li><b>Spring Kafka:</b> wrap the deserializer in <code>ErrorHandlingDeserializer</code>; the failure reaches the error handler, which sends it to the DLT.</li>
+    <li><b>Prevent it:</b> Schema Registry with compatibility checks, so producers cannot publish data consumers can't read.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="dlt">
+  <h2>Operating a dead-letter topic</h2>
+  <pre><code class="language-text">DLT record headers (Spring adds these automatically)
+kafka_dlt-original-topic       orders
+kafka_dlt-original-partition   3
+kafka_dlt-original-offset      1042
+kafka_dlt-exception-fqcn       com.acme.ValidationException
+kafka_dlt-exception-message    amount must be &gt; 0
+kafka_dlt-original-timestamp   1766051700000</code></pre>
+  <ul>
+    <li><b>Alert</b> on any DLT traffic for critical flows; track DLT rate on dashboards.</li>
+    <li><b>Replay tool:</b> after fixing the bug, re-publish DLT records to the original topic (or a dedicated replay topic). The handler must be idempotent.</li>
+    <li><b>Retention:</b> keep DLT data longer (e.g. 14–30 days) than the main topic.</li>
+    <li><b>Ownership:</b> every DLT has an owning team and a runbook. A DLT nobody reads is a silent data-loss bin.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> Catching every exception and just logging it ("log and continue") looks like resilience but is data loss. Every failure must end up either retried successfully or parked in a DLT with enough context to replay.</div>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is a <b>dead-letter queue/topic</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a separate topic where records that cannot be processed are parked, with error details, so the main flow continues and engineers can inspect and replay them.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">What is a <b>poison pill</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a record that fails every time (usually bad format), which blocks its partition forever if you keep retrying it.</p>
+    <ul><li>Handle it with ErrorHandlingDeserializer or a catch-and-seek, then send it to the DLT.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">Blocking vs non-blocking retries?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> blocking retries in place and preserves order but stalls the partition; non-blocking moves the record to retry topics so others continue, at the cost of ordering.</p>
+  </div></details>
+
+  <h3>Senior / Staff</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">A downstream API is down for 30 minutes. What happens to your consumer and how should it behave?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> don't burn through retries into the DLT; detect the outage (circuit breaker), pause the partitions, keep polling to stay in the group, and resume when healthy.</p>
+    <ul><li>Lag grows, which is expected and fine; Kafka is the buffer.</li><li>Sending 30 minutes of traffic to the DLT creates a huge replay job. Pausing is cleaner.</li></ul>
+    <p><b>What they look for:</b> using Kafka as a buffer, not a retry hammer.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">How do you keep per-key ordering while using non-blocking retries?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> when a key has a record in retry, route later records of the same key to the retry path too (park them), so they are processed in order after it.</p>
+    <ul><li>Needs a "keys in retry" store (e.g. Redis/DB) checked on each record. It is more complex, so use it only where order matters.</li><li>Simpler alternative: blocking retries for that topic.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">Design a replay process for 50,000 DLT records after a bug fix.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a controlled tool that reads the DLT, filters by error type and time, re-publishes to the original topic (or a replay topic) at a rate limit, and tracks progress.</p>
+    <ul><li>Preconditions: the fix is deployed and handlers are idempotent.</li><li>Dry run on a sample first; a separate consumer group for the DLT reader; metrics for success and failure per batch.</li></ul>
+  </div></details>
+</div>

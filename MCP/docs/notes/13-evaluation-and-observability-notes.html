@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Module 13: Evaluation &amp; Observability – Interview Notes</title>
+<style>
+  @page { size: A4; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font: 10.5pt/1.4 -apple-system, "Segoe UI", Arial, sans-serif; color: #111; max-width: 190mm; margin: 0 auto; padding: 10mm; }
+  h1 { font-size: 18pt; margin: 0 0 2px; border-bottom: 3px solid #1d4ed8; padding-bottom: 4px; }
+  .sub { color: #555; font-size: 9pt; margin-bottom: 10px; }
+  h2 { font-size: 12.5pt; background: #1d4ed8; color: #fff; padding: 3px 8px; margin: 14px 0 6px; border-radius: 3px; break-after: avoid; }
+  .q { border: 1px solid #cbd5e1; border-left: 4px solid #1d4ed8; border-radius: 3px; padding: 4px 8px; margin: 6px 0; break-inside: avoid; }
+  .q h3 { font-size: 10.5pt; margin: 0 0 2px; color: #1e3a8a; }
+  .q h3 span { font-size: 8pt; color: #fff; background: #64748b; padding: 0 5px; border-radius: 8px; margin-left: 4px; font-weight: normal; }
+  ul { margin: 2px 0 2px 16px; padding: 0; }
+  li { margin: 1px 0; }
+  .fu { font-size: 9.5pt; color: #7c2d12; background: #fff7ed; padding: 2px 6px; border-radius: 3px; margin-top: 3px; }
+  code { background: #f1f5f9; padding: 0 3px; border-radius: 2px; font-size: 9.5pt; }
+  table { border-collapse: collapse; width: 100%; font-size: 9.5pt; margin: 4px 0; }
+  th, td { border: 1px solid #94a3b8; padding: 2px 6px; text-align: left; vertical-align: top; }
+  th { background: #e2e8f0; }
+  .cheat { page-break-before: always; }
+  .cols { columns: 2; column-gap: 14px; }
+  .cols li { break-inside: avoid; }
+  .box { border: 2px dashed #1d4ed8; padding: 6px 10px; border-radius: 4px; }
+  @media print { body { padding: 0; } h2 { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
+</style>
+</head>
+<body>
+
+<h1>Module 13: Evaluation &amp; Observability — Interview Notes</h1>
+<div class="sub">26 Q&amp;As grouped by topic · each answer = key points + one follow-up · cheat sheet on last page</div>
+
+<h2>A. Eval fundamentals &amp; datasets</h2>
+
+<div class="q"><h3>Q1. Why are evals called the unit tests of AI? <span>Basic</span></h3>
+<ul>
+  <li>Automated, repeatable checks: did a change make the system better or worse?</li>
+  <li>Unlike unit tests: score non-deterministic, open-ended outputs; look at <b>aggregate pass rate</b> over a dataset.</li>
+  <li>Enable safe changes to prompts, models, retrieval; support cost decisions.</li>
+  <li>E.g. cheaper model −1 pt overall but −12 on "calculations" slice → route that slice to the bigger model.</li>
+</ul>
+<div class="fu">Follow-up: Difference from traditional testing? Probabilistic outputs, many valid answers, judges/humans, statistical thresholds.</div></div>
+
+<div class="q"><h3>Q2. Offline vs online evaluation <span>Basic</span></h3>
+<table>
+<tr><th></th><th>Offline</th><th>Online</th></tr>
+<tr><td>Data</td><td>Fixed golden set</td><td>Real traffic (canary, A/B, feedback, sampled judge)</td></tr>
+<tr><td>Pros</td><td>Fast, repeatable, pre-release</td><td>Realistic; finds unknown failures, confirms business impact</td></tr>
+<tr><td>Cons</td><td>Limited coverage</td><td>Noisy, slow</td></tr>
+</table>
+<ul><li>Offline blocks regressions; online discovers unknowns. Both needed.</li></ul>
+<div class="fu">Follow-up: Online → offline? Bad production traces become new golden-set rows.</div></div>
+
+<div class="q"><h3>Q3. Where does golden-dataset data come from? <span>Basic</span></h3>
+<ul>
+  <li>Sampled, PII-scrubbed production logs (esp. negative feedback), SME-written cases, synthetic (human-filtered), edge cases, adversarial inputs.</li>
+  <li>Row = input, reference answer/sources, tags, provenance, version.</li>
+  <li>Start with 50-100 high-quality rows; grow from production failures.</li>
+</ul>
+<div class="fu">Follow-up: Risk of purely synthetic? Unrealistic phrasing/topic mix → overstates quality.</div></div>
+
+<div class="q"><h3>Q9. How big should an eval dataset be? <span>Intermediate</span></h3>
+<ul>
+  <li>50-100 to iterate; several hundred+ for release decisions. No magic number.</li>
+  <li>95% CI half-width ≈ <code>1.96·sqrt(p(1-p)/n)</code>: p=0.8, n=100 → ±8 pts; n=400 → ±4.</li>
+  <li><b>Paired comparisons</b> on same examples detect smaller differences. Each key slice needs 30+ rows.</li>
+</ul>
+<div class="fu">Follow-up: Avoid overfitting prompts to dataset? Held-out split only for release checks; refresh with new production samples.</div></div>
+
+<h2>B. Metrics &amp; LLM judges</h2>
+
+<div class="q"><h3>Q4. Why are BLEU/ROUGE poor for chatbot answers? <span>Basic</span></h3>
+<ul>
+  <li>Measure n-gram overlap, not meaning/correctness: correct paraphrase scores low; fluent answer with one wrong number scores high.</li>
+  <li>OK as cheap signals for constrained tasks (translation, templated summaries).</li>
+  <li>Prefer reference-based LLM judges, programmatic fact checks, execution-based metrics.</li>
+</ul>
+<div class="fu">Follow-up: Embedding similarity? Better for paraphrase; still blind to wrong numbers and negations.</div></div>
+
+<div class="q"><h3>Q5. What is LLM-as-a-judge? <span>Basic</span></h3>
+<table>
+<tr><th>Mode</th><th>What it does</th></tr>
+<tr><td>Pointwise</td><td>Scores one output</td></tr>
+<tr><td>Pairwise</td><td>Picks better of two</td></tr>
+<tr><td>Reference-based</td><td>Compares to gold answer</td></tr>
+<tr><td>Rubric-based</td><td>Explicit criteria (correctness, faithfulness, relevance, tone)</td></tr>
+</table>
+<ul><li>Scales where string metrics fail; must be calibrated against human labels.</li></ul>
+<div class="fu">Follow-up: Comparing two prompts? Pairwise, both orders, to cancel position bias.</div></div>
+
+<div class="q"><h3>Q7. Designing a good judge rubric <span>Intermediate</span></h3>
+<ul>
+  <li>One criterion per judge; <b>binary or 3-level</b> scale with precise definitions + examples per level.</li>
+  <li>Reasoning/claim list <i>before</i> verdict; structured JSON output; state what doesn't matter ("length ≠ quality").</li>
+  <li>Give reference/context for correctness/faithfulness. Pin judge model; validate vs humans; iterate on disagreements.</li>
+</ul>
+<div class="fu">Follow-up: Why avoid 1-10 scales? Poor consistency/calibration; binary is more reliable and actionable.</div></div>
+
+<div class="q"><h3>Q8. Judge biases &amp; mitigation <span>Intermediate</span></h3>
+<table>
+<tr><th>Bias</th><th>Mitigation</th></tr>
+<tr><td>Position</td><td>Swap order; count only consistent wins</td></tr>
+<tr><td>Verbosity</td><td>Rubric says length irrelevant; length-controlled comparisons</td></tr>
+<tr><td>Self-preference</td><td>Different model family or judge panel</td></tr>
+<tr><td>Leniency / prompt sensitivity</td><td>Precise rubric, few-shot examples, calibration</td></tr>
+</table>
+<ul><li>Always measure agreement with humans: accuracy, FAIL recall, Cohen's kappa.</li></ul>
+<div class="fu">Follow-up: Acceptable agreement? Stake-dependent; approach human-human level; high FAIL recall for safety-critical criteria.</div></div>
+
+<div class="q"><h3>Q15. Calibrating an LLM judge against humans <span>Advanced</span></h3>
+<ul>
+  <li>Humans label 100-200 representative examples with written rubric; overlap annotators → inter-annotator agreement.</li>
+  <li>Run judge; compute accuracy, per-class P/R (esp. FAIL), kappa. Analyse disagreements; refine rubric/judge; hold out part of labelled set.</li>
+  <li>Re-calibrate on judge-model change and periodically (e.g. quarterly). Report judge scores with agreement numbers.</li>
+</ul>
+<div class="fu">Follow-up: Humans disagree a lot? Rubric is ambiguous – fix guidelines first; judge can't exceed definition clarity.</div></div>
+
+<div class="q"><h3>Q25. Faithfulness judge 95% PASS but SMEs find many hallucinations <span>Scenario</span></h3>
+<ul>
+  <li><b>Cause:</b> miscalibrated judge – lenient, misses number/date errors, fooled by confident tone, same family as generator, truncated context.</li>
+  <li><b>Measure:</b> SMEs label 100+ samples → judge FAIL recall/precision; inspect misses by type.</li>
+  <li><b>Fix:</b> claim-by-claim rubric, explicit number/date/condition rules, few-shot FAIL examples, stronger/different-family judge, full context, programmatic number/entity checks. Re-baseline history.</li>
+</ul>
+<div class="fu">Prevent: permanent human-labelled calibration set in CI with min FAIL-recall gate on the judge itself.</div></div>
+
+<h2>C. Evaluating RAG, agents &amp; safety</h2>
+
+<div class="q"><h3>Q10. Evaluating an AI agent <span>Intermediate</span></h3>
+<table>
+<tr><th>Dimension</th><th>Check</th></tr>
+<tr><td>Outcome</td><td>Task success vs final state (DB, API side effects, tests)</td></tr>
+<tr><td>Trajectory</td><td>Tool choice, argument correctness, step order, no loops/dangerous calls</td></tr>
+<tr><td>Efficiency</td><td>Steps, tokens, latency, cost per successful task</td></tr>
+<tr><td>Safety / reliability</td><td>Policy violations, approval adherence; multiple runs per scenario</td></tr>
+</table>
+<ul><li>Use sandbox with mocked tools and seeded data.</li></ul>
+<div class="fu">Follow-up: Why multiple runs? Stochastic agents – single pass hides flakiness.</div></div>
+
+<div class="q"><h3>Q16. End-to-end RAG eval strategy <span>Advanced</span></h3>
+<ul>
+  <li><b>Dataset:</b> 300+ Qs from logs/SMEs, tagged (answerable, unanswerable, multi-hop, tables, ACL, adversarial) with reference answers + source docs.</li>
+  <li><b>Retrieval:</b> recall@50, nDCG@5, MRR per slice. <b>Generation:</b> faithfulness, correctness, relevance, abstention accuracy, citation validity. <b>Ops:</b> p95 latency, cost/request.</li>
+  <li>CI gates on all; online: sampled faithfulness judge, thumbs, deflection, escalations. Calibrate judges; weekly SME review; failures → dataset.</li>
+</ul>
+<div class="fu">Follow-up: One daily metric? Online faithfulness pass rate + thumbs-down rate (hallucination + user pain).</div></div>
+
+<div class="q"><h3>Q20. Safety evals &amp; red-teaming <span>Advanced</span></h3>
+<ul>
+  <li><b>Threats:</b> direct/indirect prompt injection, jailbreaks, data leakage, harmful content, excessive agency, over-refusal.</li>
+  <li>Attack sets + benign look-alikes; tools (promptfoo, garak, PyRIT) + human red team pre-launch and periodically.</li>
+  <li><b>Metrics:</b> attack success rate per category, leakage rate, false-refusal rate. Zero-tolerance CI gates on critical categories; feed incidents back.</li>
+</ul>
+<div class="fu">Follow-up: Why measure over-refusal? Refusing legit requests fails users and kills adoption.</div></div>
+
+<div class="q"><h3>Q24. Eval + observability for a refund-issuing support agent <span>Scenario</span></h3>
+<ul>
+  <li><b>Offline:</b> 200+ sandbox scenarios (mock order/payment APIs): normal, edge, fraud, policy limits, injection. Task success, tool/arg accuracy, policy violations (zero tolerance), steps/cost, multi-run.</li>
+  <li><b>CI:</b> smoke per PR, full nightly, safety per release.</li>
+  <li><b>Online:</b> spans per step/tool call (amount, order ID, approval), human approval above threshold, sampled trajectory judge, CSAT, escalation/reversal rates.</li>
+  <li><b>Alerts:</b> refund anomalies, policy violations, loop/timeout, cost/conversation. <b>Audit:</b> immutable log of each refund call linked to trace + user.</li>
+</ul>
+<div class="fu">Top hard gate? Zero refunds outside policy limits or without required approval.</div></div>
+
+<h2>D. CI gates, online metrics &amp; business impact</h2>
+
+<div class="q"><h3>Q11. LLM evals in CI/CD <span>Intermediate</span></h3>
+<ul>
+  <li>Version prompts, model IDs, retrieval config, datasets in git.</li>
+  <li><b>Tiers:</b> smoke per PR (minutes) · full nightly/pre-release · safety per release.</li>
+  <li><b>Gates:</b> absolute thresholds, max regression vs main (overall + per slice), zero-tolerance (leaks, schema validity). PR comment with diffs + flipped examples.</li>
+  <li>Noise control: temp 0, pinned versions, repeat flaky cases, thresholds above noise.</li>
+</ul>
+<div class="fu">Follow-up: Cost? Response caching, small smoke set, cheaper calibrated judge, parallelism.</div></div>
+
+<div class="q"><h3>Q12. Online metrics for an AI writing assistant <span>Intermediate</span></h3>
+<ul>
+  <li><b>Implicit:</b> suggestion acceptance, edit distance draft→final, regenerate rate, abandonment, time to complete.</li>
+  <li><b>Explicit:</b> thumbs/ratings (sparse, negative-biased).</li>
+  <li><b>Business:</b> emails sent/user, retention, time saved. <b>Guardrails:</b> latency, cost, safety flags, complaints.</li>
+</ul>
+<div class="fu">Follow-up: Why edit distance? Measures work the AI saved – tied to value.</div></div>
+
+<div class="q"><h3>Q18. A/B test with sparse explicit feedback <span>Advanced</span></h3>
+<ul>
+  <li>Pre-register primary metric + guardrails; compute sample size first.</li>
+  <li>Use implicit signals present in most sessions (acceptance, edits, regenerate, escalation, completion) + calibrated judge on random sample per arm.</li>
+  <li>Randomize by user, ≥1 full week, no peeking. Shadow mode/interleaving for retrieval/ranking changes.</li>
+</ul>
+<div class="fu">Follow-up: Judge vs users disagree? Trust users for product decisions; check if judge measures wrong quality.</div></div>
+
+<div class="q"><h3>Q21. Tying AI quality to business KPIs <span>Advanced</span></h3>
+<ul>
+  <li><b>Metric chain:</b> offline correctness → online acceptance/thumbs → task outcome → KPI (cost/resolution, CSAT, revenue).</li>
+  <li>Validate links via A/B (did offline gains move online outcomes?). Report <b>cost per successful outcome</b> + risk metrics.</li>
+  <li>Quarterly impact with confidence and known weak areas.</li>
+</ul>
+<div class="fu">Follow-up: Offline up, KPI flat? Metric misses what users value (conciseness, latency) or improved slice is rare in traffic.</div></div>
+
+<h2>E. Observability &amp; privacy</h2>
+
+<div class="q"><h3>Q6. What to log per LLM call <span>Basic</span></h3>
+<ul>
+  <li><b>Identity:</b> trace/request ID, pseudonymized user, tenant, route, app version.</li>
+  <li><b>Versions:</b> model, prompt template, params, retrieval/index.</li>
+  <li><b>Content:</b> prompt (or template+vars), retrieved doc IDs + scores, response, tool calls (redacted).</li>
+  <li><b>Metrics:</b> input/output/cached tokens, latency, TTFT, cost, finish reason, errors, retries; feedback + guardrail/judge results.</li>
+</ul>
+<div class="fu">Follow-up: PII? Redact at SDK/collector, minimize bodies on sensitive routes, short retention, access controls.</div></div>
+
+<div class="q"><h3>Q13. Tracing an LLM application <span>Intermediate</span></h3>
+<ul>
+  <li>One trace/request, nested spans: rewrite → retrieve → rerank → generate → tools → guardrails; each with redacted I/O, timing, tokens, cost, model, errors.</li>
+  <li>Feedback + eval scores attached to trace ID → root cause (retrieval vs generation), latency breakdown, cost attribution.</li>
+  <li>Tools: OTel GenAI, Langfuse, LangSmith, Phoenix, Datadog LLM Obs.</li>
+</ul>
+<div class="fu">Follow-up: Across services? Propagate W3C trace-context headers from gateway through all services/LLM/tool calls.</div></div>
+
+<div class="q"><h3>Q14. OpenTelemetry GenAI semantic conventions <span>Intermediate</span></h3>
+<ul>
+  <li>Standard <code>gen_ai.*</code> attributes/spans/metrics (chat, embeddings, tool execution, agents): <code>gen_ai.request.model</code>, <code>gen_ai.usage.input_tokens</code>, <code>gen_ai.usage.output_tokens</code>, <code>gen_ai.response.finish_reasons</code>.</li>
+  <li>Content capture <b>opt-in</b>. Benefits: vendor-neutral, works with existing APM, no lock-in.</li>
+  <li>Spec still evolving → pin instrumentation versions.</li>
+</ul>
+<div class="fu">Follow-up: Where to redact? OTel Collector processors, before export.</div></div>
+
+<div class="q"><h3>Q19. Privacy risks of LLM observability <span>Advanced</span></h3>
+<ul>
+  <li>Prompts/responses hold PII, secrets, confidential docs; traces copy them elsewhere (maybe 3rd-party SaaS).</li>
+  <li><b>Controls:</b> redaction at SDK/collector (regex + NER, e.g. Presidio), opt-in capture, body sampling, short retention, RBAC + audit, encryption, residency/self-host, vendor DPAs.</li>
+  <li>Deletion requests must reach traces and eval datasets. Test redaction with a PII eval set.</li>
+</ul>
+<div class="fu">Follow-up: Debug with redacted logs? Mostly – typed placeholders + doc IDs; approved, audited break-glass for raw data.</div></div>
+
+<h2>F. Drift, incidents &amp; rollout planning</h2>
+
+<div class="q"><h3>Q17. Detecting drift in an LLM app <span>Advanced</span></h3>
+<table>
+<tr><th>Drift</th><th>Signal</th></tr>
+<tr><td>Input</td><td>Query topic clusters, languages, lengths vs baseline; new clusters with poor feedback</td></tr>
+<tr><td>Model</td><td>Pinned versions + nightly evals pinned vs latest</td></tr>
+<tr><td>Knowledge</td><td>Abstention / empty-retrieval rate by topic, index freshness lag</td></tr>
+<tr><td>Output</td><td>Length, refusal rate, format errors</td></tr>
+<tr><td>Feedback</td><td>Thumbs-down / escalation trends per segment</td></tr>
+</table>
+<ul><li>Weekly worst-cluster report to product/content teams.</li></ul>
+<div class="fu">Follow-up: Clustering queries? Embed → k-means/HDBSCAN → LLM-label clusters → join with feedback metrics.</div></div>
+
+<div class="q"><h3>Q22. New model version: users say "worse", eval scores unchanged <span>Scenario</span></h3>
+<ul>
+  <li><b>Evidence:</b> segment thumbs-down/regenerate/escalation by route, language, intent; read ~50 negative traces; compare online metrics (length, refusals, TTFT) vs baseline.</li>
+  <li><b>Hypotheses:</b> dataset misses slices; more verbose / tone / format change; higher latency; more refusals; judge shares new model's bias.</li>
+  <li><b>Fix:</b> add cases + criteria (conciseness, format, tone), recalibrate judge, adjust prompt, or roll back via feature flag.</li>
+</ul>
+<div class="fu">Caught earlier? 5% canary with online-metric comparison and auto-rollback threshold.</div></div>
+
+<div class="q"><h3>Q23. Monthly LLM bill doubled, traffic flat <span>Scenario</span></h3>
+<ul>
+  <li><b>Attribute</b> cost by route, tenant, model, input vs output tokens via traces/metrics.</li>
+  <li><b>Causes:</b> prompt bloat (context, chunks, history), route moved to pricier model, agent loops, retries/429s, cache hit-rate drop, one tenant/bot scraping.</li>
+  <li><b>Fix:</b> context budgets, history summarization, step/token caps, retry budgets, restore cache keys, per-tenant rate limits, route easy traffic to small models. Alert on cost/request and per-tenant anomalies.</li>
+</ul>
+<div class="fu">Earliest alert? Input tokens/request by route vs 7-day baseline.</div></div>
+
+<div class="q"><h3>Q26. New AI feature, no data, launch in 6 weeks <span>Scenario</span></h3>
+<table>
+<tr><th>Week</th><th>Work</th></tr>
+<tr><td>1</td><td>Success criteria with product/SMEs; rubrics; 50 seed examples (SME + filtered synthetic, edge + adversarial)</td></tr>
+<tr><td>2</td><td>Baseline system; tracing from day one; first evals; smoke CI gate</td></tr>
+<tr><td>3-4</td><td>Iterate prompt/retrieval; calibrate judge on 100 labels; grow to 150-200 rows; safety suite</td></tr>
+<tr><td>5</td><td>Dogfood with feedback capture; failures → dataset; dashboards + alerts</td></tr>
+<tr><td>6</td><td>Beta 5-10% with online metrics + rollback flag; launch criteria review</td></tr>
+</table>
+<ul><li>After launch: weekly trace review, drift report, dataset refresh.</li></ul>
+<div class="fu">Cut if short? Dataset size, dashboard polish – never tracing, safety suite or rollback path.</div></div>
+
+<div class="cheat">
+<h2>Cheat sheet</h2>
+<div class="box cols">
+<ul>
+  <li><b>Evals = unit/regression tests for AI;</b> no prompt/model change without an eval diff.</li>
+  <li><b>Offline</b> (golden set, CI gates) + <b>online</b> (canary, A/B, feedback, sampled judge) – both required.</li>
+  <li><b>Golden data:</b> prod logs, SMEs, filtered synthetic, edge, adversarial; tag rows; version in git; keep held-out split.</li>
+  <li>95% CI half-width ≈ <code>1.96·sqrt(p(1-p)/n)</code>: p=0.8, n=100 → ±8; n=400 → ±4. Paired comparisons; 30+ rows/slice.</li>
+  <li>EM/F1/accuracy for extraction/classification; execution-based for code, SQL, tool calls.</li>
+  <li>BLEU/ROUGE = overlap, not correctness; embedding similarity misses wrong numbers.</li>
+  <li><b>Judge modes:</b> pointwise, pairwise, rubric, reference-based; binary / 3-level scales; one criterion per judge.</li>
+  <li><b>Judge biases:</b> position, verbosity, self-preference → swap orders, other family, calibrate (kappa, FAIL recall) on 100-200 human labels.</li>
+  <li><b>RAG:</b> recall@k, nDCG, MRR + faithfulness, correctness, relevance, abstention, citations.</li>
+  <li><b>Agents:</b> outcome, trajectory, tool/arg accuracy, steps/cost per success, multi-run.</li>
+  <li><b>Safety:</b> attack success rate per category + false-refusal rate; zero-tolerance gates for leaks.</li>
+  <li><b>CI tiers:</b> smoke/PR, full nightly, safety/release; temp 0, pinned versions; show flipped examples.</li>
+  <li><b>Online:</b> thumbs, acceptance, edit distance, regenerate, deflection, CSAT, escalations.</li>
+  <li><b>A/B:</b> pre-register metric, randomize by user, ≥1 week, no peeking; implicit signals + judge sample.</li>
+  <li><b>Trace every stage</b> (rewrite, retrieve, rerank, generate, tool, guardrail) with tokens, latency, cost, versions; W3C trace context across services.</li>
+  <li><b>OTel GenAI:</b> <code>gen_ai.request.model</code>, <code>gen_ai.usage.input_tokens</code>, <code>gen_ai.usage.output_tokens</code>; content capture opt-in.</li>
+  <li><b>Privacy:</b> redact at collector (regex + NER), short body retention, RBAC, break-glass, deletion reaches traces + datasets.</li>
+  <li><b>Alerts:</b> p95 latency/TTFT, error + 429 rate, cost/request/tenant, faithfulness drop, refusal spike.</li>
+  <li><b>Drift:</b> input topics, model version, knowledge freshness, output length/refusals, feedback trends.</li>
+  <li><b>Users say worse, evals flat:</b> eval gap → add slices/criteria, recalibrate judge, canary + rollback.</li>
+  <li><b>Cost doubled:</b> tokens/request by route; bloat, loops, retries, cache, model switch.</li>
+  <li><b>Judge 95% vs SMEs:</b> calibrate; claim-level rubric; judge CI gate on FAIL recall.</li>
+  <li><b>Business:</b> chain offline → online → outcome → KPI; report cost per successful outcome.</li>
+  <li><b>6-week launch:</b> never cut tracing, safety suite, rollback path.</li>
+</ul>
+</div>
+
+<h2>Quick picker: which eval signal?</h2>
+<table>
+<tr><th>Need</th><th>Use</th></tr>
+<tr><td>Block regressions pre-release</td><td>Golden set + CI gates (per slice)</td></tr>
+<tr><td>Open-ended quality at scale</td><td>Calibrated LLM judge (binary rubric)</td></tr>
+<tr><td>Compare two prompts/models</td><td>Pairwise judge, both orders; then A/B</td></tr>
+<tr><td>Code / SQL / tool calls</td><td>Execution-based checks</td></tr>
+<tr><td>Real user value</td><td>Implicit online signals + A/B</td></tr>
+<tr><td>Debug a bad answer</td><td>Trace spans (retrieval vs generation)</td></tr>
+</table>
+</div>
+
+</body>
+</html>

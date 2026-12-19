@@ -1,0 +1,237 @@
+---
+title: "Kubernetes Troubleshooting – CrashLoopBackOff, ImagePullBackOff, Pending, OOMKilled, 502s"
+description: "A practical Kubernetes troubleshooting playbook: a decision tree for failing pods, how to fix Pending, ImagePullBackOff, CrashLoopBackOff, OOMKilled, CreateContainerConfigError, not Ready, Evicted, service not reachable, DNS failures, ingress 502/503/504, node NotReady and PVC Pending, with scenario interview questions."
+heading: "Kubernetes Troubleshooting Playbook"
+nav: "K8s Troubleshooting"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Always start with: <code>kubectl get pods</code> → <code>kubectl describe pod</code> (<b>Events</b>) → <code>kubectl logs --previous</code> → <code>kubectl get events --sort-by=.lastTimestamp</code>.</li>
+    <li><b>Pending</b> = cannot be scheduled (resources, taints, affinity, PVC, quota). Look at the scheduler's event message.</li>
+    <li><b>ImagePullBackOff / ErrImagePull</b> = wrong image name or tag, no registry permission, or the registry is unreachable.</li>
+    <li><b>CrashLoopBackOff</b> = the app starts and exits repeatedly: read <code>logs --previous</code> and the exit code (1 app error, 137 OOM/killed, 127 command not found).</li>
+    <li><b>OOMKilled</b> = exceeded the memory limit: raise the limit or fix memory use (JVM heap settings).</li>
+    <li><b>CreateContainerConfigError</b> = missing ConfigMap, Secret or key referenced by the pod.</li>
+    <li><b>Running but 0/1 Ready</b> = readiness probe failing: check the probe path, port, timing and dependencies.</li>
+    <li>Service not reachable: walk <b>DNS → Service → endpoints (labels!) → targetPort → app listening on 0.0.0.0 → NetworkPolicy</b>.</li>
+    <li>Ingress <b>502</b> = backend refused or reset the connection, <b>503</b> = no healthy endpoints, <b>504</b> = backend too slow.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="method">
+  <h2>The method: which step stopped?</h2>
+  <p>Remember the <a href="/devops/kubernetes-architecture/">apply flow</a>: object stored → ReplicaSet → pods → scheduled → image pulled → container started → probes pass → endpoints → traffic. Debugging means finding the first step that did not happen.</p>
+  <div class="diagram-box">
+    <div class="diagram-label">Pod troubleshooting decision tree</div>
+    <pre>  kubectl get pods
+   │
+   ├─ no pods at all? ──────────► kubectl describe deploy / rs  (quota exceeded? admission policy denied?)
+   │
+   ├─ Pending ──────────────────► describe ► Events: "Insufficient cpu/memory", "untolerated taint",
+   │                              "didn't match node affinity", "unbound PVC", "max pods" ► fix or add nodes
+   │
+   ├─ ContainerCreating (long) ─► describe ► volume attach/mount errors, CNI "failed to assign IP",
+   │                              missing Secret/ConfigMap volume
+   │
+   ├─ ImagePullBackOff ─────────► describe ► "not found" (tag typo) / "unauthorized" (registry auth, IAM)
+   │                              / timeout (no NAT or VPC endpoint to the registry)
+   │
+   ├─ CreateContainerConfigError► describe ► missing ConfigMap / Secret / key
+   │
+   ├─ CrashLoopBackOff ─────────► logs --previous + exit code ► app error, bad config, can't reach DB,
+   │                              OOMKilled (137), wrong command (127), liveness kills it too early
+   │
+   ├─ Running, 0/1 READY ───────► describe ► "Readiness probe failed" ► path/port/timeout, slow start,
+   │                              dependency down
+   │
+   └─ Running 1/1, but users get errors ► Service endpoints, Ingress, NetworkPolicy, app logs, metrics</pre>
+  </div>
+</div>
+
+<hr>
+
+<div id="pending">
+  <h2>Pending</h2>
+  <table>
+    <thead><tr><th>Event message</th><th>Cause</th><th>Fix</th></tr></thead>
+    <tbody>
+      <tr><td><code>0/6 nodes are available: Insufficient cpu</code></td><td>Requests do not fit on any node</td><td>Lower inflated requests, let the autoscaler add nodes, check autoscaler logs and max node limits</td></tr>
+      <tr><td><code>node(s) had untolerated taint</code></td><td>Only tainted nodes have room</td><td>Add a toleration, or add untainted capacity</td></tr>
+      <tr><td><code>didn't match Pod's node affinity/selector</code></td><td>Label typo, or no nodes with that label</td><td>Fix the selector or label nodes</td></tr>
+      <tr><td><code>pod has unbound immediate PersistentVolumeClaims</code></td><td>PVC cannot be provisioned</td><td>Check the StorageClass, the CSI driver and its IAM permissions</td></tr>
+      <tr><td><code>volume node affinity conflict</code></td><td>Disk is in another zone</td><td>Capacity in that zone; WaitForFirstConsumer</td></tr>
+      <tr><td><code>Too many pods</code></td><td>Node pod limit (EKS: ENI/IP-based max pods)</td><td>Bigger instances, prefix delegation</td></tr>
+      <tr><td>No pod created; <code>exceeded quota</code> on the ReplicaSet</td><td>ResourceQuota full</td><td>Raise the quota or reduce usage</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="image-pull">
+  <h2>ImagePullBackOff / ErrImagePull</h2>
+  <pre><code class="language-bash">kubectl describe pod orders-x | grep -A5 -i "failed"
+#  Failed to pull image "repo/orders:1.4.3": not found          -&gt; tag does not exist (did CI push it?)
+#  ... 401 Unauthorized / no basic auth credentials              -&gt; registry auth
+#  ... dial tcp ...: i/o timeout                                 -&gt; network path to registry</code></pre>
+  <ul>
+    <li><b>Wrong name or tag:</b> compare with the registry (<code>aws ecr describe-images</code>, <code>gcloud artifacts docker images list</code>).</li>
+    <li><b>Private registry auth:</b> node IAM role lacks ECR read, cross-account repository policy missing, or an <code>imagePullSecrets</code> entry is missing or expired.</li>
+    <li><b>Network:</b> private nodes with no NAT gateway or VPC endpoints for ECR/S3 (or Private Google Access).</li>
+    <li><b>Docker Hub rate limits:</b> mirror public images into your own registry (pull-through cache).</li>
+    <li><b>Architecture mismatch</b> (<code>exec format error</code> after pulling): an amd64-only image on ARM (Graviton) nodes; build multi-arch images.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="crashloop">
+  <h2>CrashLoopBackOff</h2>
+  <pre><code class="language-bash">kubectl logs orders-x --previous                         # output of the crashed container
+kubectl describe pod orders-x | grep -A8 "Last State"    # Reason, Exit Code, timestamps
+kubectl get pod orders-x -o jsonpath='{.status.containerStatuses[0].lastState.terminated}'</code></pre>
+  <table>
+    <thead><tr><th>Exit code / reason</th><th>Meaning</th><th>Typical fix</th></tr></thead>
+    <tbody>
+      <tr><td><b>1</b> (Error)</td><td>App threw an exception and exited</td><td>Read the logs: missing env var, bad config, cannot connect to DB, migration failed</td></tr>
+      <tr><td><b>137</b> + OOMKilled</td><td>Exceeded memory limit</td><td>Raise limit, fix leak, set JVM <code>MaxRAMPercentage</code></td></tr>
+      <tr><td><b>137</b> without OOMKilled</td><td>SIGKILL from outside, often a <b>liveness probe</b> failing during slow start</td><td>Add a startupProbe, relax liveness thresholds</td></tr>
+      <tr><td><b>139</b></td><td>Segmentation fault</td><td>Native library or architecture issue</td></tr>
+      <tr><td><b>126 / 127</b></td><td>Command not executable / not found</td><td>Wrong <code>command</code>/entrypoint, missing binary in a slim image</td></tr>
+      <tr><td><b>0</b> (Completed) in a Deployment</td><td>Main process finished; Deployments expect it to run forever</td><td>Run a foreground server, or use a Job for one-off tasks</td></tr>
+    </tbody>
+  </table>
+  <p>If the container crashes too fast to inspect, override the command in a copy: <code>kubectl debug orders-x -it --copy-to=dbg --container=orders -- sh</code>, then start the app by hand and watch it fail.</p>
+</div>
+
+<hr>
+
+<div id="oom-and-config">
+  <h2>OOMKilled, config errors, not Ready, Evicted</h2>
+  <h3>OOMKilled</h3>
+  <ul>
+    <li>Confirm: <code>describe</code> shows <code>Last State: Terminated, Reason: OOMKilled</code>.</li>
+    <li>Check real usage: <code>kubectl top pod --containers</code>, the Grafana memory graph against the limit.</li>
+    <li>Java: heap + metaspace + threads + direct buffers must fit under the limit. Use <code>-XX:MaxRAMPercentage=75</code>, not a hard-coded <code>-Xmx</code> larger than the limit.</li>
+    <li>Node-level OOM (the node runs out, not the container) shows as evictions; set realistic memory requests.</li>
+  </ul>
+  <h3>CreateContainerConfigError</h3>
+  <p><code>describe</code> says something like <code>secret "orders-secrets" not found</code> or <code>couldn't find key DB_PASSWORD</code>. Create it, fix the name or key, or check that the External Secrets sync succeeded (<code>kubectl get externalsecret</code>).</p>
+  <h3>Running but not Ready</h3>
+  <ul>
+    <li><code>describe</code> shows <code>Readiness probe failed: HTTP probe failed with statuscode: 503</code> or <code>connection refused</code>.</li>
+    <li>Check the probe path and port match the app; test it with <code>kubectl exec pod -- curl -s localhost:8080/actuator/health/readiness</code>.</li>
+    <li>Slow start? Add a startupProbe. Readiness depends on a database that is down? That is the probe doing its job, so fix the dependency.</li>
+  </ul>
+  <h3>Evicted</h3>
+  <p>The kubelet evicted pods because the node ran low on memory or disk (<code>The node was low on resource: ephemeral-storage</code>). Common cause: apps writing big log files or temp files inside the container. Set ephemeral-storage requests and limits, log to stdout, and clean up with <code>kubectl delete pods --field-selector=status.phase=Failed</code>.</p>
+</div>
+
+<hr>
+
+<div id="service-unreachable">
+  <h2>Service not reachable</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Walk the path, one hop at a time</div>
+    <pre>  client pod ─① DNS─► Service ─② selector─► EndpointSlice ─③ targetPort─► pod:8080 ─④ app listening?
+     │                                                                     ⑤ NetworkPolicy allows?
+  ① kubectl run tmp --rm -it --image=nicolaka/netshoot -- nslookup orders.prod
+  ② kubectl get svc orders -o yaml | grep -A3 selector ; kubectl get pods -l app=orders --show-labels
+  ③ kubectl get endpointslices -l kubernetes.io/service-name=orders    (empty = labels or readiness)
+  ④ kubectl exec orders-x -- ss -tlnp    (listening on 0.0.0.0:8080, not 127.0.0.1?)
+     kubectl port-forward pod/orders-x 8080:8080 ; curl localhost:8080/health
+  ⑤ kubectl get networkpolicy -n prod    (default deny without an allow rule?)</pre>
+  </div>
+</div>
+
+<hr>
+
+<div id="ingress-errors">
+  <h2>Ingress and load balancer errors</h2>
+  <table>
+    <thead><tr><th>Error</th><th>Usually means</th><th>Check</th></tr></thead>
+    <tbody>
+      <tr><td><b>404</b> from the ingress</td><td>No rule matches the host or path</td><td><code>ingressClassName</code>, host spelling, <code>pathType</code>, rewrite annotations</td></tr>
+      <tr><td><b>502 Bad Gateway</b></td><td>Backend refused or reset the connection</td><td>Wrong targetPort, app crashed, pods terminating without a preStop delay, keep-alive timeout mismatch</td></tr>
+      <tr><td><b>503 Service Unavailable</b></td><td>No healthy backends</td><td>Empty endpoints, all pods not Ready, ALB target group health checks failing</td></tr>
+      <tr><td><b>504 Gateway Timeout</b></td><td>Backend too slow</td><td>Slow queries, downstream timeouts, raise the proxy timeout only if the slowness is expected</td></tr>
+      <tr><td>LoadBalancer Service stuck <code>&lt;pending&gt;</code></td><td>Cloud LB not created</td><td>Controller logs (AWS LB Controller), subnet tags, IAM permissions, quota</td></tr>
+      <tr><td>TLS errors</td><td>Certificate missing, expired or wrong host</td><td><code>kubectl get certificate</code> (cert-manager), ACM status, the Secret name in the Ingress</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="cluster-level">
+  <h2>Cluster-level problems</h2>
+  <table>
+    <thead><tr><th>Symptom</th><th>Investigate</th></tr></thead>
+    <tbody>
+      <tr><td><b>Node NotReady</b></td><td><code>kubectl describe node</code> conditions (MemoryPressure, DiskPressure, PIDPressure), kubelet logs (<code>journalctl -u kubelet</code>), CNI pods on that node, the cloud console (instance health). Pods on it are rescheduled after about 5 minutes.</td></tr>
+      <tr><td><b>DNS failures / slow DNS</b></td><td>CoreDNS pods healthy and not throttled? <code>kubectl logs -n kube-system -l k8s-app=kube-dns</code>. The <code>ndots</code> amplification; NodeLocal DNSCache; an egress NetworkPolicy blocking port 53.</td></tr>
+      <tr><td><b>HPA not scaling</b></td><td><code>kubectl describe hpa</code>: metrics unavailable (metrics-server), no CPU requests, already at maxReplicas, or pods Pending because there are no nodes.</td></tr>
+      <tr><td><b>PVC Pending</b></td><td><code>kubectl describe pvc</code>: no default StorageClass, CSI driver not installed or missing IAM, WaitForFirstConsumer (normal until a pod uses it).</td></tr>
+      <tr><td><b>kubectl: Unauthorized / forbidden</b></td><td>Expired token or wrong context; <code>kubectl auth can-i</code>; EKS access entry or GKE IAM binding missing.</td></tr>
+      <tr><td><b>Everything slow after a deploy</b></td><td>Compare versions; CPU throttling; a new dependency call; connection pool limits; check traces.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions (scenario round)</h2>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">A pod is in <b>CrashLoopBackOff</b>. Walk me through your steps.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> read the previous container's logs and exit code, then fix the cause: config, dependency, memory, command or an over-eager liveness probe.</p>
+    <ul><li><code>kubectl logs pod --previous</code>, <code>kubectl describe pod</code> (Last State, Exit Code, Events).</li><li>Exit 1: app error in the logs. 137 + OOMKilled: memory. 137 without OOM: liveness probe kills. 127: bad command.</li><li>Check recent changes: new image, ConfigMap, Secret.</li><li>If needed, <code>kubectl debug --copy-to</code> with a shell to reproduce.</li></ul>
+    <p><b>What they look for:</b> a calm, ordered approach and knowledge of exit codes.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Pods are stuck in <b>Pending</b>. What could be wrong?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the scheduler cannot place them: not enough requested CPU/memory, taints, affinity or selectors that no node satisfies, an unbound PVC, or a node pod limit. The describe Events give the exact reason.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text"><b>ImagePullBackOff</b> right after a new release.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> most often the tag does not exist (CI failed to push, or a typo in the values); otherwise registry permissions or network. <code>describe</code> shows "not found" vs "unauthorized" vs timeout.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">The pod is Running but shows <b>0/1 Ready</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the readiness probe is failing; check the probe's path, port and timing against the app, test it with exec + curl, and check whether a dependency it checks is down.</p>
+  </div></details>
+
+  <h3>Senior</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Users get intermittent <b>502s</b> from the ingress, about 1% of requests.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> usually connections hitting pods that are terminating or restarting, or keep-alive timeout mismatches.</p>
+    <ul><li>Correlate with deploys, restarts and HPA scale-downs.</li><li>Add a preStop sleep and graceful shutdown; check LB deregistration delay.</li><li>Ensure the app's keep-alive idle timeout is <i>longer</i> than the load balancer's (for example app 75 s vs ALB 60 s).</li><li>Look for OOMKills or liveness restarts.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">After a deploy, <b>memory grows</b> until pods are OOMKilled every 6 hours.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a memory leak in the new version, so roll back first, then investigate.</p>
+    <ul><li>Roll back to stop the restarts.</li><li>Compare memory graphs between versions.</li><li>Take a heap dump before the kill (<code>jcmd</code>, <code>-XX:+HeapDumpOnOutOfMemoryError</code> to a volume, <code>kubectl cp</code>) and analyse it.</li><li>Fix, add a soak test to the pipeline.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">One service suddenly <b>cannot reach another</b> after a platform change.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> suspect NetworkPolicies first if one was just added (default deny without an allow rule, or egress DNS blocked), then DNS, then endpoints.</p>
+    <p>Test from a debug pod with the same labels in the source namespace: <code>nslookup</code>, then <code>curl</code> the Service, then the pod IP.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">A node goes <b>NotReady</b> every few days.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> check node conditions and kubelet logs around the event; common causes are memory pressure from pods without proper requests, disk filling with images or logs, PID exhaustion, or the instance failing health checks.</p>
+    <p>Fix: set requests and limits, kubelet eviction thresholds and image garbage collection, and replace nodes automatically (node auto-repair, Karpenter).</p>
+  </div></details>
+
+  <h3>Staff</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Developers keep asking the platform team to debug their pods. How do you <b>scale yourself</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> make failures self-explanatory and self-serve.</p>
+    <ul><li>Runbooks for each failure status (like this page), linked from alerts.</li><li>Read-only access plus logs and dashboards per team.</li><li>Policies that prevent common mistakes (missing probes, resources, :latest).</li><li>Deploy-time checks in CI (<code>kubeconform</code>, policy tests) and clear failure messages in the pipeline.</li><li>Track the top ticket categories monthly and eliminate the biggest.</li></ul>
+  </div></details>
+</div>

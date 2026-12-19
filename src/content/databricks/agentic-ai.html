@@ -24,6 +24,11 @@ nav: "Agentic AI"
 
 <div id="patterns">
   <h2>Choosing an agent pattern</h2>
+  <figure class="diagram">
+    <img src="/images/databricks/agent-patterns.svg" alt="Agent patterns ordered by autonomy: prompt plus LLM, RAG chain, workflow with LLM steps, tool-calling agent, and multi-agent; moving right is more flexible but costlier and harder to test">
+    <figcaption><strong>Start simple; add autonomy only when evaluation proves it helps.</strong></figcaption>
+  </figure>
+  <p><b>In simple words:</b> A RAG chain is an open-book exam: look up the right pages, then answer. A tool-calling agent is an assistant who can also make phone calls and run reports, which is more powerful but needs more supervision.</p>
   <table>
     <thead><tr><th>Pattern</th><th>How it works</th><th>Use when</th><th>Risk</th></tr></thead>
     <tbody>
@@ -41,21 +46,10 @@ nav: "Agentic AI"
 
 <div id="architecture">
   <h2>Reference architecture</h2>
-  <pre><code class="language-text">           ┌─────────── Databricks App / Slack / API client ───────────┐
-           └──────────────────────────┬────────────────────────────────┘
-                                      ▼
-                       AI Gateway (auth, rate limit, guardrails, usage logs)
-                                      ▼
-                  Agent serving endpoint (ResponsesAgent, MLflow model in UC)
-                     │            │                 │               │
-          LLM endpoint      Vector Search      UC functions     Genie space / MCP
-   (Foundation Model API     index (docs)      (SQL / Python      servers (managed
-    or external model)           ▲              tools, governed)  or custom)
-                                 │                   │
-                  Delta table of chunks       Silver/Gold tables
-                  (CDF on) ◄── parsing pipeline (ai_parse_document) ◄── PDFs in UC volume
-                                      │
-            MLflow traces + inference tables ──► evaluation & monitoring ──► improvements</code></pre>
+  <figure class="diagram">
+    <img src="/images/databricks/agent-architecture.svg" alt="Agent reference architecture: users call through AI Gateway to an agent serving endpoint that uses an LLM endpoint, Vector Search over a chunk table built from parsed PDFs, Unity Catalog function tools over silver and gold tables, and Genie or MCP servers; traces feed evaluation">
+    <figcaption><strong>The agent sits between a gateway and governed tools.</strong> AI Gateway controls who calls it; the agent calls an LLM, retrieval, and tools; traces and inference tables feed evaluation.</figcaption>
+  </figure>
   <p>Everything — documents, chunk tables, indexes, tools, models, endpoints — is a Unity Catalog asset with grants and lineage, which is Databricks' main argument for building agents next to the data.</p>
 </div>
 
@@ -63,6 +57,10 @@ nav: "Agentic AI"
 
 <div id="data-prep">
   <h2>Data preparation for RAG</h2>
+  <figure class="diagram">
+    <img src="/images/databricks/agent-rag-prep.svg" alt="RAG data preparation: documents in a volume are parsed with ai_parse_document, split into overlapping chunks, stored in a Delta table with Change Data Feed, and synced to a Vector Search index">
+    <figcaption><strong>Retrieval quality is decided before the LLM is called.</strong> Good chunks and metadata matter more than the model choice.</figcaption>
+  </figure>
   <pre><code class="language-sql">-- 1. Parse documents stored in a volume
 CREATE OR REPLACE TABLE prod.agents.docs_parsed AS
 SELECT path, ai_parse_document(content) AS parsed
@@ -199,6 +197,10 @@ agents.deploy("prod.agents.support_agent", info.registered_model_version)
     <li><strong>Register:</strong> <code>registered_model_name</code> creates a new version in Unity Catalog, governed by grants and linked to lineage.</li>
     <li><strong>Deploy:</strong> <code>agents.deploy()</code> creates or updates a Model Serving endpoint, turns on inference tables and tracing, and creates a Review App for expert feedback.</li>
   </ol>
+  <figure class="diagram">
+    <img src="/images/databricks/agent-lifecycle.svg" alt="Agent lifecycle: author, log with MLflow including resources, register in Unity Catalog, deploy with agents.deploy, evaluate with judges and feedback, and loop back to fix prompts, tools and data">
+    <figcaption><strong>Author → log → register → deploy → evaluate, then repeat.</strong></figcaption>
+  </figure>
   <p>
     <strong>Why declare <code>resources</code>:</strong> at serving time the agent runs in a separate container
     without your notebook credentials. Declaring the LLM endpoints, Vector Search indexes, UC functions,
@@ -261,20 +263,10 @@ results = mlflow.genai.evaluate(
 <div id="agentic-data-engineering">
   <h2>Agentic flows for data engineering</h2>
   <p>Interviewers increasingly ask how you would apply agents to the data platform itself. A practical example: an on-call triage agent.</p>
-  <pre><code class="language-text">Trigger: job failure (webhook / table update on system.lakeflow.job_run_timeline)
-   │
-   ▼
-Triage agent (ResponsesAgent on serving endpoint)
-   tools:
-   ├── get_run_error(run_id)           UC function over system tables + Jobs API
-   ├── get_recent_changes(job_id)      Git / bundle deployment history
-   ├── table_history(table)            DESCRIBE HISTORY wrapper
-   ├── search_runbook(query)           Vector Search over internal runbooks
-   └── open_ticket(summary)            UC Python function → Jira (side effect, needs approval)
-   │
-   ▼
-Output: classified root cause (schema change / OOM / permissions / upstream delay),
-        suggested fix, linked runbook, draft ticket for human approval</code></pre>
+  <figure class="diagram">
+    <img src="/images/databricks/agent-triage.svg" alt="On-call triage agent: a failed job triggers an agent that calls get_run_error, get_recent_changes, table_history and search_runbook, outputs a root cause and suggested fix, and opens a ticket only after human approval">
+    <figcaption><strong>Read-only tools by default; a human approves anything that writes.</strong> The agent gathers evidence, classifies the root cause and drafts a ticket; a person approves before <code>open_ticket</code> runs.</figcaption>
+  </figure>
   <ul>
     <li>Other uses: generating data-quality expectations from profiling, documenting tables (AI-generated comments in UC), natural-language analytics (Genie), and the Databricks Assistant agent modes for writing and fixing pipelines.</li>
     <li>Keep humans in the loop for anything that writes to production or spends money.</li>

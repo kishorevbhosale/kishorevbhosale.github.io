@@ -1,0 +1,144 @@
+---
+title: "Kafka Performance Tuning & Scaling – Partitions, Throughput, Latency"
+description: "Kafka performance for interviews and production: throughput vs latency vs durability knobs, how many partitions to create, producer and consumer tuning, compression, scaling consumers, quotas, capacity planning and cost — with interview questions."
+heading: "Performance & Scaling"
+nav: "Performance & Scaling"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>You tune for three goals that pull against each other: <b>throughput</b>, <b>latency</b> and <b>durability</b>.</li>
+    <li><b>Throughput</b> comes from batching (<code>linger.ms</code>, <code>batch.size</code>), compression (<code>lz4</code>/<code>zstd</code>), more partitions and fetching more per poll.</li>
+    <li><b>Latency</b> comes from small linger, fast consumer handlers and healthy brokers.</li>
+    <li><b>Partition count</b> = max(target ÷ producer-per-partition, target ÷ consumer-per-partition), plus headroom. Usually the consumer side is the bottleneck.</li>
+    <li>Too many partitions cost memory, open files, slower leader elections and longer rebalances. Thousands per broker is fine with KRaft, but don't create 1,000 partitions for a 1 MB/s topic.</li>
+    <li>The slowest part is usually <b>your consumer code</b> (DB writes, HTTP calls), not Kafka.</li>
+    <li>Measure with <code>kafka-producer-perf-test.sh</code> and <code>kafka-consumer-perf-test.sh</code> before and after every change.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="knobs">
+  <h2>Tuning knobs by goal</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/perf-knobs.svg" alt="Table of producer, consumer and topic settings for throughput, latency and durability">
+    <figcaption><strong>Decide the goal first, then turn the knobs.</strong> acks=all costs a few milliseconds, not throughput, when batching is on.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> Sending one letter per trip is fast for that one letter but slow overall. Waiting 20 ms to fill a van (batching) and vacuum-packing the parcels (compression) moves far more per trip.</p>
+</div>
+
+<hr>
+
+<div id="partition-count">
+  <h2>How many partitions?</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/perf-partitions.svg" alt="Five steps: target throughput with growth, measure per-partition throughput, compute max of target divided by producer and consumer rates, add headroom, sanity check upper limits">
+    <figcaption><strong>Size for peak plus growth.</strong> Pick a number that divides evenly across likely consumer counts (12, 24, 48).</figcaption>
+  </figure>
+  <ul>
+    <li><b>Example:</b> 200 MB/s target, consumer handles 10 MB/s per partition → 20 partitions → choose 24.</li>
+    <li><b>Low-volume topics</b> (most business events): 3–12 partitions are enough. Parallelism of consumers is usually the deciding factor.</li>
+    <li><b>Ordering-critical topics:</b> more partitions do not hurt per-key ordering, but changing the count later does. Decide early.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="producer">
+  <h2>Producer tuning</h2>
+  <table>
+    <thead><tr><th>Setting</th><th>Throughput profile</th><th>Low-latency profile</th></tr></thead>
+    <tbody>
+      <tr><td><code>linger.ms</code></td><td>20–50</td><td>0–5</td></tr>
+      <tr><td><code>batch.size</code></td><td>128–256 KB</td><td>16–32 KB</td></tr>
+      <tr><td><code>compression.type</code></td><td><code>zstd</code></td><td><code>lz4</code> or none</td></tr>
+      <tr><td><code>buffer.memory</code></td><td>64–128 MB</td><td>32 MB</td></tr>
+      <tr><td><code>acks</code></td><td>all</td><td>all (or 1 if loss is acceptable)</td></tr>
+    </tbody>
+  </table>
+  <p>Signals to watch: <code>record-queue-time-avg</code> (waiting in the batch), <code>batch-size-avg</code>, <code>compression-rate-avg</code>, <code>request-latency-avg</code>, and <code>buffer-available-bytes</code>.</p>
+</div>
+
+<hr>
+
+<div id="consumer">
+  <h2>Consumer tuning</h2>
+  <ul>
+    <li><b>Fetch more per round trip:</b> <code>fetch.min.bytes</code> (e.g. 64 KB) and <code>fetch.max.wait.ms</code> (e.g. 100–500 ms) to collect larger responses.</li>
+    <li><b>Process in batches:</b> bulk DB inserts (batch listener) instead of one insert per record. This is often a 10–50× gain.</li>
+    <li><b>Parallelism:</b> consumers ≤ partitions; beyond that, a keyed worker pool inside the consumer.</li>
+    <li><b>Slow downstream:</b> cache lookups, async I/O, connection pooling; use pause/resume for backpressure.</li>
+    <li><b>Autoscaling:</b> scale on <b>lag</b> (KEDA Kafka scaler), not CPU, and cap at the partition count.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="broker">
+  <h2>Broker and cluster scaling (abstract)</h2>
+  <ul>
+    <li><b>Scale out:</b> add brokers, then <b>reassign partitions</b> onto them (<code>kafka-reassign-partitions.sh</code> or Cruise Control). New brokers get nothing automatically.</li>
+    <li><b>Throttle reassignments</b>, because copying data competes with production traffic.</li>
+    <li><b>Disks:</b> fast local SSD/NVMe or EBS gp3 with provisioned throughput; use tiered storage for long retention.</li>
+    <li><b>Quotas:</b> per-client byte-rate and request quotas stop one noisy team from starving others.</li>
+    <li><b>Cost drivers on cloud:</b> cross-AZ traffic (replication plus consumers), storage × retention × RF, and broker count. Compression and follower fetching cut the bill.</li>
+  </ul>
+  <pre><code class="language-bash"># quick benchmark: 10M records of 1 KB, unlimited rate
+kafka-producer-perf-test.sh --topic perf --num-records 10000000 --record-size 1024 \
+  --throughput -1 --producer-props bootstrap.servers=localhost:9092 acks=all linger.ms=20 \
+  batch.size=131072 compression.type=zstd
+
+kafka-consumer-perf-test.sh --bootstrap-server localhost:9092 --topic perf --messages 10000000</code></pre>
+</div>
+
+<hr>
+
+<div id="capacity">
+  <h2>Back-of-the-envelope capacity planning</h2>
+  <pre><code class="language-text">Input: 50,000 events/s × 1 KB = 50 MB/s ingress
+Replication (RF 3): 50 × 3 = 150 MB/s written across the cluster
+Consumers: 4 groups read everything → 200 MB/s egress
+Retention 7 days: 50 MB/s × 86,400 × 7 ≈ 30 TB × RF 3 ≈ 90 TB raw
+With zstd (≈ 4×): ≈ 23 TB on disk → tiered storage for older segments
+Brokers: at ~100 MB/s sustained writes each with headroom → 3–6 brokers</code></pre>
+  <div class="tip-box"><b>Interview line:</b> "I always state ingress, replication factor, consumer fan-out and retention. Those four numbers give network, disk and broker count in a minute."</div>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">How do you decide the number of partitions?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> from target peak throughput divided by measured per-partition throughput (consumer side usually), plus headroom for growth and consumer parallelism.</p>
+    <ul><li>Also consider: ordering (changing the count later remaps keys), and the cost of too many partitions.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">How do you increase producer throughput?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> larger batches with some linger, compression, enough buffer memory, and enough partitions; don't call <code>get()</code> on every send.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">Which compression codec would you choose?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> zstd for the best ratio (storage and network cost), lz4 for the lowest CPU and latency; avoid gzip for high throughput.</p>
+  </div></details>
+
+  <h3>Senior / Staff</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">Adding consumer pods didn't reduce lag. Why?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> either you already have as many consumers as partitions, or the bottleneck is downstream (DB/API) and more consumers just queue on it.</p>
+    <ul><li>Check idle consumers (<code>--describe --group</code>), downstream latency and saturation, and hot partitions.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Our Kafka bill doubled. Where do you look?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> cross-AZ traffic, retention × RF storage, and over-provisioned partitions/brokers, plus new consumer groups re-reading everything.</p>
+    <ul><li>Actions: enable compression, follower fetching, tiered storage, right-size retention per topic, and chargeback per team to create ownership.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">p99 end-to-end latency is 2 s but the target is 200 ms. Walk through it.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> break latency into produce (batch wait + request), broker (replication with acks=all), and consume (fetch wait + queueing + processing), and measure each.</p>
+    <ul><li>Typical culprits: high linger or fetch.max.wait, lag from a slow handler, rebalances, GC, or a broker with a slow disk slowing ISR acks.</li><li>Add produce timestamps in headers and measure at the consumer.</li></ul>
+  </div></details>
+</div>

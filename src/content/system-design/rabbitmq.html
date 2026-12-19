@@ -12,14 +12,13 @@ redirectFrom:
                     It implements the <b>Advanced Message Queuing Protocol (AMQP)</b>, which provides robust, reliable, and scalable communication between distributed applications. 
                     RabbitMQ is commonly employed in microservices architectures, where it allows systems to communicate asynchronously, enabling scalability, decoupling, and fault tolerance.
                 </p>
-                <img src="/images/rmq-1.PNG" alt="lb" class="img-narrow">
             
 
             <h2>When to Use RabbitMQ?</h2>
                 <p>
                     </p><ul>
                         <li>Distributed Systems: When you have multiple independent services that need to communicate asynchronously.</li>
-                        <li>Message Delivery Guarantees: If your system requires reliable delivery of messages, including guaranteed "at least once" or "exactly once" delivery.</li>
+                        <li>Message Delivery Guarantees: If your system requires reliable delivery of messages, with acknowledgements and persistent messages for <b>at-least-once</b> delivery (exactly-once needs idempotent consumers on your side).</li>
                         <li>Workload Balancing: When you need to distribute heavy workloads across multiple workers or instances.<br> 
                             RabbitMQ allows multiple consumers to process messages from a queue, helping to spread the load and increase throughput.</li>
                         <li>Event-Driven Architectures: In event-driven systems, where services emit events (e.g., user sign-up) and other services act upon them (e.g., send a welcome email).</li>
@@ -28,7 +27,10 @@ redirectFrom:
             
 
             <h2>Example of RabbitMQ</h2>
-                <img src="/images/rmq-2.PNG" alt="lb" class="img-narrow">
+                <figure class="diagram">
+                  <img src="/images/system-design/rabbitmq-pdf-example.svg" alt="User sends a request to the web app (producer), which publishes to an exchange; the exchange routes it to pdf_queue; a PDF worker (consumer) builds the PDF">
+                  <figcaption><strong>PDF generation with RabbitMQ.</strong> The numbers match the steps below. The web app answers the user at once; the slow PDF work happens in the background.</figcaption>
+                </figure>
                 <ol>
                     <li>The user sends a PDF creation request to the web application.</li>
                     <li>The web application (the producer) sends a message to RabbitMQ that includes data from the request such as name and email.</li>
@@ -36,26 +38,30 @@ redirectFrom:
                     <li>The PDF processing worker (the consumer) receives the task message and starts processing the PDF.</li>   
                 </ol>
                 <h2>Online shopping example</h2>
+                <figure class="diagram">
+                  <img src="/images/system-design/rabbitmq-order-fanout.svg" alt="Order service publishes order.placed to a fanout exchange named orders, which copies it into payment_q, inventory_q and email_q; payment, inventory and email services each consume their own queue; failed payments go to payment_dlq">
+                  <figcaption><strong>One event, three queues.</strong> A fanout exchange gives every service its own copy. If two services shared one queue, they would <em>compete</em> and each order would reach only one of them.</figcaption>
+                </figure>
                 <div class="example">
                     Order Service:
                     <ul> 
-                        <li>When a user places an order, the order service sends a message to the "order queue".</li>
+                        <li>When a user places an order, the order service publishes an <code>order.placed</code> message to the <b>“orders” fanout exchange</b>.</li>
                         <li>The order is acknowledged immediately, ensuring a fast response time for the user.</li>
                     </ul>
                     Payment Service:
                     <ul>
-                        <li>A consumer in the payment service listens to the "order queue" and processes the payment.</li>
-                        <li>If payment fails, the message can be re-queued or moved to a dead-letter queue for further investigation.</li>
+                        <li>Consumes from its own <code>payment_q</code> (bound to the exchange) and charges the card.</li>
+                        <li>If payment fails, the message is rejected and routed through a dead-letter exchange to <code>payment_dlq</code> for investigation.</li>
                     </ul>
                     Inventory Service:
                     <ul>
-                        <li>Another consumer listens to the same "order queue" and updates the inventory once the order is processed.</li>
-                        <li>The inventory service doesn’t need to wait for the payment to complete but can operate independently.</li>
+                        <li>Consumes from its own <code>inventory_q</code> and reserves the stock.</li>
+                        <li>It does not wait for payment; it works independently.</li>
                     </ul>
                     Email Notification Service:
                     <ul>
-                        <li>The email service listens to a separate "notification queue" and sends an email to the user confirming the order.</li>
-                        <li>Even if the email service is down, RabbitMQ will hold the message until it is ready to process it.</li>
+                        <li>Consumes from its own <code>email_q</code> and sends the confirmation email.</li>
+                        <li>Even if the email service is down, RabbitMQ keeps the messages in <code>email_q</code> until it comes back.</li>
                     </ul>
                 </div>
             
@@ -64,7 +70,10 @@ redirectFrom:
                     This routing process is guided by bindings and routing keys. 
                     A binding establishes the connection between a queue and an exchange, helping determine how messages are routed.
                 </p>
-                <img src="/images/rmq-3.PNG" alt="lb" class="img-narrow">
+                <figure class="diagram">
+                  <img src="/images/system-design/rabbitmq-architecture.svg" alt="RabbitMQ flow: producer publishes with a routing key to an exchange inside the broker; bindings with keys pdf and email route the message into matching queues; PDF and email workers consume and acknowledge">
+                  <figcaption><strong>Producer → exchange → binding → queue → consumer.</strong> Producers never write to a queue directly; the exchange decides which queues get a copy. The numbers match the steps below.</figcaption>
+                </figure>
                 <h2>Message Flow in RabbitMQ</h2>
                 <ol>
                     <li>
@@ -92,7 +101,10 @@ redirectFrom:
                 </ol>                
             
             <h2>Exchange Type in RabbitMQ</h2>
-                <img src="/images/rmq-4.PNG" alt="lb" class="img-narrow">
+                <figure class="diagram">
+                  <img src="/images/system-design/rabbitmq-exchange-types.svg" alt="Four exchange types: direct sends key pdf only to the pdf queue; fanout copies to every bound queue; topic matches order.india.paid against order.india.* and order.*.paid; headers matches on format=pdf and type=report">
+                  <figcaption><strong>Exchange types at a glance.</strong> Green queues receive the message; grey ones do not. In topic patterns, <code>*</code> matches one word and <code>#</code> matches zero or more words.</figcaption>
+                </figure>
                 <table>
                     <thead>
                         <tr>
@@ -125,6 +137,16 @@ redirectFrom:
                     </tbody>
                 </table>
             
+            <div class="tip-box">
+              <p><strong>Remember for the interview</strong></p>
+              <ul>
+                <li>Direct = exact key, Fanout = everyone, Topic = wildcard pattern, Headers = match header values.</li>
+                <li>Many workers on <b>one queue</b> share the work (competing consumers); <b>one queue per service</b> gives each service a copy.</li>
+                <li>Use manual acks, durable queues and persistent messages so nothing is lost on a crash; add a DLX for failures.</li>
+                <li>RabbitMQ vs Kafka: RabbitMQ is a smart broker that routes and deletes messages after ack; Kafka is a durable log that consumers replay at their own offset.</li>
+              </ul>
+            </div>
+
             <h2>Key concepts in RabbitMQ</h2>
             <ul>
                 <li><strong>Producer</strong>: The entity that sends messages to an exchange.</li>

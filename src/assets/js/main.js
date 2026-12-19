@@ -3,25 +3,6 @@ const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const root = document.documentElement;
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 
-/* Theme ------------------------------------------------------------------ */
-function initTheme() {
-  const btn = $('[data-theme-toggle]');
-  if (!btn) return;
-  const sync = () => {
-    const dark = root.dataset.theme === 'dark';
-    btn.setAttribute('aria-label', dark ? 'Switch to light theme' : 'Switch to dark theme');
-    btn.setAttribute('aria-pressed', String(dark));
-  };
-  sync();
-  btn.addEventListener('click', () => {
-    root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
-    try {
-      localStorage.setItem('theme', root.dataset.theme);
-    } catch {}
-    sync();
-  });
-}
-
 /* Drawer (sidebar on mobile, topic menu everywhere on hub-less pages) ------ */
 function initDrawer() {
   const drawer = $('[data-drawer]');
@@ -286,13 +267,47 @@ function initMermaid() {
   blocks.forEach((b) => io.observe(b));
 }
 
+/* Diagram zoom (tap a figure to view it full-screen, pinch/scroll to pan) --- */
+function initDiagramZoom() {
+  const imgs = $$('.prose figure.diagram img');
+  if (!imgs.length) return;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'diagram-zoom';
+  dialog.innerHTML =
+    '<button type="button" class="diagram-zoom-close" aria-label="Close diagram">×</button><div class="diagram-zoom-body"><img alt=""></div>';
+  document.body.append(dialog);
+  const big = $('img', dialog);
+  const close = () => dialog.close();
+  $('.diagram-zoom-close', dialog).addEventListener('click', close);
+  dialog.addEventListener('click', (e) => {
+    if (e.target === dialog || e.target.classList.contains('diagram-zoom-body')) close();
+  });
+  imgs.forEach((img) => {
+    img.tabIndex = 0;
+    img.setAttribute('role', 'button');
+    img.title = 'Tap to enlarge';
+    const open = () => {
+      big.src = img.currentSrc || img.src;
+      big.alt = img.alt;
+      big.style.width = `${Math.max(img.naturalWidth || 0, Math.min(window.innerWidth * 0.94, 1400))}px`;
+      dialog.showModal();
+    };
+    img.addEventListener('click', open);
+    img.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        open();
+      }
+    });
+  });
+}
+
 /* Service worker --------------------------------------------------------- */
 function initServiceWorker() {
   if (!('serviceWorker' in navigator) || location.hostname === 'localhost' || location.hostname === '127.0.0.1') return;
   window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
 }
 
-initTheme();
 initDrawer();
 initMegaMenu();
 initSearch();
@@ -301,4 +316,5 @@ initArticleActions();
 initScroll();
 initTaskLists();
 initMermaid();
+initDiagramZoom();
 initServiceWorker();

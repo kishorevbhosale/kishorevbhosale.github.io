@@ -23,21 +23,11 @@ nav: "MLflow & ML"
 
 <div id="lifecycle">
   <h2>The ML lifecycle on Databricks</h2>
-  <pre><code class="language-text">Delta tables (silver/gold)
-      │  feature pipelines (jobs / declarative pipelines)
-      ▼
-Feature tables in UC ──────────────► Online feature store (low-latency lookup)
-      │  training set (point-in-time join)                  │
-      ▼                                                     │
-Training (notebook / job) ── MLflow tracking (runs, metrics)│
-      │                                                     │
-      ▼                                                     │
-UC Model Registry: prod.ml.churn  v7 @challenger, v6 @champion
-      │  validation job → move alias
-      ▼                                                     ▼
-Batch scoring job (spark_udf)           Model Serving endpoint (REST) ──► inference table
-                                                                              │
-                                                     Monitoring (drift, quality) ◄┘</code></pre>
+  <figure class="diagram">
+    <img src="/images/databricks/ml-lifecycle.svg" alt="ML lifecycle loop: Delta data, feature tables, training tracked in MLflow, model registered in Unity Catalog, served by an endpoint or batch job, monitored through inference tables, and retrained">
+    <figcaption><strong>Data → features → train → register → serve → monitor → retrain.</strong> Every step is a Unity Catalog asset, so permissions and lineage follow the model from the source table to the endpoint.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> Training a model is like making a cake from a recipe. MLflow is the lab notebook that records every attempt, the registry is the shelf of approved cakes, serving is the shop window, and monitoring tells you when customers stop liking it.</p>
   <h3 id="deploy-code-vs-models">Deploy code vs deploy models</h3>
   <table>
     <thead><tr><th>Aspect</th><th>Deploy models</th><th>Deploy code (recommended default)</th></tr></thead>
@@ -107,6 +97,10 @@ scored = spark.table("prod.gold.customer_features").withColumn("churn_score", sc
     <li>Common aliases: <code>champion</code> (serving), <code>challenger</code> (A/B or shadow), <code>baseline</code>.</li>
     <li>Automate promotion with a validation job: compare challenger vs champion on a holdout, check bias/latency, then move the alias.</li>
   </ul>
+  <figure class="diagram">
+    <img src="/images/databricks/ml-aliases.svg" alt="The registered model prod.ml.churn has versions 5, 6 and 7; @champion points to version 6 used by serving and batch jobs, and @challenger points to version 7 under evaluation">
+    <figcaption><strong>Aliases are movable name tags.</strong> Code always loads <code>@champion</code>. Promotion or rollback just moves the tag to another version, with no code change.</figcaption>
+  </figure>
 </div>
 
 <hr>
@@ -137,6 +131,10 @@ fe.log_model(model=model, artifact_path="model", flavor=mlflow.sklearn,
              training_set=training_set, registered_model_name="prod.ml.churn")</code></pre>
   <ul>
     <li><strong>Point-in-time correctness</strong> prevents label leakage: features are joined as of the label timestamp, not the latest value.</li>
+  <figure class="diagram">
+    <img src="/images/databricks/ml-point-in-time.svg" alt="Customer C1 churned on 10 March; the point-in-time join picks the spend feature from 1 March rather than the 20 March value that leaks the future">
+    <figcaption><strong>Only use what was known at the time.</strong> A naive join on the latest feature lets the model “see the future”: it looks great offline and fails in production.</figcaption>
+  </figure>
     <li><strong>Online features:</strong> publish feature tables to an online store (Lakebase-backed / online tables) for millisecond lookups by serving endpoints.</li>
     <li><strong>On-demand features:</strong> Python UDFs in UC computed at request time (e.g. distance from current location).</li>
     <li><strong>Training-serving skew</strong> is avoided because the same feature definitions are used for training and serving.</li>

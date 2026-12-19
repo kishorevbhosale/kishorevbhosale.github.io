@@ -27,17 +27,11 @@ nav: "Delta Lake"
 
 <div id="transaction-log">
   <h2>The transaction log</h2>
-  <pre><code class="language-text">s3://bucket/tables/orders/
-├── _delta_log/
-│   ├── 00000000000000000000.json        CREATE TABLE (protocol, metaData)
-│   ├── 00000000000000000001.json        add part-0001.parquet, add part-0002.parquet
-│   ├── 00000000000000000002.json        remove part-0001, add part-0003 (UPDATE)
-│   ├── ...
-│   ├── 00000000000000000010.checkpoint.parquet   full state snapshot
-│   └── _last_checkpoint                 pointer to latest checkpoint
-├── part-0001.parquet                    (logically removed, physically present until VACUUM)
-├── part-0002.parquet
-└── part-0003.parquet</code></pre>
+  <figure class="diagram">
+    <img src="/images/databricks/delta-table-anatomy.svg" alt="A Delta table is a _delta_log folder of numbered JSON commits plus Parquet data files; commits add and remove files, and a checkpoint stores the full state every ten commits">
+    <figcaption><strong>A Delta table = Parquet files + a log that says which files are “in”.</strong> An UPDATE never edits a file: it adds new files and marks old ones as removed. Readers find the latest checkpoint, replay newer JSON commits, and read only the live files.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> The Parquet files are pages in a binder, and <code>_delta_log</code> is the table of contents. Changing the table means writing new pages and updating the contents list; old pages stay in the binder until VACUUM throws them away.</p>
   <p>A single commit file looks like this (simplified):</p>
   <pre><code class="language-json">{"commitInfo":{"timestamp":1767225600000,"operation":"MERGE","operationMetrics":{"numTargetRowsUpdated":"120"}}}
 {"remove":{"path":"part-0001.parquet","deletionTimestamp":1767225600000,"dataChange":true}}
@@ -83,6 +77,11 @@ DESCRIBE DETAIL  main.sales.orders;          -- location, numFiles, sizeInBytes,
     <li>Attempt to create <code>N+1.json</code>. If another writer already created it, read the winning commits and check for <em>logical</em> conflicts.</li>
     <li>No conflict (e.g. both were blind appends) → retry as N+2 automatically. Conflict → throw a concurrent modification exception.</li>
   </ol>
+  <figure class="diagram">
+    <img src="/images/databricks/delta-occ.svg" alt="Sequence of two writers: both read version 10, writer A commits 11.json first, writer B detects the conflict and either retries as version 12 or fails">
+    <figcaption><strong>Whoever creates the next JSON file first wins.</strong> The loser checks whether the winner touched the same data. If not, it simply retries as the next version; if yes, it fails with a concurrent modification error.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> Two people edit a shared document offline. The first to save wins; the second only has to redo their work if both changed the same paragraph.</p>
   <table>
     <thead><tr><th>Exception</th><th>Typical cause</th><th>Fix</th></tr></thead>
     <tbody>
@@ -119,6 +118,10 @@ WHEN NOT MATCHED BY SOURCE AND t.is_active THEN UPDATE SET t.is_active = false;<
     <li><strong>Ordering guard</strong> (<code>s.updated_at &gt; t.updated_at</code>) makes the merge idempotent and safe for late or replayed data.</li>
     <li><code>WHEN NOT MATCHED BY SOURCE</code> handles full-snapshot sources (soft delete or delete rows missing from source).</li>
   </ul>
+  <figure class="diagram">
+    <img src="/images/databricks/delta-merge.svg" alt="MERGE flow: deduplicate the source, join to the target on the key plus a pruning predicate, then update newer matches, insert new keys, and handle rows missing from the source">
+    <figcaption><strong>Dedupe → join → decide per row.</strong> Deduplicating the source and adding a pruning predicate in the ON clause are the two fixes interviewers expect.</figcaption>
+  </figure>
   <h3 id="scd2">SCD Type 2 with MERGE</h3>
   <pre><code class="language-sql">MERGE INTO dim_customer t
 USING (
@@ -161,6 +164,10 @@ CREATE TABLE dev.sales.orders_test  SHALLOW CLONE main.sales.orders;   -- metada
     <li>Time travel is not a backup strategy. Use deep clones (incremental re-runs copy only new files) or cross-region replication for DR.</li>
     <li>Shallow clones are ideal for testing a destructive migration on production-sized data without copying it; VACUUM on the source can break them.</li>
   </ul>
+  <figure class="diagram">
+    <img src="/images/databricks/delta-time-travel.svg" alt="Timeline showing 30 days of log history but only 7 days of data files kept by VACUUM, so time travel works only for the last 7 days">
+    <figcaption><strong>Time travel needs the log AND the files.</strong> The log remembers 30 days, but VACUUM deletes old files after 7 days, so in practice you can travel back about 7 days.</figcaption>
+  </figure>
 </div>
 
 <hr>
@@ -217,6 +224,10 @@ CREATE TABLE main.gold.dim_product (
       <tr><td>Liquid clustering</td><td>Clustering keys stored in table metadata; incremental clustering on write and OPTIMIZE; keys changeable without rewrite</td><td>Requires recent DBR/table feature; cannot combine with partitioning or Z-order</td></tr>
     </tbody>
   </table>
+  <figure class="diagram">
+    <img src="/images/databricks/delta-layout-choice.svg" alt="Decision chart: liquid clustering for new tables, Z-order for legacy tables, partitioning only for low-cardinality columns with over 1 GB per value">
+    <figcaption><strong>Default answer: liquid clustering.</strong> Partition only when a low-cardinality column is in every filter and each value holds at least 1 GB.</figcaption>
+  </figure>
   <pre id="liquid-clustering"><code class="language-sql">CREATE TABLE main.silver.events (
   event_id STRING, customer_id STRING, event_ts TIMESTAMP, event_type STRING, payload VARIANT
 ) CLUSTER BY (customer_id, event_ts);
@@ -236,6 +247,11 @@ OPTIMIZE main.silver.legacy_events WHERE event_date >= '2026-12-01' ZORDER BY (c
     <li>Put frequently filtered columns early, or list them explicitly; skip long strings (stats on them are expensive and useless).</li>
     <li>Skipping only helps if similar values are physically together — that is the job of clustering/Z-order.</li>
   </ul>
+  <figure class="diagram">
+    <img src="/images/databricks/delta-data-skipping.svg" alt="Unclustered files have overlapping min and max ranges so all are read; clustered files have narrow ranges so only one file is read for customer_id = 42">
+    <figcaption><strong>Min/max stats only help when data is sorted.</strong> Clustering puts similar values in the same file, so the engine can skip every file whose range does not match the filter.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> Every file has a label like “customers 1–500”. If customers are shuffled across files, every label says 1–1,000,000 and you open every file. After clustering, the labels are narrow and you open only the one you need.</p>
 </div>
 
 <hr>
@@ -243,6 +259,10 @@ OPTIMIZE main.silver.legacy_events WHERE event_date >= '2026-12-01' ZORDER BY (c
 <div id="deletion-vectors">
   <h2>Deletion vectors and row tracking</h2>
   <p>Without deletion vectors, deleting one row in a 1 GB file rewrites the whole file (copy-on-write). With deletion vectors, Delta writes a small bitmap marking the deleted row positions; readers filter them out (merge-on-read). Files are physically rewritten later by OPTIMIZE or <code>REORG TABLE ... APPLY (PURGE)</code>.</p>
+  <figure class="diagram">
+    <img src="/images/databricks/delta-deletion-vectors.svg" alt="Without deletion vectors a one-row delete rewrites a whole 1 GB file; with deletion vectors a tiny bitmap marks the deleted row and the file is rewritten later">
+    <figcaption><strong>Mark now, rewrite later.</strong> Deletion vectors make deletes, updates and merges much faster; OPTIMIZE or REORG PURGE cleans up afterwards.</figcaption>
+  </figure>
   <pre><code class="language-sql">ALTER TABLE main.silver.customers SET TBLPROPERTIES ('delta.enableDeletionVectors' = true);
 
 -- GDPR: make deletes physical

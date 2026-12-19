@@ -6,105 +6,110 @@ nav: "Liveness & Readiness"
 redirectFrom:
   - /design/pages/microservices/liveness_readiness.html
 ---
-<div>
-  
-  
-  <p>
-    Spring Boot Actuator provides health indicators to monitor the state of the
-    application. Among these indicators, two crucial ones are Liveness and
-    Readiness checks, which help manage the application’s lifecycle in a
-    cloud-native environment.
-  </p>
-
-  <h3>Liveness</h3>
-  <p>
-    Liveness probes are used to determine if an application is alive and
-    responsive. The main purpose of a liveness check is to ensure that the
-    application is still running and capable of accepting requests. If the
-    liveness probe fails, Kubernetes or other orchestration platforms will
-    consider the container unhealthy and may decide to restart it to recover
-    from potential failures.
-  </p>
-  <pre># application.properties
-management.health.liveness.enabled=true
-management.health.liveness.database.enabled=true
-management.health.liveness.database.jdbc-url=jdbc:mysql://localhost:3306/mydb
-</pre>
-  <p>
-    <strong>Example:</strong> You can configure liveness probes to check a
-    database connection or other health indicators to ensure the application is
-    functional. The health endpoint for liveness would typically be accessed via
-    <code>/actuator/health/liveness</code>.
-  </p>
-  <pre>curl http://localhost:8080/actuator/health/liveness
-{
-    "status": "UP",
-    "details": {
-        "database": {
-            "status": "UP",
-            "database": "mydb",
-            "validationQuery": "SELECT 1"
-        }
-    }
-}
-</pre>
-  <hr>
-  <h3>Readiness</h3>
-  <p>
-    Readiness probes are used to determine if the application is fully
-    initialized and ready to accept traffic. The readiness probe is especially
-    crucial during the startup phase of the application or after a configuration
-    change. If the readiness probe fails, the orchestrator can block traffic to
-    the application, preventing users from encountering errors due to incomplete
-    service startup.
-  </p>
-  <pre># application.properties
-management.health.readiness.enabled=true
-management.health.readiness.database.enabled=true
-management.health.readiness.database.jdbc-url=jdbc:mysql://localhost:3306/mydb
-</pre>
-  <p>
-    <strong>Example:</strong> Readiness checks are typically used to ensure all
-    required services, dependencies, and configuration are ready before the
-    application starts accepting traffic. The health endpoint for readiness
-    would be accessed via <code>/actuator/health/readiness</code>.
-  </p>
-  <pre>curl http://localhost:8080/actuator/health/readiness
-{
-    "status": "UP",
-    "details": {
-        "database": {
-            "status": "UP",
-            "database": "mydb",
-            "validationQuery": "SELECT 1"
-        }
-    }
-}
-</pre>
-  <hr>
-  <h2>Key Differences:</h2>
+<div id="revision">
+  <h2>Quick revision</h2>
   <ul>
-    <li>
-      <strong>Liveness:</strong> Indicates whether the application is
-      operational and capable of accepting traffic. If the probe fails, the
-      container is restarted.
-    </li>
-    <li>
-      <strong>Readiness:</strong> Checks if the application is fully initialized
-      and ready to serve traffic. If the probe fails, traffic is blocked to the
-      container.
-    </li>
+    <li><b>Liveness</b> = "Is the app alive or stuck?" Fails → Kubernetes <b>restarts</b> the container.</li>
+    <li><b>Readiness</b> = "Can it take traffic right now?" Fails → pod is <b>removed from the Service</b> (no traffic) but <b>not restarted</b>.</li>
+    <li><b>Startup</b> = "Has it finished booting?" Other probes wait until it passes; protects slow-starting apps from being killed.</li>
+    <li>Spring Boot Actuator exposes <code>/actuator/health/liveness</code> and <code>/actuator/health/readiness</code>; enabled automatically on Kubernetes, or with <code>management.endpoint.health.probes.enabled=true</code>.</li>
+    <li>Golden rule: <b>never check external dependencies (DB, other services) in liveness</b>. If the DB is down, restarting every pod will not fix it and causes a restart storm.</li>
   </ul>
-
-  <h2>Configuring Liveness and Readiness in Spring Boot</h2>
-  <p>
-    To configure these checks, you can use the
-    <code>management.endpoints.web.exposure.include</code> property to expose
-    the health endpoint, and the specific health indicators can be enabled using
-    properties like <code>management.health.liveness.enabled</code> and
-    <code>management.health.readiness.enabled</code>.
-  </p>
-  <pre># application.properties
-management.endpoints.web.exposure.include=health
-</pre>
 </div>
+
+<hr>
+
+<h2 id="how">How probes work</h2>
+<figure class="diagram">
+  <img src="/images/microservices/kubernetes-probes.svg" alt="The kubelet on each node calls three probes on the accounts pod: startup and liveness on /actuator/health/liveness and readiness on /actuator/health/readiness; liveness failure restarts the container, readiness failure removes the pod from Service endpoints without restarting it">
+</figure>
+<p>The <b>kubelet</b> (the Kubernetes agent on every node) calls these endpoints every few seconds. Spring Boot Actuator answers them from its internal <b>availability state</b>:</p>
+<ul>
+  <li><b>LivenessState:</b> <code>CORRECT</code> (UP) or <code>BROKEN</code> (DOWN). Becomes CORRECT once the application context has started.</li>
+  <li><b>ReadinessState:</b> <code>ACCEPTING_TRAFFIC</code> (UP) or <code>REFUSING_TRAFFIC</code> (OUT_OF_SERVICE). Becomes ACCEPTING_TRAFFIC only after startup runners finish, and switches to REFUSING_TRAFFIC during graceful shutdown.</li>
+</ul>
+
+<hr>
+
+<h2 id="liveness">Liveness</h2>
+<p>
+  Liveness probes determine whether the application is alive and not stuck (for example, deadlocked or out of memory in a loop).
+  If the liveness probe fails a set number of times, Kubernetes <b>kills and restarts</b> the container.
+</p>
+<pre>curl http://localhost:8080/actuator/health/liveness
+{"status":"UP"}</pre>
+<div class="warn-box"><b>Keep liveness simple.</b> It should reflect only the app's own internal state. Do not include the database or downstream services: a database outage would make every pod fail liveness and restart in a loop, turning a partial outage into a full one.</div>
+
+<hr>
+
+<h2 id="readiness">Readiness</h2>
+<p>
+  Readiness probes determine whether the application is ready to accept traffic: fully started, caches warmed, and able to reach what it needs.
+  If the readiness probe fails, Kubernetes <b>stops sending traffic</b> to the pod (removes it from the Service endpoints) until it passes again. The container keeps running.
+</p>
+<pre>curl http://localhost:8080/actuator/health/readiness
+{"status":"UP"}</pre>
+<p>You may add critical dependencies to readiness (carefully), for example the database:</p>
+<pre>management.endpoint.health.group.readiness.include=readinessState,db</pre>
+
+<hr>
+
+<h2>Key Differences</h2>
+<table>
+  <thead><tr><th></th><th>Liveness</th><th>Readiness</th><th>Startup</th></tr></thead>
+  <tbody>
+    <tr><td>Question</td><td>Is it alive?</td><td>Can it serve traffic now?</td><td>Has it finished starting?</td></tr>
+    <tr><td>On failure</td><td>Container restarted</td><td>Removed from load balancing</td><td>Container restarted (after threshold)</td></tr>
+    <tr><td>Spring endpoint</td><td><code>/actuator/health/liveness</code></td><td><code>/actuator/health/readiness</code></td><td>usually the liveness endpoint</td></tr>
+    <tr><td>Check dependencies?</td><td>No</td><td>Only critical ones</td><td>No</td></tr>
+    <tr><td>Typical use</td><td>Recover from deadlock</td><td>Startup warm-up, rolling deploys, graceful shutdown</td><td>Slow-booting apps</td></tr>
+  </tbody>
+</table>
+
+<hr>
+
+<h2>Configuring Liveness and Readiness in Spring Boot</h2>
+<p>Add <code>spring-boot-starter-actuator</code>. On Kubernetes the probe endpoints are enabled automatically; elsewhere (local, Docker) enable them explicitly:</p>
+<pre># application.properties
+management.endpoint.health.probes.enabled=true
+management.endpoints.web.exposure.include=health,info
+server.shutdown=graceful</pre>
+
+<h3>Kubernetes Deployment</h3>
+<pre>containers:
+  - name: accounts
+    image: bank/accounts:1.0
+    ports:
+      - containerPort: 8080
+    startupProbe:
+      httpGet: { path: /actuator/health/liveness, port: 8080 }
+      periodSeconds: 5
+      failureThreshold: 30        # up to 150 s to boot
+    livenessProbe:
+      httpGet: { path: /actuator/health/liveness, port: 8080 }
+      periodSeconds: 10
+      failureThreshold: 3
+    readinessProbe:
+      httpGet: { path: /actuator/health/readiness, port: 8080 }
+      periodSeconds: 5
+      failureThreshold: 3</pre>
+
+<hr>
+
+<h2 id="interview">Interview questions</h2>
+
+<details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">Liveness vs readiness: what happens on failure?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> liveness failure restarts the container; readiness failure only removes the pod from the Service so it gets no traffic, without a restart.</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Should the liveness probe check the database?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> no. A database outage would fail liveness on every pod and trigger mass restarts that cannot fix the database. Check only the app's own health in liveness; put critical dependencies (if any) in readiness.</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">Why do we need a startup probe?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> slow apps (big Spring contexts, cache loading) might be killed by the liveness probe before they finish booting. A startup probe gives them a long, separate budget; liveness and readiness start only after it succeeds.</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">How do readiness and graceful shutdown avoid errors during deployments?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> new pods get traffic only after readiness passes; on SIGTERM, Spring Boot switches readiness to REFUSING_TRAFFIC and, with <code>server.shutdown=graceful</code>, finishes in-flight requests before stopping, so rolling updates cause no 5xx errors.</p>
+</div></details>

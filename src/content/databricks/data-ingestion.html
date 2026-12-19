@@ -37,6 +37,10 @@ nav: "Data Ingestion"
       <tr><td>Partner tools (Fivetran, Airbyte, Informatica)</td><td>Partner Connect</td><td>When the org already standardized on them</td></tr>
     </tbody>
   </table>
+  <figure class="diagram">
+    <img src="/images/databricks/ing-decision.svg" alt="Which ingestion tool to use: Auto Loader for cloud files, Lakeflow Connect for SaaS apps and database CDC, Structured Streaming for Kafka and Kinesis, COPY INTO for occasional file drops, all landing in bronze tables">
+    <figcaption><strong>Match the tool to the source.</strong> Files → Auto Loader, SaaS and databases → Lakeflow Connect, event streams → Structured Streaming, occasional drops → COPY INTO.</figcaption>
+  </figure>
 </div>
 
 <hr>
@@ -70,6 +74,11 @@ nav: "Data Ingestion"
     <li>Like every Structured Streaming source, the file set for each micro-batch is written to the <strong>offsets log</strong> before processing; after a crash the same batch is replayed with the same files.</li>
     <li>The Delta sink commits each batch atomically and records the batch id, so a replayed batch does not write twice.</li>
   </ol>
+  <figure class="diagram">
+    <img src="/images/databricks/ing-autoloader.svg" alt="Auto Loader discovers new files in a volume, records each path in a RocksDB store in the checkpoint, processes them in micro-batches, and commits to a bronze Delta table">
+    <figcaption><strong>The checkpoint remembers every file.</strong> That is why a file is never loaded twice and why each stream needs its own checkpoint that you never delete.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> Auto Loader is a mail room clerk with a logbook. Every letter (file) gets written in the book when it is opened, so a duplicate delivery is spotted and ignored.</p>
   <p>Together: deduplicated file tracking + replayable batches + transactional sink = each file's data lands exactly once. Consequences: keep one checkpoint per stream, never copy or delete it, and remember that overwriting a file with the same name is not treated as new unless <code>cloudFiles.allowOverwrites</code> is set.</p>
 
   <h3>File discovery modes</h3>
@@ -97,6 +106,10 @@ nav: "Data Ingestion"
     <li>Schema hints pin the types you care about while letting the rest be inferred.</li>
     <li>For CSV/JSON without <code>inferColumnTypes</code>, everything is inferred as <code>STRING</code> — a safe bronze choice; cast in silver.</li>
   </ul>
+  <figure class="diagram">
+    <img src="/images/databricks/ing-schema-evolution.svg" alt="With addNewColumns, a new column makes the stream stop with UnknownFieldException, the schema is updated, and the job retry restarts the stream with the new column">
+    <figcaption><strong>Stop, update schema, restart.</strong> With the default mode the failure is by design: run the stream in a job with retries so it restarts automatically.</figcaption>
+  </figure>
   <div class="tip-box"><b>Interview tip:</b> "Why does my Auto Loader stream fail every time a new column arrives?" — that is the designed behavior of <code>addNewColumns</code>. The fix is to run the stream in a job with automatic retries (or in Lakeflow pipelines, which restart automatically), not to switch off evolution.</div>
 
   <h3>Other important options</h3>
@@ -196,6 +209,10 @@ bronze = raw.selectExpr("CAST(key AS STRING) AS key",
     <li>Prefer reading from a replica; incremental loads with a high-watermark column (<code>updated_at</code>) stored in a control table.</li>
     <li>For true CDC (including deletes), use log-based CDC (Lakeflow Connect, Debezium) rather than timestamp polling, which misses hard deletes.</li>
   </ul>
+  <figure class="diagram">
+    <img src="/images/databricks/ing-jdbc.svg" alt="A default JDBC read uses one connection and one task; with partitionColumn, bounds and numPartitions, four tasks each read one key range in parallel">
+    <figcaption><strong>No partition options = one slow connection.</strong> Set partitionColumn, lowerBound, upperBound and numPartitions to split the read across tasks, within what the source database can handle.</figcaption>
+  </figure>
 </div>
 
 <hr>

@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Module 08: Fine-Tuning &amp; Model Adaptation – Interview Notes</title>
+<style>
+  @page { size: A4; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font: 10.5pt/1.4 -apple-system, "Segoe UI", Arial, sans-serif; color: #111; max-width: 190mm; margin: 0 auto; padding: 10mm; }
+  h1 { font-size: 18pt; margin: 0 0 2px; border-bottom: 3px solid #1d4ed8; padding-bottom: 4px; }
+  .sub { color: #555; font-size: 9pt; margin-bottom: 10px; }
+  h2 { font-size: 12.5pt; background: #1d4ed8; color: #fff; padding: 3px 8px; margin: 14px 0 6px; border-radius: 3px; break-after: avoid; }
+  .q { border: 1px solid #cbd5e1; border-left: 4px solid #1d4ed8; border-radius: 3px; padding: 4px 8px; margin: 6px 0; break-inside: avoid; }
+  .q h3 { font-size: 10.5pt; margin: 0 0 2px; color: #1e3a8a; }
+  .q h3 span { font-size: 8pt; color: #fff; background: #64748b; padding: 0 5px; border-radius: 8px; margin-left: 4px; font-weight: normal; }
+  ul { margin: 2px 0 2px 16px; padding: 0; }
+  li { margin: 1px 0; }
+  .fu { font-size: 9.5pt; color: #7c2d12; background: #fff7ed; padding: 2px 6px; border-radius: 3px; margin-top: 3px; }
+  code { background: #f1f5f9; padding: 0 3px; border-radius: 2px; font-size: 9.5pt; }
+  table { border-collapse: collapse; width: 100%; font-size: 9.5pt; margin: 4px 0; }
+  th, td { border: 1px solid #94a3b8; padding: 2px 6px; text-align: left; vertical-align: top; }
+  th { background: #e2e8f0; }
+  .cheat { page-break-before: always; }
+  .cols { columns: 2; column-gap: 14px; }
+  .cols li { break-inside: avoid; }
+  .box { border: 2px dashed #1d4ed8; padding: 6px 10px; border-radius: 4px; }
+  @media print { body { padding: 0; } h2 { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
+</style>
+</head>
+<body>
+
+<h1>Module 08: Fine-Tuning &amp; Model Adaptation — Interview Notes</h1>
+<div class="sub">26 Q&amp;As grouped by topic · each answer = key points + one follow-up · cheat sheet on last page</div>
+
+<h2>A. Strategy: prompting vs RAG vs fine-tuning</h2>
+
+<div class="q"><h3>Q1. Fine-tuning vs prompting vs RAG <span>Basic</span></h3>
+<table>
+<tr><th>Lever</th><th>What changes</th><th>Best for</th></tr>
+<tr><td>Prompting</td><td>Input only</td><td>Fastest iteration; baseline for everything</td></tr>
+<tr><td>RAG</td><td>Retrieved knowledge added at query time</td><td>Facts, freshness, citations, access control</td></tr>
+<tr><td>Fine-tuning</td><td>Model weights</td><td>Behaviour, format, style, narrow skill, cost/latency at volume</td></tr>
+</table>
+<ul><li>E.g. incident-summary format = fine-tune/prompt; "what is our refund policy?" = RAG.</li></ul>
+<div class="fu">Follow-up: Combine? Yes – fine-tuned model can use RAG (e.g. trained to cite in your format).</div></div>
+
+<div class="q"><h3>Q7. RAG vs fine-tuning for a new use case <span>Intermediate</span></h3>
+<ul>
+  <li>Gap = <b>knowledge</b> (facts, freshness, citations, permissions) → RAG. Gap = <b>behaviour/economics</b> (format, tone, volume, latency) → consider fine-tuning once prompting fails or costs too much.</li>
+  <li>Check data availability and capacity to retrain when base changes.</li>
+  <li>Prove it: prompt (+RAG) baseline vs fine-tuned on the same held-out set. Often both: RAG for facts + small tuned model for format/cost.</li>
+</ul>
+<div class="fu">Follow-up: Why not tune on the company wiki? Unreliable recall, no citations, stale on every change, hallucinations persist.</div></div>
+
+<div class="q"><h3>Q21. Model tuned on 50k wiki pages still hallucinates and is outdated <span>Scenario</span></h3>
+<ul>
+  <li><b>Diagnosis:</b> fine-tuning used for knowledge – weight recall unreliable, no citations, retrain per wiki change.</li>
+  <li><b>Recommend:</b> RAG with access-controlled retrieval, citations, "I don't know" handling, re-index on page change. Keep tuning only for format/tone/citation style.</li>
+  <li><b>Prove:</b> golden Q&amp;A from real employee questions; tuned-only vs RAG on correctness + groundedness.</li>
+</ul>
+<div class="fu">Follow-up: When do docs help tuning? Continued pretraining for deep jargon, plus RAG for facts.</div></div>
+
+<h2>B. PEFT, LoRA &amp; QLoRA</h2>
+
+<div class="q"><h3>Q2. What is PEFT and why popular? <span>Basic</span></h3>
+<ul>
+  <li>Freeze base, train few parameters (LoRA, QLoRA, adapters, prompt tuning).</li>
+  <li>Far less GPU memory (no grads/optimizer states for frozen weights), faster, tiny artefacts (MBs vs GBs).</li>
+  <li>Many adapters share one base at serving; quality close to full FT on narrow tasks.</li>
+</ul>
+<div class="fu">Follow-up: When full FT? Large datasets, big domain shift, with budget and GPUs.</div></div>
+
+<div class="q"><h3>Q3. LoRA in simple terms <span>Basic</span></h3>
+<ul>
+  <li>Freeze W; learn low-rank update <code>B·A</code> of rank r (e.g. 16). Output = <code>Wx + (alpha/r)·BAx</code>; <b>B starts at 0</b> → starts at base behaviour.</li>
+  <li>E.g. 4096×4096 = 16.8M params; r=16 adds 131k (0.78%).</li>
+  <li>Merge into W after training → no inference overhead.</li>
+</ul>
+<div class="fu">Follow-up: r vs alpha? r = capacity; alpha/r = update scale (like an LR multiplier).</div></div>
+
+<div class="q"><h3>Q4. What is QLoRA? <span>Basic</span></h3>
+<ul>
+  <li>LoRA on a frozen <b>4-bit (NF4)</b> base + double quantization + paged optimizers; dequantised to bf16 for compute; only adapters train.</li>
+  <li>7B on 16–24 GB GPU; paper: 65B on one 48 GB GPU. Slower than 16-bit LoRA (dequant cost).</li>
+</ul>
+<div class="fu">Follow-up: Served as 4-bit? Your choice: 4-bit base + adapter, or merge into 16-bit base; evaluate the deployed artefact.</div></div>
+
+<div class="q"><h3>Q9. Which layers, and how to pick r / alpha? <span>Intermediate</span></h3>
+<ul>
+  <li>Paper: attention q,v. Today: all linear layers (q,k,v,o,gate,up,down) common and often better.</li>
+  <li>Start r=16, alpha 16–32, dropout 0.05, LR ~1e-4–2e-4. Higher r for harder/broader tasks; sweep r ∈ {8,16,64} on validation.</li>
+  <li>Effective scale = alpha/r: changing r without alpha changes update magnitude.</li>
+</ul>
+<div class="fu">Follow-up: Why higher LR than full FT? Few params start at zero and need bigger steps; frozen base limits damage.</div></div>
+
+<div class="q"><h3>Q15. Why does LoRA work? "Low intrinsic rank" <span>Advanced</span></h3>
+<ul>
+  <li>Pretrained model already has the capabilities; adaptation moves few directions in weight space → <code>ΔW</code> ≈ low-rank <code>BA</code>.</li>
+  <li>Low rank = regulariser: less memorising noise, less forgetting.</li>
+  <li><b>Limits:</b> large shifts (new language/domain vocab) → higher r, more layers, full FT or continued pretraining.</li>
+</ul>
+<div class="fu">Follow-up: DoRA? Splits weights into magnitude + direction, adapts separately; often better at similar cost.</div></div>
+
+<h2>C. Memory math &amp; data preparation</h2>
+
+<div class="q"><h3>Q8. GPU memory for 7B: full, LoRA, QLoRA <span>Intermediate</span></h3>
+<table>
+<tr><th>Method</th><th>Memory</th><th>Hardware</th></tr>
+<tr><td>Full (mixed-prec AdamW)</td><td>~16 B/param (2 w + 2 grad + 4 fp32 master + 8 Adam) ≈ 112 GB + activations</td><td>Multiple 80 GB, sharded</td></tr>
+<tr><td>LoRA (bf16 base)</td><td>14 GB + ~0.3 GB adapter states (~17M) + activations</td><td>24–40 GB</td></tr>
+<tr><td>QLoRA</td><td>~3.5–4 GB base + adapters + activations</td><td>16–24 GB</td></tr>
+</table>
+<ul><li>Activations ∝ batch × seq len → gradient checkpointing, small micro-batches + accumulation.</li></ul>
+<div class="fu">Follow-up: 70B bf16 inference? ~140 GB + KV cache → ≥2×80 GB, or 4-bit ~35 GB.</div></div>
+
+<div class="q"><h3>Q5. How much data to fine-tune? <span>Basic</span></h3>
+<ul>
+  <li>Quality &gt; quantity. Rules of thumb: hundreds (format/style); ~1k–10k (narrow classification/extraction); tens of thousands+ (broad behaviour, distillation).</li>
+  <li>Find empirically: train on 25/50/100%, plot eval, stop at plateau. Clean, consistent, expert-reviewed beats big noisy.</li>
+</ul>
+<div class="fu">Follow-up: Only 100 examples? Few-shot prompting, careful filtered synthetic augmentation, KTO/DPO on feedback later.</div></div>
+
+<div class="q"><h3>Q10. Prepare a dataset from production data <span>Intermediate</span></h3>
+<ul>
+  <li>1 Collect real inputs + verified outputs (human corrections = gold) → 2 clean → 3 dedup exact/near → 4 scrub PII (Presidio, regex, NER).</li>
+  <li>5 Check label consistency (double-label sample, agreement) → 6 format with chat template + <b>same system prompt as inference</b>.</li>
+  <li>7 Split by entity/time, freeze test → 8 data card + legal/privacy approval.</li>
+</ul>
+<div class="fu">Follow-up: Why split by customer? Near-identical tickets in train and test inflate scores.</div></div>
+
+<div class="q"><h3>Q11. Synthetic data – risks &amp; mitigation <span>Intermediate</span></h3>
+<table>
+<tr><th>Risks</th><th>Mitigations</th></tr>
+<tr><td>Low diversity; teacher errors become labels; bias amplification; model collapse (recursive); provider terms limit training on outputs</td><td>Diverse prompts (personas, lengths, edge cases); validation rules + judge filtering; human sample review; mix with real data; <b>evaluate on real held-out only</b></td></tr>
+</table>
+<div class="fu">Follow-up: Measure diversity? Embedding coverage/clustering, n-gram overlap, distribution vs real data.</div></div>
+
+<h2>D. Training methods: SFT, preference, RL, distillation</h2>
+
+<div class="q"><h3>Q12. DPO vs ORPO vs KTO <span>Intermediate</span></h3>
+<table>
+<tr><th></th><th>Data</th><th>Notes</th></tr>
+<tr><td>DPO</td><td>chosen/rejected pairs</td><td>Frozen reference; <code>beta</code> limits drift; usually after SFT</td></tr>
+<tr><td>ORPO</td><td>pairs</td><td>One stage SFT + preference (odds-ratio); no reference → less memory</td></tr>
+<tr><td>KTO</td><td>single outputs labelled good/bad</td><td>No pairs; fits thumbs-up/down logs</td></tr>
+</table>
+<ul><li>Pick by data shape + compute; compare all vs SFT baseline.</li></ul>
+<div class="fu">Follow-up: Why preference tune after SFT? SFT = what to say; preferences = which plausible answer is better (tone, concision, failure modes).</div></div>
+
+<div class="q"><h3>Q13. Distillation – what and when <span>Intermediate</span></h3>
+<ul>
+  <li>Small student imitates large teacher. <b>Sequence-level:</b> teacher outputs on real inputs → filter → SFT. <b>Logit-level:</b> match teacher distributions (needs logits).</li>
+  <li>Use when big model works but is too slow/costly at volume: prototype with frontier, then distil. Route uncertain cases back to teacher; check provider terms.</li>
+</ul>
+<div class="fu">Follow-up: Soft vs hard labels? Soft carry class-similarity info ("dark knowledge") → richer signal.</div></div>
+
+<div class="q"><h3>Q20. RL fine-tuning instead of SFT <span>Advanced</span></h3>
+<ul>
+  <li>When outcomes are <b>verifiable</b> but exact targets aren't unique/cheap: code passing tests, SQL result match, field extraction, maths.</li>
+  <li>RL discovers strategies maximising reward; SFT only imitates. Path: SFT for format → RL (GRPO) for task success.</li>
+  <li><b>Costs:</b> many samples, reward design, instability, reward hacking.</li>
+</ul>
+<div class="fu">Follow-up: Reward hacking example? Model special-cases test inputs; use hidden tests + diverse graders.</div></div>
+
+<div class="q"><h3>Q25. After DPO on feedback, model is terse and refuses valid requests <span>Scenario</span></h3>
+<ul>
+  <li><b>Causes:</b> preference bias (users up-voted short answers; refusals rarely down-voted), <code>beta</code> too low (drift from reference), too many epochs.</li>
+  <li><b>Check:</b> length of chosen vs rejected; refusal rate on benign eval; KL from reference.</li>
+  <li><b>Fix:</b> rebalance (complete longer answer wins), add pairs penalising needless refusals, ↑ beta, ↓ epochs, mix in SFT, add length/refusal metrics to eval gate.</li>
+</ul>
+<div class="fu">Prevent: pre-defined regression metrics (length, refusal, helpfulness rubric) in ship criteria.</div></div>
+
+<h2>E. Evaluation, forgetting &amp; debugging</h2>
+
+<div class="q"><h3>Q6. Catastrophic forgetting <span>Basic</span></h3>
+<ul>
+  <li>Losing general/earlier skills after narrow FT. E.g. JSON-extraction model answers "hi" with JSON, weaker refusals.</li>
+  <li><b>Mitigate:</b> LoRA, low LR, few epochs (1–3), mix general data, keep task system prompt, eval general + safety sets.</li>
+</ul>
+<div class="fu">Follow-up: Does LoRA prevent it? Reduces, not eliminates – measure.</div></div>
+
+<div class="q"><h3>Q16. Evaluation to decide whether to ship <span>Advanced</span></h3>
+<ul>
+  <li><b>Baselines:</b> base zero-shot, base few-shot (best prompt), frontier few-shot, current production.</li>
+  <li><b>Test:</b> held-out real set, split by entity/time, frozen. <b>Metrics:</b> per-class acc/F1, field exact-match, format validity, calibration, latency, cost.</li>
+  <li><b>Regression sets:</b> general instructions, safety/refusals, memorisation (PII).</li>
+  <li><b>Ship criteria set in advance</b> (e.g. ≥+2 pts, no class &lt;85%, no safety regression) → shadow → canary → monitor.</li>
+</ul>
+<div class="fu">Follow-up: Test memorisation? Prompt with partial training records; see if model completes private parts.</div></div>
+
+<div class="q"><h3>Q22. Classifier 97% offline, 84% in production <span>Scenario</span></h3>
+<ul>
+  <li><b>Causes:</b> leakage (duplicates/same customers across split); distribution shift (new products, languages, longer inputs); template/system-prompt mismatch; different preprocessing (truncation, PII placeholders); serving a different artefact (merged/quantized) than evaluated.</li>
+  <li><b>Steps:</b> label 300 recent prod samples → diff train vs serve prompts token-by-token → check dedup/splits → evaluate exact serving artefact.</li>
+  <li><b>Fix:</b> re-split by entity/time, add new data, align templates, CI smoke-eval on endpoint, drift monitoring.</li>
+</ul>
+<div class="fu">Follow-up: Catch pre-launch? Shadow deployment on live traffic with sampled human labels.</div></div>
+
+<h2>F. Serving, platforms &amp; governance</h2>
+
+<div class="q"><h3>Q14. Serve many fine-tuned variants <span>Intermediate</span></h3>
+<ul>
+  <li><b>Multi-LoRA:</b> one base in GPU memory, adapters per request, mixed batches. Tools: vLLM (<code>--enable-lora</code>, <code>--lora-modules</code>), LoRAX; research: S-LoRA, Punica.</li>
+  <li>Request picks adapter by model name; gateway maps logical name → version.</li>
+  <li>Trade-offs: overhead vs merged; limits on active adapters/max rank. One hot model → <b>merge</b> for max throughput.</li>
+</ul>
+<div class="fu">Follow-up: Rollback? Repoint logical name to previous adapter version in gateway config.</div></div>
+
+<div class="q"><h3>Q18. Hosted fine-tuning API vs self-hosted open model <span>Advanced</span></h3>
+<table>
+<tr><th></th><th>Hosted</th><th>Self-hosted</th></tr>
+<tr><td>Pros</td><td>Fastest start, no GPUs, managed serving</td><td>Control, privacy, portability, multi-LoRA economics, any method (DPO, GRPO)</td></tr>
+<tr><td>Cons</td><td>Limited bases/knobs, data leaves env, no weights (lock-in), inference premium</td><td>Own GPUs, MLOps, safety, upgrades</td></tr>
+</table>
+<ul><li>Decide on: data sensitivity/residency, volume &amp; cost, methods, skills, exit strategy. Common path: prove hosted (or 1-GPU QLoRA) → move high volume to self-hosted.</li></ul>
+<div class="fu">Follow-up: Hosted exit risk? Base deprecated → retrain on new base; keep dataset + evals portable.</div></div>
+
+<div class="q"><h3>Q19. Base model upgrades <span>Advanced</span></h3>
+<ul>
+  <li>Adapters tied to one base revision; don't transfer.</li>
+  <li>Keep pipeline reproducible (versioned data, configs, eval suite). New base: eval with prompting first (may not need FT) → retrain adapter → compare vs prod → shadow → canary.</li>
+  <li>Track deprecation dates; budget periodic retraining.</li>
+</ul>
+<div class="fu">Follow-up: Most valuable artefact? Curated dataset + eval suite; models are reproducible from them.</div></div>
+
+<div class="q"><h3>Q26. Delete a customer's data from a fine-tuned model <span>Scenario</span></h3>
+<ul>
+  <li><b>Honest answer:</b> can't reliably remove from weights (unlearning = research); reliable method = retrain without it.</li>
+  <li><b>Build:</b> data lineage, reproducible pipeline, PII scrub pre-training, per-tenant adapters (delete/retrain one), memorisation tests.</li>
+  <li><b>Policy:</b> agree deletion SLA with legal; prefer RAG for customer-specific data (index delete is immediate).</li>
+</ul>
+<div class="fu">Follow-up: Why RAG helps? Data lives in a deletable, permission-filtered, auditable store – not weights.</div></div>
+
+<h2>G. Retrieval tuning &amp; cost / multi-tenant scenarios</h2>
+
+<div class="q"><h3>Q17. Fine-tune an embedding model for RAG <span>Advanced</span></h3>
+<ul>
+  <li><b>Data:</b> (query, relevant passage) from search logs, ticket→KB links, or LLM-generated questions per chunk; mine <b>hard negatives</b> with current model.</li>
+  <li><b>Train:</b> contrastive loss (MNRL in sentence-transformers); bigger batch = more in-batch negatives.</li>
+  <li><b>Eval:</b> recall@k, MRR, NDCG on real held-out queries vs base. Re-embed whole corpus; dual-index cutover; version index with model.</li>
+  <li>Reranker tuning is often a cheaper win than tuning the generator.</li>
+</ul>
+<div class="fu">Follow-up: Why hard negatives? Random ones are too easy; hard ones teach fine distinctions.</div></div>
+
+<div class="q"><h3>Q23. Cut invoice-extraction cost 70% (2M docs/month) <span>Scenario</span></h3>
+<ul>
+  <li><b>1 Baseline:</b> per-field accuracy on 1,000-doc golden set, cost/doc, latency. <b>2 Quick wins:</b> shorter prompt, caching, structured output, smaller tier.</li>
+  <li><b>3 Distil:</b> teacher outputs on ~20k real docs → filter with rules (totals sum, valid dates) + human sample → QLoRA 7–8B.</li>
+  <li><b>4 Eval</b> field-level vs teacher, criteria agreed upfront. <b>5 Serve:</b> vLLM/managed endpoint + <b>cascade</b> (failure/low confidence → teacher).</li>
+  <li><b>6 Measure:</b> fallback rate sets savings (8% fallback still cuts most). <b>7 Operate:</b> monthly retrain from corrections, registry, rollback.</li>
+</ul>
+<div class="fu">Follow-up: Routing confidence? Validation rules, token logprobs on key fields, agreement of two cheap passes.</div></div>
+
+<div class="q"><h3>Q24. 50 customers, each wants own brand voice <span>Scenario</span></h3>
+<ul>
+  <li><b>Start cheap:</b> per-customer style guide + examples in cached prompt prefix; eval on their samples.</li>
+  <li><b>If insufficient:</b> one LoRA per customer on shared base (a few hundred approved examples each); serve multi-LoRA, route by tenant ID, version per tenant.</li>
+  <li><b>Isolation:</b> separate training data per tenant, contract terms, per-tenant evals, cross-tenant leakage tests. <b>Ops:</b> automated pipeline, per-tenant rollback, retrain on base change.</li>
+</ul>
+<div class="fu">Follow-up: Cost of 50 adapters? Storage trivial (tens of MB each); one shared base → GPU cost ≈ one model + modest overhead.</div></div>
+
+<!-- ============ CHEAT SHEET ============ -->
+<div class="cheat">
+<h2>Cheat sheet</h2>
+<div class="box cols">
+<ul>
+  <li><b>Ladder:</b> prompting → RAG → fine-tuning → (continued) pretraining. Cheapest rung that passes the eval.</li>
+  <li>Fine-tune for <b>behaviour, format, style, narrow skill, cost/latency</b>. RAG for <b>knowledge</b>.</li>
+  <li>Always beat a strong few-shot baseline on the same held-out <b>real</b> test set.</li>
+  <li><b>LoRA:</b> <code>Wx + (alpha/r)BAx</code>, B=0 init, r 8–64, alpha ≈ r–2r, all linear layers, LR ~1e-4–2e-4. Mergeable (<code>merge_and_unload</code>).</li>
+  <li>r=16 on 4096² → 131k vs 16.8M params (0.78%).</li>
+  <li><b>QLoRA:</b> 4-bit NF4 frozen base + bf16 LoRA + double quant + paged optimizers; 65B on 48 GB (paper).</li>
+  <li><b>Bytes/param:</b> bf16 2, int8 1, 4-bit 0.5; full AdamW mixed-prec ~16.</li>
+  <li><b>7B:</b> inference ~14 GB; full FT ~112 GB + act.; LoRA ~14 GB + act.; QLoRA ~4 GB + act. 70B bf16 ≈ 140 GB.</li>
+  <li>Effective batch = micro-batch × grad accum × GPUs; grad checkpointing trades compute for memory.</li>
+  <li><b>Data:</b> quality &gt; quantity; 100s (format) → 1k–10k (narrow) → 10k+ (broad). Dedup, PII scrub, split by entity/time.</li>
+  <li>Same chat template + system prompt in training and inference.</li>
+  <li><b>Synthetic:</b> low diversity, error propagation, collapse, licence terms; eval on real only.</li>
+  <li><b>SFT first</b>; then DPO (pairs + ref), ORPO (one stage, no ref), KTO (binary); RL (GRPO/PPO) for verifiable rewards.</li>
+  <li>Preference tuning optimises what data rewards → track length/refusal metrics.</li>
+  <li><b>Distillation:</b> teacher outputs → student SFT; cascade with teacher fallback; check terms.</li>
+  <li><b>Forgetting:</b> LoRA, low LR, 1–3 epochs, mix general data, general + safety evals.</li>
+  <li><b>Ship gate:</b> baselines, frozen real test, regression/safety/memorisation sets, pre-set criteria, shadow → canary.</li>
+  <li><b>Offline ≫ prod:</b> leakage, shift, template mismatch, preprocessing, different artefact served.</li>
+  <li><b>Serving:</b> merge for one hot model; multi-LoRA (vLLM, LoRAX) for many; rollback = repoint name.</li>
+  <li><b>Embeddings:</b> (query, positive) + hard negatives + MNRL; recall@k/NDCG; re-embed corpus.</li>
+  <li><b>Base upgrade:</b> adapters don't transfer; retest prompting, retrain from versioned data + evals.</li>
+  <li><b>Governance:</b> data rights, base licence, lineage, registry, eval gate, canary, rollback; unlearning = retrain; per-tenant adapters ease deletion.</li>
+</ul>
+</div>
+
+<h2>Quick chooser</h2>
+<table>
+<tr><th>Need</th><th>Pick</th></tr>
+<tr><td>Fresh / cited / permissioned facts</td><td>RAG</td></tr>
+<tr><td>Format / tone, small data</td><td>Prompting → LoRA SFT</td></tr>
+<tr><td>Single 16–24 GB GPU</td><td>QLoRA</td></tr>
+<tr><td>Pairs vs thumbs up/down vs verifiable reward</td><td>DPO / KTO / RL (GRPO)</td></tr>
+<tr><td>Big model too costly at volume</td><td>Distil to small student + cascade</td></tr>
+<tr><td>Many tenants / variants</td><td>Multi-LoRA serving</td></tr>
+</table>
+</div>
+
+</body>
+</html>

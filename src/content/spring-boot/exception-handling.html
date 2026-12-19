@@ -39,18 +39,66 @@ redirectFrom:
     <li><code>@ResponseStatus</code>, <code>ResponseStatusException</code> and <code>ErrorResponseException</code></li>
     <li>Custom error responses, preferably the standard <code>ProblemDetail</code></li>
   </ul>
-  <pre>Filter chain (incl. Spring Security)   exceptions here never reach @ControllerAdvice
-        |
-DispatcherServlet
-        |-- handler (controller) throws
-        |-- HandlerExceptionResolver chain
-        |     1. ExceptionHandlerExceptionResolver   @ExceptionHandler: controller, then advices
-        |     2. ResponseStatusExceptionResolver     @ResponseStatus, ResponseStatusException
-        |     3. DefaultHandlerExceptionResolver     Spring MVC exceptions -&gt; 400/405/415...
-        |
-        +-- not resolved: exception propagates to the servlet container
-                |
-         container ERROR dispatch to /error -&gt; BasicErrorController -&gt; JSON or Whitelabel HTML</pre>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 620" style="--fig-max: 520px" role="img" aria-labelledby="exh-flow-t">
+        <title id="exh-flow-t">A request passes the filter chain and reaches DispatcherServlet. When the controller throws, DispatcherServlet asks the HandlerExceptionResolver chain. If an @ExceptionHandler (local or in an advice) handles it, the client gets a ProblemDetail JSON body. If nothing resolves it, or it was thrown in a filter, the container forwards to /error and BasicErrorController builds Boot's default body.</title>
+        <defs>
+          <marker id="exh-flow-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="120" y="10" width="200" height="40" rx="8" class="f-box t-info"/>
+          <text x="220" y="35" class="f-title">HTTP request</text>
+          <line x1="220" y1="50" x2="220" y2="78" class="f-line" marker-end="url(#exh-flow-a)"/>
+
+          <rect x="20" y="80" width="400" height="56" rx="10" class="f-box t-warn"/>
+          <text x="220" y="104" class="f-title">1 · Filter chain + Spring Security</text>
+          <text x="220" y="124" class="f-sub">exceptions here never reach the advice</text>
+          <line x1="220" y1="136" x2="220" y2="170" class="f-line" marker-end="url(#exh-flow-a)"/>
+
+          <rect x="20" y="172" width="400" height="268" rx="12" class="f-group"/>
+          <text x="220" y="192" class="f-label">DispatcherServlet</text>
+
+          <rect x="40" y="204" width="360" height="40" rx="8" class="f-box t-danger"/>
+          <text x="220" y="229" class="f-title">2 · Controller throws</text>
+          <line x1="220" y1="244" x2="220" y2="272" class="f-line" marker-end="url(#exh-flow-a)"/>
+
+          <rect x="40" y="274" width="360" height="150" rx="10" class="f-box t-violet"/>
+          <text x="220" y="298" class="f-title">3 · HandlerExceptionResolver chain</text>
+          <rect x="56" y="312" width="328" height="30" rx="6" class="f-box"/>
+          <text x="220" y="332" class="f-mono">ExceptionHandlerExceptionResolver</text>
+          <rect x="56" y="348" width="328" height="30" rx="6" class="f-box"/>
+          <text x="220" y="368" class="f-mono">ResponseStatusExceptionResolver</text>
+          <rect x="56" y="384" width="328" height="30" rx="6" class="f-box"/>
+          <text x="220" y="404" class="f-mono">DefaultHandlerExceptionResolver</text>
+
+          <line x1="118" y1="424" x2="118" y2="466" class="f-line s-tip" marker-end="url(#exh-flow-a)"/>
+          <text x="128" y="458" text-anchor="start" class="f-sub c-tip">resolved</text>
+          <line x1="322" y1="424" x2="322" y2="466" class="f-line s-danger" marker-end="url(#exh-flow-a)"/>
+          <text x="332" y="458" text-anchor="start" class="f-sub c-danger">not resolved</text>
+
+          <rect x="20" y="468" width="196" height="56" rx="8" class="f-box t-tip"/>
+          <text x="118" y="492" class="f-title">4 · Your handler</text>
+          <text x="118" y="512" class="f-sub">@ExceptionHandler method</text>
+          <line x1="118" y1="524" x2="118" y2="550" class="f-line" marker-end="url(#exh-flow-a)"/>
+          <rect x="20" y="552" width="196" height="56" rx="8" class="f-box t-primary"/>
+          <text x="118" y="576" class="f-title">5 · ProblemDetail</text>
+          <text x="118" y="596" class="f-sub">application/problem+json</text>
+
+          <rect x="224" y="468" width="196" height="56" rx="8" class="f-box"/>
+          <text x="322" y="492" class="f-title">Container</text>
+          <text x="322" y="512" class="f-sub">ERROR dispatch to /error</text>
+          <line x1="322" y1="524" x2="322" y2="550" class="f-line" marker-end="url(#exh-flow-a)"/>
+          <rect x="224" y="552" width="196" height="56" rx="8" class="f-box"/>
+          <text x="322" y="576" class="f-mono">BasicErrorController</text>
+          <text x="322" y="596" class="f-sub">Boot's default JSON body</text>
+
+          <path d="M420,108 H444 V496 H422" class="f-line f-dash s-danger" marker-end="url(#exh-flow-a)"/>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>How an exception travels.</b> A controller exception goes to the resolver chain; the first resolver, <code>ExceptionHandlerExceptionResolver</code>, runs your <code>@ExceptionHandler</code> methods (local controller first, then advices) and returns a <code>ProblemDetail</code>. If no resolver handles it, the container forwards to <code>/error</code>. Filter exceptions (dashed path) skip the resolver chain completely, which is why <code>@ControllerAdvice</code> never sees them.</figcaption>
+  </figure>
 </div>
 
 <hr>
@@ -164,6 +212,63 @@ class RestExceptionHandler { ... }</pre>
     <li>Spring walks the advices in order and uses the <strong>first advice that has any matching handler</strong>, even if a later advice has a more specific one. So a catch-all <code>Exception</code> handler in a high-priority advice hides everything after it.</li>
     <li>Within one advice (or controller), the handler whose declared type is <strong>closest</strong> to the thrown exception in the class hierarchy wins (<code>ExceptionDepthComparator</code>).</li>
   </ul>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 494" style="--fig-max: 520px" role="img" aria-labelledby="exh-win-t">
+        <title id="exh-win-t">An OrderNotFoundException is thrown. Step 1: Spring checks the controller, then Advice A with @Order(1), then Advice B with @Order(2). Advice A has a RuntimeException handler, so it wins and Advice B, which has the exact handler, is never asked. Step 2: inside one class that has several matching handlers, the handler for OrderException (one step up the hierarchy) beats the handler for RuntimeException (two steps up).</title>
+        <defs>
+          <marker id="exh-win-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="20" y="10" width="420" height="56" rx="10" class="f-box t-danger"/>
+          <text x="230" y="34" class="f-mono">throw new OrderNotFoundException()</text>
+          <text x="230" y="54" class="f-sub">extends OrderException extends RuntimeException</text>
+
+          <text x="230" y="96" class="f-title c-primary">1 · Classes are searched in order</text>
+          <rect x="20" y="110" width="128" height="76" rx="8" class="f-box"/>
+          <text x="84" y="134" class="f-title">Controller</text>
+          <text x="84" y="156" class="f-sub">own handlers</text>
+          <text x="84" y="176" class="f-sub">checked first</text>
+          <line x1="148" y1="148" x2="164" y2="148" class="f-line" marker-end="url(#exh-win-a)"/>
+          <rect x="166" y="110" width="128" height="76" rx="8" class="f-box t-tip"/>
+          <text x="230" y="134" class="f-title">Advice A</text>
+          <text x="230" y="156" class="f-mono">@Order(1)</text>
+          <text x="230" y="176" class="f-sub">RuntimeException</text>
+          <line x1="294" y1="148" x2="310" y2="148" class="f-line f-dash" marker-end="url(#exh-win-a)"/>
+          <rect x="312" y="110" width="128" height="76" rx="8" class="f-box t-danger"/>
+          <text x="376" y="134" class="f-title">Advice B</text>
+          <text x="376" y="156" class="f-mono">@Order(2)</text>
+          <text x="376" y="176" class="f-sub">exact type</text>
+          <text x="84" y="206" class="f-sub">no match</text>
+          <text x="230" y="206" class="f-sub c-tip">first match: wins</text>
+          <text x="376" y="206" class="f-sub c-danger">never asked</text>
+
+          <line x1="20" y1="226" x2="440" y2="226" class="f-line f-dash"/>
+
+          <text x="230" y="254" class="f-title c-primary">2 · Inside one class, closest type wins</text>
+          <rect x="20" y="270" width="220" height="52" rx="8" class="f-box"/>
+          <text x="130" y="301" class="f-mono">RuntimeException</text>
+          <rect x="20" y="350" width="220" height="52" rx="8" class="f-box"/>
+          <text x="130" y="381" class="f-mono">OrderException</text>
+          <rect x="20" y="430" width="220" height="52" rx="8" class="f-box t-danger"/>
+          <text x="130" y="461" class="f-mono">OrderNotFoundException</text>
+          <line x1="130" y1="430" x2="130" y2="404" class="f-line" marker-end="url(#exh-win-a)"/>
+          <line x1="130" y1="350" x2="130" y2="324" class="f-line" marker-end="url(#exh-win-a)"/>
+
+          <line x1="240" y1="296" x2="278" y2="296" class="f-line f-dash"/>
+          <rect x="280" y="270" width="160" height="52" rx="8" class="f-box"/>
+          <text x="360" y="292">handler here</text>
+          <text x="360" y="312" class="f-sub">2 steps away</text>
+          <line x1="240" y1="376" x2="278" y2="376" class="f-line s-tip"/>
+          <rect x="280" y="350" width="160" height="52" rx="8" class="f-box t-tip"/>
+          <text x="360" y="372" class="f-title">handler here</text>
+          <text x="360" y="392" class="f-sub">1 step: wins</text>
+          <text x="360" y="461" class="f-sub c-danger">thrown type</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Which handler wins.</b> Spring first picks a <em>class</em>: the throwing controller, then advices by <code>@Order</code>; the first class with <em>any</em> matching handler wins, even a broad one. Only inside the chosen class, when several of its handlers match, does "closest type" decide. Interview line: "across classes, order wins; inside a class, specificity wins".</figcaption>
+  </figure>
   <pre>@Order(Ordered.HIGHEST_PRECEDENCE)
 @RestControllerAdvice(basePackages = "com.shop.payments")
 class PaymentExceptionHandler {

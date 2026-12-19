@@ -1,0 +1,238 @@
+---
+title: "Kubernetes in Production – EKS vs GKE, Add-ons, Upgrades, DR, Cost, Day-to-Day Work"
+description: "Running Kubernetes in a real company: a DevOps engineer's day, EKS vs GKE vs AKS, the standard add-on stack, environment and cluster strategy, zero-downtime cluster upgrades, high availability and disaster recovery, cost control, a production readiness checklist and staff-level design questions."
+heading: "Kubernetes in Production: Day-to-Day and at Scale"
+nav: "K8s in Production"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Daily work: deploy and roll back, debug failing pods, review manifests and Helm values, tune requests and HPAs, handle alerts, patch and upgrade, onboard services, cut cost.</li>
+    <li><b>EKS</b> = AWS (you add many add-ons: VPC CNI, LB Controller, Karpenter, EBS CSI). <b>GKE</b> = most automated (Autopilot, release channels, auto-upgrades). <b>AKS</b> = Azure.</li>
+    <li>Standard add-on stack: ingress/gateway, cert-manager, external-dns, External Secrets, metrics-server, Prometheus + Grafana, log shipper, Karpenter/autoscaler, Argo CD, Kyverno, Velero.</li>
+    <li>Cluster strategy: separate <b>prod and non-prod clusters</b>; namespaces per team; one cluster per region for multi-region.</li>
+    <li>Upgrades: Kubernetes releases about every 4 months, with ~14 months of upstream support. Check <b>deprecated APIs</b> first, upgrade control plane → add-ons → nodes (rolling, respecting PDBs), one minor version at a time.</li>
+    <li>HA: 3+ replicas spread across 3 zones, PDBs, probes, multi-AZ node groups. DR: GitOps to rebuild, Velero for state, data replicated in managed databases.</li>
+    <li>Cost: right-size requests, autoscale, spot plus Graviton, consolidation, showback per team.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="day-to-day">
+  <h2>A DevOps engineer's day with Kubernetes</h2>
+  <table>
+    <thead><tr><th>Time</th><th>Task</th><th>Tools and commands</th></tr></thead>
+    <tbody>
+      <tr><td>09:30</td><td>Check overnight alerts, failed CronJobs, pending pods</td><td>Grafana, Slack alerts, <code>kubectl get pods -A | grep -v Running</code></td></tr>
+      <tr><td>10:00</td><td>Stand-up; a team's release is failing in staging</td><td><code>kubectl describe</code>, <code>logs --previous</code>, Argo CD UI</td></tr>
+      <tr><td>11:00</td><td>Review PRs: Helm values, a new Ingress, Terraform for a new node pool</td><td>GitHub, <code>helm template</code>, <code>terraform plan</code></td></tr>
+      <tr><td>12:00</td><td>Onboard a new microservice using the golden path</td><td>Service template, shared Helm chart, ApplicationSet</td></tr>
+      <tr><td>14:00</td><td>Right-size requests for the top 10 most expensive workloads</td><td>Kubecost, VPA recommendations, Prometheus</td></tr>
+      <tr><td>15:00</td><td>Production deploy with canary; watch error rate; promote</td><td>Argo Rollouts, Grafana</td></tr>
+      <tr><td>16:00</td><td>Patch: bump base images for a critical CVE, rotate a certificate</td><td>Renovate PRs, Trivy, cert-manager</td></tr>
+      <tr><td>17:00</td><td>Plan next month's cluster upgrade; write the runbook</td><td>pluto/kubent (deprecated APIs), upgrade checklist</td></tr>
+      <tr><td>On-call</td><td>Respond to pages: high 5xx, node NotReady, disk full</td><td>Runbooks, <a href="/devops/kubernetes-troubleshooting/">troubleshooting playbook</a></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="managed-comparison">
+  <h2>EKS vs GKE vs AKS</h2>
+  <table>
+    <thead><tr><th></th><th>EKS (AWS)</th><th>GKE (Google Cloud)</th><th>AKS (Azure)</th></tr></thead>
+    <tbody>
+      <tr><td>Control plane cost</td><td>~$0.10/hour per cluster</td><td>~$0.10/hour (one zonal cluster free tier)</td><td>Free tier; paid tier for SLA</td></tr>
+      <tr><td>Hands-off mode</td><td>EKS Auto Mode, Fargate</td><td><b>Autopilot</b> (pay per pod, nodes fully managed)</td><td>AKS Automatic</td></tr>
+      <tr><td>Node scaling</td><td>Karpenter (recommended), Cluster Autoscaler</td><td>Built-in autoscaler, node auto-provisioning</td><td>Cluster Autoscaler, Karpenter-based NAP</td></tr>
+      <tr><td>Pod networking</td><td>VPC CNI: pods get VPC IPs</td><td>VPC-native (alias IPs), Dataplane V2 (Cilium)</td><td>Azure CNI (overlay or VNet)</td></tr>
+      <tr><td>Pod cloud identity</td><td>IRSA, EKS Pod Identity</td><td>Workload Identity</td><td>Workload Identity</td></tr>
+      <tr><td>Upgrades</td><td>You trigger control plane and node upgrades</td><td>Release channels with automatic upgrades and maintenance windows</td><td>Auto-upgrade channels</td></tr>
+      <tr><td>Load balancing</td><td>AWS Load Balancer Controller (ALB/NLB)</td><td>Built-in GKE Ingress / Gateway</td><td>Application Gateway, Azure LB</td></tr>
+      <tr><td>Reputation</td><td>Most widely used; flexible but more assembly needed</td><td>Most polished and automated</td><td>Best fit for Microsoft shops</td></tr>
+    </tbody>
+  </table>
+  <h3>EKS essentials (what you set up)</h3>
+  <ul>
+    <li>VPC with private subnets in 3 AZs (big CIDRs for pod IPs), public subnets for load balancers, NAT or VPC endpoints.</li>
+    <li>Managed add-ons: VPC CNI, CoreDNS, kube-proxy, EBS CSI driver, Pod Identity agent.</li>
+    <li>AWS Load Balancer Controller, Karpenter, external-dns, cert-manager or ACM.</li>
+    <li>Access entries mapping IAM roles to Kubernetes RBAC; IMDSv2 enforced on nodes.</li>
+    <li>Everything in Terraform (the <code>terraform-aws-modules/eks</code> module is the common starting point).</li>
+  </ul>
+  <h3>GKE essentials</h3>
+  <ul>
+    <li>Choose <b>Autopilot</b> unless you need special nodes (GPUs with custom drivers, privileged DaemonSets) or fine-grained node control.</li>
+    <li>Regional (multi-zone) control plane for production, release channel (Regular or Stable), maintenance windows.</li>
+    <li>Workload Identity, private cluster, Binary Authorization, Dataplane V2 for NetworkPolicy.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="add-on-stack">
+  <h2>The standard production add-on stack</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">What runs in a typical production cluster besides your apps</div>
+    <pre>  ┌──────────────────────────────────────────────────────────────────────────────┐
+  │ DELIVERY      Argo CD / Flux, Argo Rollouts                                  │
+  │ TRAFFIC       Ingress / Gateway controller, cert-manager, external-dns       │
+  │ SECURITY      Kyverno / Gatekeeper, External Secrets, Falco, image signing   │
+  │ SCALING       metrics-server, HPA, KEDA, Karpenter / Cluster Autoscaler      │
+  │ OBSERVABILITY Prometheus (kube-prometheus-stack), Grafana, Alertmanager,     │
+  │               Fluent Bit → Loki / ELK / CloudWatch, OpenTelemetry Collector  │
+  │ DATA          CSI drivers (EBS/EFS, PD/Filestore), Velero backups            │
+  │ CORE          CNI (VPC CNI / Cilium), CoreDNS, kube-proxy                    │
+  └──────────────────────────────────────────────────────────────────────────────┘
+   All installed and upgraded through GitOps ("cluster add-ons" repo), never by hand</pre>
+  </div>
+</div>
+
+<hr>
+
+<div id="cluster-strategy">
+  <h2>Environments and cluster strategy</h2>
+  <table>
+    <thead><tr><th>Model</th><th>Pros</th><th>Cons</th><th>Good for</th></tr></thead>
+    <tbody>
+      <tr><td>One cluster, namespaces per environment</td><td>Cheapest, simplest</td><td>A dev mistake can hurt prod; shared upgrade risk</td><td>Small startups</td></tr>
+      <tr><td><b>Prod + non-prod clusters</b>, namespaces per team</td><td>Good isolation for prod; upgrades tested on non-prod first</td><td>Two of everything to run</td><td>Most companies</td></tr>
+      <tr><td>Cluster per environment per region</td><td>Strong isolation, regional fault tolerance</td><td>Needs fleet automation</td><td>Larger companies, multi-region</td></tr>
+      <tr><td>Cluster per team or per service</td><td>Maximum isolation</td><td>Expensive, cluster sprawl, wasted capacity</td><td>Strict compliance, very noisy workloads</td></tr>
+    </tbody>
+  </table>
+  <p>Make clusters <b>cattle, not pets</b>: everything (cluster, add-ons, apps) is defined in Terraform and Git, so you can rebuild a cluster in under an hour. That ability is what makes upgrades and disaster recovery safe.</p>
+</div>
+
+<hr>
+
+<div id="upgrades">
+  <h2>Cluster upgrades without downtime</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Upgrade runbook (one minor version at a time, e.g. 1.31 → 1.32)</div>
+    <pre>  1. PREPARE   read release notes; find removed APIs (pluto, kubent, EKS upgrade insights);
+               check add-on compatibility; make sure PDBs and replicas allow drains
+  2. NON-PROD  upgrade dev/staging first; run the test suite; soak for a few days
+  3. CONTROL   upgrade the control plane (managed: one API call / Terraform change)
+     PLANE
+  4. ADD-ONS   upgrade CNI, CoreDNS, kube-proxy, CSI, ingress controller to compatible versions
+  5. NODES     roll node groups: new nodes with the new version ─► cordon + drain old ─► delete
+               (Karpenter drift / managed node group update / GKE surge upgrade)
+  6. VERIFY    dashboards, error rates, all pods Ready; keep the runbook for next time</pre>
+  </div>
+  <ul class="key-points">
+    <li><b>Version skew:</b> kubelets may be up to three minor versions older than the API server, never newer. Control plane first, then nodes.</li>
+    <li><b>Removed APIs</b> are the most common breakage (for example old <code>extensions/v1beta1</code> Ingress, <code>policy/v1beta1</code> PDB). Charts must be updated before the upgrade.</li>
+    <li><b>Blue-green clusters</b> (build a new cluster, move traffic with DNS weights) is the safest option for big jumps or risky changes, if your GitOps setup can rebuild everything.</li>
+    <li>Stay on supported versions: EKS charges extra for extended support on old versions.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="ha-dr">
+  <h2>High availability and disaster recovery</h2>
+  <table>
+    <thead><tr><th>Failure</th><th>Protection</th></tr></thead>
+    <tbody>
+      <tr><td>Container crash</td><td>Restart policy, liveness probe</td></tr>
+      <tr><td>Node failure</td><td>≥ 2–3 replicas, anti-affinity across nodes, autoscaler replaces the node</td></tr>
+      <tr><td>Zone outage</td><td>Topology spread across 3 zones, node groups in every zone, zone-redundant data</td></tr>
+      <tr><td>Bad deployment</td><td>Readiness probes, canary with auto-rollback, quick Git revert</td></tr>
+      <tr><td>Cluster destroyed or corrupted</td><td>Rebuild with Terraform + GitOps; Velero restores namespaced state and volumes</td></tr>
+      <tr><td>Region outage</td><td>Second region (active-passive or active-active), global DNS or load balancer failover, cross-region database replicas</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li>Define <b>RTO</b> (how long you may be down) and <b>RPO</b> (how much data you may lose) per service, then choose the cheapest design that meets them.</li>
+    <li>Keep state out of the cluster where possible (RDS, Cloud SQL, S3, GCS), so the cluster itself stays disposable.</li>
+    <li><b>Test</b> DR: game days where you actually fail over. An untested DR plan is a hope, not a plan.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="cost">
+  <h2>Cost control</h2>
+  <table>
+    <thead><tr><th>Lever</th><th>Typical saving</th><th>How</th></tr></thead>
+    <tbody>
+      <tr><td>Right-size requests</td><td>20–40%</td><td>VPA recommendations, actual p95 usage vs requests</td></tr>
+      <tr><td>Autoscale with demand</td><td>20–50%</td><td>HPA/KEDA, scale non-prod to zero at night and weekends</td></tr>
+      <tr><td>Spot / preemptible nodes</td><td>60–90% on those nodes</td><td>Stateless and batch workloads, diversified instance types, PDBs</td></tr>
+      <tr><td>ARM (Graviton / Tau T2A)</td><td>~20% price-performance</td><td>Multi-arch images</td></tr>
+      <tr><td>Bin packing / consolidation</td><td>10–30%</td><td>Karpenter consolidation, fewer, larger nodes</td></tr>
+      <tr><td>Commitments</td><td>30–50% on the baseline</td><td>Savings Plans, committed use discounts</td></tr>
+      <tr><td>Hidden costs</td><td>Varies</td><td>NAT gateway data (use VPC endpoints), cross-AZ traffic, idle load balancers, log volume, old EBS snapshots</td></tr>
+    </tbody>
+  </table>
+  <p>Make cost visible: Kubecost / OpenCost per namespace and label (<code>team</code>, <code>cost-center</code>), with monthly showback to each team.</p>
+</div>
+
+<hr>
+
+<div id="readiness-checklist">
+  <h2>Production readiness checklist for a service</h2>
+  <ul>
+    <li>☐ Image: pinned tag, scanned, non-root, small base, signed.</li>
+    <li>☐ At least 2–3 replicas, topology spread across zones, PodDisruptionBudget.</li>
+    <li>☐ Requests set from real usage; memory limit; HPA on a meaningful metric.</li>
+    <li>☐ Startup, readiness and liveness probes (no dependency checks in liveness).</li>
+    <li>☐ Graceful shutdown: SIGTERM handling, preStop delay, grace period.</li>
+    <li>☐ Config in ConfigMaps; secrets from an external manager; workload identity for cloud access.</li>
+    <li>☐ securityContext: restricted profile; NetworkPolicy allowing only needed traffic.</li>
+    <li>☐ Metrics (RED), structured logs to stdout, traces; dashboards and SLO-based alerts; runbook linked.</li>
+    <li>☐ Deployed through GitOps with canary or a rollback plan; DB migrations backward compatible.</li>
+    <li>☐ Owner labels (<code>team</code>, <code>cost-center</code>), on-call rotation defined.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text"><b>EKS vs GKE</b>: what are the main differences?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> GKE is more automated (Autopilot, release channels, built-in ingress and autoscaling); EKS is more do-it-yourself, adding the VPC CNI, Load Balancer Controller, Karpenter and CSI drivers, but integrates deeply with AWS IAM and networking. Pods get VPC IPs on EKS, so IP planning matters.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">How do you <b>upgrade</b> a production Kubernetes cluster?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> check deprecated APIs and add-on compatibility, upgrade non-prod first, then the control plane, then add-ons, then roll nodes with cordon and drain respecting PDBs, one minor version at a time, and verify.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">How do you make an app <b>highly available</b> on Kubernetes?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> multiple replicas spread across nodes and zones, readiness probes, PDBs, graceful shutdown, rolling or canary deploys, autoscaling, and highly available dependencies (multi-AZ database).</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">An entire <b>availability zone</b> fails. What happens to your services?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> if replicas are spread across 3 zones, two-thirds keep serving while Kubernetes reschedules the lost pods into the remaining zones, provided the autoscaler can add capacity there and zonal volumes are not needed.</p>
+    <p>Risks: StatefulSets with zonal disks cannot move; capacity may be short in the other zones (keep headroom or use multiple instance types).</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">The monthly Kubernetes bill <b>doubled</b>. How do you investigate?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> break cost down by namespace, team and resource type, compare with last month, and find what changed.</p>
+    <ul><li>Kubecost/OpenCost per namespace; cloud billing by service (EC2, NAT, load balancers, data transfer).</li><li>Common culprits: inflated requests on a new service, HPA min replicas raised, autoscaler not scaling down (PDBs, local storage), NAT/cross-AZ traffic, log volume.</li><li>Fix, then add budgets and alerts per team.</li></ul>
+  </div></details>
+
+  <h3>Staff / design</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">Design a <b>Kubernetes platform</b> for 200 engineers and 60 services.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> managed clusters (prod and non-prod per region) built with Terraform, add-ons via GitOps, a golden path (service template, shared Helm chart, reusable CI, Argo CD ApplicationSets), guardrails (Kyverno, Pod Security, quotas, NetworkPolicies), observability and cost visibility per team, and self-service onboarding.</p>
+    <ul><li>Tenancy: namespace per team per environment, RBAC from IdP groups.</li><li>Delivery: PR-based promotion, Argo Rollouts canary in prod.</li><li>Reliability: SLOs per service, standard dashboards and alerts generated by the template.</li><li>Operations: quarterly upgrades with a runbook, DR game days, platform SLOs.</li><li>Success metrics: onboarding time, DORA metrics, platform ticket volume, cost per request.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">Your company wants to <b>migrate 40 services from VMs to Kubernetes</b>. How do you plan it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> build the platform and golden path first, migrate a low-risk pilot, then move services in waves with traffic shifting and rollback, while measuring value.</p>
+    <ul><li>Assess: stateless vs stateful, dependencies, owners; leave some on VMs or move to managed services.</li><li>Containerise with standard base images; externalise config; add health endpoints.</li><li>Run in parallel and shift traffic gradually (weighted DNS or load balancer), with the VM path kept as rollback.</li><li>Train teams; publish runbooks; track migration progress and incidents.</li><li>Decommission VMs to realise the savings.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">When would you advise <b>not using Kubernetes</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a small team with a few stateless services and no platform engineers, where ECS Fargate, Cloud Run or App Runner give 90% of the benefit with a fraction of the operational load. Kubernetes is worth it when the number of services, the need for its ecosystem, and the team to run it all exist.</p>
+  </div></details>
+</div>

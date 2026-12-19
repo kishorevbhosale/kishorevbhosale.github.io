@@ -1,119 +1,337 @@
 ---
-title: "CI/CD Pipeline Explained – Continuous Integration & Delivery"
-description: "Understand how CI/CD pipelines work with a complete workflow diagram. Learn continuous integration, continuous deployment, automated testing, and delivery best practices."
-heading: "How CI/CD Works - Workflow Diagram"
+title: "CI/CD Pipeline Explained – Stages, GitHub Actions, Jenkins & Deployment Strategies"
+description: "CI/CD explained simply: continuous integration vs delivery vs deployment, pipeline stages, GitHub Actions and Jenkins examples, artifact versioning, environments, blue-green, canary and rolling deployments, rollback and interview questions."
+heading: "CI/CD Pipelines and Deployment Strategies"
 nav: "CI/CD Pipeline"
 redirectFrom:
   - /design/pages/devops/cicd_flow.html
 ---
-<div>
-  
-  
-  <p>
-    CI/CD (Continuous Integration and Continuous Deployment) is a process that
-    automates the integration of code changes and the deployment of
-    applications. Below is a detailed explanation of how it works based on the
-    diagram provided:
-  </p>
-  <img src="/images/cicd.gif" class="img-narrow" alt="Cicd diagram">
-
-  
-  
-  <h2>1. Feature Branch Development</h2>
-  <p>
-    Developers create a separate feature branch to work on new features or bug
-    fixes. This ensures that their changes do not affect the stable main branch.
-    Once the code is ready, it is pushed to a remote repository like GitHub or
-    GitLab.
-  </p>
-
-  <h2>2. Code Push to Git</h2>
-  <p>
-    After the developer finishes the feature and has tested it locally, they
-    push the code to the version control system (VCS). This triggers the CI
-    process.
-  </p>
-
-  <h2>3. Continuous Integration Starts</h2>
+<div id="revision">
+  <h2>Quick revision</h2>
   <ul>
-    <li>
-      The CI server (e.g., Jenkins) detects the new code push and initiates a
-      build.
-    </li>
-    <li>
-      It compiles the application, packages it, and prepares it for testing.
-    </li>
-    <li>
-      Automated checks are run to ensure the code adheres to quality standards,
-      including syntax and structure checks.
-    </li>
+    <li><b>CI (continuous integration):</b> every push is automatically built and tested, so broken code is caught in minutes.</li>
+    <li><b>Continuous delivery:</b> every change that passes is <i>ready</i> to release; production needs one click or approval. <b>Continuous deployment:</b> it goes to production automatically.</li>
+    <li>Typical stages: <b>checkout → build → unit test → code quality and security scan → build image → push to registry → deploy to dev → integration tests → staging → approval → production → verify</b>.</li>
+    <li><b>Build once, deploy many:</b> one immutable image, tagged with the Git SHA, promoted through every environment. Only configuration changes per environment.</li>
+    <li>Deployment strategies: <b>recreate</b> (downtime), <b>rolling</b> (default in Kubernetes), <b>blue-green</b> (instant switch and rollback, double cost), <b>canary</b> (small % first, watch metrics).</li>
+    <li><b>Feature flags</b> separate deploying code from releasing a feature.</li>
+    <li>Fast pipelines: cache dependencies, run jobs in parallel, build only what changed. Aim for CI under 10 minutes.</li>
+    <li>Secrets never live in the repository: use the CI secret store or, better, <b>OIDC</b> short-lived cloud credentials.</li>
   </ul>
+</div>
 
-  <h2>4. Running Unit Tests</h2>
-  <p>
-    The system runs automated unit tests to ensure that the new changes work as
-    expected and do not break existing functionality. If any test fails, the
-    process halts, and the developer is notified to fix the issues.
-  </p>
+<hr>
 
-  <h2>5. Fixing Issues and Retrying</h2>
-  <p>
-    If there are issues, the developer fixes the code and pushes it again to the
-    repository. The CI process restarts, and the new code is built and tested.
-    This cycle continues until all tests pass successfully.
-  </p>
+<div id="ci-vs-cd">
+  <h2>CI vs continuous delivery vs continuous deployment</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Where each one stops</div>
+    <pre>   code ─► build ─► test ─► package ─► deploy staging ─► acceptance tests ─► [approve] ─► deploy prod
+  └──────── CONTINUOUS INTEGRATION ────────┘
+  └──────────────────────── CONTINUOUS DELIVERY ───────────────────────────────┘  manual button
+  └──────────────────────── CONTINUOUS DEPLOYMENT ──────────────────────────────────────────────┘ fully automatic</pre>
+  </div>
+  <table>
+    <thead><tr><th></th><th>Continuous integration</th><th>Continuous delivery</th><th>Continuous deployment</th></tr></thead>
+    <tbody>
+      <tr><td>Goal</td><td>Catch integration bugs early</td><td>Always releasable</td><td>Every good change is released</td></tr>
+      <tr><td>Production step</td><td>Not included</td><td>Manual approval</td><td>Automatic</td></tr>
+      <tr><td>Needs</td><td>Automated build and tests</td><td>+ automated deployment to environments</td><td>+ excellent tests, monitoring and auto-rollback</td></tr>
+      <tr><td>Typical in</td><td>Every team</td><td>Banks, regulated companies</td><td>SaaS companies (Netflix, Amazon)</td></tr>
+    </tbody>
+  </table>
+</div>
 
-  <h2>6. Code Review and Approval</h2>
-  <p>
-    Once the code passes all tests, it undergoes a manual review. This is where
-    team members review the pull request to ensure the new changes meet the
-    project standards and coding best practices.
-  </p>
+<hr>
 
-  <h2>7. Merging to Main Branch</h2>
-  <p>
-    After the code is approved, it is merged into the main branch. This is the
-    main codebase, which reflects the latest stable version of the application.
-  </p>
+<div id="workflow">
+  <h2>How a change flows through CI/CD</h2>
+  <img src="/images/cicd.gif" class="img-narrow" alt="CI/CD workflow diagram from feature branch to Kubernetes deployment">
+  <ol>
+    <li><b>Feature branch:</b> the developer works on a separate branch so main stays stable.</li>
+    <li><b>Push and open a PR:</b> pushing to GitHub or GitLab triggers the CI pipeline automatically (a webhook).</li>
+    <li><b>Build:</b> the CI server (GitHub Actions, Jenkins, CodeBuild) compiles and packages the code.</li>
+    <li><b>Static checks:</b> linting, formatting, code quality (SonarQube) and security scanning.</li>
+    <li><b>Unit tests:</b> if any test fails, the pipeline stops and the developer is notified.</li>
+    <li><b>Fix and retry:</b> the developer pushes a fix; the pipeline runs again until everything is green.</li>
+    <li><b>Code review:</b> a teammate reviews and approves the PR. Branch protection requires green checks plus approval.</li>
+    <li><b>Merge to main:</b> main now contains the change.</li>
+    <li><b>Build main and create the image:</b> the pipeline builds a Docker image tagged with the commit SHA, scans it and pushes it to a registry (ECR, Artifact Registry, Docker Hub).</li>
+    <li><b>Deploy:</b> CD deploys the image to dev, then staging (with integration and smoke tests), then production, usually on Kubernetes.</li>
+    <li><b>Verify:</b> health checks, dashboards and alerts confirm the release; if error rates rise, roll back automatically or with one command.</li>
+  </ol>
+</div>
 
-  <h2>8. Building the Main Branch</h2>
-  <p>
-    The CI system automatically builds the main branch with the new changes.
-    Further tests, such as regression tests and security scans, are run to
-    ensure that the merged code is stable.
-  </p>
+<hr>
 
-  <h2>9. Creating a Docker Image</h2>
-  <p>
-    Once the application is built and passes all tests, it is packaged as a
-    Docker image. This image can be pushed to a Docker registry (e.g.,
-    DockerHub, AWS ECR) for deployment.
-  </p>
+<div id="pipeline-stages">
+  <h2>Pipeline stages in detail</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">A production-grade pipeline</div>
+    <pre>  PR PIPELINE (every push, target &lt; 10 min)
+  ┌──────────┐  ┌───────┐  ┌───────────┐  ┌──────────────────────┐  ┌────────────┐
+  │ checkout │─►│ build │─►│ unit test │─►│ lint + SAST + deps   │─►│ build image│  (not pushed)
+  └──────────┘  └───────┘  └───────────┘  │ scan (parallel)      │  └────────────┘
+                                          └──────────────────────┘
+  MAIN PIPELINE (after merge)
+  ┌────────────┐  ┌────────────┐  ┌────────────┐  ┌────────────┐  ┌──────────┐  ┌────────────┐  ┌────────┐
+  │ build +    │─►│ image scan │─►│ push       │─►│ deploy dev │─►│ deploy   │─►│ approval / │─►│ deploy │
+  │ tag :SHA   │  │ (Trivy)    │  │ registry   │  │ + smoke    │  │ staging  │  │ change     │  │ prod + │
+  └────────────┘  └────────────┘  └────────────┘  └────────────┘  │ + e2e    │  │ window     │  │ verify │
+                                                                  └──────────┘  └────────────┘  └────────┘</pre>
+  </div>
+  <table>
+    <thead><tr><th>Test type</th><th>What it checks</th><th>Where it runs</th></tr></thead>
+    <tbody>
+      <tr><td>Unit</td><td>One function or class in isolation</td><td>Every PR (fast, many)</td></tr>
+      <tr><td>Integration</td><td>Service + real database/queue (Testcontainers)</td><td>PR or main</td></tr>
+      <tr><td>Contract</td><td>API between two services still matches (Pact)</td><td>PR</td></tr>
+      <tr><td>End-to-end</td><td>A full user journey</td><td>Staging (slow, few)</td></tr>
+      <tr><td>Smoke</td><td>"Is it up?" after deployment</td><td>Every environment</td></tr>
+      <tr><td>Performance</td><td>Latency and throughput under load (k6, JMeter)</td><td>Staging, nightly</td></tr>
+    </tbody>
+  </table>
+  <p>Remember the <b>test pyramid</b>: many fast unit tests at the bottom, fewer integration tests, very few slow end-to-end tests at the top.</p>
+</div>
 
-  <h2>10. Continuous Deployment</h2>
+<hr>
+
+<div id="github-actions">
+  <h2>Example: GitHub Actions pipeline</h2>
+  <p>A workflow is a YAML file in <code>.github/workflows/</code>. It has <b>triggers</b> (<code>on</code>), <b>jobs</b> (run in parallel by default, on runners) and <b>steps</b> (commands or reusable actions).</p>
+  <pre><code class="language-yaml">name: ci-cd
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write              # needed for OIDC login to the cloud
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21', cache: maven }
+      - run: mvn -B verify      # compile + unit tests
+
+  image:
+    needs: test                 # runs only if 'test' passes
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/github-deploy
+          aws-region: ap-south-1
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+      - run: |
+          IMAGE=${{ steps.ecr.outputs.registry }}/orders:${{ github.sha }}
+          docker build -t $IMAGE .
+          docker push $IMAGE
+
+  deploy-prod:
+    needs: image
+    runs-on: ubuntu-latest
+    environment: production     # protected environment = manual approval
+    steps:
+      - run: echo "deploy orders:${{ github.sha }} (helm upgrade or update the GitOps repo)"</code></pre>
+  <ul class="key-points">
+    <li><code>needs</code> creates the order of jobs; <code>environment: production</code> with required reviewers adds an approval gate.</li>
+    <li><code>id-token: write</code> + <code>role-to-assume</code> = <b>OIDC</b>: GitHub gets short-lived AWS credentials, so no access keys are stored anywhere.</li>
+    <li>Reusable workflows (<code>workflow_call</code>) let a platform team share one standard pipeline across 50 repositories.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="jenkins">
+  <h2>Example: Jenkins declarative pipeline</h2>
+  <p>Jenkins is a self-hosted automation server. A <b>Jenkinsfile</b> in the repository describes the pipeline; a <b>controller</b> schedules jobs on <b>agents</b> (often Kubernetes pods).</p>
+  <pre><code class="language-groovy">pipeline {
+  agent { label 'docker' }
+  environment { IMAGE = "123456789012.dkr.ecr.ap-south-1.amazonaws.com/orders:${GIT_COMMIT}" }
+  stages {
+    stage('Build &amp; Test') { steps { sh 'mvn -B verify' } }
+    stage('Quality') {
+      parallel {
+        stage('Sonar') { steps { sh 'mvn sonar:sonar' } }
+        stage('Deps')  { steps { sh 'trivy fs --exit-code 1 --severity CRITICAL .' } }
+      }
+    }
+    stage('Image') {
+      when { branch 'main' }
+      steps { sh 'docker build -t $IMAGE . &amp;&amp; docker push $IMAGE' }
+    }
+    stage('Deploy prod') {
+      when { branch 'main' }
+      steps {
+        input message: 'Deploy to production?'
+        sh 'helm upgrade --install orders ./chart --set image.tag=${GIT_COMMIT} --wait'
+      }
+    }
+  }
+  post { failure { slackSend channel: '#deploys', message: "Failed: ${env.JOB_NAME}" } }
+}</code></pre>
+  <table>
+    <thead><tr><th></th><th>GitHub Actions</th><th>Jenkins</th><th>GitLab CI</th></tr></thead>
+    <tbody>
+      <tr><td>Hosting</td><td>Managed (or self-hosted runners)</td><td>Self-hosted, you patch it</td><td>Managed or self-hosted</td></tr>
+      <tr><td>Config</td><td>YAML in <code>.github/workflows</code></td><td>Groovy Jenkinsfile</td><td><code>.gitlab-ci.yml</code></td></tr>
+      <tr><td>Strength</td><td>Simple, huge marketplace, OIDC built in</td><td>Unlimited flexibility, plugins, on-prem</td><td>All-in-one: repo, CI, registry</td></tr>
+      <tr><td>Weakness</td><td>Cost for heavy minutes</td><td>Plugin and upgrade maintenance</td><td>Tied to GitLab</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="artifacts-environments">
+  <h2>Artifacts, versioning and environment promotion</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Build once, promote the same image</div>
+    <pre>              build ONCE                  same image digest everywhere
+  commit a1b2c3 ─────► orders:a1b2c3 ──────┬────────────┬──────────────┐
+                       (sha256:9f...)      ▼            ▼              ▼
+                                         DEV         STAGING       PRODUCTION
+                       config differs:   dev DB      stage DB      prod DB, 6 replicas
+                       (ConfigMap, Secret, Helm values per environment)</pre>
+  </div>
   <ul>
-    <li>
-      The Docker image is deployed to the production environment, often via a
-      Kubernetes (K8S) cluster.
-    </li>
-    <li>
-      CD automates the deployment process, ensuring that the latest changes are
-      released to users without manual intervention.
-    </li>
+    <li><b>Tag images with the Git SHA</b> (and a semantic version for releases). Never deploy <code>:latest</code>: you cannot tell what is running or roll back reliably.</li>
+    <li><b>Immutable tags:</b> turn on tag immutability in ECR or Artifact Registry so <code>orders:1.4.2</code> can never be overwritten.</li>
+    <li><b>Config is not baked into the image:</b> environment-specific values come from environment variables, ConfigMaps or Secrets (the 12-factor app rule).</li>
+    <li><b>Promotion</b> means pointing the next environment at the already-tested image, not rebuilding.</li>
   </ul>
+</div>
 
-  <h2>11. Deployment Success</h2>
-  <p>
-    Once the deployment to the Kubernetes cluster is successful, the new version
-    of the application is live. This completes the CI/CD process, allowing new
-    features and bug fixes to be delivered to users quickly and efficiently.
-  </p>
+<hr>
 
-  <h2>Summary</h2>
-  <p>
-    In summary, the CI/CD pipeline automates the integration of new code,
-    testing, and deployment. By following this process, development teams can
-    release updates quickly and with high confidence, knowing that automated
-    tests and checks have been performed at each stage.
-  </p>
+<div id="deployment-strategies">
+  <h2>Deployment strategies</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Four ways to replace v1 with v2</div>
+    <pre>  RECREATE        [v1 v1 v1] ──stop all──► [ — — — ] ──start──► [v2 v2 v2]     downtime
+
+  ROLLING         [v1 v1 v1] ► [v2 v1 v1] ► [v2 v2 v1] ► [v2 v2 v2]            no downtime,
+                                                                              both versions live briefly
+  BLUE-GREEN      LB ──► BLUE  [v1 v1 v1]                                      instant switch,
+                         GREEN [v2 v2 v2]  (tested)   flip LB ──► GREEN        instant rollback, 2x cost
+
+  CANARY          LB ──95%──► [v1 v1 v1 v1]                                    lowest risk, needs
+                     ──5%───► [v2]     watch errors ► 25% ► 50% ► 100%         good metrics</pre>
+  </div>
+  <table>
+    <thead><tr><th>Strategy</th><th>Downtime</th><th>Rollback speed</th><th>Extra cost</th><th>Use when</th></tr></thead>
+    <tbody>
+      <tr><td><b>Recreate</b></td><td>Yes</td><td>Slow (redeploy)</td><td>None</td><td>Dev environments, apps that cannot run two versions</td></tr>
+      <tr><td><b>Rolling</b></td><td>No</td><td>Medium (roll back gradually)</td><td>Small (surge pods)</td><td>The default for stateless services</td></tr>
+      <tr><td><b>Blue-green</b></td><td>No</td><td>Instant (flip back)</td><td>Double infrastructure during release</td><td>Critical apps needing instant rollback</td></tr>
+      <tr><td><b>Canary</b></td><td>No</td><td>Fast (send 0% to canary)</td><td>Small</td><td>High-traffic services with good metrics</td></tr>
+      <tr><td><b>A/B testing</b></td><td>No</td><td>Fast</td><td>Small</td><td>Product experiments by user segment (business metric)</td></tr>
+      <tr><td><b>Shadow</b></td><td>No</td><td>Not needed</td><td>Double compute</td><td>Copy real traffic to v2 without returning its responses</td></tr>
+    </tbody>
+  </table>
+  <ul class="key-points">
+    <li><b>Feature flags</b> (LaunchDarkly, Unleash, a config table) let you deploy code turned off and release it later to 1% of users, or turn it off instantly without a redeploy.</li>
+    <li><b>Database changes</b> must be backward compatible during rolling, blue-green and canary releases, because two app versions run at once. Use <b>expand → migrate → contract</b>: add the new column, deploy code that writes both, backfill, then remove the old column in a later release.</li>
+    <li><b>Progressive delivery tools:</b> Argo Rollouts and Flagger automate canary steps on Kubernetes and roll back when Prometheus metrics break a threshold.</li>
+  </ul>
+  <div class="warn-box"><b>Common mistake:</b> a blue-green switch that renames a database column. The moment you flip, either blue or green breaks, and "instant rollback" no longer works. Data changes need their own, backward-compatible plan.</div>
+</div>
+
+<hr>
+
+<div id="best-practices">
+  <h2>Pipeline best practices</h2>
+  <ul>
+    <li><b>Speed:</b> cache dependencies (Maven, npm, Docker layers), run independent jobs in parallel, and build only changed services in a monorepo.</li>
+    <li><b>Reliability:</b> fix flaky tests or quarantine them; a pipeline people ignore is worse than none.</li>
+    <li><b>Security:</b> least-privilege pipeline credentials, OIDC instead of static keys, pinned action versions, signed images, scanning as a required check.</li>
+    <li><b>Pipeline as code:</b> the pipeline definition lives in the repository and is reviewed like code.</li>
+    <li><b>Observability:</b> track pipeline duration, failure rate and DORA metrics; notify Slack on failures.</li>
+    <li><b>Rollback is part of the pipeline:</b> one command or a Git revert redeploys the previous image.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is <b>CI/CD</b> and why is it important?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> CI automatically builds and tests every change; CD automatically delivers tested changes to environments. Together they make releases frequent, small and safe.</p>
+    <ul><li>Bugs are found minutes after they are written.</li><li>No manual, error-prone deployments.</li><li>Faster feedback and faster recovery.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">What are the typical <b>stages of a pipeline</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> checkout, build, unit test, static analysis and security scan, package (Docker image), push to a registry, deploy to dev/staging, tests, approval, deploy to production, verify.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What is an <b>artifact</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the output of the build that gets deployed, such as a JAR, a zip or a Docker image, stored in a repository like Nexus, Artifactory, ECR or Artifact Registry.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">Name the main <b>deployment strategies</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> recreate, rolling, blue-green and canary (plus A/B and shadow). Rolling is the Kubernetes default; blue-green gives instant rollback; canary limits risk to a small slice of users.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text"><b>Blue-green vs canary</b>: when would you pick each?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> blue-green when you want a fully tested new environment and an instant switch back; canary when you want to test with real traffic on a small percentage and grow it while watching metrics.</p>
+    <ul><li>Blue-green costs double capacity during the release.</li><li>Canary needs reliable metrics and automated analysis to be safe.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">Why should you <b>not use the :latest tag</b> in deployments?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> <code>latest</code> is mutable, so you cannot know which code is running, nodes may run different versions, and rollback is impossible. Use the Git SHA or a semantic version, ideally pinned by digest.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">How do you manage <b>secrets</b> in a pipeline?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> never in the repository. Use the CI tool's encrypted secrets or a vault, and prefer OIDC federation so the pipeline gets short-lived cloud credentials with no stored keys.</p>
+    <ul><li>Mask secrets in logs, scope them per environment, rotate them.</li><li>Runtime secrets for the app come from Secrets Manager / Vault via Kubernetes, not from the pipeline.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">Your CI takes <b>40 minutes</b>. How do you make it faster?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> measure each stage, then cache, parallelise and skip unnecessary work.</p>
+    <ul><li>Cache dependencies and Docker layers; order the Dockerfile so dependencies are a separate layer.</li><li>Split tests into parallel shards; move slow end-to-end tests to after merge or nightly.</li><li>Build only changed modules (path filters, Nx, Bazel, Gradle build cache).</li><li>Bigger or self-hosted runners for heavy builds.</li></ul>
+    <p><b>What they look for:</b> profiling first, then a concrete number ("40 → 9 minutes").</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">A deployment to production <b>increased error rates</b>. What do you do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> roll back first to stop user impact, then investigate with logs and metrics, then fix forward with a test that catches it.</p>
+    <ul><li>Rollback: <code>kubectl rollout undo</code>, <code>helm rollback</code>, or revert the GitOps commit.</li><li>Investigate: compare v1 vs v2 error logs, config differences, dependency versions.</li><li>Prevent: canary with automated metric analysis, better tests, a postmortem.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">How do you handle <b>database migrations</b> with zero-downtime deployments?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> make every migration backward compatible using expand and contract, so the old and new app versions both work during the rollout.</p>
+    <ul><li>Release 1: add a nullable column; code writes both old and new.</li><li>Backfill data in batches.</li><li>Release 2: read from the new column.</li><li>Release 3: drop the old column.</li><li>Run migrations as a separate pipeline step or Kubernetes Job (Flyway/Liquibase), not on app start with many replicas.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">Tests pass in CI but the app <b>fails in staging</b>. Why?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> environment differences: configuration, secrets, network access, dependency versions, data, or resource limits.</p>
+    <ul><li>Check that the same image digest is deployed (build once).</li><li>Compare env variables and ConfigMaps; check connectivity to databases and APIs.</li><li>Use Testcontainers so CI uses real dependencies, and keep environments defined by the same Terraform/Helm with different values.</li></ul>
+  </div></details>
+
+  <h3>Staff / design</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text">Design the <b>CI/CD platform for 40 microservices</b> and 8 teams.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> one standard, reusable pipeline (golden path) for build, test, scan and image push; GitOps for deployment; progressive delivery for production; and guardrails enforced centrally.</p>
+    <ul><li>CI: shared reusable workflow templates; teams only set a few inputs.</li><li>Artifacts: one registry with immutable tags, signed images, SBOMs.</li><li>CD: Argo CD watches a config repo per environment; promotion = a PR that bumps the image tag.</li><li>Production: Argo Rollouts canary with Prometheus analysis; automatic rollback.</li><li>Guardrails: OIDC credentials, policy checks (Kyverno/OPA), required scans, DORA dashboards per team.</li></ul>
+    <p><b>What they look for:</b> standardisation with team autonomy, security by default, and measurable outcomes.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">13</span><span class="qa-q-text">Continuous delivery or continuous deployment for a <b>payments</b> company?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> continuous deployment is possible even in regulated domains if the approval is encoded in the pipeline (tests, scans, peer review, audit trail); otherwise start with continuous delivery and a lightweight approval, and automate it away as confidence grows.</p>
+    <p>Auditors want evidence of review and traceability, which a PR plus pipeline logs gives better than a manual change board.</p>
+  </div></details>
 </div>

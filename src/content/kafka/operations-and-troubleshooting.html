@@ -1,0 +1,149 @@
+---
+title: "Kafka Operations & Troubleshooting – Lag, Monitoring, Security, DR"
+description: "Running Kafka in production: key metrics and alerts, consumer lag playbook, common incidents (rebalance storms, duplicates, out-of-order, message too large, disk full), security with TLS, SASL and ACLs, managed Kafka (MSK, Confluent) and multi-region DR with MirrorMaker 2 — with interview questions."
+heading: "Operations & Troubleshooting"
+nav: "Operations & Troubleshooting"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Top metrics: <b>consumer lag</b>, <b>under-replicated partitions</b>, <b>offline partitions</b>, ISR shrink rate, request latency, disk usage and rebalance rate.</li>
+    <li>Alert on <b>lag growth and time-lag</b> (how old the oldest unprocessed record is), not only on the raw message count.</li>
+    <li>Most incidents are client-side: slow handlers, rebalance storms, poison pills, misconfigured commits, wrong keys.</li>
+    <li><b>Security:</b> TLS for encryption in transit, SASL (SCRAM, OAuth, IAM on MSK) or mTLS for authentication, ACLs for authorization. Disable auto topic creation.</li>
+    <li><b>HA inside a region:</b> 3 AZs, RF 3, min.insync 2. <b>DR across regions:</b> MirrorMaker 2 (async, so RPO is seconds).</li>
+    <li>Managed Kafka (Amazon MSK, Confluent Cloud, Aiven) removes broker operations. You still own topic design, clients, schemas and lag.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="metrics">
+  <h2>What to monitor</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/ops-metrics.svg" alt="Seven signals: consumer lag, under-replicated partitions, offline partitions, ISR shrink and expand, request latency, disk and network, rebalance rate">
+    <figcaption><strong>Page on offline partitions and lag SLO breaches.</strong> Ticket on the rest. Dashboards per team, per topic.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Tools:</b> JMX → Prometheus (JMX exporter) → Grafana; Kafka Exporter or Burrow for lag; Cruise Control for balancing; Conduktor, AKHQ or Kafka UI for browsing topics.</li>
+    <li><b>Tracing:</b> put a <code>traceparent</code> header on every record (OpenTelemetry) so that one request can be followed across services and topics.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="lag">
+  <h2>Playbook: consumer lag keeps growing</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/ops-lag-playbook.svg" alt="Decision flow for growing lag: hot partition, rebalancing, slow handler or traffic spike, each with fixes">
+    <figcaption><strong>Find the shape of the lag first.</strong> One partition lagging is a key problem; all partitions lagging is a capacity or code problem.</figcaption>
+  </figure>
+  <pre><code class="language-bash">kafka-consumer-groups.sh --bootstrap-server $BS --describe --group shipping
+# look for: LAG per partition, empty CONSUMER-ID (unassigned), same consumer on many partitions
+
+kafka-consumer-groups.sh --bootstrap-server $BS --describe --group shipping --state
+# state: Stable / PreparingRebalance / CompletingRebalance / Empty / Dead</code></pre>
+</div>
+
+<hr>
+
+<div id="incidents">
+  <h2>Common incidents and fixes</h2>
+  <table>
+    <thead><tr><th>Symptom</th><th>Likely cause</th><th>Fix</th></tr></thead>
+    <tbody>
+      <tr><td>Duplicates downstream</td><td>Rebalance or crash before commit; producer app-level resend</td><td>Idempotent consumers; commit on revoke; outbox</td></tr>
+      <tr><td>Events out of order</td><td>Wrong or null key; retry topics; partitions added; multi-threaded processing</td><td>Key by entity; blocking retries for that flow; per-key workers</td></tr>
+      <tr><td>Consumer stuck on one offset</td><td>Poison pill (deserialization or always-failing record)</td><td>ErrorHandlingDeserializer / skip + DLT</td></tr>
+      <tr><td>Rebalance every few minutes</td><td>Processing exceeds <code>max.poll.interval.ms</code>; pod restarts; GC</td><td>Smaller poll batches; static membership; fix slow code</td></tr>
+      <tr><td><code>RecordTooLargeException</code></td><td>Message over ~1 MB</td><td>Claim-check pattern; or raise limits on producer, topic and consumer together</td></tr>
+      <tr><td><code>NotEnoughReplicasException</code></td><td>ISR below min.insync (broker down or slow)</td><td>Restore the broker; check disks and network</td></tr>
+      <tr><td>Data "missing" for a new consumer</td><td><code>auto.offset.reset=latest</code>, or retention already deleted it</td><td>Start from earliest; increase retention; replay from the lake</td></tr>
+      <tr><td>Broker disk full</td><td>Retention too long, a producer spike, a compaction backlog</td><td>Lower retention on big topics; add disk or brokers; tiered storage</td></tr>
+      <tr><td>Consumer group offsets lost</td><td>Group inactive longer than <code>offsets.retention.minutes</code> (7 days)</td><td>Restart from a known point; extend retention for seldom-run jobs</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="security">
+  <h2>Security</h2>
+  <ul>
+    <li><b>Encryption in transit:</b> TLS on client and inter-broker listeners.</li>
+    <li><b>Authentication:</b> SASL/SCRAM, SASL/OAUTHBEARER (OIDC), mTLS, or AWS IAM auth on MSK.</li>
+    <li><b>Authorization:</b> ACLs per principal, e.g. the <code>billing</code> service may READ <code>orders</code> with group <code>billing-*</code> and WRITE <code>invoices</code>.</li>
+    <li><b>Encryption at rest:</b> disk/EBS encryption; for sensitive fields use field-level encryption or tokenization. Brokers and operators then never see raw PII.</li>
+    <li><b>Governance:</b> <code>auto.create.topics.enable=false</code>, topics created via GitOps/Terraform, PII tags in the catalog, and audit logs.</li>
+  </ul>
+  <pre><code class="language-bash">kafka-acls.sh --bootstrap-server $BS --add --allow-principal User:billing \
+  --operation Read --topic orders --group 'billing-' --resource-pattern-type prefixed</code></pre>
+</div>
+
+<hr>
+
+<div id="multi-region">
+  <h2>High availability and disaster recovery</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/ops-multi-dc.svg" alt="Apps in region A use Kafka cluster A; MirrorMaker 2 replicates topics and offsets to cluster B in region B; apps in region B take over on failover">
+    <figcaption><strong>Within a region: synchronous replication across AZs. Across regions: asynchronous mirroring.</strong> Know your RPO and RTO.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Active-passive:</b> mirror A → B; on failure, move producers and consumers to B using translated offsets (MirrorMaker 2 checkpoints).</li>
+    <li><b>Active-active:</b> each region produces locally and mirrors to the other. Consumers must handle events from both regions and avoid loops (MM2 prefixes topic names with the source cluster).</li>
+    <li>Practise failovers (game days). An untested DR plan is only a document.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="managed">
+  <h2>Self-managed vs managed Kafka</h2>
+  <table>
+    <thead><tr><th></th><th>Self-managed (K8s with Strimzi, VMs)</th><th>Managed (MSK, Confluent Cloud)</th></tr></thead>
+    <tbody>
+      <tr><td>Control</td><td>Full: versions, configs, plugins</td><td>Limited to what the provider exposes</td></tr>
+      <tr><td>Ops effort</td><td>High: upgrades, balancing, disks, on-call</td><td>Low</td></tr>
+      <tr><td>Cost</td><td>Cheaper infrastructure, expensive people</td><td>Higher bill, fewer people</td></tr>
+      <tr><td>Extras</td><td>DIY Connect, Registry, monitoring</td><td>Managed connectors, registry, governance (varies)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is <b>consumer lag</b> and how do you monitor it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the number of records (or time) a group is behind the log end, per partition; monitor it with Kafka Exporter or Burrow → Prometheus, and alert on sustained growth.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">How do you secure a Kafka cluster?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> TLS in transit, SASL or mTLS authentication, ACL authorization with least privilege, disk encryption, no auto topic creation, and audit logging.</p>
+  </div></details>
+
+  <h3>Senior / Staff</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">Lag is growing only on partition 7. What is going on?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a hot key on that partition, or a poison record stuck there, or the consumer owning it is unhealthy.</p>
+    <ul><li>Check bytes-in per partition (skew), the current offset (is it moving?), that consumer's logs, and its errors.</li><li>Fix the key design, DLT the poison record, or restart/replace the unhealthy instance.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">Customers report duplicate notifications after every deployment. Why?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> rolling deploys trigger rebalances; records processed but not yet committed are redelivered to the new owner.</p>
+    <ul><li>Fix: idempotent sends (dedupe table keyed by event ID), commit on partition revoke, graceful shutdown, static membership, cooperative rebalancing.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Design DR for a payments event platform with an RPO of 0.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> async MirrorMaker cannot give an RPO of 0; you need synchronous replication across failure domains (multi-AZ within a region, or a stretched cluster across nearby regions) plus the database as the source of truth with the outbox for re-publishing.</p>
+    <ul><li>Clarify the real need: often RPO 0 applies to the ledger (DB), while events can be rebuilt from the outbox/CDC.</li><li>Trade-off: stretched clusters add cross-region latency to every acks=all write.</li></ul>
+    <p><b>What they look for:</b> honesty about what async replication can do.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">Would you self-host Kafka or use MSK/Confluent for a 20-team company?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> managed by default, so the team spends time on the platform (schemas, topic self-service, client libraries, observability) instead of brokers, unless cost at very large scale or special requirements justify a dedicated Kafka team.</p>
+  </div></details>
+</div>

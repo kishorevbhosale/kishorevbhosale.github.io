@@ -1,0 +1,131 @@
+---
+title: "Kafka Connect & CDC with Debezium – Interview Guide"
+description: "Kafka Connect explained: source and sink connectors, workers and tasks, converters and SMTs, error handling and DLQ, and change data capture with Debezium — log-based CDC, event format, snapshots and the outbox router — with interview questions."
+heading: "Kafka Connect & Change Data Capture"
+nav: "Connect & CDC"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>Kafka Connect</b> = a framework to move data between Kafka and other systems with configuration, not code.</li>
+    <li><b>Source connector</b>: external system → Kafka (Debezium, JDBC, S3). <b>Sink connector</b>: Kafka → external system (S3, JDBC, Elasticsearch, Snowflake, vector DBs).</li>
+    <li>Runs on a cluster of <b>workers</b> (distributed mode); each connector is split into <b>tasks</b> for parallelism. Config is managed via a REST API.</li>
+    <li><b>Converters</b> = serialization (Avro, JSON, Protobuf). <b>SMTs</b> (single message transforms) = light per-record edits (mask, rename, route).</li>
+    <li>Sink errors: <code>errors.tolerance=all</code> + <code>errors.deadletterqueue.topic.name</code> sends bad records to a DLQ.</li>
+    <li><b>CDC (change data capture)</b> streams every INSERT/UPDATE/DELETE from a database. <b>Debezium</b> reads the transaction log (Postgres WAL, MySQL binlog), so there is no polling and no missed deletes.</li>
+    <li>Debezium events contain <code>before</code>, <code>after</code>, <code>op</code> (c/u/d/r) and source metadata. Key = primary key.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="connect">
+  <h2>Kafka Connect architecture</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/conn-arch.svg" alt="Databases and files feed source connectors into Kafka topics; sink connectors write topics into a lake, warehouse, search or vector database; all run on a Connect worker cluster">
+    <figcaption><strong>Integration without custom code.</strong> Hundreds of ready-made connectors handle offsets, retries and scaling for you.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> Connectors are ready-made pipes. Instead of writing a service that reads Postgres and writes to Kafka (and handling crashes, offsets and retries yourself), you fill in a config form and the pipe does the work.</p>
+  <pre><code class="language-json">{
+  "name": "orders-s3-sink",
+  "config": {
+    "connector.class": "io.confluent.connect.s3.S3SinkConnector",
+    "topics": "orders",
+    "tasks.max": "6",
+    "s3.bucket.name": "acme-lake-raw",
+    "format.class": "io.confluent.connect.s3.format.parquet.ParquetFormat",
+    "flush.size": "10000",
+    "rotate.interval.ms": "600000",
+    "errors.tolerance": "all",
+    "errors.deadletterqueue.topic.name": "orders-s3-sink-dlq",
+    "errors.deadletterqueue.context.headers.enable": "true"
+  }
+}</code></pre>
+  <pre><code class="language-bash">curl -X PUT localhost:8083/connectors/orders-s3-sink/config -H 'Content-Type: application/json' -d @config.json
+curl localhost:8083/connectors/orders-s3-sink/status          # RUNNING / FAILED per task
+curl -X POST localhost:8083/connectors/orders-s3-sink/tasks/0/restart</code></pre>
+  <ul>
+    <li><b>tasks.max</b> ≤ number of partitions for sinks (tasks are consumers in a group).</li>
+    <li>Workers store configs, offsets and status in internal Kafka topics, so the Connect cluster itself is stateless and easy to scale.</li>
+    <li>Managed options: Confluent Cloud connectors, Amazon MSK Connect.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="cdc">
+  <h2>Change data capture with Debezium</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/conn-debezium.svg" alt="Application writes to PostgreSQL; Debezium reads the WAL and publishes a change event per row to a topic per table; consumers update caches, search, lake and embeddings">
+    <figcaption><strong>Read the database's own log.</strong> Every committed change, including deletes, becomes an ordered event without touching application code.</figcaption>
+  </figure>
+  <pre><code class="language-json">{
+  "before": {"id": 991, "status": "PLACED", "total": 49.90},
+  "after":  {"id": 991, "status": "PAID",   "total": 49.90},
+  "op": "u",                         // c = create, u = update, d = delete, r = snapshot read
+  "ts_ms": 1766051700000,
+  "source": {"db": "shop", "table": "orders", "lsn": 24023128}
+}</code></pre>
+  <table>
+    <thead><tr><th>CDC approach</th><th>How</th><th>Problems</th></tr></thead>
+    <tbody>
+      <tr><td>Query-based (JDBC polling)</td><td><code>WHERE updated_at &gt; last</code></td><td>Misses deletes, misses intermediate updates, adds DB load, needs an <code>updated_at</code> column</td></tr>
+      <tr><td><b>Log-based (Debezium)</b></td><td>Reads WAL/binlog</td><td>Needs replication permissions; must monitor replication slot growth</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><b>Initial snapshot:</b> Debezium first reads existing rows (<code>op: r</code>), then streams changes. Incremental snapshots avoid long locks on big tables.</li>
+    <li><b>Outbox router SMT:</b> turns rows of an <code>outbox</code> table into clean business events on per-aggregate topics (see <a href="/kafka/delivery-semantics/#outbox">outbox</a>).</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall (Postgres):</b> if Debezium is stopped, the replication slot keeps WAL files on the database disk until it resumes. The DB disk can fill up and take production down. Alert on slot lag and set <code>max_slot_wal_keep_size</code>.</div>
+</div>
+
+<hr>
+
+<div id="use-cases">
+  <h2>Where CDC shines</h2>
+  <ul class="key-points">
+    <li><b>Search and caches in sync:</b> DB → Elasticsearch / Redis without dual writes.</li>
+    <li><b>Lakehouse ingestion:</b> OLTP tables → bronze tables in Databricks/Snowflake (<a href="/databricks/data-ingestion/">Databricks ingestion</a>).</li>
+    <li><b>Microservice migration:</b> the strangler pattern; stream data out of a monolith DB into new services.</li>
+    <li><b>AI:</b> keep RAG vector indexes and feature stores fresh as source records change (<a href="/kafka/kafka-for-ai/#streaming-rag">streaming RAG</a>).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is <b>Kafka Connect</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a scalable, fault-tolerant framework for moving data into and out of Kafka using reusable source and sink connectors configured over REST.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">What is <b>CDC</b> and why use Debezium?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> capturing every database change as an event; Debezium reads the transaction log, so it captures deletes and every update in commit order with low DB overhead.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What are <b>SMTs</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> single message transforms: simple per-record changes inside Connect (drop or mask fields, rename, route to another topic, unwrap the Debezium envelope).</p>
+    <ul><li>Anything with joins, state or aggregation belongs in a stream processor, not an SMT.</li></ul>
+  </div></details>
+
+  <h3>Senior / Staff</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">A sink connector keeps failing on a few bad records. What do you do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> enable <code>errors.tolerance=all</code> with a DLQ topic and context headers, alert on DLQ volume, fix the data upstream, and replay.</p>
+    <ul><li>Note: the DLQ covers conversion/transform errors and (for many sinks) put errors; check the connector docs.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Debezium was down for 6 hours. What are the risks?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the Postgres replication slot retains WAL, so DB disk usage grows, and when it resumes there is a large backlog and lag downstream.</p>
+    <ul><li>No data loss if the slot survives; if the WAL was removed, a re-snapshot is required.</li><li>Mitigate: slot-lag alerts, <code>max_slot_wal_keep_size</code>, an HA Connect cluster.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">Should every team expose raw CDC topics of its tables to other teams?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> no; raw table CDC leaks the internal schema and couples consumers to it. Publish curated domain events (outbox) as the public contract and keep raw CDC for internal or analytics use.</p>
+    <p><b>What they look for:</b> domain boundaries and API thinking applied to events.</p>
+  </div></details>
+</div>

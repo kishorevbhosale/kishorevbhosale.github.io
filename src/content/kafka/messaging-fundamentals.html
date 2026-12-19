@@ -1,0 +1,189 @@
+---
+title: "Async Messaging Fundamentals – Queue vs Pub/Sub vs Kafka Log"
+description: "Asynchronous communication explained simply: sync vs async, point-to-point vs publish-subscribe, message queue vs event log, events vs commands, Kafka vs RabbitMQ vs SQS, and when not to use Kafka — with interview questions."
+heading: "Async Messaging Fundamentals"
+nav: "Messaging Fundamentals"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>Synchronous:</b> the caller waits for the answer (REST/gRPC). Simple, but latency adds up and failures cascade.</li>
+    <li><b>Asynchronous:</b> the sender drops a message in a broker and moves on. You get decoupling, spike absorption and fan-out, at the cost of eventual consistency.</li>
+    <li><b>Point-to-point (queue):</b> each message goes to one consumer. <b>Publish-subscribe (topic):</b> every subscriber gets a copy.</li>
+    <li><b>Queue (RabbitMQ, SQS):</b> a message is deleted after it is acknowledged. <b>Log (Kafka):</b> messages are kept for the retention period, and each consumer tracks its own position, so replay is possible.</li>
+    <li>An <b>event</b> is a fact that happened (<code>OrderPlaced</code>). A <b>command</b> is a request to do something (<code>SendEmail</code>). Kafka is best for events.</li>
+    <li>Kafka gives both models: consumers in one group share the work (queue), and separate groups each get everything (pub-sub).</li>
+    <li>Do <b>not</b> use Kafka when the caller needs an immediate answer, the volume is tiny, or you need per-message routing or priorities.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="sync-vs-async">
+  <h2>Synchronous vs asynchronous communication</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/msg-sync-vs-async.svg" alt="Top: a synchronous chain where the client waits for order, email and SMS services; bottom: the order service publishes an event to Kafka and responds immediately while email, SMS and analytics consume independently">
+    <figcaption><strong>Sync couples everyone's uptime and latency.</strong> Async lets the order service answer in 40 ms, while slow or broken consumers catch up later.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> A phone call is synchronous: both people must be free at the same time. A WhatsApp message is asynchronous: you send it and carry on, and the other person reads it when they can.</p>
+  <table>
+    <thead><tr><th></th><th>Synchronous (REST, gRPC)</th><th>Asynchronous (Kafka, queues)</th></tr></thead>
+    <tbody>
+      <tr><td>Caller waits?</td><td>Yes</td><td>No, it gets an acknowledgement and moves on</td></tr>
+      <tr><td>Coupling</td><td>Caller must know and reach the callee</td><td>Producer does not know the consumers</td></tr>
+      <tr><td>Failure</td><td>Callee down → caller fails (cascading failures)</td><td>Consumer down → messages wait in the broker</td></tr>
+      <tr><td>Traffic spikes</td><td>Callee must scale instantly</td><td>Broker buffers; consumers drain at their own pace</td></tr>
+      <tr><td>Consistency</td><td>Immediate</td><td>Eventual (seconds)</td></tr>
+      <tr><td>Debugging</td><td>Easy stack trace</td><td>Harder: need tracing IDs and lag metrics</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Rule of thumb:</b> Use sync for <b>queries</b> ("what is the price?") and for steps the user must see succeed right now. Use async for <b>side effects</b> ("send a receipt", "update search", "notify analytics") and for work that can happen a few seconds later.</div>
+</div>
+
+<hr>
+
+<div id="models">
+  <h2>Point-to-point vs publish-subscribe</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/msg-p2p-vs-pubsub.svg" alt="Point-to-point: producer to queue, each message to one of two workers; publish-subscribe: publisher to topic, every subscriber gets all messages">
+    <figcaption><strong>Queue = share the work. Topic = share the news.</strong> Kafka supports both through consumer groups.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Point-to-point:</b> competing consumers. Use it for a job queue (resize images, send emails).</li>
+    <li><b>Publish-subscribe:</b> fan-out. Use it when many teams react to the same fact (an order is placed, so billing, shipping, analytics and email all act).</li>
+    <li><b>In Kafka:</b> a consumer group acts as one logical subscriber. Inside the group the partitions are shared, like a queue.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="queue-vs-log">
+  <h2>Message queue vs event log</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/msg-queue-vs-log.svg" alt="A traditional queue deletes acknowledged messages; a Kafka log keeps messages, and two consumer groups read at different offsets">
+    <figcaption><strong>Kafka does not delete on read.</strong> Data leaves only by retention (time or size) or compaction. Each group remembers its own position.</figcaption>
+  </figure>
+  <table>
+    <thead><tr><th></th><th>Queue (RabbitMQ classic, SQS)</th><th>Log (Kafka)</th></tr></thead>
+    <tbody>
+      <tr><td>After consumption</td><td>Message deleted</td><td>Message stays until retention expires</td></tr>
+      <tr><td>Replay</td><td>No</td><td>Yes: reset the offset</td></tr>
+      <tr><td>Tracking</td><td>Broker tracks each message (ack, redelivery)</td><td>Consumer tracks one number per partition (offset)</td></tr>
+      <tr><td>Ordering</td><td>Mostly FIFO, weakened by redelivery</td><td>Strict within a partition</td></tr>
+      <tr><td>Throughput</td><td>Tens of thousands of msg/s per node</td><td>Millions of msg/s per cluster</td></tr>
+      <tr><td>Per-message features</td><td>Routing, priority, TTL, delay</td><td>Minimal (the broker is "dumb", clients are "smart")</td></tr>
+    </tbody>
+  </table>
+  <div class="note-box"><b>Good to know:</b> Kafka 4.x adds <b>share groups</b> ("queues for Kafka", KIP-932). Consumers in a share group can read the same partition and acknowledge records one by one, like a classic work queue. This is new, so in interviews present the consumer-group model as the default.</div>
+</div>
+
+<hr>
+
+<div id="events-commands">
+  <h2>Events, commands and messages</h2>
+  <table>
+    <thead><tr><th>Type</th><th>Meaning</th><th>Example</th><th>Naming</th></tr></thead>
+    <tbody>
+      <tr><td><b>Event</b></td><td>A fact that already happened; it cannot be rejected</td><td><code>OrderPlaced</code>, <code>PaymentFailed</code></td><td>Past tense</td></tr>
+      <tr><td><b>Command</b></td><td>A request for one specific receiver to do something; it can fail</td><td><code>ChargeCard</code>, <code>SendEmail</code></td><td>Imperative</td></tr>
+      <tr><td><b>Query</b></td><td>A request for data</td><td><code>GetOrderStatus</code></td><td>Usually sync REST</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><b>Event notification:</b> a thin event ("order 991 changed"); consumers call back for the details. Small payload, but it couples consumers to the producer's API.</li>
+    <li><b>Event-carried state transfer:</b> a fat event with the full order. Consumers need no callbacks. This is preferred with Kafka.</li>
+    <li><b>Event sourcing:</b> the events <i>are</i> the source of truth and state is rebuilt from them. It is powerful but complex; know it at a high level.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="choose">
+  <h2>Kafka vs RabbitMQ vs SQS: how to choose</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/msg-choose.svg" alt="Decision table: Kafka for many consumers and replay, RabbitMQ for task queues and routing, SQS/SNS for managed simple queues, REST for immediate answers, MSK or Confluent for managed Kafka">
+    <figcaption><strong>Pick by need, not by fashion.</strong> "We might need replay later" is a valid reason for Kafka; "it is popular" is not.</figcaption>
+  </figure>
+  <div class="warn-box"><b>When NOT to use Kafka:</b> (1) The caller needs the result right now. (2) The volume is a few hundred messages a day and nobody will run a cluster. (3) You need per-message delays, priorities or complex routing. (4) You need a request/reply RPC. Adding a broker adds operations work, eventual consistency and harder debugging.</div>
+</div>
+
+<hr>
+
+<div id="use-cases">
+  <h2>Where Kafka is used in real companies</h2>
+  <ul class="key-points">
+    <li><b>Microservice events:</b> order → payment → inventory → shipping (sagas).</li>
+    <li><b>Change data capture:</b> stream database changes to search, caches, the lake and vector DBs.</li>
+    <li><b>Activity tracking:</b> clicks, page views and app events at millions per second (LinkedIn built Kafka for this).</li>
+    <li><b>Log and metrics pipelines:</b> collect logs from thousands of services into Elasticsearch or a lake.</li>
+    <li><b>Stream processing:</b> fraud scoring, real-time dashboards, alerting.</li>
+    <li><b>AI platforms:</b> real-time features, streaming RAG, agent events, LLM telemetry. See <a href="/kafka/kafka-for-ai/">Kafka for AI</a>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is <b>asynchronous communication</b> and why use it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the sender hands a message to a broker and continues without waiting for the receiver to process it.</p>
+    <ul><li>Benefits: loose coupling, absorbs traffic spikes, the consumer can be down without failing the producer, and fan-out to many consumers.</li><li>Cost: eventual consistency, harder debugging, and you need to handle duplicates.</li><li>Example: checkout returns in 40 ms; the email is sent 2 seconds later.</li></ul>
+    <p><b>Follow-up:</b> When would you keep it synchronous? <b>What they look for:</b> "queries and steps the user must see succeed now".</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">What is <b>Apache Kafka</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a distributed, partitioned, replicated commit log used for event streaming: producers append, consumers read at their own pace, and data is kept for a retention period.</p>
+    <ul><li>High throughput (millions of msg/s), durable (replicated to disk), horizontally scalable (partitions), and replayable.</li><li>Ecosystem: Connect (integration), Streams (processing), Schema Registry (contracts).</li></ul>
+    <p><b>What they look for:</b> "log", not just "queue".</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">Point-to-point vs publish-subscribe?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> point-to-point delivers each message to one consumer; pub-sub delivers a copy to every subscriber.</p>
+    <ul><li>Kafka: same group = point-to-point across partitions; different groups = pub-sub.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">Event vs command?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> an event states a fact that happened (<code>OrderPlaced</code>, past tense, many listeners); a command asks one receiver to do something (<code>ChargeCard</code>), and it can be rejected.</p>
+    <ul><li>Events decouple teams: the producer does not know who reacts.</li></ul>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">How is Kafka different from <b>RabbitMQ</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Kafka is a durable log with consumer-tracked offsets and replay; RabbitMQ is a smart broker that routes and deletes messages after acknowledgement.</p>
+    <ul><li>Kafka: ordering per partition, very high throughput, replay, stream processing, many consumer groups.</li><li>RabbitMQ: exchanges and routing keys, per-message ack/TTL/priority, simple work queues, lower latency at small scale.</li><li>Pick Kafka for event streams and many readers; RabbitMQ for task distribution with complex routing.</li></ul>
+    <p><b>Follow-up:</b> Can Kafka do priorities? (Not natively; use separate topics.)</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">Kafka vs <b>SQS/SNS</b> on AWS?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> SQS is a serverless queue with no ordering by default and no replay; Kafka (or MSK) is a log with ordering per key, replay and many consumer groups.</p>
+    <ul><li>SQS FIFO gives ordering per message group but with lower throughput limits.</li><li>SNS + SQS fan-out mimics pub-sub, but each subscriber gets a copy in its own queue and there is still no replay.</li><li>Pick SQS for simple decoupling with zero operations; Kafka when you need streams, replay or high volume.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">Why does Kafka keep messages after they are consumed?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> so that many independent consumers can read at different speeds and anyone can replay.</p>
+    <ul><li>Replay fixes bugs (reprocess after a code fix), bootstraps new services, and rebuilds caches, indexes or ML features.</li><li>Storage is cheap: sequential disk, with tiered storage to S3 for long retention.</li></ul>
+  </div></details>
+
+  <h3>Senior / Staff</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">When would you <b>not</b> use Kafka?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> when the caller needs an immediate answer, the volume is tiny, or you need per-message routing, delays or priorities.</p>
+    <ul><li>It adds operations cost (or managed-service cost), eventual consistency and harder debugging.</li><li>A Postgres table used as a queue (<code>SELECT … FOR UPDATE SKIP LOCKED</code>) or SQS is often enough for a few thousand jobs a day.</li></ul>
+    <p><b>What they look for:</b> judgement; not every problem is a Kafka problem.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Fat events or thin events?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> prefer fat events (event-carried state) so consumers do not call back, but keep them within a schema contract and a size limit.</p>
+    <ul><li>Thin events cause "callback storms" to the producer's API and race conditions (the data may have changed already).</li><li>Fat events need schema governance and must never carry secrets; for large blobs, store them in S3 and put a pointer in the event (the claim-check pattern).</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">A team wants to replace all REST calls between 30 microservices with Kafka. Your view?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> move side effects and cross-domain notifications to events, but keep queries and user-facing "must succeed now" steps synchronous.</p>
+    <ul><li>Request/reply over Kafka adds latency and complexity (correlation IDs, reply topics, timeouts).</li><li>Start with 2–3 high-value event flows, an event catalog, schema governance and standard client libraries.</li><li>Measure: fewer cascading failures, faster deploys, and less coupling between teams.</li></ul>
+    <p><b>What they look for:</b> pragmatism, a migration plan, and platform thinking.</p>
+  </div></details>
+</div>

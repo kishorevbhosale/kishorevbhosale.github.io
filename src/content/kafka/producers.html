@@ -1,0 +1,185 @@
+---
+title: "Kafka Producer Internals – Partitioning, Batching, Idempotence"
+description: "Kafka producer explained: the send flow, serializers, partitioners and keys, batching with linger.ms and batch.size, compression, retries and delivery.timeout.ms, idempotent producer, ordering guarantees and error handling — with Java code and interview questions."
+heading: "Kafka Producers"
+nav: "Producers"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><code>send()</code> is <b>asynchronous</b>: it serializes, picks a partition, adds the record to a batch and returns a <code>Future</code>. A background sender thread ships the batches.</li>
+    <li><b>Key → partition</b>: <code>murmur2(key) % N</code>. Null key → sticky partitioner (fill one batch, then switch).</li>
+    <li><b>Batching:</b> <code>batch.size</code> (bytes per partition batch, default 16 KB) and <code>linger.ms</code> (wait to fill a batch; default 5 ms since Kafka 4.0).</li>
+    <li><b>Compression</b> (<code>lz4</code>/<code>zstd</code>) works on whole batches. Bigger batches compress better.</li>
+    <li><b>Retries</b> are automatic for transient errors until <code>delivery.timeout.ms</code> (2 min).</li>
+    <li><b>Idempotent producer</b> (<code>enable.idempotence=true</code>, default since 3.0): a producer ID plus sequence numbers let the broker drop duplicates caused by retries and keep order.</li>
+    <li>Ordering with retries is safe when idempotence is on and <code>max.in.flight.requests.per.connection ≤ 5</code>.</li>
+    <li>Always check the callback. An ignored failed send is silent data loss.</li>
+    <li>The producer is thread-safe: create <b>one per application</b> and reuse it.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="send-flow">
+  <h2>What happens when you call send()</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/prod-internals.svg" alt="send goes through serializer, partitioner and record accumulator; the sender thread sends batches to the broker leader; the ack completes a callback">
+    <figcaption><strong>Your thread only fills batches; a background thread does the network work.</strong> This is why one producer can do hundreds of thousands of records per second.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> The producer works like a courier office. You drop a parcel at the counter (send) and leave. The office sorts parcels by destination (partition), waits a few milliseconds to fill a van (batch), then a driver (sender thread) delivers the whole van. You get an SMS when it arrives (callback).</p>
+  <pre><code class="language-java">Properties p = new Properties();
+p.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, "broker1:9092,broker2:9092");
+p.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+p.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+p.put(ProducerConfig.ACKS_CONFIG, "all");                 // durability
+p.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);    // no retry duplicates
+p.put(ProducerConfig.LINGER_MS_CONFIG, 10);               // wait up to 10 ms to batch
+p.put(ProducerConfig.BATCH_SIZE_CONFIG, 64 * 1024);       // 64 KB batches
+p.put(ProducerConfig.COMPRESSION_TYPE_CONFIG, "zstd");
+
+KafkaProducer&lt;String, String&gt; producer = new KafkaProducer&lt;&gt;(p);   // one per app, thread-safe
+
+ProducerRecord&lt;String, String&gt; rec = new ProducerRecord&lt;&gt;("orders", order.id(), toJson(order));
+rec.headers().add("traceId", traceId.getBytes(StandardCharsets.UTF_8));
+
+producer.send(rec, (meta, ex) -&gt; {
+    if (ex != null) {
+        log.error("send failed for order {}", order.id(), ex);   // alert / fallback / outbox
+    } else {
+        log.debug("written to {}-{} @ {}", meta.topic(), meta.partition(), meta.offset());
+    }
+});
+// on shutdown: producer.flush(); producer.close();</code></pre>
+  <div class="warn-box"><b>Pitfall:</b> <code>producer.send(rec).get()</code> blocks on every record and kills throughput (one round trip per message). Use callbacks; call <code>get()</code> only where you truly need a synchronous confirmation.</div>
+</div>
+
+<hr>
+
+<div id="partitioning">
+  <h2>Choosing the partition</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/prod-partitioning.svg" alt="Keyed records are hashed to a fixed partition; null-key records use the sticky partitioner; a custom partitioner applies business rules">
+    <figcaption><strong>Choose the key for ordering, check it for balance.</strong> The key is the most important design decision on the producer side.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Good keys:</b> <code>orderId</code>, <code>accountId</code>, <code>deviceId</code>. They have high cardinality and every event of the entity must stay ordered.</li>
+    <li><b>Bad keys:</b> <code>country</code>, <code>status</code>, <code>tenantId</code> when one tenant is 50% of traffic. Low cardinality or skew creates hot partitions.</li>
+    <li>You can also set the partition explicitly in <code>ProducerRecord</code>, but that is rarely a good idea.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="batching">
+  <h2>Batching, compression and throughput</h2>
+  <table>
+    <thead><tr><th>Setting</th><th>Default</th><th>Effect</th></tr></thead>
+    <tbody>
+      <tr><td><code>batch.size</code></td><td>16 KB</td><td>Max bytes per partition batch. Raise to 64–256 KB for throughput.</td></tr>
+      <tr><td><code>linger.ms</code></td><td>5 ms (Kafka 4.0+; 0 before)</td><td>How long to wait for a batch to fill. 10–50 ms gives big throughput gains for a little latency.</td></tr>
+      <tr><td><code>compression.type</code></td><td>none</td><td><code>lz4</code> (fast) or <code>zstd</code> (best ratio). JSON often shrinks 5–10×.</td></tr>
+      <tr><td><code>buffer.memory</code></td><td>32 MB</td><td>Total memory for unsent batches. When full, <code>send()</code> blocks up to <code>max.block.ms</code>.</td></tr>
+      <tr><td><code>max.in.flight.requests.per.connection</code></td><td>5</td><td>Parallel unacknowledged requests per broker. Must be ≤ 5 to keep idempotent ordering.</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Interview line:</b> "Batching trades a few milliseconds of latency for much higher throughput and better compression. For clickstream I'd use linger 20 ms, 128 KB batches and zstd; for a latency-sensitive payment flow, linger 0–5 ms."</div>
+</div>
+
+<hr>
+
+<div id="retries">
+  <h2>Retries and timeouts</h2>
+  <ul>
+    <li><b>Retriable errors:</b> <code>NOT_LEADER_OR_FOLLOWER</code> (leader moved), request timeouts, <code>NotEnoughReplicas</code>. The producer retries them automatically with backoff.</li>
+    <li><b>Non-retriable errors:</b> <code>RecordTooLargeException</code>, serialization errors, authorization failures. These fail immediately in the callback.</li>
+    <li><code>delivery.timeout.ms</code> (2 min) is the <b>total</b> time budget for a record: batching + waiting + all retries. Tune this instead of <code>retries</code> (which defaults to effectively infinite).</li>
+    <li>If the budget runs out, the callback receives a <code>TimeoutException</code>. Your code must decide what to do: alert, save to a fallback table, or fail the request.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="idempotence">
+  <h2>Idempotent producer</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/prod-idempotent.svg" alt="The producer resends batch with sequence 5 after a lost ack; the broker detects the same producer id and sequence and drops the duplicate">
+    <figcaption><strong>Retries without duplicates.</strong> The broker remembers the last sequence numbers per producer ID and partition.</figcaption>
+  </figure>
+  <ul>
+    <li>Each producer gets a <b>producer ID (PID)</b>; every batch carries a per-partition <b>sequence number</b>.</li>
+    <li>Duplicate sequence → dropped. Gap in sequence → out-of-order error. So both duplicates and reordering from retries are prevented.</li>
+    <li>Scope: <b>one producer session, per partition</b>. It does not de-duplicate if your <i>application</i> calls <code>send()</code> twice for the same business event (for example, a user double-click or a service restart). That needs business-level idempotency keys or transactions.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="ordering">
+  <h2>Ordering guarantees checklist</h2>
+  <ol>
+    <li>Same key for all events that must be ordered.</li>
+    <li><code>enable.idempotence=true</code> (default), which keeps order even with 5 in-flight requests and retries.</li>
+    <li>Don't change the partition count of that topic.</li>
+    <li>On the consumer, process a partition sequentially, or use a per-key thread pool.</li>
+    <li>Be careful with retry topics: a retried record is processed after later records of the same key (see <a href="/kafka/error-handling-and-retries/">Error handling</a>).</li>
+  </ol>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">How does a producer decide which partition to write to?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> explicit partition if given, else <code>murmur2(key) % partitions</code>, else (null key) the sticky partitioner.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Is <code>send()</code> synchronous?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> no; it returns a Future immediately and a background thread sends batches. Use a callback to learn the result.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What are <b>serializers</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> classes that convert key and value objects into bytes (String, JSON, Avro, Protobuf). Consumers use matching deserializers.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">Explain <b>linger.ms</b> and <b>batch.size</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a batch is sent when it reaches <code>batch.size</code> bytes or after <code>linger.ms</code>, whichever comes first.</p>
+    <ul><li>Higher values → fewer, larger requests → more throughput and better compression, slightly more latency.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">What is an <b>idempotent producer</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a producer whose retries cannot create duplicates or reorder records, thanks to producer IDs and per-partition sequence numbers.</p>
+    <ul><li>Default since Kafka 3.0 (requires acks=all, retries &gt; 0, max.in.flight ≤ 5).</li><li>It does not stop duplicates caused by the application sending twice.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">Could retries reorder messages?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> without idempotence and with more than one in-flight request, yes: batch 1 fails, batch 2 succeeds, batch 1 retries and lands after it. Idempotence prevents this.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">What happens when the broker is unavailable for 5 minutes?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> records pile up in <code>buffer.memory</code>; when it is full, <code>send()</code> blocks up to <code>max.block.ms</code>; records older than <code>delivery.timeout.ms</code> fail in the callback.</p>
+    <ul><li>Design: the outbox pattern (the DB is the buffer) or a local fallback, plus alerts on send errors.</li></ul>
+  </div></details>
+
+  <h3>Senior / Staff</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">How would you tune a producer for <b>maximum throughput</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> bigger batches, some linger, compression, enough buffer memory, and enough partitions to spread the load.</p>
+    <ul><li>linger.ms 20–50, batch.size 128–256 KB, zstd/lz4, buffer.memory 64–128 MB.</li><li>Keep acks=all (the cost is modest with batching).</li><li>Measure with <code>kafka-producer-perf-test.sh</code>; watch <code>record-queue-time-avg</code> and <code>batch-size-avg</code>.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Your service writes to Postgres then calls <code>kafka.send()</code>. What can go wrong?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the dual-write problem: a crash between the two leaves the DB and Kafka inconsistent (event lost, or sent for a rolled-back transaction).</p>
+    <ul><li>Fix: the transactional outbox with CDC (<a href="/kafka/delivery-semantics/#outbox">details</a>).</li></ul>
+    <p><b>What they look for:</b> recognising dual writes instantly.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">Should every microservice create its own KafkaProducer per request?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> no; a producer is heavy (threads, buffers, connections) and thread-safe. Create one per application (or per distinct config) and share it.</p>
+  </div></details>
+</div>

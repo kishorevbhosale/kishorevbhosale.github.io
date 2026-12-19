@@ -6,6 +6,23 @@ nav: "Building Microservices"
 redirectFrom:
   - /design/pages/microservices/building_microservice.html
 ---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Layers: <b>Controller</b> (HTTP + validation) → <b>Service</b> (business rules + transactions) → <b>Repository</b> (database). Each layer talks only to the one below it.</li>
+    <li>Never expose JPA entities in the API: use <b>DTOs</b> (data transfer objects) and map between them in the service layer.</li>
+    <li>Handle errors in one place with <code>@RestControllerAdvice</code> and return a consistent error body with the right HTTP status.</li>
+    <li>Validate input with <code>@Valid</code> + Bean Validation (<code>@NotNull</code>, <code>@Size</code>, <code>@Email</code>), audit with <code>@CreatedDate</code>/<code>@LastModifiedDate</code>, document with Springdoc OpenAPI, monitor with Actuator.</li>
+  </ul>
+</div>
+
+<figure class="diagram">
+  <img src="/images/microservices/spring-boot-microservice-layers.svg" alt="Layers of a Spring Boot microservice: a client sends JSON to the controller, which passes a DTO to the service, which saves an entity through the repository to the database; global exception handling, OpenAPI docs and Actuator sit alongside">
+</figure>
+<p><b>Follow one request:</b> a client sends JSON → the controller turns it into an <code>AccountDto</code> and validates it → the service applies business rules inside a transaction and maps the DTO to an <code>Account</code> entity → the repository saves it. If anything throws, the global exception handler turns it into a clean error response. The steps below build exactly this, layer by layer.</p>
+
+<hr>
+
 <h2 id="empty">1. Build Empty Spring Boot Application</h2>            
             <p>Create a new Spring Boot project using Spring Initializr or your preferred IDE.</p>
             <p>
@@ -85,9 +102,9 @@ redirectFrom:
             <hr>
             <h2 id="exception">4. Build Global Exception Handling Logic</h2>
             <p>
-                Use <b>@ControllerAdvice</b> and <b>@ExceptionHandler</b> to handle exceptions globally.
+                Use <b>@RestControllerAdvice</b> (or <b>@ControllerAdvice</b> + <b>@ResponseBody</b>) and <b>@ExceptionHandler</b> to handle exceptions globally.
             </p>
-            <pre>                <b>@ControllerAdvice</b>
+            <pre>                <b>@RestControllerAdvice</b>
                 public class GlobalExceptionHandler {
                     <b>@ExceptionHandler</b>(ResourceNotFoundException.class)
                     public ResponseEntity&lt;ErrorResponse&gt; handleNotFoundException(ResourceNotFoundException ex) {
@@ -177,3 +194,23 @@ redirectFrom:
             </pre>
 
             <p>With these steps, you have built a robust, well-documented microservice in Spring Boot!</p>
+
+<hr>
+
+<h2 id="interview">Interview questions</h2>
+
+<details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">Why use DTOs instead of returning entities?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> entities are your database model; exposing them leaks internal fields, couples API clients to your schema, and can trigger lazy-loading errors or infinite JSON loops. DTOs give a stable, minimal API contract you can version independently.</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Where should <code>@Transactional</code> go, and why?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> on service methods, because a business operation (debit one account, credit another) must commit or roll back as a whole. It works through a Spring proxy, so it does not apply to private methods or to calls from another method in the same class.</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text"><code>@ControllerAdvice</code> vs <code>@RestControllerAdvice</code>?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> <code>@RestControllerAdvice</code> = <code>@ControllerAdvice</code> + <code>@ResponseBody</code>, so handler return values are written as JSON. Both apply exception handlers globally across controllers.</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">What happens when <code>@Valid</code> fails?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> Spring throws <code>MethodArgumentNotValidException</code> before your method runs; by default the client gets 400 Bad Request. Handle it in your global handler to return a list of field errors.</p>
+</div></details>

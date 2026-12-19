@@ -24,6 +24,11 @@ nav: "Structured Streaming"
 
 <div id="model">
   <h2>The programming model</h2>
+  <figure class="diagram">
+    <img src="/images/databricks/ss-unbounded-table.svg" alt="A stream is treated as an input table that keeps growing; at each trigger the same query runs only over the new rows and the result is committed to a Delta sink">
+    <figcaption><strong>A stream is just a table that never stops growing.</strong> You write normal DataFrame code; Spark runs it again and again on only the new rows.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> Imagine a spreadsheet where new rows keep appearing at the bottom. Every minute, Spark processes just the new rows and adds the results to another sheet. It never redoes the old rows.</p>
   <pre><code class="language-python">events = (spark.readStream.table("prod.bronze.clicks")          # source
             .filter("event_type = 'click'"))                       # same DataFrame API as batch
 
@@ -34,6 +39,10 @@ nav: "Structured Streaming"
    .trigger(processingTime="1 minute")
    .toTable("prod.silver.clicks"))                                 # sink</code></pre>
   <p>Each micro-batch: (1) ask the source for the latest available offset, (2) write the planned offset range to the <strong>offsets log</strong> (write-ahead), (3) process the range, (4) commit the sink write, (5) write the batch id to the <strong>commits log</strong>. On restart Spark compares the logs and re-runs the last uncommitted batch with the same offsets.</p>
+  <figure class="diagram">
+    <img src="/images/databricks/ss-microbatch.svg" alt="Sequence of one micro-batch between source, Spark, checkpoint and Delta sink: get latest offset, write offsets log, read data, commit to Delta, write commits log; after a crash the uncommitted batch is replayed">
+    <figcaption><strong>Write the plan first, the receipt last.</strong> If Spark crashes between the two, it replays the planned batch with exactly the same offsets on restart.</figcaption>
+  </figure>
   <pre><code class="language-text">checkpoint/
 ├── metadata          query id
 ├── offsets/          batch N → planned source offsets (write-ahead log)
@@ -41,6 +50,10 @@ nav: "Structured Streaming"
 ├── sources/          source-specific metadata (e.g. Auto Loader file state)
 └── state/            state store files per operator / partition</code></pre>
   <h3 id="exactly-once">Exactly-once = three ingredients</h3>
+  <figure class="diagram">
+    <img src="/images/databricks/ss-exactly-once.svg" alt="Exactly-once equals a replayable source plus a checkpoint plus an idempotent sink; dropping any one gives duplicates or data loss">
+    <figcaption><strong>Replayable source + checkpoint + idempotent sink.</strong> All three together give exactly-once; remove any one and you get duplicates or loss.</figcaption>
+  </figure>
   <ul>
     <li><strong>Replayable source:</strong> Kafka offsets, Delta table versions, or Auto Loader's tracked file list let Spark re-read exactly the same data for a batch.</li>
     <li><strong>Checkpoint (write-ahead log):</strong> offsets are recorded <em>before</em> processing and the commit <em>after</em>, so on restart Spark knows which batch to redo and with which offsets.</li>
@@ -95,6 +108,11 @@ agg = (spark.readStream.table("prod.silver.sensor_readings")
 (agg.writeStream.outputMode("append")
     .option("checkpointLocation", ckpt)
     .toTable("prod.gold.device_5min"))</code></pre>
+  <figure class="diagram">
+    <img src="/images/databricks/ss-watermark.svg" alt="Timeline of events in five-minute windows: max event time 12:17 with a 10-minute threshold gives a watermark of 12:07; the 12:00–12:05 window is closed and a late 12:03 event is dropped">
+    <figcaption><strong>Watermark = latest event time seen − allowed lateness.</strong> Windows that end before the watermark are final: their result is emitted and their state is deleted. Events older than the watermark are dropped.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> A teacher collects homework but waits 10 minutes for latecomers. Once the waiting time has passed, the pile is graded and anything that arrives after that is not accepted.</p>
   <ul>
     <li><strong>Watermark</strong> = <code>max(event_ts seen) − 10 minutes</code>. A window [12:00, 12:05) is finalized and emitted (append mode) once the watermark passes 12:05.</li>
     <li>Records older than the watermark may be dropped; state for closed windows is purged — this is what keeps state bounded.</li>

@@ -30,11 +30,59 @@ nav: "Async, Scheduling & Events"
 <div id="async-basics">
   <h2>@Async: how it works</h2>
   <p><code>@EnableAsync</code> registers an <code>AsyncAnnotationBeanPostProcessor</code>, which wraps beans having <code>@Async</code> methods in a <strong>proxy</strong>. When a caller invokes the method through the proxy, an <code>AsyncExecutionInterceptor</code> wraps the call in a task, submits it to a <code>TaskExecutor</code> and returns to the caller immediately.</p>
-  <pre>  caller thread                     proxy                           executor thread
-  -------------                     -----                           ---------------
-  notifier.sendWelcome(user) ---&gt;  AsyncExecutionInterceptor
-                                    submit(task) -----------------&gt; target.sendWelcome(user)
-  &lt;--- returns immediately (void or CompletableFuture)</pre>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 452" style="--fig-max: 520px" role="img" aria-labelledby="ase-async-t">
+        <title id="ase-async-t">The caller calls an @Async method through the proxy. The proxy wraps the call in a task and submits it to the executor. The caller gets a pending CompletableFuture back at once and continues, while a pool thread runs the real method and later completes the future.</title>
+        <defs>
+          <marker id="ase-async-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="130" y="10" width="200" height="56" rx="10" class="f-box t-info"/>
+          <text x="230" y="34" class="f-title">1 · Caller</text>
+          <text x="230" y="54" class="f-sub">http-nio-8080-exec-1</text>
+
+          <line x1="230" y1="66" x2="230" y2="94" class="f-line" marker-end="url(#ase-async-a)"/>
+          <text x="242" y="86" text-anchor="start" class="f-mono">buildReport(id)</text>
+
+          <rect x="20" y="96" width="420" height="56" rx="10" class="f-box t-violet"/>
+          <text x="230" y="120" class="f-title">2 · Proxy (AsyncExecutionInterceptor)</text>
+          <text x="230" y="142" class="f-sub">wraps the call in a task, submits it to the executor</text>
+
+          <rect x="10" y="172" width="210" height="184" rx="10" class="f-group"/>
+          <text x="20" y="190" text-anchor="start" class="f-label c-info">Caller thread</text>
+          <rect x="240" y="172" width="210" height="184" rx="10" class="f-group"/>
+          <text x="250" y="190" text-anchor="start" class="f-label c-primary">Executor thread</text>
+
+          <line x1="170" y1="152" x2="170" y2="198" class="f-line" marker-end="url(#ase-async-a)"/>
+          <line x1="400" y1="152" x2="400" y2="198" class="f-line" marker-end="url(#ase-async-a)"/>
+
+          <rect x="20" y="200" width="190" height="56" rx="8" class="f-box t-tip"/>
+          <text x="115" y="224" class="f-title">3 · Returns now</text>
+          <text x="115" y="244" class="f-sub">gets a pending future</text>
+          <line x1="115" y1="256" x2="115" y2="286" class="f-line" marker-end="url(#ase-async-a)"/>
+          <rect x="20" y="288" width="190" height="56" rx="8" class="f-box"/>
+          <text x="115" y="312" class="f-title">Caller goes on</text>
+          <text x="115" y="332" class="f-sub">HTTP thread is free</text>
+
+          <rect x="250" y="200" width="190" height="56" rx="8" class="f-box t-warn"/>
+          <text x="345" y="224" class="f-title">4 · Task queued</text>
+          <text x="345" y="244" class="f-sub">waits for a pool thread</text>
+          <line x1="345" y1="256" x2="345" y2="286" class="f-line" marker-end="url(#ase-async-a)"/>
+          <rect x="250" y="288" width="190" height="56" rx="8" class="f-box t-primary"/>
+          <text x="345" y="312" class="f-title">5 · Method runs</text>
+          <text x="345" y="332" class="f-sub">on thread task-1</text>
+
+          <line x1="345" y1="344" x2="345" y2="384" class="f-line f-dash" marker-end="url(#ase-async-a)"/>
+
+          <rect x="20" y="386" width="420" height="56" rx="10" class="f-box t-tip"/>
+          <text x="230" y="410" class="f-title">6 · Future completes</text>
+          <text x="230" y="430" class="f-sub">the result or the exception now reaches the caller</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>@Async is a thread hand-off done by a proxy.</b> The proxy does not run your method; it submits it to an executor and returns a pending <code>CompletableFuture</code> (or nothing, for <code>void</code>) right away. The real method runs later on a pool thread. Say this in the interview: "two threads, one proxy; no proxy means no thread hop".</figcaption>
+  </figure>
   <pre>@Configuration
 @EnableAsync
 public class AsyncConfig { }
@@ -174,19 +222,57 @@ ThreadPoolTaskExecutor notificationExecutor(ThreadPoolTaskExecutorBuilder builde
 <div id="thread-pool-growth">
   <h2>How ThreadPoolExecutor grows and rejects</h2>
   <p>This is the most misunderstood part of thread pools (see <a href="/java/multithreading/">Multithreading</a>):</p>
-  <pre>  new task arrives
-      |
-      v
-  running threads &lt; core?  --yes--&gt; start a new core thread
-      | no
-      v
-  queue has space?         --yes--&gt; enqueue the task
-      | no
-      v
-  running threads &lt; max?   --yes--&gt; start a new non-core thread
-      | no
-      v
-  RejectedExecutionHandler (Abort / CallerRuns / Discard / DiscardOldest)</pre>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 468" style="--fig-max: 520px" role="img" aria-labelledby="ase-pool-t">
+        <title id="ase-pool-t">For each new task the pool asks three questions in order: are fewer than core threads running, does the queue have space, are fewer than max threads running. The first yes decides: start a core thread, queue the task, or start an extra thread. If all are no, the task is rejected. With Boot's unbounded default queue the second question is always yes.</title>
+        <defs>
+          <marker id="ase-pool-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="20" y="10" width="200" height="40" rx="8" class="f-box t-info"/>
+          <text x="120" y="35" class="f-title">New task arrives</text>
+          <line x1="120" y1="50" x2="120" y2="78" class="f-line" marker-end="url(#ase-pool-a)"/>
+
+          <rect x="20" y="80" width="200" height="44" rx="8" class="f-box"/>
+          <text x="120" y="107">1 · threads &lt; core?</text>
+          <line x1="220" y1="102" x2="268" y2="102" class="f-line s-tip" marker-end="url(#ase-pool-a)"/>
+          <text x="244" y="94" class="f-sub c-tip">yes</text>
+          <rect x="270" y="80" width="170" height="44" rx="8" class="f-box t-tip"/>
+          <text x="355" y="107">new core thread</text>
+          <line x1="120" y1="124" x2="120" y2="158" class="f-line" marker-end="url(#ase-pool-a)"/>
+          <text x="132" y="146" text-anchor="start" class="f-sub">no</text>
+
+          <rect x="20" y="160" width="200" height="44" rx="8" class="f-box"/>
+          <text x="120" y="187">2 · queue has space?</text>
+          <line x1="220" y1="182" x2="268" y2="182" class="f-line s-tip" marker-end="url(#ase-pool-a)"/>
+          <text x="244" y="174" class="f-sub c-tip">yes</text>
+          <rect x="270" y="160" width="170" height="44" rx="8" class="f-box t-tip"/>
+          <text x="355" y="187">add to queue</text>
+          <line x1="120" y1="204" x2="120" y2="238" class="f-line" marker-end="url(#ase-pool-a)"/>
+          <text x="132" y="226" text-anchor="start" class="f-sub">no (queue full)</text>
+
+          <rect x="20" y="240" width="200" height="44" rx="8" class="f-box"/>
+          <text x="120" y="267">3 · threads &lt; max?</text>
+          <line x1="220" y1="262" x2="268" y2="262" class="f-line s-tip" marker-end="url(#ase-pool-a)"/>
+          <text x="244" y="254" class="f-sub c-tip">yes</text>
+          <rect x="270" y="240" width="170" height="44" rx="8" class="f-box t-tip"/>
+          <text x="355" y="267">new extra thread</text>
+          <line x1="120" y1="284" x2="120" y2="318" class="f-line s-danger" marker-end="url(#ase-pool-a)"/>
+          <text x="132" y="306" text-anchor="start" class="f-sub">no</text>
+
+          <rect x="20" y="320" width="420" height="56" rx="10" class="f-box t-danger"/>
+          <text x="230" y="344" class="f-title">4 · Reject: RejectedExecutionHandler</text>
+          <text x="230" y="364" class="f-sub">Abort (default) · CallerRuns · Discard · DiscardOldest</text>
+
+          <rect x="20" y="400" width="420" height="56" rx="10" class="f-box t-warn"/>
+          <text x="230" y="424" class="f-title">Boot default: unbounded queue</text>
+          <text x="230" y="444" class="f-sub">step 2 is always yes, so steps 3 and 4 never happen</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Core, then queue, then max, then reject.</b> The pool checks these in order and stops at the first "yes". Extra threads start only when the queue is <em>full</em>, so with an unbounded queue <code>max-size</code> is ignored and tasks pile up in memory. Interview line: "bound the queue, or max-size means nothing".</figcaption>
+  </figure>
   <p>One-line version: <strong>core, then queue, then max, then reject</strong>. Extra threads appear only when the queue is full, so with an unbounded queue the pool never exceeds the core size:</p>
   <pre>core = 8, queue = unbounded, max = MAX_VALUE (Boot default)
   tasks 1-8      -&gt; 8 threads start
@@ -576,6 +662,61 @@ public class OrderListeners {
       <tr><td><code>AFTER_COMPLETION</code></td><td>After commit or rollback</td><td>Cleanup of resources</td></tr>
     </tbody>
   </table>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 496" style="--fig-max: 520px" role="img" aria-labelledby="ase-txev-t">
+        <title id="ase-txev-t">Inside the transaction the order is saved and the event is published; a plain @EventListener runs immediately in the same transaction, and BEFORE_COMMIT listeners run just before commit. If the commit succeeds, AFTER_COMMIT listeners run; if it rolls back, AFTER_ROLLBACK listeners run and AFTER_COMMIT is skipped. AFTER_COMPLETION runs in both cases.</title>
+        <defs>
+          <marker id="ase-txev-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="10" y="10" width="440" height="246" rx="12" class="f-group"/>
+          <text x="230" y="32" class="f-label">Inside the transaction: place(order)</text>
+
+          <rect x="30" y="44" width="400" height="40" rx="8" class="f-box"/>
+          <text x="230" y="69" class="f-mono">1 · repository.save(order)</text>
+          <line x1="120" y1="84" x2="120" y2="112" class="f-line" marker-end="url(#ase-txev-a)"/>
+
+          <rect x="30" y="114" width="180" height="56" rx="8" class="f-box t-info"/>
+          <text x="120" y="138" class="f-mono">2 · publishEvent()</text>
+          <text x="120" y="158" class="f-sub">OrderPlaced</text>
+          <line x1="210" y1="142" x2="248" y2="142" class="f-line" marker-end="url(#ase-txev-a)"/>
+          <rect x="250" y="114" width="180" height="56" rx="8" class="f-box t-warn"/>
+          <text x="340" y="138" class="f-mono">@EventListener</text>
+          <text x="340" y="158" class="f-sub">runs now, same tx</text>
+          <line x1="120" y1="170" x2="120" y2="198" class="f-line" marker-end="url(#ase-txev-a)"/>
+
+          <rect x="30" y="200" width="400" height="40" rx="8" class="f-box t-violet"/>
+          <text x="230" y="225" class="f-mono">3 · BEFORE_COMMIT listeners</text>
+
+          <line x1="120" y1="240" x2="120" y2="282" class="f-line s-tip" marker-end="url(#ase-txev-a)"/>
+          <line x1="340" y1="240" x2="340" y2="282" class="f-line s-danger" marker-end="url(#ase-txev-a)"/>
+
+          <rect x="30" y="284" width="180" height="40" rx="8" class="f-box t-tip"/>
+          <text x="120" y="309" class="f-title">4 · Commit</text>
+          <rect x="250" y="284" width="180" height="40" rx="8" class="f-box t-danger"/>
+          <text x="340" y="309" class="f-title">4 · Rollback</text>
+
+          <line x1="120" y1="324" x2="120" y2="354" class="f-line" marker-end="url(#ase-txev-a)"/>
+          <line x1="340" y1="324" x2="340" y2="354" class="f-line" marker-end="url(#ase-txev-a)"/>
+
+          <rect x="30" y="356" width="180" height="56" rx="8" class="f-box t-tip"/>
+          <text x="120" y="380" class="f-mono">AFTER_COMMIT</text>
+          <text x="120" y="400" class="f-sub">e-mail, cache, Kafka</text>
+          <rect x="250" y="356" width="180" height="56" rx="8" class="f-box t-danger"/>
+          <text x="340" y="380" class="f-mono">AFTER_ROLLBACK</text>
+          <text x="340" y="400" class="f-sub">AFTER_COMMIT skipped</text>
+
+          <line x1="120" y1="412" x2="120" y2="442" class="f-line" marker-end="url(#ase-txev-a)"/>
+          <line x1="340" y1="412" x2="340" y2="442" class="f-line" marker-end="url(#ase-txev-a)"/>
+
+          <rect x="30" y="444" width="400" height="40" rx="8" class="f-box"/>
+          <text x="230" y="469"><tspan class="f-mono">AFTER_COMPLETION</tspan> runs either way</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>When each listener runs.</b> A plain <code>@EventListener</code> fires inside <code>publishEvent()</code>, before the data is committed. A <code>@TransactionalEventListener</code> waits for its phase; with the default <code>AFTER_COMMIT</code> it runs only if the commit succeeded. Interview rule: anything that leaves the database (e-mail, HTTP, Kafka) goes after commit.</figcaption>
+  </figure>
   <pre>@Component
 public class OrderNotifications {
 

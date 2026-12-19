@@ -35,6 +35,41 @@ nav: "WebFlux & Virtual Threads"
     <li><strong>Why not 100,000 threads?</strong> A platform thread is a wrapper around an OS thread: around 1 MB of reserved stack and kernel scheduling. Thousands are fine; hundreds of thousands are not.</li>
     <li><strong>The symptom in production:</strong> high latency with low CPU. Threads are waiting, not working (the full diagnosis is in <a href="/spring-boot/debugging-troubleshooting/#performance-jvm">Debugging: performance and JVM issues</a>).</li>
   </ul>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 300" style="--fig-max: 520px" role="img" aria-labelledby="rvt-tpr-t">
+        <title id="rvt-tpr-t">In thread-per-request, each Tomcat thread does a little work, then sits blocked waiting for the database or an HTTP call, then does a little more work. When all 200 threads are blocked, new requests wait in the queue even though the CPU is mostly idle.</title>
+        <g text-anchor="middle">
+          <text x="230" y="22" class="f-label">Tomcat pool: 200 platform threads</text>
+
+          <text x="20" y="60" text-anchor="start" class="f-sub">thread 1</text>
+          <rect x="96" y="40" width="44" height="30" rx="6" class="f-box t-tip"/><text x="118" y="60" class="f-sub">work</text>
+          <rect x="140" y="40" width="232" height="30" rx="6" class="f-box t-warn"/><text x="256" y="60" class="f-sub">blocked on DB / HTTP</text>
+          <rect x="372" y="40" width="44" height="30" rx="6" class="f-box t-tip"/><text x="394" y="60" class="f-sub">work</text>
+
+          <text x="20" y="100" text-anchor="start" class="f-sub">thread 2</text>
+          <rect x="96" y="80" width="44" height="30" rx="6" class="f-box t-tip"/><text x="118" y="100" class="f-sub">work</text>
+          <rect x="140" y="80" width="232" height="30" rx="6" class="f-box t-warn"/><text x="256" y="100" class="f-sub">blocked on DB / HTTP</text>
+          <rect x="372" y="80" width="44" height="30" rx="6" class="f-box t-tip"/><text x="394" y="100" class="f-sub">work</text>
+
+          <text x="20" y="140" text-anchor="start" class="f-sub">thread 3</text>
+          <rect x="96" y="120" width="44" height="30" rx="6" class="f-box t-tip"/><text x="118" y="140" class="f-sub">work</text>
+          <rect x="140" y="120" width="232" height="30" rx="6" class="f-box t-warn"/><text x="256" y="140" class="f-sub">blocked on DB / HTTP</text>
+          <rect x="372" y="120" width="44" height="30" rx="6" class="f-box t-tip"/><text x="394" y="140" class="f-sub">work</text>
+
+          <text x="20" y="176" text-anchor="start" class="f-sub">... up to thread 200, all busy waiting</text>
+
+          <text x="20" y="218" text-anchor="start" class="f-sub">queue</text>
+          <rect x="96" y="196" width="320" height="36" rx="8" class="f-box t-danger"/>
+          <text x="256" y="219" class="f-sub">request 201, 202 ... wait for a free thread</text>
+
+          <text x="230" y="266" class="f-title c-danger">Threads wait, CPU sits idle</text>
+          <text x="230" y="288" class="f-sub">200 threads / 0.2 s per request = ~1,000 req/s ceiling</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Thread-per-request.</b> Most of each thread's life is spent waiting (amber), not working (green). Once every thread is waiting, new requests queue even at 10% CPU. Reactive frees the thread while it waits; virtual threads make the waiting thread cheap.</figcaption>
+  </figure>
   <table>
     <thead>
       <tr><th>Model</th><th>Idea</th><th>Code style</th><th>Main cost</th></tr>
@@ -196,15 +231,41 @@ StepVerifier.withVirtualTime(() -&gt; paymentService.charge(order))   // retries
   <p><strong>Spring WebFlux</strong> (<code>spring-boot-starter-webflux</code>) is the reactive, non-blocking counterpart of Spring MVC. It runs on <strong>Reactor Netty</strong> by default; it can also run on Tomcat, Jetty or Undertow through the Servlet non-blocking I/O API. The request flow mirrors MVC: <code>DispatcherHandler</code> instead of <code>DispatcherServlet</code>, <code>WebFilter</code> instead of servlet filters, <code>HttpMessageReader</code>/<code>Writer</code> instead of message converters.</p>
 
   <h3>The Netty event loop</h3>
-  <pre>Reactor Netty
-             +---------------------------------------------------+
-  requests   |  event-loop threads (about 1 per core, min 4)     |
-  ---------&gt; |  reactor-http-nio-1 .. reactor-http-nio-N         |
-             |   - read request, run your chain until it awaits  |
-             |   - register a callback, return to the loop       |
-             |   - resume on another I/O event (DB row, HTTP)    |
-             +---------------------------------------------------+
-  A blocked event-loop thread stops every connection assigned to it.</pre>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 404" style="--fig-max: 520px" role="img" aria-labelledby="rvt-loop-t">
+        <title id="rvt-loop-t">Thousands of open connections are served by a few Reactor Netty event-loop threads, about one per core. Each thread runs your chain until it reaches I/O, registers a callback and returns to the loop; when the data arrives the chain resumes. Blocking one loop thread stalls every connection assigned to it.</title>
+        <defs>
+          <marker id="rvt-loop-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="40" y="8" width="380" height="40" rx="10" class="f-box t-info"/>
+          <text x="230" y="33"><tspan class="f-title">10,000</tspan> open connections</text>
+          <line x1="230" y1="48" x2="230" y2="78" class="f-line" marker-end="url(#rvt-loop-a)"/>
+
+          <rect x="20" y="80" width="420" height="214" rx="12" class="f-group"/>
+          <text x="230" y="102" class="f-label">Reactor Netty: ~1 loop thread per core</text>
+          <rect x="35" y="114" width="90" height="34" rx="6" class="f-box t-primary"/><text x="80" y="136" class="f-mono">nio-1</text>
+          <rect x="135" y="114" width="90" height="34" rx="6" class="f-box t-primary"/><text x="180" y="136" class="f-mono">nio-2</text>
+          <rect x="235" y="114" width="90" height="34" rx="6" class="f-box t-primary"/><text x="280" y="136" class="f-mono">nio-3</text>
+          <rect x="335" y="114" width="90" height="34" rx="6" class="f-box t-primary"/><text x="380" y="136" class="f-mono">nio-4</text>
+          <rect x="40" y="164" width="380" height="34" rx="6" class="f-box"/><text x="230" y="186">1 · run your chain until it needs I/O</text>
+          <rect x="40" y="206" width="380" height="34" rx="6" class="f-box t-violet"/><text x="230" y="228">2 · register callback, back to the loop</text>
+          <rect x="40" y="248" width="380" height="34" rx="6" class="f-box t-tip"/><text x="230" y="270">3 · data arrives, chain resumes</text>
+
+          <line x1="200" y1="294" x2="200" y2="328" class="f-line f-dash" marker-end="url(#rvt-loop-a)"/>
+          <text x="190" y="316" text-anchor="end" class="f-sub">non-blocking call</text>
+          <line x1="260" y1="328" x2="260" y2="296" class="f-line f-dash" marker-end="url(#rvt-loop-a)"/>
+          <text x="270" y="316" text-anchor="start" class="f-sub">event: data ready</text>
+          <rect x="90" y="330" width="280" height="38" rx="10" class="f-box"/>
+          <text x="230" y="354" class="f-sub">DB (R2DBC) · WebClient · Kafka</text>
+
+          <text x="230" y="394" class="f-title c-danger">Block one loop thread = stall its connections</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>The Netty event loop.</b> A few threads serve thousands of connections because no thread ever waits: at each I/O step the thread goes back to the loop and picks up other work. The flip side: one blocking call (JDBC, <code>Thread.sleep</code>, <code>.block()</code>) freezes every connection on that thread.</figcaption>
+  </figure>
   <p>A handful of threads serve thousands of concurrent connections because no thread ever waits: when your chain reaches an I/O operation, the thread goes back to the loop and the chain resumes when the data arrives. That is also why one blocking call is so damaging (see <a href="#blocking-event-loop">blocking the event loop</a>).</p>
 
   <h3>Annotated controllers</h3>
@@ -380,6 +441,59 @@ static void installBlockHound() {
 <div id="virtual-threads">
   <h2>Virtual threads in Spring Boot 3.2+</h2>
   <p>A <strong>virtual thread</strong> (Java 21) is a <code>java.lang.Thread</code> scheduled by the JVM, not the OS. It is <strong>mounted</strong> on a small pool of <strong>carrier</strong> platform threads (a <code>ForkJoinPool</code> sized to the core count); when it blocks on I/O, the JVM <strong>unmounts</strong> it, keeps its stack on the heap, and runs another virtual thread on the carrier. Blocking becomes cheap, so plain imperative code scales like reactive code for I/O-bound workloads. The JVM mechanics, the API and the platform-vs-virtual comparison are on <a href="/java/java-17-25-features/#virtual-threads">Java 17-25 features: virtual threads</a>; this section covers what changes in a Spring Boot application.</p>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 450" style="--fig-max: 520px" role="img" aria-labelledby="rvt-vt-t">
+        <title id="rvt-vt-t">Platform threads map one to one onto OS threads, so a blocked Java thread blocks an OS thread. Virtual threads are many lightweight threads scheduled onto a few carrier threads: running ones are mounted on a carrier, and a blocked one is unmounted with its stack parked on the heap, freeing the carrier.</title>
+        <defs>
+          <marker id="rvt-vt-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <text x="230" y="20" class="f-label">Platform threads: 1 to 1</text>
+          <rect x="40" y="32" width="110" height="36" rx="8" class="f-box t-info"/><text x="95" y="55">Java thread</text>
+          <rect x="175" y="32" width="110" height="36" rx="8" class="f-box t-info"/><text x="230" y="55">Java thread</text>
+          <rect x="310" y="32" width="110" height="36" rx="8" class="f-box t-info"/><text x="365" y="55">Java thread</text>
+          <line x1="95" y1="68" x2="95" y2="96" class="f-line" marker-end="url(#rvt-vt-a)"/>
+          <line x1="230" y1="68" x2="230" y2="96" class="f-line" marker-end="url(#rvt-vt-a)"/>
+          <line x1="365" y1="68" x2="365" y2="96" class="f-line" marker-end="url(#rvt-vt-a)"/>
+          <rect x="40" y="98" width="110" height="36" rx="8" class="f-box"/><text x="95" y="121">OS thread</text>
+          <rect x="175" y="98" width="110" height="36" rx="8" class="f-box"/><text x="230" y="121">OS thread</text>
+          <rect x="310" y="98" width="110" height="36" rx="8" class="f-box"/><text x="365" y="121">OS thread</text>
+          <text x="230" y="158" class="f-sub c-danger">blocked Java thread = blocked OS thread (~1 MB each)</text>
+
+          <line x1="20" y1="176" x2="440" y2="176" class="f-line f-dash"/>
+
+          <text x="230" y="200" class="f-label">Virtual threads: many to few</text>
+          <rect x="20" y="212" width="420" height="34" rx="8" class="f-box"/>
+          <text x="230" y="234" class="f-sub">thousands of virtual threads ready to run</text>
+          <line x1="95" y1="246" x2="95" y2="270" class="f-line" marker-end="url(#rvt-vt-a)"/>
+          <line x1="240" y1="246" x2="240" y2="270" class="f-line" marker-end="url(#rvt-vt-a)"/>
+
+          <rect x="30" y="272" width="130" height="36" rx="8" class="f-box t-tip"/><text x="95" y="295">VT1 running</text>
+          <rect x="175" y="272" width="130" height="36" rx="8" class="f-box t-tip"/><text x="240" y="295">VT2 running</text>
+          <rect x="320" y="272" width="120" height="36" rx="8" class="f-box t-warn"/><text x="380" y="295">VT3 blocked</text>
+
+          <line x1="95" y1="308" x2="95" y2="336" class="f-line s-primary" marker-end="url(#rvt-vt-a)"/>
+          <text x="105" y="327" text-anchor="start" class="f-sub">mounted</text>
+          <line x1="240" y1="308" x2="240" y2="336" class="f-line s-primary" marker-end="url(#rvt-vt-a)"/>
+          <text x="250" y="327" text-anchor="start" class="f-sub">mounted</text>
+          <line x1="380" y1="308" x2="380" y2="336" class="f-line f-dash" marker-end="url(#rvt-vt-a)"/>
+          <text x="390" y="327" text-anchor="start" class="f-sub">unmount</text>
+
+          <rect x="30" y="338" width="130" height="54" rx="8" class="f-box t-primary"/>
+          <text x="95" y="361" class="f-title">carrier 1</text><text x="95" y="381" class="f-sub">platform thread</text>
+          <rect x="175" y="338" width="130" height="54" rx="8" class="f-box t-primary"/>
+          <text x="240" y="361" class="f-title">carrier 2</text><text x="240" y="381" class="f-sub">platform thread</text>
+          <rect x="320" y="338" width="120" height="54" rx="8" class="f-box"/>
+          <text x="380" y="361" class="f-title">heap</text><text x="380" y="381" class="f-sub">stack parked</text>
+
+          <text x="230" y="416" class="f-sub">carriers: about 1 per core (ForkJoinPool)</text>
+          <text x="230" y="438" class="f-title c-tip">Blocking frees the carrier for another VT</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Platform vs virtual threads.</b> A platform thread is an OS thread, so waiting wastes an expensive resource. A virtual thread is mounted on a carrier only while it runs; on blocking I/O the JVM unmounts it, parks its stack on the heap and runs another virtual thread on the same carrier. Pinning (Java 21 to 23, inside <code>synchronized</code>) is when a blocked virtual thread cannot unmount and holds its carrier.</figcaption>
+  </figure>
 
   <h3>Turning it on</h3>
   <pre>spring:
@@ -470,6 +584,56 @@ class ProductPageService {
 <div id="decision-guide">
   <h2>Decision guide: MVC + platform threads vs MVC + virtual threads vs WebFlux</h2>
   <p>This is the design-round answer. Choose by workload, existing libraries and team skill, not by fashion.</p>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 352" style="--fig-max: 520px" role="img" aria-labelledby="rvt-pick-t">
+        <title id="rvt-pick-t">Decision tree. CPU-heavy work: use a sized platform thread pool. Otherwise, if you need streaming, backpressure or have a fully reactive stack: WebFlux. Otherwise, on Java 21 or later: Spring MVC with virtual threads. Otherwise: Spring MVC with tuned platform thread pools.</title>
+        <defs>
+          <marker id="rvt-pick-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="20" y="10" width="230" height="56" rx="10" class="f-box"/>
+          <text x="135" y="43">1 · CPU-heavy work?</text>
+          <line x1="250" y1="38" x2="288" y2="38" class="f-line" marker-end="url(#rvt-pick-a)"/>
+          <text x="269" y="28" class="f-sub">yes</text>
+          <rect x="290" y="10" width="150" height="56" rx="10" class="f-box t-warn"/>
+          <text x="365" y="33" class="f-title">Platform pool</text>
+          <text x="365" y="53" class="f-sub">sized to cores</text>
+
+          <line x1="135" y1="66" x2="135" y2="100" class="f-line" marker-end="url(#rvt-pick-a)"/>
+          <text x="125" y="88" text-anchor="end" class="f-sub">no</text>
+
+          <rect x="20" y="102" width="230" height="56" rx="10" class="f-box"/>
+          <text x="135" y="125">2 · Streaming, backpressure</text>
+          <text x="135" y="145" class="f-sub">or fully reactive stack?</text>
+          <line x1="250" y1="130" x2="288" y2="130" class="f-line" marker-end="url(#rvt-pick-a)"/>
+          <text x="269" y="120" class="f-sub">yes</text>
+          <rect x="290" y="102" width="150" height="56" rx="10" class="f-box t-violet"/>
+          <text x="365" y="125" class="f-title">WebFlux</text>
+          <text x="365" y="145" class="f-sub">Reactor, R2DBC</text>
+
+          <line x1="135" y1="158" x2="135" y2="192" class="f-line" marker-end="url(#rvt-pick-a)"/>
+          <text x="125" y="180" text-anchor="end" class="f-sub">no</text>
+
+          <rect x="20" y="194" width="230" height="56" rx="10" class="f-box"/>
+          <text x="135" y="227">3 · On Java 21 or later?</text>
+          <line x1="250" y1="222" x2="288" y2="222" class="f-line s-tip" marker-end="url(#rvt-pick-a)"/>
+          <text x="269" y="212" class="f-sub">yes</text>
+          <rect x="290" y="194" width="150" height="56" rx="10" class="f-box t-tip"/>
+          <text x="365" y="217" class="f-title">Virtual threads</text>
+          <text x="365" y="237" class="f-sub">MVC, the default</text>
+
+          <line x1="135" y1="250" x2="135" y2="284" class="f-line" marker-end="url(#rvt-pick-a)"/>
+          <text x="125" y="272" text-anchor="end" class="f-sub">no</text>
+
+          <rect x="20" y="286" width="230" height="56" rx="10" class="f-box t-info"/>
+          <text x="135" y="309" class="f-title">MVC + platform threads</text>
+          <text x="135" y="329" class="f-sub">tune pool sizes</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Which concurrency model?</b> Ask three questions in order. Most business services with JPA end at "MVC + virtual threads"; WebFlux is for streaming, backpressure or an already non-blocking stack; neither helps CPU-bound work.</figcaption>
+  </figure>
   <table>
     <thead>
       <tr><th>Criterion</th><th>MVC + platform threads</th><th>MVC + virtual threads</th><th>WebFlux</th></tr>

@@ -34,6 +34,7 @@ export default function (eleventyConfig) {
     formats: ['webp', 'auto'],
     widths: [720, 1440, 'auto'],
     failOnError: false,
+    svgShortCircuit: true,
     htmlOptions: {
       imgAttributes: { alt: '', loading: 'lazy', decoding: 'async', sizes: '(min-width: 1024px) calc(100vw - 340px), 100vw' },
       pictureAttributes: {},

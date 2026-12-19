@@ -127,18 +127,53 @@ ServletRegistrationBean&lt;HelloServlet&gt; helloServlet() {
 
 <div id="servlet-lifecycle">
   <h2>Servlet lifecycle: init, service, destroy</h2>
-  <pre>container starts / web app deployed
-   |
-   |- load class, create ONE instance       at startup if load-on-startup &gt;= 0,
-   |                                        otherwise on the first matching request
-   |- init(ServletConfig)                   once; failure = servlet unavailable
-   |
-   |- service(req, res)  &lt;-- thread 1      once per request, CONCURRENTLY
-   |- service(req, res)  &lt;-- thread 2      HttpServlet.service() dispatches by method:
-   |- service(req, res)  &lt;-- thread N      doGet, doPost, doPut, doDelete, doHead...
-   |
-   '- destroy()                             once, at undeploy or shutdown, after
-                                            in-flight requests finish (or time out)</pre>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 438" style="--fig-max: 520px" role="img" aria-labelledby="srv-life-t">
+        <title id="srv-life-t">The container creates one servlet instance, calls init once, then calls service for every request concurrently from many worker threads, and finally calls destroy once at shutdown.</title>
+        <defs>
+          <marker id="srv-life-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="30" y="8" width="280" height="54" rx="10" class="f-box"/>
+          <text x="170" y="31" class="f-title">App deployed / first request</text>
+          <text x="170" y="51" class="f-sub">at startup if load-on-startup ≥ 0</text>
+          <line x1="170" y1="62" x2="170" y2="90" class="f-line" marker-end="url(#srv-life-a)"/>
+
+          <rect x="30" y="92" width="280" height="40" rx="8" class="f-box t-violet"/>
+          <text x="170" y="117">1 · create <tspan class="f-title">ONE</tspan> instance</text>
+          <line x1="170" y1="132" x2="170" y2="160" class="f-line" marker-end="url(#srv-life-a)"/>
+
+          <rect x="30" y="162" width="280" height="40" rx="8" class="f-box t-info"/>
+          <text x="170" y="187">2 · <tspan class="f-mono">init(ServletConfig)</tspan></text>
+          <line x1="170" y1="202" x2="170" y2="230" class="f-line" marker-end="url(#srv-life-a)"/>
+
+          <rect x="30" y="232" width="280" height="126" rx="10" class="f-box t-tip"/>
+          <text x="170" y="257">3 · <tspan class="f-mono">service(req, res)</tspan></text>
+          <rect x="46" y="272" width="76" height="32" rx="6" class="f-box"/><text x="84" y="293" class="f-sub">thread 1</text>
+          <rect x="132" y="272" width="76" height="32" rx="6" class="f-box"/><text x="170" y="293" class="f-sub">thread 2</text>
+          <rect x="218" y="272" width="76" height="32" rx="6" class="f-box"/><text x="256" y="293" class="f-sub">thread N</text>
+          <text x="170" y="332" class="f-sub">HttpServlet dispatches by method:</text>
+          <text x="170" y="350" class="f-mono">doGet, doPost, doPut …</text>
+          <line x1="170" y1="358" x2="170" y2="386" class="f-line" marker-end="url(#srv-life-a)"/>
+
+          <rect x="30" y="388" width="280" height="40" rx="8" class="f-box t-warn"/>
+          <text x="170" y="413">4 · <tspan class="f-mono">destroy()</tspan></text>
+        </g>
+        <g text-anchor="start">
+          <text x="326" y="117" class="f-title c-violet">once</text>
+          <text x="326" y="180" class="f-title c-info">once</text>
+          <text x="326" y="198" class="f-sub">fails = unavailable</text>
+          <text x="326" y="288" class="f-title c-tip">per request</text>
+          <text x="326" y="306" class="f-sub">concurrently,</text>
+          <text x="326" y="322" class="f-sub">same instance</text>
+          <text x="326" y="406" class="f-title c-warn">once</text>
+          <text x="326" y="424" class="f-sub">at shutdown</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Servlet lifecycle.</b> The container creates one instance and calls <code>init()</code> once. After that, every request calls <code>service()</code> on the <em>same</em> instance from its own worker thread, so many calls run at the same time. <code>destroy()</code> runs once at undeploy or shutdown, after in-flight requests finish (or time out). Say this in the interview: "one instance, many threads".</figcaption>
+  </figure>
   <ul>
     <li><strong>Who calls these methods:</strong> only the container. Your code overrides them.</li>
     <li><strong><code>init()</code></strong> is for one-time setup such as reading <code>ServletConfig</code> parameters. Expensive work here delays the first request if the servlet is lazily loaded.</li>
@@ -153,15 +188,58 @@ ServletRegistrationBean&lt;HelloServlet&gt; helloServlet() {
 
 <div id="manage">
   <h2>How a servlet container handles a request</h2>
-  <img src="/images/servlet.png" alt="Servlet diagram">
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 540" style="--fig-max: 520px" role="img" aria-labelledby="srv-flow-t">
+        <title id="srv-flow-t">A request goes from the client to Tomcat's connector, gets a worker thread from the pool, is mapped to a servlet, passes through the filter chain and reaches the servlet's doGet or doPost. The response travels back through the filters to the client.</title>
+        <defs>
+          <marker id="srv-flow-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <rect x="16" y="94" width="428" height="436" rx="12" class="f-group"/>
+        <g text-anchor="middle">
+          <rect x="70" y="8" width="260" height="44" rx="10" class="f-box"/>
+          <text x="200" y="35"><tspan class="f-title">1 · Client</tspan>  GET /login</text>
+          <line x1="200" y1="52" x2="200" y2="134" class="f-line s-primary" marker-end="url(#srv-flow-a)"/>
+          <text x="190" y="82" text-anchor="end" class="f-sub">HTTP request</text>
+          <text x="200" y="116" class="f-label">Tomcat (servlet container)</text>
+
+          <rect x="40" y="136" width="320" height="54" rx="8" class="f-box"/>
+          <text x="200" y="159" class="f-title">2 · Connector</text>
+          <text x="200" y="179" class="f-sub">accepts the socket, parses HTTP</text>
+          <line x1="200" y1="190" x2="200" y2="218" class="f-line" marker-end="url(#srv-flow-a)"/>
+
+          <rect x="40" y="220" width="320" height="54" rx="8" class="f-box t-info"/>
+          <text x="200" y="243" class="f-title">3 · Worker thread</text>
+          <text x="200" y="263" class="f-sub">borrowed from the pool (default max 200)</text>
+          <line x1="200" y1="274" x2="200" y2="302" class="f-line" marker-end="url(#srv-flow-a)"/>
+
+          <rect x="40" y="304" width="320" height="54" rx="8" class="f-box t-violet"/>
+          <text x="200" y="327" class="f-title">4 · Map URL</text>
+          <text x="200" y="347" class="f-sub">pick the servlet + build the filter chain</text>
+          <line x1="200" y1="358" x2="200" y2="386" class="f-line" marker-end="url(#srv-flow-a)"/>
+
+          <rect x="40" y="388" width="320" height="54" rx="8" class="f-box t-warn"/>
+          <text x="200" y="411" class="f-title">5 · Filter chain</text>
+          <text x="200" y="431" class="f-sub">Filter A → Filter B (before part)</text>
+          <line x1="200" y1="442" x2="200" y2="470" class="f-line" marker-end="url(#srv-flow-a)"/>
+
+          <rect x="40" y="472" width="320" height="44" rx="8" class="f-box t-tip"/>
+          <text x="200" y="499"><tspan class="f-title">6 · Servlet</tspan>  <tspan class="f-mono">doGet() / doPost()</tspan></text>
+        </g>
+        <path d="M360,494 H404 V30 H332" class="f-line" marker-end="url(#srv-flow-a)"/>
+        <text x="0" y="0" transform="translate(426 262) rotate(-90)" text-anchor="middle" class="f-sub">7 · response back through the filters</text>
+      </svg>
+    </div>
+    <figcaption><b>How Tomcat handles one request.</b> The connector parses the request, a pooled worker thread carries it through the filter chain to the servlet, and the response goes back the same way. The same thread does all of this, so it is busy until the response is written.</figcaption>
+  </figure>
   <ol>
-    <li>The client sends a request, for example <code>GET http://example.com/login</code>.</li>
-    <li>The container's connector accepts the connection and parses the HTTP request.</li>
-    <li>It takes a <strong>worker thread from its pool</strong> (it does not create a new thread per request).</li>
-    <li>It maps the URL to a servlet and builds the filter chain for that URL.</li>
-    <li>Filters run in order, then the servlet's <code>service()</code> delegates to <code>doGet()</code> or <code>doPost()</code>.</li>
-    <li>The servlet writes the response; filters can act on the way back.</li>
-    <li>The response is sent, and the thread returns to the pool. The connection may stay open for keep-alive.</li>
+    <li><strong>Client</strong> sends a request, for example <code>GET http://example.com/login</code>.</li>
+    <li><strong>Connector</strong> accepts the connection and parses the HTTP request.</li>
+    <li><strong>Worker thread:</strong> the container takes one <strong>from its pool</strong> (it does not create a new thread per request).</li>
+    <li><strong>Mapping:</strong> it maps the URL to a servlet and builds the filter chain for that URL.</li>
+    <li><strong>Filters</strong> run in order.</li>
+    <li><strong>Servlet:</strong> <code>service()</code> delegates to <code>doGet()</code> or <code>doPost()</code>, which writes the response.</li>
+    <li><strong>Way back:</strong> filters can act on the response (code after <code>chain.doFilter()</code>). The response is sent and the thread returns to the pool. The connection may stay open for keep-alive.</li>
   </ol>
 </div>
 
@@ -331,7 +409,55 @@ class CheckoutController {
 
 <div id="servlet-spring">
   <h2>How Spring MVC builds on servlets</h2>
-  <img src="/images/servlet-spring.png" alt="Servlet spring diagram">
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 514" style="--fig-max: 520px" role="img" aria-labelledby="srv-spring-t">
+        <title id="srv-spring-t">Inside one Spring Boot JVM, embedded Tomcat passes every request through the filter chain to a single DispatcherServlet, which uses HandlerMapping to pick one of many controller beans.</title>
+        <defs>
+          <marker id="srv-spring-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <rect x="10" y="70" width="440" height="434" rx="14" class="f-group"/>
+        <rect x="26" y="104" width="408" height="256" rx="12" class="f-group"/>
+        <rect x="26" y="376" width="408" height="114" rx="12" class="f-group"/>
+        <g text-anchor="middle">
+          <rect x="130" y="8" width="200" height="40" rx="10" class="f-box"/>
+          <text x="230" y="33" class="f-title">Client</text>
+          <line x1="230" y1="48" x2="230" y2="134" class="f-line s-primary" marker-end="url(#srv-spring-a)"/>
+
+          <text x="230" y="92" class="f-label">Spring Boot app (one JVM)</text>
+          <text x="230" y="124" class="f-label">Embedded Tomcat</text>
+
+          <rect x="46" y="136" width="368" height="40" rx="8" class="f-box"/>
+          <text x="230" y="161">Connector + worker thread</text>
+          <line x1="230" y1="176" x2="230" y2="204" class="f-line" marker-end="url(#srv-spring-a)"/>
+
+          <rect x="46" y="206" width="368" height="54" rx="8" class="f-box t-warn"/>
+          <text x="230" y="229" class="f-title">Filter chain</text>
+          <text x="230" y="249" class="f-sub">Spring Security, CORS, logging …</text>
+          <line x1="230" y1="260" x2="230" y2="288" class="f-line" marker-end="url(#srv-spring-a)"/>
+
+          <rect x="46" y="290" width="368" height="54" rx="8" class="f-box t-primary"/>
+          <text x="230" y="313" class="f-title">DispatcherServlet</text>
+          <text x="230" y="333" class="f-sub">the only servlet, mapped to "/"</text>
+
+          <path d="M230,344 V372 M98,372 H362 M98,372 V408 M230,372 V408 M362,372 V408" class="f-line"/>
+          <line x1="98" y1="408" x2="98" y2="420" class="f-line" marker-end="url(#srv-spring-a)"/>
+          <line x1="230" y1="408" x2="230" y2="420" class="f-line" marker-end="url(#srv-spring-a)"/>
+          <line x1="362" y1="408" x2="362" y2="420" class="f-line" marker-end="url(#srv-spring-a)"/>
+          <text x="240" y="364" text-anchor="start" class="f-sub">HandlerMapping picks one</text>
+          <text x="112" y="400" text-anchor="start" class="f-label">Your beans</text>
+
+          <rect x="36" y="422" width="124" height="54" rx="8" class="f-box t-tip"/>
+          <text x="98" y="445" class="f-title">Orders</text><text x="98" y="465" class="f-sub">@RestController</text>
+          <rect x="168" y="422" width="124" height="54" rx="8" class="f-box t-tip"/>
+          <text x="230" y="445" class="f-title">Users</text><text x="230" y="465" class="f-sub">@RestController</text>
+          <rect x="300" y="422" width="124" height="54" rx="8" class="f-box t-tip"/>
+          <text x="362" y="445" class="f-title">Products</text><text x="362" y="465" class="f-sub">@RestController</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>How Spring plugs into the servlet world.</b> Tomcat runs <em>inside</em> the Spring Boot app. Every request passes the filters and reaches one servlet, the <code>DispatcherServlet</code>. It looks up the right controller method and calls it. Interview line: "Spring MVC is one front-controller servlet; my controllers are plain beans, not servlets."</figcaption>
+  </figure>
   <ul>
     <li><strong>Spring MVC is built on the Servlet API:</strong> it is a servlet (plus filters), running in a servlet container.</li>
     <li><strong>The <code>DispatcherServlet</code> is a front controller:</strong> a single servlet mapped to <code>/</code> receives every request and delegates to handler mappings, handler adapters, message converters and exception resolvers. See <a href="/spring-boot/spring-mvc-internals/#front-controller">front controller</a>.</li>

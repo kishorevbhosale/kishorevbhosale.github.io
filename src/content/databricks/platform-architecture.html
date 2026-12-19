@@ -31,6 +31,11 @@ nav: "Platform Architecture"
     <strong>data warehouse</strong> (Teradata, Redshift, Snowflake) for BI. That meant two copies of data,
     two security models, stale warehouse data, and expensive ETL just to move bytes between systems.
   </p>
+  <figure class="diagram">
+    <img src="/images/databricks/plat-two-tier-vs-lakehouse.svg" alt="Two-tier architecture with a data lake plus a copied warehouse, compared with a lakehouse holding one copy of data in open Delta tables for all workloads">
+    <figcaption><strong>One copy, one set of rules.</strong> The old way copies data from the lake into a warehouse. The lakehouse keeps one copy in open Delta tables that BI, ETL, streaming and ML all use.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> A data lake is a cheap, messy storeroom and a warehouse is an expensive, tidy shop. The lakehouse puts shop-quality shelves (Delta Lake and Unity Catalog) inside the cheap storeroom, so you never move goods between the two.</p>
   <table>
     <thead>
       <tr><th>Aspect</th><th>Data warehouse</th><th>Data lake</th><th>Lakehouse</th></tr>
@@ -51,6 +56,10 @@ nav: "Platform Architecture"
     <li><strong>Unity Catalog:</strong> one governance layer for tables, views, volumes, functions, models and AI assets, with lineage and auditing. See <a href="/databricks/unity-catalog/">Unity Catalog</a>.</li>
     <li><strong>Engines:</strong> Spark + Photon for ETL, Databricks SQL warehouses for BI, Structured Streaming for real time, MLflow and Mosaic AI for ML and agents.</li>
   </ul>
+  <figure class="diagram">
+    <img src="/images/databricks/plat-lakehouse-stack.svg" alt="Lakehouse layers from bottom to top: cloud object storage, Delta Lake, Unity Catalog, compute engines, and workloads">
+    <figcaption><strong>Read it bottom-up.</strong> Files in your storage, Delta adds transactions, Unity Catalog adds security, engines do the work, and every workload sits on top of the same tables.</figcaption>
+  </figure>
   <div class="tip-box"><b>Interview tip:</b> When asked "why Databricks over a warehouse?", do not say "it's faster". Say: one copy of data in an open format, one governance model, and every workload (SQL, streaming, ML, GenAI) on the same tables without exporting data. Then mention the trade-off: you must own file layout and table maintenance, although predictive optimization and liquid clustering now automate much of it.</div>
 </div>
 
@@ -58,21 +67,11 @@ nav: "Platform Architecture"
 
 <div id="control-compute-plane">
   <h2>Control plane vs compute plane</h2>
-  <pre><code class="language-text">                    ┌──────────────── Databricks account (control plane) ────────────────┐
-  Users / BI tools  │  Web UI · Notebooks · REST API · Jobs scheduler · Cluster manager    │
-  ───────────────▶  │  Unity Catalog metastore service · Query history · Secrets · Audit   │
-                    └───────────────┬──────────────────────────────────┬─────────────────┘
-                                    │ launch / control                  │ launch / control
-                ┌───────────────────▼───────────────┐   ┌───────────────▼────────────────────┐
-                │ Classic compute plane             │   │ Serverless compute plane            │
-                │ (YOUR cloud account / VNet / VPC) │   │ (Databricks' cloud account,         │
-                │ Driver + worker VMs               │   │  isolated per workspace)            │
-                └───────────────────┬───────────────┘   └───────────────┬────────────────────┘
-                                    │ read/write (IAM role, managed identity)
-                          ┌─────────▼──────────────────────────────────▼─────────┐
-                          │  YOUR cloud object storage: S3 / ADLS Gen2 / GCS      │
-                          │  Delta tables · volumes · checkpoints                 │
-                          └───────────────────────────────────────────────────────┘</code></pre>
+  <figure class="diagram">
+    <img src="/images/databricks/plat-planes.svg" alt="Users connect to the Databricks control plane, which launches classic compute in your cloud account or serverless compute in Databricks’ account; both read and write data in your own cloud storage">
+    <figcaption><strong>The brain and the muscle are separate.</strong> The control plane (managed by Databricks) holds the UI, jobs and metadata. The compute plane does the processing. Your table data always stays in your own storage.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> The control plane is the office where plans are made; the compute plane is the factory where the work happens. The office never touches your raw material, which stays in your own warehouse (cloud storage).</p>
   <ul>
     <li><strong>Control plane:</strong> hosted by Databricks. Stores notebooks, job definitions, cluster configs, Unity Catalog metadata, query history and audit logs. It does not process your table data.</li>
     <li><strong>Classic compute plane:</strong> VMs launched in your cloud subscription, optionally in a customer-managed VNet/VPC with <strong>secure cluster connectivity</strong> (no public IPs; clusters open an outbound relay tunnel to the control plane) and <strong>Private Link</strong>.</li>
@@ -109,6 +108,10 @@ nav: "Platform Architecture"
       <tr><td>Workspace</td><td>Notebooks, Git folders, jobs, clusters, SQL warehouses, dashboards, secrets scopes</td><td>Workspace admin</td></tr>
     </tbody>
   </table>
+  <figure class="diagram">
+    <img src="/images/databricks/plat-account-hierarchy.svg" alt="One account contains one metastore per region; dev, staging and prod workspaces share it, and each workspace is bound to its own catalog">
+    <figcaption><strong>One account, one metastore per region, many workspaces.</strong> Workspace–catalog binding stops dev compute from touching prod data even though they share a metastore.</figcaption>
+  </figure>
   <p>Typical enterprise layout:</p>
   <ul>
     <li>Separate workspaces per environment (<code>dev</code>, <code>staging</code>, <code>prod</code>) or per business unit, all attached to the same regional metastore.</li>
@@ -135,6 +138,10 @@ nav: "Platform Architecture"
       <tr><td>Model Serving / Vector Search endpoints</td><td>Real-time inference, agents, RAG</td><td>Managed, scale-to-zero option</td><td>See <a href="/databricks/agentic-ai/">Agentic AI</a></td></tr>
     </tbody>
   </table>
+  <figure class="diagram">
+    <img src="/images/databricks/plat-compute-choice.svg" alt="Decision chart mapping workloads to compute: notebooks, scheduled jobs, BI and SQL, real-time models, and special needs like RDDs or GPUs">
+    <figcaption><strong>Pick compute by workload.</strong> Default to serverless; use classic clusters only when you need custom runtimes, GPUs, RDDs or special networking.</figcaption>
+  </figure>
 
   <h3>Cluster anatomy</h3>
   <ul>

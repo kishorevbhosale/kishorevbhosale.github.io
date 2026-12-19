@@ -38,13 +38,47 @@ nav: "Debugging Playbook"
     <li><strong>Mitigate first</strong> (rollback, scale out, disable the feature flag, open a circuit breaker), then find the root cause.</li>
     <li><strong>Fix and prevent:</strong> a test that reproduces it, an alert that would have caught it earlier, a runbook entry, a <a href="#postmortem">postmortem</a>.</li>
   </ol>
-  <pre>Where can a Spring Boot request break?
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 588" style="--fig-max: 520px" role="img" aria-labelledby="dbg-layers-t">
+        <title id="dbg-layers-t">Layers where a Spring Boot app can break, each with a first check: startup and config; the request path through web, service, data and downstream calls; and the JVM and container underneath everything.</title>
+        <g text-anchor="start">
+          <rect x="28" y="8" width="404" height="52" rx="8" class="f-box t-warn"/>
+          <text x="44" y="30" class="f-title">1 · Startup and config</text>
+          <text x="44" y="50" class="f-sub">FAILED TO START block, /actuator/conditions, env</text>
 
-  startup / container   -&gt; config / profiles  -&gt; web: filters, security, MVC
-          |                                              |
-  JVM: heap, GC, threads &lt;- downstream HTTP / messaging &lt;- service layer: proxies, tx
-          |                                              |
-  container limits / K8s / cloud network  &lt;---------  data: pool, SQL, locks</pre>
+          <rect x="12" y="76" width="436" height="278" rx="12" class="f-group"/>
+          <text x="28" y="98" class="f-label">Request path, top to bottom</text>
+          <rect x="28" y="110" width="404" height="52" rx="8" class="f-box t-tip"/>
+          <text x="44" y="132" class="f-title">2 · Web: filters, security, MVC</text>
+          <text x="44" y="152" class="f-sub">/actuator/mappings, security TRACE log</text>
+          <rect x="28" y="170" width="404" height="52" rx="8" class="f-box t-tip"/>
+          <text x="44" y="192" class="f-title">3 · Service: proxies, transactions</text>
+          <text x="44" y="212" class="f-sub">bean getClass(), transaction TRACE log</text>
+          <rect x="28" y="230" width="404" height="52" rx="8" class="f-box t-tip"/>
+          <text x="44" y="252" class="f-title">4 · Data: pool, SQL, locks</text>
+          <text x="44" y="272" class="f-sub">Hikari pending, SQL log, EXPLAIN ANALYZE</text>
+          <rect x="28" y="290" width="404" height="52" rx="8" class="f-box t-info"/>
+          <text x="44" y="312" class="f-title">5 · Downstream HTTP, messaging</text>
+          <text x="44" y="332" class="f-sub">slowest span in the trace, client timeouts</text>
+
+          <rect x="12" y="370" width="436" height="158" rx="12" class="f-group"/>
+          <text x="28" y="392" class="f-label">Runtime under everything</text>
+          <rect x="28" y="404" width="404" height="52" rx="8" class="f-box t-violet"/>
+          <text x="44" y="426" class="f-title">6 · JVM: heap, GC, threads</text>
+          <text x="44" y="446" class="f-sub">thread dump, heap dump, jvm.gc.pause</text>
+          <rect x="28" y="464" width="404" height="52" rx="8" class="f-box t-violet"/>
+          <text x="44" y="486" class="f-title">7 · Container, K8s, network</text>
+          <text x="44" y="506" class="f-sub">exit code 137, CPU throttling, DNS, TLS</text>
+        </g>
+        <g text-anchor="middle">
+          <text x="230" y="556" class="f-sub">Eliminate: all instances or one? All endpoints</text>
+          <text x="230" y="576" class="f-sub">or one? All downstreams or one?</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Where can a Spring Boot request break?</b> Walk the layers top to bottom and rule them out one by one, using the first check shown in each box. Say this in the interview: "I first locate the layer, then I go deep", because guessing at the bug before you know the layer wastes the incident.</figcaption>
+  </figure>
 
   <h3>Tool belt</h3>
   <table>
@@ -201,6 +235,54 @@ spring.datasource.hikari.leak-detection-threshold=20000  # logs the stack of a c
 
 <div id="performance-jvm">
   <h2>Performance and JVM issues</h2>
+  <p>Start every "slow endpoint" investigation with one question: is the CPU busy or idle?</p>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 512" style="--fig-max: 520px" role="img" aria-labelledby="dbg-slow-t">
+        <title id="dbg-slow-t">Decision flow for a slow endpoint. First check CPU. If CPU is high, profile it: hot GC threads mean a memory problem, otherwise a hot code path. If CPU is low, take three thread dumps and find the shared frame: getConnection means the Hikari pool is exhausted, a socket read means a slow downstream or SQL, and BLOCKED means lock contention.</title>
+        <defs>
+          <marker id="dbg-slow-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="110" y="8" width="240" height="56" rx="10" class="f-box t-danger"/>
+          <text x="230" y="32" class="f-title">Slow endpoint</text><text x="230" y="52" class="f-sub">p99 up, timeouts</text>
+          <line x1="230" y1="64" x2="230" y2="94" class="f-line" marker-end="url(#dbg-slow-a)"/>
+          <rect x="110" y="96" width="240" height="56" rx="10" class="f-box t-primary"/>
+          <text x="230" y="120" class="f-title">1 · Check CPU</text><text x="230" y="140" class="f-sub">app, DB, container throttling</text>
+
+          <line x1="114" y1="152" x2="114" y2="206" class="f-line" marker-end="url(#dbg-slow-a)"/>
+          <text x="122" y="184" text-anchor="start" class="f-sub">high</text>
+          <line x1="346" y1="152" x2="346" y2="206" class="f-line" marker-end="url(#dbg-slow-a)"/>
+          <text x="354" y="184" text-anchor="start" class="f-sub">low</text>
+
+          <rect x="16" y="208" width="196" height="56" rx="10" class="f-box"/>
+          <text x="114" y="232" class="f-title">2 · Profile CPU</text><text x="114" y="252" class="f-sub">top -H, asprof -e cpu</text>
+          <line x1="114" y1="264" x2="114" y2="290" class="f-line" marker-end="url(#dbg-slow-a)"/>
+          <rect x="16" y="292" width="196" height="152" rx="12" class="f-group"/>
+          <text x="114" y="314" class="f-label">Widest frames</text>
+          <rect x="26" y="324" width="176" height="52" rx="8" class="f-box t-warn"/>
+          <text x="114" y="346" class="f-title">GC threads</text><text x="114" y="366" class="f-sub">memory issue, not CPU</text>
+          <rect x="26" y="384" width="176" height="52" rx="8" class="f-box t-danger"/>
+          <text x="114" y="406" class="f-title">Hot code path</text><text x="114" y="426" class="f-sub">regex, loops, JSON</text>
+          <text x="114" y="472" class="f-sub">Grows over hours?</text>
+          <text x="114" y="492" class="f-sub">Look for a leak.</text>
+
+          <rect x="248" y="208" width="196" height="56" rx="10" class="f-box"/>
+          <text x="346" y="232" class="f-title">2 · Thread dumps</text><text x="346" y="252" class="f-sub">3 dumps, 7 s apart</text>
+          <line x1="346" y1="264" x2="346" y2="290" class="f-line" marker-end="url(#dbg-slow-a)"/>
+          <rect x="248" y="292" width="196" height="212" rx="12" class="f-group"/>
+          <text x="346" y="314" class="f-label">Shared frame</text>
+          <rect x="258" y="324" width="176" height="52" rx="8" class="f-box t-danger"/>
+          <text x="346" y="346" class="f-mono">getConnection</text><text x="346" y="366" class="f-sub">Hikari pool exhausted</text>
+          <rect x="258" y="384" width="176" height="52" rx="8" class="f-box t-info"/>
+          <text x="346" y="406" class="f-title">Socket read</text><text x="346" y="426" class="f-sub">slow downstream / SQL</text>
+          <rect x="258" y="444" width="176" height="52" rx="8" class="f-box t-warn"/>
+          <text x="346" y="466" class="f-mono">BLOCKED</text><text x="346" y="486" class="f-sub">lock contention</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Slow endpoint: busy or waiting?</b> High CPU means threads are working, so a profiler shows where (and hot GC threads point to memory, not code). Low CPU means threads are waiting, so thread dumps taken a few seconds apart show the frame most threads are stuck in. Interview answer for pool exhaustion: "find who holds the connections", not "make the pool bigger".</figcaption>
+  </figure>
 
   <h3>High latency, low CPU</h3>
   <ul>

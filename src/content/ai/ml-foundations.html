@@ -1,0 +1,504 @@
+---
+title: "ML Foundations for AI Engineers: Metrics, Overfitting, MLOps"
+description: "Machine learning basics for AI engineer interviews: AI vs ML vs DL, learning types, data leakage, overfitting, precision vs recall, imbalance, MLOps and drift."
+heading: "ML Foundations: The Ideas Every AI System Sits On"
+nav: "ML Foundations"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>AI contains ML, ML contains deep learning, and GenAI is deep learning that <b>creates</b> new content.</li>
+    <li>Traditional code: you write the rules. ML: you give examples and answers, and the algorithm learns the rules (the model).</li>
+    <li>Supervised learning uses labels, unsupervised has no labels, self-supervised makes labels from the data itself (this is how LLMs pretrain), and RL learns from rewards.</li>
+    <li><b>Parameters</b> are learned during training. <b>Hyperparameters</b> are chosen by you and tuned on the validation set.</li>
+    <li>Train to learn, validate to tune, test once. Split business data <b>by time</b>.</li>
+    <li><b>Leakage</b> means using information you would not have at prediction time. If results look too good, suspect leakage first.</li>
+    <li>Overfitting: low training error, high validation error. Underfitting: both errors high. Regularization fights overfitting.</li>
+    <li>Precision = "of my alerts, how many were real". Recall = "of the real cases, how many did I catch". Moving the threshold trades one for the other.</li>
+    <li>With rare positives (fraud), accuracy is useless. Use PR-AUC, plus precision and recall at your chosen threshold.</li>
+    <li>For tabular data, gradient-boosted trees (XGBoost/LightGBM) are the default. They often beat both neural nets and LLMs there.</li>
+    <li>Production ML is a loop: data, features, train, evaluate, register, deploy, monitor, retrain.</li>
+    <li>Data drift: the inputs change. Concept drift: the meaning of the inputs changes. A PSI above 0.25 is a common "investigate" signal.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="ai-ml-dl-genai">
+  <h2>AI vs ML vs deep learning vs GenAI</h2>
+  <p><b>In one line:</b> AI is the goal, ML is one way to reach it (learn from data), deep learning is a powerful kind of ML (many-layer neural networks), and GenAI is deep learning that generates new text, images or code.</p>
+  <figure class="diagram">
+    <img src="/images/ai/ml-nested.svg" alt="Four nested rounded rectangles: AI contains machine learning, which contains deep learning, which contains GenAI, each with an example from one bank">
+    <figcaption><strong>Like Russian dolls: every GenAI system is also deep learning, ML and AI.</strong> Read from the outside in. The pills on the right show one bank using all four layers: a sanctions rule, a fraud score model, a cheque-image reader and an LLM that writes the email.</figcaption>
+  </figure>
+  <h3>Rules vs learning</h3>
+  <ul>
+    <li><b>Traditional code:</b> rules + data → answers. You write the <code>if/else</code>.</li>
+    <li><b>ML training:</b> data + answers (labels) → a model. The algorithm writes the <code>if/else</code> for you.</li>
+    <li><b>ML inference:</b> new data → model → predicted answer.</li>
+  </ul>
+  <figure class="diagram">
+    <img src="/images/ai/ml-rules-vs-learning.svg" alt="Side by side: traditional code takes rules and data into a program that outputs answers; machine learning takes data and answers into training that outputs a model">
+    <figcaption><strong>ML flips the inputs and outputs.</strong> In normal code the answers come out. In ML the answers go in, and the rules (the model) come out.</figcaption>
+  </figure>
+  <p><b>Example: one bank, all four layers.</b> A hard rule blocks sanctioned countries. A gradient-boosted model scores fraud risk. A deep-learning model reads amounts from cheque images. An LLM writes the email explaining why the card was blocked.</p>
+  <table>
+    <thead><tr><th>Use rules when…</th><th>Use ML when…</th></tr></thead>
+    <tbody>
+      <tr><td>The logic is simple, stable and must be exact (tax, access control)</td><td>The patterns are fuzzy, too many to write down, or change over time (fraud, spam, ranking)</td></tr>
+      <tr><td>You need a perfect audit trail</td><td>You have labelled history and can tolerate some error</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Staff-level angle:</b> The strongest production pattern is <b>rules + model</b>. Rules enforce hard limits and always win. The model handles the grey zone. And in interviews, say "LLM" when you mean an LLM, not "AI". Precise words signal seniority.</div>
+</div>
+
+<hr>
+
+<div id="learning-types">
+  <h2>Types of learning</h2>
+  <table>
+    <thead><tr><th>Type</th><th>One-line idea</th><th>Example</th><th>Where you meet it</th></tr></thead>
+    <tbody>
+      <tr><td><b>Supervised</b></td><td>Learn input → known output from labelled examples</td><td>Predict churn (yes/no) from tenure, tickets, plan</td><td>Most business ML: fraud, churn, ETA, credit risk</td></tr>
+      <tr><td><b>Unsupervised</b></td><td>Find structure with no labels</td><td>k-means splits 5M customers into 5 segments</td><td>Segmentation, anomaly detection, visualising embeddings</td></tr>
+      <tr><td><b>Self-supervised</b></td><td>Hide part of the data and predict it. The data is its own label</td><td>"The cat sat on the ___" → "mat"</td><td>How every LLM and embedding model is pretrained</td></tr>
+      <tr><td><b>Reinforcement</b></td><td>Act, get a reward or penalty, improve the policy</td><td>A bandit picks which banner to show and learns from clicks</td><td>RLHF for LLMs, bandits for A/B testing, game agents</td></tr>
+    </tbody>
+  </table>
+  <ul class="key-points">
+    <li><b>Supervised</b> is like a unit-test suite: every input has an expected output, and training tries to pass as many tests as possible.</li>
+    <li><b>Unsupervised</b> is like running <code>GROUP BY</code> without knowing which column to group on. Humans still have to name the groups.</li>
+    <li><b>Self-supervised</b> is why GenAI scaled: the internet is a nearly unlimited supply of free labels. You will almost never pretrain a model yourself. You will use pretrained ones (see <a href="/ai/large-language-models/">Large language models</a>).</li>
+    <li><b>RL</b> needs a safe environment and a clear reward, so it is rare in normal backend products. It matters because RLHF is what makes LLMs follow instructions.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> In supervised learning, the hard part is usually <b>labels</b>, not the model. Fraud labels (chargebacks) arrive 30–90 days late. Label quality caps model quality, whatever algorithm you pick.</div>
+</div>
+
+<hr>
+
+<div id="core-terms">
+  <h2>Features, labels, model, training vs inference</h2>
+  <ul>
+    <li><b>Example (row):</b> one entity at one moment, such as one card transaction.</li>
+    <li><b>Feature:</b> an input column, such as <code>amount</code>, <code>hour</code> or <code>txn_count_last_1h</code>. Think of a feature vector as the DTO passed to a function.</li>
+    <li><b>Label:</b> the answer you want to predict, such as <code>is_fraud</code>. It is the expected return value in a test.</li>
+    <li><b>Model:</b> a function with adjustable numbers.</li>
+    <li><b>Parameters (weights):</b> numbers the model learns from data. A linear model with 10 features has 11 parameters. An LLM has billions.</li>
+    <li><b>Hyperparameters:</b> settings you pick before training (tree depth, learning rate, number of trees). They are like cache config (TTL, size), while parameters are like the cached data itself.</li>
+    <li><b>Loss:</b> one number that says how wrong the predictions are. Training pushes it down. It works like an error budget.</li>
+  </ul>
+  <figure class="diagram">
+    <img src="/images/ai/ml-train-infer.svg" alt="Training loop of labelled data, model, loss and optimizer repeating until loss is low, then saving model v12, which serves new requests and returns predictions like p(fraud) = 0.87">
+    <figcaption><strong>Training is the CI build; inference is the JAR serving traffic.</strong> The top loop runs offline and repeats until the loss is low. The saved model is then frozen and answers each request in milliseconds.</figcaption>
+  </figure>
+  <p><b>Backend analogy:</b> training is the CI build that produces a JAR. Inference is that JAR serving traffic. <b>Example:</b> a fraud model trains nightly on 50M rows in 40 minutes, then scores each card swipe in about 5 ms inside the payment API.</p>
+  <table>
+    <thead><tr><th></th><th>Training</th><th>Inference</th></tr></thead>
+    <tbody>
+      <tr><td>Optimises for</td><td>Throughput, cost per run</td><td>Latency, availability, cost per request</td></tr>
+      <tr><td>Frequency</td><td>Daily or weekly</td><td>Every request</td></tr>
+      <tr><td>Hardware</td><td>Big batch clusters, GPUs for deep learning</td><td>Often CPU for classic ML; GPUs for LLMs</td></tr>
+    </tbody>
+  </table>
+  <div class="warn-box"><b>Common mistake:</b> <b>Training-serving skew.</b> The feature <code>avg_spend_30d</code> is computed one way in Spark for training and another way in Java at serving time. Predictions degrade silently. Fix it by sharing the feature code (or using a feature store) and logging served features so you can compare them with the training data.</div>
+</div>
+
+<hr>
+
+<div id="data-splits">
+  <h2>Train / validation / test split and data leakage</h2>
+  <figure class="diagram">
+    <img src="/images/ai/ml-time-split.svg" alt="A timeline split into train (Jan to Sep), validation (Oct) and test (Nov), with dev, staging and release canary as analogies">
+    <figcaption><strong>Train on the past, test on the future.</strong> Validation and test always come after the training period, just like the model will only ever see future data in production.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Train:</b> the model learns its parameters here.</li>
+    <li><b>Validation:</b> compare models and tune hyperparameters here.</li>
+    <li><b>Test:</b> look at it once, at the end. If you tune on it, it stops being an honest estimate.</li>
+    <li><b>Stratified split:</b> keep the class ratio the same in every split. With 1% fraud you want about 1% fraud in each split, not 0.4% by bad luck.</li>
+    <li><b>Split by time</b> for anything that will run on future data. Never train on the future.</li>
+    <li><b>Cross-validation (k-fold):</b> train k times on different folds and average the scores. Use it on small data. If two models differ by less than the standard deviation across folds, pick the simpler one.</li>
+  </ul>
+  <h3>Data leakage</h3>
+  <p><b>In one line:</b> the model used information during training that it will not have at prediction time, so it looks brilliant offline and fails in production. It is like a load test that hits a warm cache that will not exist in production.</p>
+  <table>
+    <thead><tr><th>Leak type</th><th>Example</th><th>Fix</th></tr></thead>
+    <tbody>
+      <tr><td>Target leakage</td><td><code>chargeback_filed</code> used to predict fraud (it only exists after fraud)</td><td>Ask of every feature: "would I know this at the moment of prediction?"</td></tr>
+      <tr><td>Temporal leakage</td><td>"Average spend this month" for a transaction on the 3rd</td><td>Point-in-time joins; split by time</td></tr>
+      <tr><td>Contamination</td><td>Scaler fitted on all data before splitting; same customer in train and test</td><td>Fit preprocessing on train only (use pipelines); group splits by customer</td></tr>
+    </tbody>
+  </table>
+  <p><b>Example:</b> a churn model scores 99% accuracy. The feature <code>account_closed_date_is_null</code> turns out to be almost the label. After removing it, accuracy drops to 81%. That is the real number.</p>
+  <div class="tip-box"><b>Staff-level angle:</b> Make leakage hard to cause rather than relying on reviewers to catch it. Use a feature store with point-in-time correct joins, a frozen golden test set to compare versions over months, and a launch rule: "offline results that beat the current model by a surprising margin get a leakage review before shadow deploy."</div>
+</div>
+
+<hr>
+
+<div id="fit">
+  <h2>Overfitting, underfitting and bias-variance</h2>
+  <ul>
+    <li><b>Underfitting (high bias):</b> the model is too simple to see the pattern. Training and validation error are both high. It is like a service that returns the same default to everyone.</li>
+    <li><b>Overfitting (high variance):</b> the model memorised the training data, noise included. Training error is tiny and validation error is high. <b>The gap is the warning sign.</b></li>
+    <li><b>Good fit:</b> both errors are low and close together.</li>
+  </ul>
+  <figure class="diagram">
+    <img src="/images/ai/ml-bias-variance.svg" alt="Chart of error against model complexity: training error keeps falling, validation error is U-shaped, with underfit, sweet spot and overfit zones and the gap between the curves marked as the warning sign">
+    <figcaption><strong>Pick the bottom of the orange U.</strong> On the left both errors are high (underfit). On the right training error keeps falling but validation error climbs back up (overfit). The widening gap between the two curves is the warning sign.</figcaption>
+  </figure>
+  <p><b>Example (house prices, RMSE):</b> a linear model on square feet only gives train 85k and validation 87k (underfit). An unlimited-depth tree gives train 2k and validation 95k (overfit). Tuned gradient boosting gives train 28k and validation 33k (good).</p>
+  <table>
+    <thead><tr><th>Problem</th><th>Fixes</th></tr></thead>
+    <tbody>
+      <tr><td>Underfitting</td><td>Better features, a more expressive model, train longer, less regularization</td></tr>
+      <tr><td>Overfitting</td><td>More data, a simpler model, regularization, early stopping, fewer features</td></tr>
+    </tbody>
+  </table>
+  <p><b>Regularization in one line:</b> add a penalty for complexity so the model cannot lean too hard on noise. L2 shrinks all weights, L1 zeroes out useless features, dropout and early stopping do the same job for neural nets and boosting. It is like a rate limit for any single feature.</p>
+  <div class="note-box"><b>Note:</b> Averaging many models reduces variance. That is why a random forest (300 averaged trees) beats one deep tree. Boosting reduces bias by having each new tree fix the previous trees' mistakes. Very large deep-learning models can generalise well despite their size, but bias-variance is still the right mental model for interviews.</div>
+</div>
+
+<hr>
+
+<div id="classification-regression">
+  <h2>Classification vs regression</h2>
+  <table>
+    <thead><tr><th></th><th>Classification</th><th>Regression</th></tr></thead>
+    <tbody>
+      <tr><td>Output</td><td>A category (often with a probability)</td><td>A number</td></tr>
+      <tr><td>Example</td><td>Fraud or not; spam or not; cat, dog or bird</td><td>Delivery time = 37 minutes; house price</td></tr>
+      <tr><td>Typical loss</td><td>Log loss (cross-entropy): punishes confident wrong answers</td><td>MSE (punishes big misses) or MAE (robust to outliers)</td></tr>
+      <tr><td>Typical metrics</td><td>Precision, recall, F1, ROC-AUC, PR-AUC</td><td>MAE, RMSE, MAPE</td></tr>
+    </tbody>
+  </table>
+  <p><b>Production note:</b> the loss you train on is rarely the metric the business cares about. You train on log loss and report "recall at 500 alerts a day", because 500 is all the analysts can review.</p>
+</div>
+
+<hr>
+
+<div id="metrics">
+  <h2>Evaluation metrics</h2>
+  <figure class="diagram">
+    <img src="/images/ai/ml-confusion.svg" alt="Colour-coded 2 by 2 confusion matrix with TP 80, FN 20, FP 70 and TN 9,830, the precision column and recall row outlined, and the accuracy, precision, recall and F1 formulas beside it">
+    <figcaption><strong>Precision reads down the column, recall reads across the row.</strong> Precision asks "of the 150 I flagged, how many were fraud?" Recall asks "of the 100 frauds, how many did I flag?" Accuracy looks great only because 9,830 easy negatives dominate.</figcaption>
+  </figure>
+  <p><b>Backend analogy:</b> precision is how many of your pager alerts were real incidents. Recall is how many real incidents actually paged someone.</p>
+  <h3>The threshold is a business decision</h3>
+  <figure class="diagram">
+    <img src="/images/ai/ml-threshold.svg" alt="Fraud and legit transactions as dots on a 0 to 1 score axis with a threshold slider at 0.5; dots right of the slider are flagged; lowering it raises recall, raising it raises precision">
+    <figcaption><strong>The threshold is a slider, not a constant.</strong> Slide it left and you catch more fraud but also flag more good customers. Slide it right and your alerts are more often real, but more fraud slips through.</figcaption>
+  </figure>
+  <ul>
+    <li>Do not default to 0.5. Pick the threshold on validation data from <b>costs</b> (a missed fraud costs about $400, a false alarm about $5) or from <b>capacity</b> ("analysts can review 500 alerts a day").</li>
+    <li><b>High precision</b> matters when false alarms hurt: blocking good customers, auto-banning users.</li>
+    <li><b>High recall</b> matters when misses hurt: fraud, disease screening, security threats.</li>
+  </ul>
+  <h3>Threshold-free metrics</h3>
+  <ul>
+    <li><b>ROC-AUC:</b> the chance that a random positive gets a higher score than a random negative. 0.5 is random and 1.0 is perfect. Good for comparing ranking quality when classes are roughly balanced.</li>
+    <li><b>PR-AUC (average precision):</b> the area under the precision-recall curve. A random model scores about the positive rate (0.01 for 1% fraud). <b>Use it for rare positives.</b></li>
+    <li><b>Why both?</b> With 1% fraud, a model can show ROC-AUC 0.95 but PR-AUC 0.40. There are so many negatives that thousands of false alarms barely move the false positive rate. PR-AUC shows the pain.</li>
+  </ul>
+  <h3>Regression metrics</h3>
+  <ul>
+    <li><b>MAE:</b> the average absolute error, in the target's own units. Easy to explain ("off by 5 minutes on average").</li>
+    <li><b>RMSE:</b> the square root of the mean squared error. Big misses count much more. It behaves like a tail-latency metric.</li>
+    <li><b>Example:</b> delivery errors of 2, 3 and 10 minutes give MAE = 5.0 and RMSE = 6.1. When RMSE is well above MAE, there are some big misses.</li>
+  </ul>
+  <table>
+    <thead><tr><th>Situation</th><th>Primary metric</th></tr></thead>
+    <tbody>
+      <tr><td>Balanced classes, all errors cost the same</td><td>Accuracy, F1</td></tr>
+      <tr><td>Rare positives (fraud, anomalies)</td><td>PR-AUC, recall at a fixed alert budget, precision@k</td></tr>
+      <tr><td>Ranking quality, roughly balanced classes</td><td>ROC-AUC</td></tr>
+      <tr><td>False alarms are expensive</td><td>Precision at the chosen threshold</td></tr>
+      <tr><td>Misses are expensive</td><td>Recall at the chosen threshold</td></tr>
+      <tr><td>Regression, needs to be explainable</td><td>MAE</td></tr>
+      <tr><td>Regression, big misses hurt</td><td>RMSE (or a high-percentile error)</td></tr>
+      <tr><td>Search, RAG retrieval, recommendations</td><td>Recall@k, MRR, NDCG (see <a href="/ai/rag/">RAG</a>)</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Staff-level angle:</b> Turn metrics into money and customer impact. "We catch 80% of fraud and wrongly block 7 in 10,000 good customers" wins a stakeholder meeting. "F1 = 0.64" does not. Put a cost on each cell of the confusion matrix and the threshold debate becomes a business decision with an owner.</div>
+</div>
+
+<hr>
+
+<div id="class-imbalance">
+  <h2>Class imbalance</h2>
+  <p><b>In one line:</b> when one class is rare (0.1% fraud), pick metrics that focus on it, tune the threshold, and optionally reweight or resample the training data.</p>
+  <ul>
+    <li><b>Metrics first:</b> PR-AUC and precision/recall at the threshold. Never accuracy alone. A model that always says "legit" scores 99.9% accuracy and catches nothing.</li>
+    <li><b>Class weights:</b> make each positive count more in the loss (<code>class_weight="balanced"</code>, or <code>scale_pos_weight</code> in XGBoost).</li>
+    <li><b>Resampling:</b> undersample the majority class or oversample the minority (SMOTE). Apply it <b>only to training data</b>.</li>
+    <li><b>Threshold tuning:</b> usually the cheapest and biggest win.</li>
+    <li><b>Calibration:</b> resampling shifts the probabilities. Recalibrate if downstream code treats the score as a real probability.</li>
+  </ul>
+  <p><b>Example:</b> at 0.2% fraud, setting <code>scale_pos_weight</code> to about 499 (negatives ÷ positives) raised recall at a 1% false positive rate from 0.45 to 0.62.</p>
+  <div class="warn-box"><b>Common mistake:</b> Oversampling before splitting. Copies of the same fraud case end up in both train and test, and the metrics inflate. Split first, then resample the training set only.</div>
+</div>
+
+<hr>
+
+<div id="algorithms">
+  <h2>Classic algorithms in one line each</h2>
+  <p>You do not need the maths. You need to know what each one is good at and when to reach for it.</p>
+  <table>
+    <thead><tr><th>Algorithm</th><th>One-line intuition</th><th>Reach for it when</th></tr></thead>
+    <tbody>
+      <tr><td>Linear regression</td><td>A weighted sum of features, like a pricing formula</td><td>A fast, explainable baseline for numeric targets</td></tr>
+      <tr><td>Logistic regression</td><td>A weighted sum squashed into a 0–1 probability</td><td>A strong, explainable baseline for yes/no (credit, churn)</td></tr>
+      <tr><td>Decision tree</td><td>A learned <code>if/else</code> tree on feature thresholds</td><td>You need human-readable rules. Overfits on its own</td></tr>
+      <tr><td>Random forest</td><td>Hundreds of trees on random samples, votes averaged</td><td>A robust default with little tuning</td></tr>
+      <tr><td>Gradient boosting (XGBoost, LightGBM, CatBoost)</td><td>Trees added one by one, each fixing the last one's errors</td><td><b>The default for tabular data</b>: fraud, ranking, ETA, pricing</td></tr>
+      <tr><td>k-means</td><td>Puts points into k groups around moving centres</td><td>Customer segmentation with no labels</td></tr>
+      <tr><td>Neural networks</td><td>Layers that learn their own features from raw data</td><td>Images, audio, text (see <a href="/ai/neural-networks/">Neural networks</a>)</td></tr>
+    </tbody>
+  </table>
+  <div class="note-box"><b>Note:</b> Scale your features (z-score) for linear models, k-means and neural nets. Trees do not care about scale, because they split on thresholds.</div>
+  <h3>Classic ML vs LLMs</h3>
+  <ul>
+    <li><b>Tabular, high-volume, low-latency, regulated decisions</b> (fraud, credit, churn, pricing): classic ML wins. It runs in about 1 ms on a CPU, costs almost nothing, is deterministic and is explainable (feature importance, SHAP).</li>
+    <li><b>Unstructured text, documents, conversation, no labelled data:</b> LLMs win.</li>
+    <li><b>Best of both:</b> an LLM extracts structured fields from free text, and a gradient-boosted model makes the decision. Or the model decides, and an LLM explains the decision to a human.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="lifecycle">
+  <h2>The ML lifecycle and MLOps loop</h2>
+  <p><b>In one line:</b> production ML is CI/CD where the "source code" includes data, and the build goes stale even when nobody changes the code.</p>
+  <figure class="diagram">
+    <img src="/images/ai/ml-mlops-loop.svg" alt="Eight steps arranged in a circle: data, features, train, evaluate, register, deploy, monitor and retrain trigger, looping back to data">
+    <figcaption><strong>Production ML never finishes; it loops.</strong> Monitoring feeds a retrain trigger, which sends you back to fresh data. Every pass goes through the same evaluate, register and deploy gates.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Frame first:</b> "Cut fraud losses by 20% while wrongly blocking at most 1% of customers." This gives you the target, the metric and the decision.</li>
+    <li><b>Model registry:</b> Artifactory for models. Each version is stored with its data version, code commit, metrics and feature list.</li>
+    <li><b>Deploy like a service:</b> shadow (score live traffic, decisions ignored), then a 5–10% canary, then full rollout. Rollback is a config flip.</li>
+    <li><b>Batch vs real-time:</b> batch scores everyone on a schedule (cheap, simple). Real-time scores each request in 10–100 ms and needs fast feature lookups and a fallback. Many "real-time" needs are really "fresh by tomorrow".</li>
+    <li><b>Feature store:</b> one definition per feature, with an offline store (history, point-in-time joins for training) and an online store (Redis-like, millisecond reads for serving). It removes skew, but it is real infrastructure. Do not adopt one for a single model.</li>
+    <li><b>Retraining:</b> on a schedule (weekly, rolling window) or on a trigger (drift, metric drop). Always behind the same gates: the champion/challenger comparison, slice checks, then shadow.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> Most teams are at "notebooks and manual deploys". The biggest wins are rarely fancy platforms. They are reproducible training, a model registry, basic drift monitoring and a fallback path (rules or a default score) when the model service is down. Never automate retrain-and-deploy without gates: one broken data day then becomes a broken model in production. The same loop carries over to <a href="/ai/llmops/">LLMOps</a> for prompts and retrieval.</div>
+</div>
+
+<hr>
+
+<div id="drift">
+  <h2>Data drift and monitoring</h2>
+  <p><b>In one line:</b> the world changes after you train, so a model that was good at launch slowly gets worse even though nobody touched the code.</p>
+  <figure class="diagram">
+    <img src="/images/ai/ml-drift.svg" alt="Three panels: data drift as an age distribution shifting from 41 to 29, concept drift as the fraud boundary moving, and label drift as the fraud rate bar rising from 0.2% to 0.6%">
+    <figcaption><strong>Inputs change, meaning changes, or the base rate changes.</strong> Each kind of drift shows up in a different signal, so each needs its own monitor.</figcaption>
+  </figure>
+  <ul>
+    <li><b>PSI rule of thumb:</b> below 0.1 is stable, 0.1–0.25 is a moderate shift, above 0.25 is worth investigating.</li>
+    <li><b>Monitor four levels:</b> system (latency, errors), data (nulls, ranges, drift per feature), model (score distribution, delayed accuracy) and business (fraud losses, conversions).</li>
+    <li><b>Backend analogy:</b> data drift is your traffic mix changing (more mobile users). Concept drift is the same request now needing a different correct response.</li>
+  </ul>
+  <div class="warn-box"><b>Common mistake:</b> Treating every drift alert as real drift. Most of them are <b>broken pipelines</b>: an upstream column renamed, a unit changed from days to hours, a feature suddenly all null. Check data quality first, then real-world change. Data contracts with upstream teams prevent most of these.</div>
+</div>
+
+<hr>
+
+<div id="hands-on">
+  <h2>Hands-on: a tiny but honest classifier</h2>
+  <p>This trains a baseline with a stratified split, a leak-free pipeline, PR-AUC, and a comparison of two thresholds. The full lab, which also serves the model with FastAPI, is on <a href="/ai/hands-on-labs/">Hands-on labs</a>.</p>
+  <pre><code class="language-python">from sklearn.datasets import load_breast_cancer
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import average_precision_score, precision_score, recall_score
+
+X, y = load_breast_cancer(return_X_y=True)
+y = 1 - y                                   # 1 = malignant: the class we must catch
+
+X_tr, X_te, y_tr, y_te = train_test_split(
+    X, y, test_size=0.2, stratify=y, random_state=42)
+
+model = Pipeline([                          # scaler is fitted on train only: no leakage
+    ("scale", StandardScaler()),
+    ("clf", LogisticRegression(max_iter=1000)),
+]).fit(X_tr, y_tr)
+
+proba = model.predict_proba(X_te)[:, 1]
+print("PR-AUC:", round(average_precision_score(y_te, proba), 3))
+
+for t in (0.5, 0.3):                        # lower threshold: recall up, precision down
+    pred = (proba &gt;= t).astype(int)
+    print(t, "precision", round(precision_score(y_te, pred), 3),
+             "recall", round(recall_score(y_te, pred), 3))</code></pre>
+  <div class="qa-tip"><b>Interview tip:</b> Be able to say out loud what changed between 0.5 and 0.3, and which threshold you would ship for cancer screening (the lower one: a miss is far worse than a second look).</div>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is the difference between <b>AI, ML, deep learning and GenAI</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> They are nested. AI is the goal, ML learns from data, deep learning is ML with many-layer neural nets, and GenAI is deep learning that creates content.</p>
+    <ul><li>Rule-based fraud check = AI but not ML. A gradient-boosted fraud score = ML. Cheque OCR with a CNN = deep learning. An LLM writing the customer email = GenAI.</li><li>Real companies run all four side by side.</li></ul>
+    <p><b>Follow-up:</b> "Is a rules engine AI?" Yes, in the broad sense. <b>What they look for:</b> precise vocabulary.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Explain <b>supervised vs unsupervised vs self-supervised</b> learning.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Supervised learns from labelled examples, unsupervised finds structure without labels, and self-supervised creates its own labels by hiding part of the data.</p>
+    <ul><li>Supervised: churn prediction from labelled history.</li><li>Unsupervised: k-means customer segments.</li><li>Self-supervised: predict the next word. This is how LLMs and embedding models learn from raw internet text.</li></ul>
+    <p><b>Follow-up:</b> "Where does RL fit?" Learning from rewards, as in RLHF for LLMs. <b>What they look for:</b> linking self-supervision to LLMs.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What are <b>features, labels, parameters and hyperparameters</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Features are the inputs, the label is the answer, parameters are learned by training, and hyperparameters are set by you before training.</p>
+    <ul><li>Fraud: features are <code>amount</code> and <code>txn_count_1h</code>; the label is <code>is_fraud</code>.</li><li>Random forest: the split thresholds are parameters; <code>n_estimators=300</code> is a hyperparameter, tuned on validation data.</li></ul>
+    <p><b>Follow-up:</b> "How do you tune hyperparameters?" Grid, random or Bayesian search on validation data, never on test. <b>What they look for:</b> a clean separation of the four terms.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">What is the difference between <b>training and inference</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Training learns the weights offline and is expensive. Inference uses the frozen weights to predict on each request and must be fast.</p>
+    <ul><li>Nightly training on 50M rows takes 40 minutes. Inference takes about 5 ms per card swipe.</li><li>Different SLAs: training cares about throughput, inference cares about p99 latency and cost per request.</li></ul>
+    <p><b>Follow-up:</b> "What is training-serving skew?" Features computed differently in each path. <b>What they look for:</b> the build-artifact vs running-service analogy.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Why do we need separate <b>train, validation and test</b> sets?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Train to learn, validation to make choices, test for one honest final score. Every time you make a decision based on a dataset, that dataset gets less honest.</p>
+    <ul><li>Typical sizes: 70–80% train, 10–15% validation, 10–15% test.</li><li>Stratify for classification. Split by time for business data.</li></ul>
+    <p><b>Follow-up:</b> "What if data is small?" Use k-fold cross-validation on train+validation and keep the test set aside. <b>What they look for:</b> "test is used once".</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">What are <b>overfitting and underfitting</b>, and how do you spot them?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Overfitting means the model memorised training noise (low train error, high validation error). Underfitting means it is too simple (both errors high).</p>
+    <ul><li>Spot it by plotting training vs validation error. The gap is the signal.</li><li>Overfit fixes: more data, regularization, early stopping, a simpler model. Underfit fixes: better features, a richer model.</li></ul>
+    <p><b>Follow-up:</b> "What is regularization?" A penalty on complexity (L1, L2, dropout). <b>What they look for:</b> diagnosing from the two curves.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">What is the difference between <b>classification and regression</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Classification predicts a category, and regression predicts a number.</p>
+    <ul><li>Classification: fraud yes/no, scored with precision, recall and PR-AUC.</li><li>Regression: delivery time in minutes, scored with MAE and RMSE.</li><li>Many classifiers output a probability, and a threshold turns it into a decision.</li></ul>
+    <p><b>Follow-up:</b> "Is predicting a star rating (1–5) classification or regression?" Either. Pick based on whether the gap between classes matters. <b>What they look for:</b> correct metric pairing.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">Explain <b>precision, recall and F1</b> with an example.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Precision is the share of flagged cases that were real, recall is the share of real cases that were flagged, and F1 is their harmonic mean.</p>
+    <ul><li>The model flags 150 transactions, 80 are fraud, and there are 100 frauds in total. Precision = 80/150 = 53%, recall = 80/100 = 80%, F1 is about 0.64.</li><li>Raising the threshold usually means precision goes up and recall goes down.</li></ul>
+    <p><b>Follow-up:</b> "Which matters more for cancer screening?" Recall. <b>What they look for:</b> correct formulas plus a business reason.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text"><b>ROC-AUC vs PR-AUC</b>: when do you use each?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> ROC-AUC measures ranking quality overall. PR-AUC focuses on the positive class and is the honest metric when positives are rare.</p>
+    <ul><li>ROC-AUC is the chance that a random positive outranks a random negative (0.5 = random).</li><li>With 1% fraud: ROC-AUC 0.95 but PR-AUC 0.40, because the huge number of negatives hides the false alarms.</li><li>Both are threshold-free. You still choose a threshold to deploy.</li></ul>
+    <p><b>Follow-up:</b> "What does a random model score on PR-AUC?" About the positive rate. <b>What they look for:</b> understanding why ROC looks optimistic under imbalance.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text"><b>MAE vs RMSE</b>: which would you report for delivery-time predictions?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> MAE for a clear "average minutes off". RMSE when big misses are especially bad. Usually report both, plus the share of orders late by more than 10 minutes.</p>
+    <ul><li>Errors of 2, 3 and 10 minutes give MAE 5.0 and RMSE 6.1. The gap shows a big miss.</li><li>RMSE behaves like tail latency.</li></ul>
+    <p><b>Follow-up:</b> "Underestimating annoys customers more. What do you do?" Train with a quantile loss (predict the 80th percentile) or add a buffer. <b>What they look for:</b> connecting the metric to user pain.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">What is <b>data leakage</b>? Give two examples.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Training on information that will not exist at prediction time, so the offline metrics lie.</p>
+    <ul><li>Target leakage: <code>chargeback_filed</code> used to predict fraud.</li><li>Temporal leakage: a monthly average used for a transaction on the 3rd, or a random split on time-series data.</li><li>Contamination: fitting the scaler on all data before splitting.</li></ul>
+    <p><b>Follow-up:</b> "How do you prevent it systematically?" Point-in-time joins, pipelines, time-based splits, and a review of surprising wins. <b>What they look for:</b> "too good to be true means leakage first".</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text">How do you handle a <b>heavily imbalanced</b> dataset?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Use the right metrics, tune the threshold, and optionally reweight or resample the training data only.</p>
+    <ul><li>Metrics: PR-AUC, recall at a fixed alert budget.</li><li>Class weights or <code>scale_pos_weight</code> (about negatives ÷ positives).</li><li>SMOTE or undersampling on train only, then recalibrate probabilities.</li></ul>
+    <p><b>Follow-up:</b> "Why recalibrate?" Resampling shifts predicted probabilities away from real-world rates. <b>What they look for:</b> threshold tuning before fancy resampling.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">13</span><span class="qa-q-text">Why is <b>gradient boosting</b> the default for tabular data?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> It builds trees one after another, each fixing the previous errors, which captures non-linear patterns and feature interactions with little preprocessing.</p>
+    <ul><li>Handles mixed feature types, missing values and unscaled data.</li><li>Inference takes about 1 ms on a CPU. It gives feature importance and SHAP explanations.</li><li>Neural nets rarely beat it on tables of a few hundred features.</li></ul>
+    <p><b>Follow-up:</b> "Random forest vs boosting?" A forest averages independent trees (cuts variance). Boosting chains trees (cuts bias) and needs early stopping. <b>What they look for:</b> practical defaults.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">14</span><span class="qa-q-text">Explain the <b>bias-variance trade-off</b> in simple terms.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Bias is error from a model that is too simple, variance is error from a model too sensitive to the training sample, and reducing one often raises the other.</p>
+    <ul><li>Bias: a clock that is always 5 minutes slow. Variance: a clock that is right on average but jumps around.</li><li>A deep tree trained on five samples gives five very different trees (high variance). A random forest averages them out.</li></ul>
+    <p><b>Follow-up:</b> "How does this apply to huge neural nets?" With enough data, big models can generalise well, but you still watch the validation gap. <b>What they look for:</b> the intuition, not the formula.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">15</span><span class="qa-q-text">What is the difference between <b>data drift and concept drift</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> In data drift the inputs change. In concept drift the relationship between inputs and the right answer changes.</p>
+    <ul><li>Data drift: a campaign brings younger users. Detect it with PSI or KS per feature.</li><li>Concept drift: fraudsters change tactics. Detect it with real accuracy once labels arrive, or with analyst override rates.</li><li>PSI above 0.25 means investigate.</li></ul>
+    <p><b>Follow-up:</b> "Does data drift always hurt?" No. If the model handles the new range well, monitor and do not retrain blindly. <b>What they look for:</b> detection methods for each.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">16</span><span class="qa-q-text">Your <b>fraud model has 99% accuracy</b>, but the business says it is useless. Why?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> With about 1% fraud, a model that says "legit" for everything scores 99%. Accuracy hides the fact that it may catch almost no fraud.</p>
+    <ul><li>Look at the confusion matrix: recall could be close to 0.</li><li>Switch to PR-AUC, and recall at a fixed alert budget (for example 500 reviews a day).</li><li>Retrain with class weights and set the threshold from costs ($400 per missed fraud vs $5 per false alarm).</li></ul>
+    <p><b>Follow-up:</b> "What would you show the business instead?" "We catch X% of fraud dollars at Y false blocks per 10,000 customers." <b>What they look for:</b> imbalance awareness plus business translation.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">17</span><span class="qa-q-text">Offline PR-AUC was 0.92, but production catches <b>far less fraud</b>. How do you debug it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Work through the suspects in order: leakage, training-serving skew, feature freshness, threshold, then drift.</p>
+    <ul><li><b>Leakage:</b> any feature known only after the transaction? A random split instead of a time split?</li><li><b>Skew:</b> log served features for a sample, recompute them offline and diff the two (nulls, defaults, units, window sizes).</li><li><b>Freshness:</b> streaming features lagging because of consumer lag.</li><li><b>Threshold</b> tuned on a different score distribution. <b>Drift</b> since training.</li></ul>
+    <p><b>Follow-up:</b> "How do you prevent it next time?" A feature store with point-in-time joins, served-feature logging and a shadow gate. <b>What they look for:</b> a structured order, not guessing.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">18</span><span class="qa-q-text">A churn model that worked for a year suddenly predicts <b>twice as many churners</b>. What do you do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Assume a bug before drift. Check the pipelines, then the real-world change, then the labels.</p>
+    <ul><li>Compare feature distributions with last month: a renamed column, a unit changed from days to hours, new defaults.</li><li>Business changes: a price rise, a new plan, a campaign.</li><li>When labels arrive, did churn really rise? If yes, the model may be right.</li><li>Meanwhile, cap the retention-offer budget or roll back.</li></ul>
+    <p><b>Follow-up:</b> "What is a data contract?" A versioned schema and meaning agreed between data producer and consumer, enforced in CI. <b>What they look for:</b> calm triage and backend-style prevention.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">19</span><span class="qa-q-text">Product wants an <b>LLM to score loan applications</b> from form data. What do you recommend?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Use classic ML for the decision and an LLM around it. Credit is tabular, regulated and must be explainable.</p>
+    <ul><li>A calibrated logistic regression or gradient-boosted model trained on repayment outcomes, with SHAP reason codes and fairness checks.</li><li>LLM risks here: non-determinism, hard-to-audit reasoning, no direct optimisation for repayment, cost.</li><li>LLM roles: extract fields from payslips, summarise the case for underwriters, draft the explanation from the reason codes.</li></ul>
+    <p><b>Follow-up:</b> "No labelled history?" Start with policy rules and manual decisions, collect outcomes, then train. <b>What they look for:</b> pushing back with reasons and offering a hybrid.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">20</span><span class="qa-q-text">You get a <b>suspiciously good</b> result: a new feature lifts AUC from 0.78 to 0.97. What now?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Treat it as leakage until proven otherwise.</p>
+    <ul><li>Trace the feature's source and timestamp. Was it known at prediction time?</li><li>Retrain with a strict time-based split and point-in-time joins, and see whether the lift survives.</li><li>Shadow deploy. Leaks show up as a big offline-to-online gap.</li></ul>
+    <p><b>Follow-up:</b> "What if it's real?" Document why, add a monitor for that feature, and plan a fallback if its source breaks. <b>What they look for:</b> scepticism as a habit.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">21</span><span class="qa-q-text">How would you <b>deploy a new model version</b> safely?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> The same way you release a service: registry, shadow, canary, A/B test, then full rollout with one-flip rollback.</p>
+    <ul><li>Gates: beats the champion on the golden test set, no slice regressions (country, new users), latency within budget.</li><li>Example: v42 in shadow for 7 days caught 12% more fraud at the same alert volume, with p99 at 8 ms vs 6 ms, so it was approved for a 10% canary.</li><li>Keep a fallback (rules or a default score) if the model service is down.</li></ul>
+    <p><b>Follow-up:</b> "What do you store with the model?" Feature list, preprocessing, data version, code commit. <b>What they look for:</b> treating models like services.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">22</span><span class="qa-q-text">Design the ML system for <b>delivery ETA</b> in a food app.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> A gradient-boosted regression model served in real time, with streaming features, measured by MAE and the share of orders that are very late, with a heuristic fallback.</p>
+    <ul><li>Features: distance, restaurant prep history, current kitchen queue, couriers nearby, hour, weather.</li><li>Serving: about 50 ms budget. Live features from a streaming pipeline into Redis.</li><li>Retrain daily. Labels arrive within an hour, which allows live MAE monitoring.</li><li>Fallback: <code>prep_avg + distance / avg_speed</code>.</li></ul>
+    <p><b>Follow-up:</b> "Why quantile loss?" So most promises are kept (predict the 80th percentile). <b>What they look for:</b> end-to-end thinking: target, metric, features, freshness, serving, fallback.</p>
+  </div></details>
+
+  <h3>Staff / design &amp; leadership</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">23</span><span class="qa-q-text">How do you decide whether a problem needs <b>ML at all</b>, and whether it should be <b>classic ML or an LLM</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Start with rules or SQL. Use classic ML for structured, high-volume decisions with labels. Use LLMs for unstructured text or when no labels exist.</p>
+    <ul><li>Questions to ask: can rules cover 80%? What does an error cost? Do we have labels? What are the volume and latency needs? Is explainability required?</li><li>Example: 5,000 transactions per second with a 50 ms budget means LightGBM on a few CPU pods, not an LLM.</li><li>Hybrid: an LLM extracts features from text, and a classic model decides.</li></ul>
+    <p><b>Follow-up:</b> "How do you convince a VP who wants 'GenAI'?" Show cost per 1M predictions, latency and accuracy side by side. <b>What they look for:</b> data shape, volume, latency, cost, accuracy and explainability.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">24</span><span class="qa-q-text">Your team has 1 data scientist and 4 backend engineers. Leadership wants <b>AI lead scoring in a quarter</b>. Plan it.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Frame tightly, let the backend engineers build the clean training data and batch pipeline, ship a simple model, and prove uplift with an A/B test.</p>
+    <ul><li>Weeks 1–2: define a "good lead" (paid within 90 days) and the metric (conversion in the top 20% of scored leads).</li><li>Weeks 2–6: point-in-time training table, logistic regression baseline, then LightGBM.</li><li>Weeks 6–9: a daily batch scoring job writes to the CRM, plus MLflow and a drift dashboard. No real-time serving and no feature store.</li><li>Weeks 9–12: A/B test across half the sales team and measure revenue per rep-hour.</li></ul>
+    <p><b>Follow-up:</b> "Where would an LLM help?" Summarising each lead's activity for reps. <b>What they look for:</b> pragmatic scoping and no over-engineering.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">25</span><span class="qa-q-text">A regulator asks whether your model <b>treats customer groups fairly</b>. How do you respond?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Show metrics per group, test for proxy features, agree on a fairness definition with legal, mitigate, and document everything.</p>
+    <ul><li>Per-group precision, recall, false positive rate and approval rate (as law and policy allow).</li><li>Proxies: a postcode can encode a protected attribute even if that attribute is removed.</li><li>Fairness definitions conflict (equal recall vs equal approval rate), so choose one with compliance.</li><li>Model card, lineage, production fairness dashboards, and human review of borderline cases.</li></ul>
+    <p><b>Follow-up:</b> "Is dropping the protected column enough?" No, because correlated proxies remain. <b>What they look for:</b> governance thinking.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">26</span><span class="qa-q-text">Several teams run models with <b>no shared MLOps</b>. What do you standardise first?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Reproducible training, a model registry and basic monitoring, before any big platform.</p>
+    <ul><li>Experiment tracking (params, data version, metrics) so any model can be rebuilt.</li><li>A registry with stages and one-flip rollback.</li><li>Standard monitoring: latency, null rates, PSI per feature, score distribution, delayed accuracy.</li><li>Gated retraining (champion/challenger). Add a feature store only when several models share real-time features.</li></ul>
+    <p><b>Follow-up:</b> "How do you measure success?" Time from data to deployed model, and incidents caused by model changes. <b>What they look for:</b> sequencing by value and a paved road over mandates. The same thinking applies to <a href="/ai/llmops/">LLMOps</a>.</p>
+  </div></details>
+</div>

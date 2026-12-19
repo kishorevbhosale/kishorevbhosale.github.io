@@ -1,0 +1,152 @@
+---
+title: "Kafka Cheat Sheet – CLI Commands, Configs, Defaults, 30-Second Answers"
+description: "One-page Apache Kafka cheat sheet: CLI commands, producer/consumer/topic configs with defaults, golden production settings, decision rules and 30-second interview answers for last-minute revision."
+heading: "Kafka Cheat Sheet"
+nav: "Cheat Sheet"
+---
+<div id="revision">
+  <h2>The whole of Kafka in one picture</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/kafka-big-picture.svg" alt="Producers write to topics split into partitions on brokers; consumer groups read with offsets; Connect, Streams and Schema Registry around the cluster">
+    <figcaption><strong>Producers → topics (partitions on brokers, replicated) → consumer groups.</strong> Everything else is built around this.</figcaption>
+  </figure>
+</div>
+
+<hr>
+
+<div id="cli">
+  <h2>CLI commands you actually use</h2>
+  <pre><code class="language-bash"># Topics
+kafka-topics.sh --bootstrap-server localhost:9092 --create --topic orders \
+  --partitions 12 --replication-factor 3 --config min.insync.replicas=2
+kafka-topics.sh --bootstrap-server localhost:9092 --list
+kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders
+kafka-topics.sh --bootstrap-server localhost:9092 --describe --under-replicated-partitions
+kafka-topics.sh --bootstrap-server localhost:9092 --alter --topic orders --partitions 24   # can only increase
+
+# Topic configs
+kafka-configs.sh --bootstrap-server localhost:9092 --entity-type topics --entity-name orders \
+  --alter --add-config retention.ms=259200000
+
+# Produce / consume
+kafka-console-producer.sh --bootstrap-server localhost:9092 --topic orders \
+  --property parse.key=true --property key.separator=:
+kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders --from-beginning \
+  --property print.key=true --property print.partition=true --property print.offset=true
+
+# Consumer groups: lag and offset reset
+kafka-consumer-groups.sh --bootstrap-server localhost:9092 --list
+kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group billing
+kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group billing --topic orders \
+  --reset-offsets --to-datetime 2026-12-18T09:00:00.000 --dry-run     # then --execute (group must be stopped)
+
+# KRaft quorum health
+kafka-metadata-quorum.sh --bootstrap-server localhost:9092 describe --status</code></pre>
+</div>
+
+<hr>
+
+<div id="configs">
+  <h2>Configs to know (with defaults)</h2>
+  <h3>Producer</h3>
+  <table>
+    <thead><tr><th>Config</th><th>Default</th><th>Remember</th></tr></thead>
+    <tbody>
+      <tr><td><code>acks</code></td><td>all (3.0+)</td><td>all + min.insync 2 = no loss on 1 broker failure</td></tr>
+      <tr><td><code>enable.idempotence</code></td><td>true (3.0+)</td><td>No duplicates from retries, ordering kept</td></tr>
+      <tr><td><code>linger.ms</code></td><td>5 (4.0+)</td><td>Raise to 10–50 for throughput</td></tr>
+      <tr><td><code>batch.size</code></td><td>16 KB</td><td>64–256 KB for high volume</td></tr>
+      <tr><td><code>compression.type</code></td><td>none</td><td>lz4 or zstd in production</td></tr>
+      <tr><td><code>delivery.timeout.ms</code></td><td>120000</td><td>Total time to keep retrying a send</td></tr>
+      <tr><td><code>max.in.flight.requests.per.connection</code></td><td>5</td><td>≤ 5 keeps order with idempotence</td></tr>
+    </tbody>
+  </table>
+  <h3>Consumer</h3>
+  <table>
+    <thead><tr><th>Config</th><th>Default</th><th>Remember</th></tr></thead>
+    <tbody>
+      <tr><td><code>enable.auto.commit</code></td><td>true</td><td>Set false; commit after processing</td></tr>
+      <tr><td><code>auto.offset.reset</code></td><td>latest</td><td>earliest for new groups that must see history</td></tr>
+      <tr><td><code>max.poll.records</code></td><td>500</td><td>Lower it if processing is slow</td></tr>
+      <tr><td><code>max.poll.interval.ms</code></td><td>300000</td><td>Exceeded → kicked out → rebalance</td></tr>
+      <tr><td><code>session.timeout.ms</code></td><td>45000</td><td>No heartbeat for this long → dead</td></tr>
+      <tr><td><code>isolation.level</code></td><td>read_uncommitted</td><td>read_committed with transactions</td></tr>
+      <tr><td><code>group.instance.id</code></td><td>—</td><td>Static membership: no rebalance on quick restart</td></tr>
+      <tr><td><code>group.protocol</code></td><td>classic</td><td><code>consumer</code> = new KIP-848 rebalance protocol</td></tr>
+    </tbody>
+  </table>
+  <h3>Topic / broker</h3>
+  <table>
+    <thead><tr><th>Config</th><th>Default</th><th>Remember</th></tr></thead>
+    <tbody>
+      <tr><td><code>replication.factor</code></td><td>1 (broker default)</td><td>Use 3 in production</td></tr>
+      <tr><td><code>min.insync.replicas</code></td><td>1</td><td>Use 2 with RF 3</td></tr>
+      <tr><td><code>retention.ms</code></td><td>7 days</td><td>-1 = keep forever</td></tr>
+      <tr><td><code>cleanup.policy</code></td><td>delete</td><td>compact for latest-value-per-key topics</td></tr>
+      <tr><td><code>unclean.leader.election.enable</code></td><td>false</td><td>Keep false for important data</td></tr>
+      <tr><td><code>segment.bytes</code></td><td>1 GB</td><td>Retention deletes whole segments</td></tr>
+      <tr><td><code>message.max.bytes</code></td><td>~1 MB</td><td>Big payloads → store in S3, send a reference</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="golden">
+  <h2>Golden production settings</h2>
+  <pre><code class="language-properties"># Critical data (orders, payments)
+replication.factor=3
+min.insync.replicas=2
+acks=all
+enable.idempotence=true
+unclean.leader.election.enable=false
+enable.auto.commit=false          # commit after processing, idempotent consumer
+
+# High-throughput data (clicks, logs, metrics)
+linger.ms=20
+batch.size=262144
+compression.type=zstd
+acks=1                            # only if losing a few events on broker failure is acceptable</code></pre>
+</div>
+
+<hr>
+
+<div id="decisions">
+  <h2>Decision rules</h2>
+  <table>
+    <thead><tr><th>If you need…</th><th>Use</th></tr></thead>
+    <tbody>
+      <tr><td>Order per entity</td><td>Key = entityId</td></tr>
+      <tr><td>DB change + event atomically</td><td>Outbox + Debezium</td></tr>
+      <tr><td>No duplicate side effects</td><td>Idempotent consumer (processed-ID table / upsert)</td></tr>
+      <tr><td>Read-process-write Kafka → Kafka exactly once</td><td>Transactions / Streams exactly_once_v2</td></tr>
+      <tr><td>Retries without blocking (order not important)</td><td>Retry topics + DLT</td></tr>
+      <tr><td>Retries with order</td><td>Blocking retry with backoff, then DLT</td></tr>
+      <tr><td>Latest value per key, forever</td><td>Compacted topic</td></tr>
+      <tr><td>Move data to/from a DB, S3 or a search engine</td><td>Kafka Connect</td></tr>
+      <tr><td>Simple stream transforms in a service</td><td>Kafka Streams</td></tr>
+      <tr><td>Big stateful jobs, many sources</td><td>Flink</td></tr>
+      <tr><td>Schema changes without breaking consumers</td><td>Schema Registry, BACKWARD, optional fields with defaults</td></tr>
+      <tr><td>DR across regions</td><td>MirrorMaker 2 / managed cluster linking</td></tr>
+      <tr><td>Fresh RAG index</td><td>CDC → Kafka → embedder → vector DB</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="thirty-seconds">
+  <h2>30-second answers</h2>
+  <ul class="key-points">
+    <li><b>Kafka in one line:</b> a distributed, replicated, append-only log that many consumer groups can read and replay independently.</li>
+    <li><b>Ordering:</b> per partition only; same key → same partition → ordered.</li>
+    <li><b>No data loss:</b> RF 3, min.insync 2, acks=all, idempotent producer, no unclean election, commit after processing.</li>
+    <li><b>Exactly-once:</b> idempotent producer + transactions inside Kafka; outside Kafka, at-least-once plus an idempotent consumer.</li>
+    <li><b>Rebalance storm:</b> processing exceeds max.poll.interval → tune poll size and interval, static membership, cooperative or KIP-848.</li>
+    <li><b>Lag:</b> all partitions = capacity problem; one partition = hot key or stuck message.</li>
+    <li><b>Partitions:</b> sized for peak throughput and consumer parallelism with headroom; can't be reduced; increasing remaps keys.</li>
+    <li><b>Poison pill:</b> ErrorHandlingDeserializer, non-retryable exceptions, DLT with headers, alert and replay tooling.</li>
+    <li><b>AI angle:</b> Kafka keeps AI fresh (streaming RAG, features), smooths LLM load (queue + rate limits) and records everything for evals (telemetry, replay).</li>
+  </ul>
+  <p>Practise the full question bank: <a href="/kafka/interview-questions/">Kafka interview questions</a>.</p>
+</div>

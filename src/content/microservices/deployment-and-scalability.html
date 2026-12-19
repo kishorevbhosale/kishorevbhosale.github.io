@@ -6,6 +6,19 @@ nav: "Deployment & Scalability"
 redirectFrom:
   - /design/pages/microservices/deployment_portability_scalability.html
 ---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Three problems with hundreds of services: <b>deploy</b> them cheaply, <b>move</b> them across environments, <b>scale</b> them on demand. Containers solve all three.</li>
+    <li><b>Image</b> = read-only template (app + runtime + libraries). <b>Container</b> = a running instance of an image. <b>Registry</b> = where images are stored (Docker Hub, ECR, GAR).</li>
+    <li>Containers share the host <b>kernel</b>; VMs each run a full guest OS. So containers start in seconds and use far less memory.</li>
+    <li>Isolation comes from Linux <b>namespaces</b> (what a container can see) and <b>cgroups</b> (how much CPU/memory it can use).</li>
+    <li><code>-p 8080:8080</code> = <b>host port : container port</b>.</li>
+    <li>Spring Boot can build images without a Dockerfile: <b>Buildpacks</b> (<code>mvn spring-boot:build-image</code>) or <b>Jib</b> (no Docker daemon needed).</li>
+  </ul>
+</div>
+
+<hr>
 <div>
     
     
@@ -29,6 +42,9 @@ redirectFrom:
 <hr>
 <div>    
     <h3>Solution: Docker</h3>
+    <figure class="diagram">
+      <img src="/images/microservices/docker-build-ship-run.svg" alt="Docker workflow: docker build turns a Dockerfile and app.jar into an image, docker push stores it in a registry such as Docker Hub or ECR, and docker run starts identical containers on any host">
+    </figure>
     <p><strong>Docker</strong> is an open-source platform that automates software deployment inside lightweight, portable containers. A container is a standard unit of software that packages up code and all its dependencies so that an application runs quickly and reliably from one computing environment to another.</p>
 
     <h3>Containers:</h3>
@@ -43,7 +59,7 @@ redirectFrom:
     <b>Namespaces:</b>
     <ul>
         <li><strong>Isolation Mechanism</strong>: Linux namespace allows for the creation of isolation environments within the operating system. Each container has its own set of namespaces, including process, network, mount, IPC and user namespaces. 
-            These namespaces ensure theat processes within a container are only aware of and interact with resources within their specific namespace, providing a leavel of isolation</li>
+            These namespaces ensure that processes within a container are only aware of and interact with resources within their specific namespace, providing a level of isolation</li>
         <li><strong>Resource Control</strong>: By isolating the network namespace, a container can only communicate with other containers within the same namespace or the host machine.</li>
     </ul>
     <b>Control Groups (cgroups):</b>
@@ -55,6 +71,11 @@ redirectFrom:
 <hr>
 <div>
     <h3>Virtual Machine vs Docker</h3>
+    <figure class="diagram">
+      <img src="/images/devops/k8s-container-evolution.svg" alt="Traditional deployment with apps directly on the OS, virtualized deployment with a hypervisor and a guest OS per VM, and container deployment where containers share one OS through a container runtime">
+      <figcaption>Image: <a href="https://kubernetes.io/docs/concepts/overview/" rel="noopener">kubernetes.io</a>, CC BY 4.0.</figcaption>
+    </figure>
+    <p><b>Read it left to right:</b> apps directly on a server fight over resources; VMs fix that by giving each app a full guest OS (heavy); containers give the same isolation while sharing one OS kernel (light and fast).</p>
     <b>Virtual Machines (VMs):</b>
     <ul>
         <li><strong>Full OS Emulation</strong>: VMs run a full operating system, requiring more resources, including CPU, memory, and disk.</li>
@@ -72,64 +93,92 @@ redirectFrom:
 <div>
     <h3>Generating Docker Image from Existing Microservices</h3>
     <ol>
-        <li><strong>Build the microservice</strong>: Compile and build the application as a JAR file (for Java Spring Boot) or executable (for other languages).</li>
-        <li><strong>Create a Dockerfile</strong>: A Dockerfile is a script containing instructions on how to build a Docker image.</li>
-        <pre><code class="language-dockerfile"># Sample Dockerfile
-# Use the official Java image as base
-FROM openjdk:11
+        <li><strong>Build the microservice</strong>: compile and package the application as a JAR (<code>mvn clean package</code>).</li>
+        <li><strong>Create a Dockerfile</strong>: a script of instructions describing how to build the image.
+<pre><code class="language-dockerfile"># Small JRE-only base image (openjdk images are deprecated)
+FROM eclipse-temurin:21-jre
 
-# Set the working directory inside the container
+# Working directory inside the container
 WORKDIR /app
 
-# Copy the compiled JAR file into the container
-COPY target/your-app.jar /app/
+# Copy the built jar into the image
+COPY target/accounts-0.0.1-SNAPSHOT.jar app.jar
 
-# Expose the port that the application will run on
+# Document the port the app listens on
 EXPOSE 8080
 
-# Command to run the application
-CMD ["java", "-jar", "your-app.jar"]
-</code></pre><code class="language-dockerfile">
-        <ul><li><strong>Build the Docker image</strong>: Navigate to the directory containing the Dockerfile and run the following command:
-            <pre>docker build -t your-app .</pre>
-        </li>
-    </ul></code></ol><code class="language-dockerfile">
-</code></div><code class="language-dockerfile">
+# Start the application
+ENTRYPOINT ["java", "-jar", "app.jar"]
+</code></pre></li>
+        <li><strong>Build the Docker image</strong>: from the folder containing the Dockerfile run <code>docker build -t bank/accounts:1.0 .</code></li>
+    </ol>
+</div>
 <hr>
-<div>    
+<div>
     <h2>Running Spring boot app as a Containers using Dockerfile</h2>
     <ol>
-        <li><strong>Build the application</strong>: Compile the Spring Boot application to a standalone executable JAR. Run the command <pre>mvn clean install</pre></li><br>
-        <li><strong>Create Dockerfile</strong>: Place the Dockerfile in the same directory as your JAR file.</li><br>
-        <li><strong>Build the Docker image</strong>: Run <pre>docker build -t image-name:tag .</pre> from the directory containing the Dockerfile.</li><br>
-        <li><strong>Run the Docker container</strong>: 
-            <pre>docker run -p 8080:8080 your-app</pre>
-        </li>
+        <li><strong>Build the application</strong>: <code>mvn clean package</code></li>
+        <li><strong>Build the Docker image</strong>: <code>docker build -t bank/accounts:1.0 .</code></li>
+        <li><strong>Run the container</strong>: <code>docker run -d -p 8080:8080 bank/accounts:1.0</code></li>
+        <li><strong>Check it</strong>: <code>docker ps</code>, <code>docker logs &lt;container-id&gt;</code>, then open <code>http://localhost:8080/actuator/health</code>.</li>
+        <li><strong>Share it</strong>: <code>docker push bank/accounts:1.0</code> to a registry so any environment can pull it.</li>
     </ol>
 </div>
 <hr>
 <div>
     <h3>PORT Mapping in Docker</h3>
+    <figure class="diagram">
+      <img src="/images/microservices/docker-port-mapping.svg" alt="Port mapping: browser requests to localhost:8080 go to host port 8080 and into container A on port 8080; requests to localhost:8081 go to host port 8081 and into container B, which also listens on port 8080">
+    </figure>
     <p>
-        By default, containers are connected to an isolated network within the Docker host. To access a container from your local network, you need to configure port mapping explicitly. 
-        This involves specifying the desired mapping between an external port on your local machine and a port within the container. 
-        For example, when running the application using the `docker run` command, you can use the `-p 8080:8080` option to map port 8080 on the host machine to port 8080 within the container. 
-        The first value (`8080`) represents the external port, while the second value (`8080`) indicates the port inside the container.
+        Containers run on an isolated Docker network, so your laptop cannot reach them until you <b>publish a port</b>.
+        <code>-p 8080:8080</code> means <b>host port 8080 → container port 8080</b>. The left number is on your machine, the right number is inside the container.
     </p>
+    <ul>
+        <li>Two containers can both listen on 8080 inside, but each needs a <b>different host port</b> (8080, 8081).</li>
+        <li><code>EXPOSE</code> in a Dockerfile is only documentation; <code>-p</code> actually opens the port.</li>
+        <li>On Kubernetes you don't map host ports; a <b>Service</b> routes traffic to the container port.</li>
+    </ul>
 </div>
 <hr>
 <div>
     <h3>Build docker image without Dockerfile</h3>
     <b>Buildpacks</b>
-    <p>Buildpacks are tools that automate the process of building container images directly from application source code without requiring a Dockerfile. They analyze the codebase, detect the programming language and dependencies, and create an optimized image with the necessary runtime and dependencies.</p>
-    <p>Buildpacks are part of the <strong>Cloud Native Buildpacks</strong> initiative, supported by platforms like Heroku and Cloud Foundry. They streamline containerization and are particularly useful for developers unfamiliar with writing Dockerfiles.</p>
-    <p>Add Buildpacks Dependency in Spring Boot's pom.xml</p>
-    <pre>mvn spring-boot:build-image</pre>
+    <p>Buildpacks build container images directly from source code without a Dockerfile. They detect the language and dependencies and produce an optimized, layered image with a suitable runtime.</p>
+    <p>They are part of the <strong>Cloud Native Buildpacks</strong> (CNCF) project, originally from Heroku and Cloud Foundry, and are built into the Spring Boot Maven/Gradle plugin, so no extra dependency is needed:</p>
+    <pre>mvn spring-boot:build-image -Dspring-boot.build-image.imageName=bank/accounts:1.0</pre>
     <br>
     <b>Google Jib</b>
-    <p>Google Jib is an open-source Java containerization tool designed to create optimized Docker and OCI images for Java applications directly from their build systems, such as Maven or Gradle, without needing a Docker daemon.</p>
-    <p>Jib simplifies the process by layering the application, dependencies, and runtime efficiently, leading to faster builds and smaller image sizes.</p>
-    <p>Add Google Jib Dependency in Spring Boot's pom.xml</p>
-    <pre>mvn compile jib:dockerBuild</pre>
+    <p>Jib is an open-source tool from Google that builds optimized Docker/OCI images for Java apps directly from Maven or Gradle, <b>without a Docker daemon</b> and without a Dockerfile.</p>
+    <p>It splits dependencies, resources and classes into separate layers, so rebuilding after a code change only pushes the small classes layer. Add the <code>jib-maven-plugin</code> to <code>pom.xml</code>, then:</p>
+    <pre>mvn compile jib:dockerBuild    # build into the local Docker daemon
+mvn compile jib:build          # build and push straight to a registry</pre>
+    <table>
+        <thead><tr><th></th><th>Dockerfile</th><th>Buildpacks</th><th>Jib</th></tr></thead>
+        <tbody>
+            <tr><td>Control</td><td>Full</td><td>Low (opinionated)</td><td>Medium</td></tr>
+            <tr><td>Needs Docker daemon</td><td>Yes</td><td>Yes</td><td>No</td></tr>
+            <tr><td>Best for</td><td>Any language, custom needs</td><td>Secure defaults with zero config</td><td>Fast Java builds in CI</td></tr>
+        </tbody>
+    </table>
 </div>
-</code>
+
+<hr>
+
+<h2 id="interview">Interview questions</h2>
+
+<details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">Image vs container?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> an image is a read-only, layered template; a container is a running instance of it with its own writable layer, process and network. One image can run as many containers.</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Container vs virtual machine?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> a VM virtualises hardware and runs a full guest OS (strong isolation, heavy, minutes to boot); a container virtualises the OS, sharing the host kernel with namespace and cgroup isolation (lightweight, seconds to start, weaker isolation).</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">How do you make a Spring Boot image small and fast to rebuild?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> use a JRE-only base image, multi-stage builds (build with JDK, run with JRE), and layered jars (or Jib/Buildpacks) so dependencies sit in a cached layer and only your classes change between builds. Run as a non-root user.</p>
+</div></details>
+
+<details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">What do namespaces and cgroups do?</span></summary><div class="qa-answer">
+  <p><b>One-line answer:</b> namespaces control what a container can <b>see</b> (its own processes, network, filesystem, users); cgroups control how much it can <b>use</b> (CPU, memory, I/O limits).</p>
+</div></details>

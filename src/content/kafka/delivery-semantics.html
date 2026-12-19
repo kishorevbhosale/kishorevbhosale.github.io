@@ -1,0 +1,180 @@
+---
+title: "Kafka Delivery Semantics – At-Least-Once, Exactly-Once, Outbox"
+description: "Kafka delivery guarantees explained: at-most-once, at-least-once and exactly-once, commit timing, idempotent consumers, Kafka transactions and read_committed, the transactional outbox pattern and dual writes — with Java code and interview questions."
+heading: "Delivery Semantics & Exactly-Once"
+nav: "Delivery Semantics"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>At-most-once:</b> may lose, never duplicates (commit before processing).</li>
+    <li><b>At-least-once:</b> never loses, may duplicate (commit after processing). This is <b>the practical default</b>, combined with idempotent consumers.</li>
+    <li><b>Exactly-once (EOS):</b> each record affects the result once. Kafka provides it for <b>Kafka → process → Kafka</b> flows using the idempotent producer, transactions and <code>isolation.level=read_committed</code>.</li>
+    <li>EOS does <b>not</b> cover side effects outside Kafka (emails, payments, HTTP calls, DB writes). For those you need idempotency keys.</li>
+    <li><b>Idempotent consumer:</b> store processed event IDs (unique key) in the same DB transaction as the business change.</li>
+    <li><b>Dual write</b> (DB commit + <code>kafka.send()</code>) is unsafe. Use the <b>transactional outbox</b> plus CDC.</li>
+    <li>"Effectively once" = at-least-once delivery + idempotent processing. This is what most real systems do.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="semantics">
+  <h2>The three guarantees</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/del-semantics.svg" alt="At-most-once risks loss, at-least-once risks duplicates and is the default, exactly-once works inside Kafka with transactions">
+    <figcaption><strong>Pick at-least-once plus idempotency for business events.</strong> Use Kafka EOS for Kafka-to-Kafka stream processing.</figcaption>
+  </figure>
+  <figure class="diagram">
+    <img src="/images/kafka/del-commit-timing.svg" alt="Commit before processing and crash loses the message; process then crash before commit processes it twice">
+    <figcaption><strong>The position of one line of code (the commit) decides your guarantee.</strong></figcaption>
+  </figure>
+  <p><b>In simple words:</b> At-most-once is posting a letter without tracking; it may get lost. At-least-once is a courier who retries until you sign, so you might get two copies. Exactly-once is that courier plus you checking the parcel ID and throwing away the second copy.</p>
+</div>
+
+<hr>
+
+<div id="idempotent-consumer">
+  <h2>Idempotent consumers</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/del-idempotent-consumer.svg" alt="Consumer checks if the event id was processed; if yes it skips, if no it processes and saves the event id in one transaction, then commits the offset">
+    <figcaption><strong>Duplicates become harmless</strong> when the business change and the "seen" marker commit together.</figcaption>
+  </figure>
+  <pre><code class="language-java">@Transactional
+public void handle(OrderPaidEvent e) {
+    // unique constraint on processed_events(event_id) makes this race-safe
+    int inserted = jdbc.update(
+        "INSERT INTO processed_events(event_id, processed_at) VALUES (?, now()) ON CONFLICT DO NOTHING",
+        e.eventId());
+    if (inserted == 0) return;                       // duplicate → skip
+
+    ledger.credit(e.accountId(), e.amount());        // business change, same DB transaction
+}
+// offset is committed after this method returns</code></pre>
+  <ul>
+    <li><b>Natural idempotency:</b> some operations are safe to repeat anyway: <code>SET status = 'PAID'</code>, upsert by key, or "update if version is newer".</li>
+    <li><b>Dangerous operations:</b> <code>balance = balance + 10</code>, "send email", "charge card". Guard them with an ID check or pass an <b>idempotency key</b> to the external API (Stripe, for example, supports this).</li>
+    <li>Clean up old <code>processed_events</code> rows after a window longer than your maximum replay period.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="transactions">
+  <h2>Kafka transactions (exactly-once within Kafka)</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/del-transactions.svg" alt="App initialises transactions, polls input, sends output and consumed offsets inside one transaction, and commits; commit markers make output visible to read_committed consumers">
+    <figcaption><strong>Output records and input offsets commit atomically.</strong> Either both happen or neither does, so a replay cannot double-count.</figcaption>
+  </figure>
+  <pre><code class="language-java">producerProps.put(ProducerConfig.TRANSACTIONAL_ID_CONFIG, "fraud-scorer-" + instanceId);
+producer.initTransactions();
+
+while (running) {
+    ConsumerRecords&lt;String, Txn&gt; records = consumer.poll(Duration.ofMillis(200));
+    if (records.isEmpty()) continue;
+    producer.beginTransaction();
+    try {
+        for (var r : records) producer.send(new ProducerRecord&lt;&gt;("txn-scores", r.key(), score(r.value())));
+        producer.sendOffsetsToTransaction(nextOffsets(records), consumer.groupMetadata());
+        producer.commitTransaction();
+    } catch (ProducerFencedException e) {
+        producer.close(); throw e;                  // a newer instance took over this transactional.id
+    } catch (KafkaException e) {
+        producer.abortTransaction();                // output hidden; offsets not moved → batch is retried
+        rewindToLastCommitted(consumer);
+    }
+}
+// downstream consumers: isolation.level=read_committed</code></pre>
+  <ul>
+    <li><b>transactional.id</b> identifies the producer across restarts; a new instance <b>fences</b> the old "zombie" one.</li>
+    <li><b>read_committed</b> consumers skip aborted records and wait for open transactions (this adds a little latency).</li>
+    <li>Kafka Streams does all of this with one setting: <code>processing.guarantee=exactly_once_v2</code>.</li>
+  </ul>
+  <div class="warn-box"><b>Pitfall:</b> Transactions do not make an HTTP call or a Postgres insert inside the loop exactly-once. If the transaction aborts and retries, the HTTP call happens again. Keep external side effects idempotent.</div>
+</div>
+
+<hr>
+
+<div id="outbox">
+  <h2>Transactional outbox pattern</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/del-outbox.svg" alt="Order service writes order and outbox rows in one transaction; Debezium reads the database log and publishes to Kafka; consumers are idempotent">
+    <figcaption><strong>Write the event into your own database, atomically with the data.</strong> A relay (CDC or a poller) publishes it to Kafka later.</figcaption>
+  </figure>
+  <pre><code class="language-sql">CREATE TABLE outbox (
+  id             UUID PRIMARY KEY,
+  aggregate_type TEXT NOT NULL,        -- "order" → topic routing
+  aggregate_id   TEXT NOT NULL,        -- becomes the Kafka key
+  type           TEXT NOT NULL,        -- "OrderPlaced"
+  payload        JSONB NOT NULL,
+  created_at     TIMESTAMPTZ DEFAULT now()
+);
+
+BEGIN;
+  INSERT INTO orders(id, status, total) VALUES ('991', 'PLACED', 49.90);
+  INSERT INTO outbox(id, aggregate_type, aggregate_id, type, payload)
+       VALUES (gen_random_uuid(), 'order', '991', 'OrderPlaced', '{"orderId":"991","total":49.90}');
+COMMIT;</code></pre>
+  <ul>
+    <li><b>Relay options:</b> Debezium with the Outbox Event Router SMT (reads the WAL, low latency, no polling load), or a scheduled poller (<code>SELECT … FOR UPDATE SKIP LOCKED</code>, then mark as sent).</li>
+    <li>The relay is at-least-once, so consumers must be idempotent (use the outbox <code>id</code> as the event ID).</li>
+    <li>Delete or partition old outbox rows to keep the table small.</li>
+  </ul>
+  <div class="tip-box"><b>Interview line:</b> "Whenever a service must update its DB <i>and</i> publish an event, I use the outbox. The DB transaction is the single source of truth; CDC publishes it; consumers dedupe by event ID. That gives effectively-once end to end."</div>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">Explain at-most-once, at-least-once and exactly-once.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> at-most-once may lose but never duplicates; at-least-once never loses but may duplicate; exactly-once has each record take effect once.</p>
+    <ul><li>Controlled mainly by when you commit offsets and by producer settings (acks, idempotence, transactions).</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Which one do most systems use?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> at-least-once with idempotent consumers ("effectively once"), because it is simple, fast and covers external side effects.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">How do you make a consumer <b>idempotent</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> give every event a unique ID and record processed IDs with a unique constraint in the same DB transaction as the business change.</p>
+    <ul><li>Or use naturally idempotent operations: upserts, set-to-value, version checks.</li><li>For external APIs, pass an idempotency key.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">What is the <b>dual-write problem</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> writing to two systems (DB and Kafka) without a shared transaction; a crash between them leaves them inconsistent.</p>
+    <ul><li>Fix: the transactional outbox with CDC, or make Kafka the source of truth (event sourcing / listen-to-yourself).</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">What does <code>isolation.level=read_committed</code> do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the consumer only returns records from committed transactions and skips aborted ones; the default <code>read_uncommitted</code> returns everything.</p>
+  </div></details>
+
+  <h3>Senior / Staff</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">How does Kafka achieve <b>exactly-once</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the idempotent producer (no retry duplicates) + transactions that atomically commit output records and consumer offsets + read_committed consumers.</p>
+    <ul><li>The transaction coordinator writes commit or abort markers; <code>transactional.id</code> fences zombie instances.</li><li>Scope: Kafka in, Kafka out. External effects still need idempotency.</li></ul>
+    <p><b>What they look for:</b> the scope limitation.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">A payment consumer charged a customer twice. Walk through root causes and fixes.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> at-least-once redelivery (crash or rebalance before commit, or a retry) reached a non-idempotent charge call.</p>
+    <ul><li>Causes: a rebalance during processing, a timeout then retry, a replay, or a producer sending twice at the app level.</li><li>Fix: idempotency key = event ID passed to the payment provider; a processed-events table; commit in <code>onPartitionsRevoked</code>; alert on duplicate-key hits.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">Outbox with polling vs CDC: which do you choose?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> CDC (Debezium) for low latency and no polling load at scale; polling for simplicity when the volume is small and you can't run Connect.</p>
+    <ul><li>Polling: query load, latency equal to the poll interval, must lock rows to avoid double-send across instances.</li><li>CDC: needs logical replication permissions and a Connect cluster; ordering follows the commit order.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Would you enable Kafka transactions for every service?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> no; only for Kafka-to-Kafka pipelines where double counting matters (aggregations, balances).</p>
+    <ul><li>Costs: extra latency (commit markers, read_committed waits), complexity, and producer fencing handling.</li><li>Most services: at-least-once + outbox + idempotent consumers.</li></ul>
+  </div></details>
+</div>

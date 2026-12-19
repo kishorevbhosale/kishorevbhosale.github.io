@@ -30,9 +30,35 @@ nav: "JWT, OAuth2 & OIDC"
 <div id="jwt-anatomy">
   <h2>JWT anatomy</h2>
   <p>A <strong>JSON Web Token</strong> (RFC 7519) is a compact, URL-safe set of claims. In practice almost every JWT is a <strong>JWS</strong> (JSON Web Signature, RFC 7515): readable by anyone, tamper-evident thanks to the signature. A <strong>JWE</strong> (RFC 7516) is encrypted and has five parts; it is used only when the claims themselves must stay confidential from the client.</p>
-  <pre>eyJhbGciOiJSUzI1NiIs...  .  eyJpc3MiOiJodHRwczovL...  .  kX9b3V0tQ2...
-\______ header ______/      \______ payload ______/      \__ signature __/
-   base64url(JSON)             base64url(JSON)            base64url(bytes)</pre>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 376" style="--fig-max: 520px" role="img" aria-labelledby="jwt-parts-t">
+        <title id="jwt-parts-t">A JWT is three base64url parts joined by dots: a header with the algorithm and key id, a payload with the claims, and a signature computed over header and payload with the issuer's private key.</title>
+        <text x="230" y="28" text-anchor="middle" class="f-mono"><tspan class="c-danger">eyJhbGci…</tspan> . <tspan class="c-violet">eyJpc3Mi…</tspan> . <tspan class="c-info">kX9b3V0t…</tspan></text>
+
+        <rect x="20" y="48" width="420" height="84" rx="10" class="f-box t-danger"/>
+        <text x="40" y="74" class="f-title">1 · Header</text>
+        <text x="420" y="74" text-anchor="end" class="f-sub">base64url(JSON)</text>
+        <text x="40" y="100" class="f-mono">"alg": "RS256", "typ": "at+jwt"</text>
+        <text x="40" y="120" class="f-mono">"kid": "2026-11-rsa"</text>
+
+        <rect x="20" y="148" width="420" height="84" rx="10" class="f-box t-violet"/>
+        <text x="40" y="174" class="f-title">2 · Payload (claims)</text>
+        <text x="420" y="174" text-anchor="end" class="f-sub">base64url(JSON)</text>
+        <text x="40" y="200" class="f-mono">iss  sub  aud  exp  iat  jti</text>
+        <text x="40" y="220" class="f-mono">scope  roles  tenant</text>
+
+        <rect x="20" y="248" width="420" height="84" rx="10" class="f-box t-info"/>
+        <text x="40" y="274" class="f-title">3 · Signature</text>
+        <text x="420" y="274" text-anchor="end" class="f-sub">base64url(bytes)</text>
+        <text x="40" y="300" class="f-mono">RS256(privateKey,</text>
+        <text x="40" y="320" class="f-mono">      header + "." + payload)</text>
+
+        <text x="230" y="362" text-anchor="middle" class="f-title c-warn">Encoded, not encrypted: anyone can read it</text>
+      </svg>
+    </div>
+    <figcaption><b>JWT structure.</b> <code>header.payload.signature</code>, each part base64url-encoded. The header says <em>how</em> it was signed and with <em>which</em> key (<code>kid</code>); the payload carries the claims; the signature proves nobody changed the first two parts. Say this in the interview: "a JWT is signed, not secret".</figcaption>
+  </figure>
   <h3>Decoded</h3>
   <pre>// Header: how it was signed and with which key
 {
@@ -103,6 +129,71 @@ token = signingInput + "." + base64url(signature)</pre>
 <div id="validation-checklist">
   <h2>JWT validation checklist (resource server)</h2>
   <p>Validation must be complete and in the right order: nothing in the token can be trusted until the signature is verified, and a correctly signed token is still useless if it was meant for someone else.</p>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 460 630" style="--fig-max: 520px" role="img" aria-labelledby="jwt-check-t">
+        <title id="jwt-check-t">The client sends a bearer JWT. Inside the resource server the filter reads the token, the JwtDecoder picks the public key by kid from a cached JWK Set, verifies the signature, checks exp, nbf, iss and aud, then maps scopes to authorities before authorization and the controller. A bad signature or claim returns 401. The auth server is not called per request.</title>
+        <defs>
+          <marker id="jwt-check-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="26" y="8" width="278" height="40" rx="8" class="f-box"/>
+          <text x="165" y="33" class="f-title">Client</text>
+          <line x1="165" y1="48" x2="165" y2="90" class="f-line" marker-end="url(#jwt-check-a)"/>
+          <text x="175" y="74" text-anchor="start" class="f-mono c-primary">Bearer eyJ…</text>
+
+          <rect x="10" y="92" width="310" height="498" rx="12" class="f-group"/>
+          <text x="165" y="113" class="f-label">Resource server</text>
+
+          <rect x="26" y="122" width="278" height="52" rx="8" class="f-box"/>
+          <text x="165" y="144" class="f-title">1 · Read Bearer token</text>
+          <text x="165" y="164" class="f-sub">BearerTokenAuthenticationFilter</text>
+          <line x1="165" y1="174" x2="165" y2="200" class="f-line" marker-end="url(#jwt-check-a)"/>
+
+          <rect x="26" y="202" width="278" height="52" rx="8" class="f-box t-violet"/>
+          <text x="165" y="224" class="f-title">2 · Pick key by kid</text>
+          <text x="165" y="244" class="f-sub">JwtDecoder, cached JWK Set</text>
+          <line x1="165" y1="254" x2="165" y2="280" class="f-line" marker-end="url(#jwt-check-a)"/>
+
+          <rect x="334" y="202" width="116" height="52" rx="8" class="f-box t-warn"/>
+          <text x="392" y="224" class="f-title">JWKS</text>
+          <text x="392" y="244" class="f-sub">auth server</text>
+          <line x1="334" y1="228" x2="306" y2="228" class="f-line f-dash" marker-end="url(#jwt-check-a)"/>
+          <text x="392" y="274" class="f-sub">fetched once,</text>
+          <text x="392" y="290" class="f-sub">then cached</text>
+
+          <rect x="26" y="282" width="278" height="52" rx="8" class="f-box t-violet"/>
+          <text x="165" y="304" class="f-title">3 · Verify signature</text>
+          <text x="165" y="324" class="f-sub">public key, pinned alg (RS256)</text>
+          <line x1="165" y1="334" x2="165" y2="360" class="f-line" marker-end="url(#jwt-check-a)"/>
+
+          <rect x="26" y="362" width="278" height="52" rx="8" class="f-box t-violet"/>
+          <text x="165" y="384" class="f-title">4 · Check claims</text>
+          <text x="165" y="404" class="f-mono">exp nbf iss aud</text>
+          <line x1="165" y1="414" x2="165" y2="440" class="f-line" marker-end="url(#jwt-check-a)"/>
+
+          <line x1="304" y1="308" x2="334" y2="352" class="f-line s-danger f-dash" marker-end="url(#jwt-check-a)"/>
+          <line x1="304" y1="388" x2="334" y2="380" class="f-line s-danger f-dash" marker-end="url(#jwt-check-a)"/>
+          <rect x="336" y="338" width="114" height="56" rx="8" class="f-box t-danger"/>
+          <text x="393" y="361" class="f-title">401</text>
+          <text x="393" y="381" class="f-sub">invalid_token</text>
+
+          <rect x="26" y="442" width="278" height="52" rx="8" class="f-box"/>
+          <text x="165" y="464" class="f-title">5 · Map authorities</text>
+          <text x="165" y="484" class="f-sub">scope → SCOPE_orders:read</text>
+          <line x1="165" y1="494" x2="165" y2="520" class="f-line" marker-end="url(#jwt-check-a)"/>
+
+          <rect x="26" y="522" width="278" height="52" rx="8" class="f-box t-tip"/>
+          <text x="165" y="544" class="f-title">6 · Authorize + controller</text>
+          <text x="165" y="564" class="f-sub">SecurityContext holds the Jwt</text>
+
+          <text x="230" y="616" class="f-title c-tip">No call to the auth server per request</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Stateless JWT validation.</b> The resource server checks everything locally: key by <code>kid</code> from a cached JWK Set, signature, then claims. That is why JWTs scale (no lookup per request) and also why they cannot be revoked instantly. Signature or claim failure gives <code>401</code> with <code>WWW-Authenticate: Bearer error="invalid_token"</code>; a missing scope later gives 403.</figcaption>
+  </figure>
+  <p>The full checklist, in order:</p>
   <ol>
     <li><strong>Extract</strong> the token from <code>Authorization: Bearer</code> only (not query parameters), and reject absurdly large tokens.</li>
     <li><strong>Parse</strong> the three parts; reject malformed input and unexpected JWE.</li>
@@ -182,6 +273,72 @@ signing:   K1           K1                  K2                   K2
   <p><strong>Confidential clients</strong> run on a server and can keep a <code>client_secret</code> (or a private key). <strong>Public clients</strong> (SPAs, mobile and desktop apps) cannot: anything shipped to a device can be extracted.</p>
 
   <h3 id="auth-code-pkce">Authorization code flow with PKCE</h3>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 480 604" style="--fig-max: 540px" role="img" aria-labelledby="jwt-pkce-t">
+        <title id="jwt-pkce-t">The client creates a code verifier and its SHA-256 challenge, sends the challenge to the authorization server, the user logs in, and the client receives a code. The client then posts the code with the verifier to the token endpoint; the server checks the hash matches and returns tokens. The client calls the API with the access token.</title>
+        <defs>
+          <marker id="jwt-pkce-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <g text-anchor="middle">
+          <rect x="4" y="8" width="84" height="52" rx="8" class="f-box"/>
+          <text x="46" y="30" class="f-title">User</text>
+          <text x="46" y="50" class="f-sub">browser</text>
+          <rect x="112" y="8" width="96" height="52" rx="8" class="f-box t-primary"/>
+          <text x="160" y="30" class="f-title">Client</text>
+          <text x="160" y="50" class="f-sub">SPA / app</text>
+          <rect x="236" y="8" width="128" height="52" rx="8" class="f-box t-violet"/>
+          <text x="300" y="30" class="f-title">Auth server</text>
+          <text x="300" y="50" class="f-sub">Keycloak, Okta</text>
+          <rect x="376" y="8" width="96" height="52" rx="8" class="f-box t-tip"/>
+          <text x="424" y="30" class="f-title">API</text>
+          <text x="424" y="50" class="f-sub">orders-api</text>
+
+          <line x1="46" y1="60" x2="46" y2="560" class="f-line f-dash"/>
+          <line x1="160" y1="60" x2="160" y2="76" class="f-line f-dash"/>
+          <line x1="160" y1="128" x2="160" y2="560" class="f-line f-dash"/>
+          <line x1="300" y1="60" x2="300" y2="350" class="f-line f-dash"/>
+          <line x1="300" y1="402" x2="300" y2="560" class="f-line f-dash"/>
+          <line x1="424" y1="60" x2="424" y2="560" class="f-line f-dash"/>
+
+          <rect x="72" y="76" width="176" height="52" rx="8" class="f-box t-warn"/>
+          <text x="160" y="98" class="f-title">1 · PKCE pair</text>
+          <text x="160" y="118" class="f-sub">verifier + SHA256 hash</text>
+
+          <text x="230" y="150" class="f-sub">2 · /authorize</text>
+          <line x1="160" y1="158" x2="298" y2="158" class="f-line" marker-end="url(#jwt-pkce-a)"/>
+          <text x="230" y="176" class="f-mono c-warn">+ challenge</text>
+
+          <text x="173" y="206" class="f-sub">3 · log in + consent</text>
+          <line x1="46" y1="214" x2="298" y2="214" class="f-line" marker-end="url(#jwt-pkce-a)"/>
+
+          <text x="230" y="254" class="f-sub">4 · redirect + code</text>
+          <line x1="300" y1="262" x2="162" y2="262" class="f-line f-dash" marker-end="url(#jwt-pkce-a)"/>
+
+          <text x="230" y="302" class="f-sub">5 · POST /token</text>
+          <line x1="160" y1="310" x2="298" y2="310" class="f-line s-primary" marker-end="url(#jwt-pkce-a)"/>
+          <text x="230" y="328" class="f-mono c-warn">code + verifier</text>
+
+          <rect x="215" y="350" width="170" height="52" rx="8" class="f-box t-violet"/>
+          <text x="300" y="371" class="f-mono">6 · hash(verifier)</text>
+          <text x="300" y="391" class="f-sub">== stored challenge?</text>
+
+          <text x="230" y="428" class="f-sub">7 · tokens</text>
+          <line x1="300" y1="436" x2="162" y2="436" class="f-line f-dash" marker-end="url(#jwt-pkce-a)"/>
+          <text x="230" y="454" class="f-sub">access + refresh</text>
+
+          <text x="292" y="492" class="f-sub">8 · Bearer access token</text>
+          <line x1="160" y1="500" x2="422" y2="500" class="f-line s-primary" marker-end="url(#jwt-pkce-a)"/>
+          <text x="292" y="534" class="f-sub">200 OK + data</text>
+          <line x1="424" y1="542" x2="162" y2="542" class="f-line f-dash" marker-end="url(#jwt-pkce-a)"/>
+
+          <text x="240" y="590" class="f-title c-tip">A stolen code is useless without the verifier</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Authorization Code + PKCE.</b> Only the <em>hash</em> (challenge) travels through the browser in step 2; the secret <code>code_verifier</code> is sent only in step 5, directly to the token endpoint. The auth server releases tokens only if the hash matches, so an intercepted code cannot be redeemed.</figcaption>
+  </figure>
+  <p>The same flow with the exact HTTP parameters:</p>
   <pre>Browser / App (client)        Authorization server                 Resource server (API)
       |                                |                                      |
  1.   | code_verifier = random 43-128 chars (kept in memory/session)          |
@@ -258,6 +415,58 @@ signing:   K1           K1                  K2                   K2
 
 Later, someone presents RT1 again:
 -&gt; reuse detected: revoke RT2 and the whole token family, force re-login</pre>
+  <figure class="fig">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 480 320" style="--fig-max: 540px" role="img" aria-labelledby="jwt-life-t">
+        <title id="jwt-life-t">Access tokens live 5 to 15 minutes. Before each one expires, the client uses the current refresh token to get a new access token and a new refresh token. If an old refresh token is replayed, the server detects reuse, revokes the whole token family and forces a new login.</title>
+        <defs>
+          <marker id="jwt-life-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="f-head"/></marker>
+        </defs>
+        <text x="16" y="44" class="f-title">Access</text>
+        <text x="16" y="62" class="f-sub">5–15 min</text>
+        <text x="16" y="134" class="f-title">Refresh</text>
+        <text x="16" y="152" class="f-sub">rotated</text>
+        <g text-anchor="middle">
+          <rect x="110" y="30" width="76" height="36" rx="6" class="f-box t-info"/><text x="148" y="53" class="f-mono">AT1</text>
+          <rect x="196" y="30" width="76" height="36" rx="6" class="f-box t-info"/><text x="234" y="53" class="f-mono">AT2</text>
+          <rect x="282" y="30" width="76" height="36" rx="6" class="f-box t-info"/><text x="320" y="53" class="f-mono">AT3</text>
+          <rect x="368" y="30" width="76" height="36" rx="6" class="f-box t-info"/><text x="406" y="53" class="f-mono">AT4</text>
+
+          <rect x="110" y="120" width="76" height="36" rx="6" class="f-box t-violet"/><text x="148" y="143" class="f-mono">RT1</text>
+          <rect x="196" y="120" width="76" height="36" rx="6" class="f-box t-violet"/><text x="234" y="143" class="f-mono">RT2</text>
+          <rect x="282" y="120" width="76" height="36" rx="6" class="f-box t-violet"/><text x="320" y="143" class="f-mono">RT3</text>
+          <rect x="368" y="120" width="76" height="36" rx="6" class="f-box t-violet"/><text x="406" y="143" class="f-mono">RT4</text>
+        </g>
+        <line x1="191" y1="118" x2="191" y2="70" class="f-line s-primary" marker-end="url(#jwt-life-a)"/>
+        <line x1="277" y1="118" x2="277" y2="70" class="f-line s-primary" marker-end="url(#jwt-life-a)"/>
+        <line x1="363" y1="118" x2="363" y2="70" class="f-line s-primary" marker-end="url(#jwt-life-a)"/>
+        <text x="197" y="98" class="f-sub c-primary">refresh</text>
+        <text x="283" y="98" class="f-sub c-primary">refresh</text>
+        <text x="369" y="98" class="f-sub c-primary">refresh</text>
+
+        <line x1="110" y1="176" x2="456" y2="176" class="f-line" marker-end="url(#jwt-life-a)"/>
+        <text x="110" y="194" class="f-sub">login</text>
+        <text x="456" y="194" text-anchor="end" class="f-sub">time</text>
+
+        <line x1="10" y1="212" x2="470" y2="212" class="f-line f-dash"/>
+        <text x="240" y="236" text-anchor="middle" class="f-label">Someone replays an old refresh token</text>
+        <g text-anchor="middle">
+          <rect x="8" y="250" width="136" height="56" rx="8" class="f-box t-danger"/>
+          <text x="76" y="273" class="f-title">Replay RT1</text>
+          <text x="76" y="294" class="f-sub">stolen token</text>
+          <line x1="144" y1="278" x2="170" y2="278" class="f-line" marker-end="url(#jwt-life-a)"/>
+          <rect x="172" y="250" width="136" height="56" rx="8" class="f-box t-warn"/>
+          <text x="240" y="273" class="f-title">Reuse seen</text>
+          <text x="240" y="294" class="f-sub">RT1 already used</text>
+          <line x1="308" y1="278" x2="334" y2="278" class="f-line" marker-end="url(#jwt-life-a)"/>
+          <rect x="336" y="250" width="136" height="56" rx="8" class="f-box t-tip"/>
+          <text x="404" y="273" class="f-title">Revoke all</text>
+          <text x="404" y="294" class="f-sub">RT4 too, re-login</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Access vs refresh token lifecycle.</b> The short-lived access token goes to the API on every call; the refresh token goes only to the auth server, and each use returns a <em>new</em> pair (rotation). If an already-used refresh token shows up again, it must have been stolen, so the server kills the whole family.</figcaption>
+  </figure>
   <ul>
     <li><strong>Purpose:</strong> keep access tokens short-lived (5 to 15 minutes) without asking the user to log in again.</li>
     <li><strong>Only sent to the authorization server,</strong> never to APIs.</li>

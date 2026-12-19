@@ -18,6 +18,10 @@ nav: "System Design Scenarios"
 
 <div id="framework">
   <h2>How to answer a lakehouse design question</h2>
+  <figure class="diagram">
+    <img src="/images/databricks/sd-framework.svg" alt="Six-step answer structure: clarify, understand the data, draw the architecture, decide storage and processing, govern, and operate">
+    <figcaption><strong>Same six steps for every design question.</strong> Clarify before you draw, and finish with operations and cost: that is where staff-level answers stand out.</figcaption>
+  </figure>
   <ol>
     <li><strong>Clarify requirements:</strong> consumers (BI, ML, apps), latency (seconds vs hourly), correctness (financial-grade?), retention, compliance (PII, residency), scale now and in 2 years.</li>
     <li><strong>Data characteristics:</strong> sources, formats, change patterns (append vs updates/deletes), ordering guarantees, skew, schema volatility.</li>
@@ -38,17 +42,10 @@ nav: "System Design Scenarios"
   <h2>Scenario 1: CDC from 200 OLTP tables into the lakehouse</h2>
   <p><strong>Prompt:</strong> Replicate a Postgres/SQL Server estate (200 tables, 2 TB, 50M changes/day) into Databricks with &lt; 15 minute freshness, full history for audit, and current-state tables for analytics.</p>
   <h3>Design</h3>
-  <pre><code class="language-text">Postgres/SQL Server ──(log-based CDC)──► Lakeflow Connect gateway  ─┐
-         or  Debezium ──► Kafka ─────────────────────────────────────┤
-                                                                     ▼
-            bronze.&lt;table&gt;_cdc  (append-only change events: op, lsn, before/after, ts)
-                                                                     │  AUTO CDC (SEQUENCE BY lsn)
-                     ┌───────────────────────────────────────────────┴─────────────┐
-                     ▼                                                             ▼
-         silver.&lt;table&gt;  (SCD1 current state)                 silver.&lt;table&gt;_history (SCD2)
-                     │
-                     ▼
-         gold marts (MVs), served by serverless SQL warehouse</code></pre>
+  <figure class="diagram">
+    <img src="/images/databricks/sd-cdc.svg" alt="CDC design: OLTP databases stream changes through Lakeflow Connect or Debezium and Kafka into append-only bronze change tables; AUTO CDC builds silver current-state and history tables; gold materialized views are served by serverless SQL; a config table drives one generated pipeline">
+    <figcaption><strong>Read the database log, land raw changes, let AUTO CDC build current and history tables.</strong> One config table drives all 200 tables, so nobody writes 200 notebooks.</figcaption>
+  </figure>
   <ul>
     <li><strong>Metadata-driven:</strong> one config table (table name, keys, sequence column, SCD type) drives a generated pipeline — never 200 hand-written notebooks.</li>
     <li><strong>Ordering:</strong> sequence by log position (LSN/SCN), not wall-clock timestamps.</li>
@@ -73,6 +70,10 @@ nav: "System Design Scenarios"
     <li><strong>Feedback loop:</strong> chargeback labels arrive weeks later; join to inference tables for monitoring and retraining.</li>
     <li><strong>Failure mode:</strong> if the scoring path is down, fail open with rules-based fallback — decide this with the business.</li>
   </ul>
+  <figure class="diagram">
+    <img src="/images/databricks/sd-fraud.svg" alt="Real-time fraud scoring: Kafka transactions feed streaming features into an online store with daily batch features; Model Serving scores each transaction and sends decisions to the authorization system; everything is logged to Delta and joined with chargeback labels for retraining">
+    <figcaption><strong>Hot path for scoring, lakehouse for features, audit and retraining.</strong></figcaption>
+  </figure>
   <div class="warn-box"><b>Trade-off to call out:</b> the lakehouse is excellent for features, training, audit and near-real-time scoring. For hard sub-100 ms authorization paths, the hot path often lives in an online system that calls the serving endpoint or an online store; Databricks feeds and governs it.</div>
 </div>
 
@@ -120,6 +121,10 @@ nav: "System Design Scenarios"
     <li><strong>Bronze raw files:</strong> raw JSON in volumes also contains PII — apply retention or rewrite; keep bronze retention policy explicit.</li>
     <li><strong>Time travel:</strong> deleted data remains readable via old versions until VACUUM — that is why the retention window must be part of the legal SLA (e.g. 30 days).</li>
   </ul>
+  <figure class="diagram">
+    <img src="/images/databricks/sd-gdpr.svg" alt="Right-to-be-forgotten flow: a delete request goes to a requests table, PII is located with tags and lineage, DELETE or MERGE runs across layers, VACUUM removes old files after retention, materialized views refresh, and the deletion is audited">
+    <figcaption><strong>DELETE is not enough until VACUUM runs.</strong> Old versions still hold the data through time travel, so the retention window must be part of the legal deadline.</figcaption>
+  </figure>
 </div>
 
 <hr>

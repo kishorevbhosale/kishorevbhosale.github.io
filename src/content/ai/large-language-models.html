@@ -1,0 +1,515 @@
+---
+title: "Large Language Models Explained for AI Engineer Interviews"
+description: "How LLMs work for interviews: next-token prediction, pretraining, SFT, RLHF and DPO, sampling, reasoning models, hallucination, open vs closed models and token cost."
+heading: "Large Language Models"
+nav: "Large Language Models"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>An <strong>LLM</strong> is a transformer that predicts the <strong>next token</strong>, one at a time, in a loop (autoregressive generation).</li>
+    <li>Training pipeline: <strong>pretraining</strong> (read the internet) → <strong>SFT</strong> (learn to follow instructions) → <strong>RLHF / DPO</strong> (learn human preferences) → optional <strong>RL on verifiable rewards</strong> (reasoning).</li>
+    <li><strong>Scaling laws:</strong> loss falls predictably as parameters, data and compute grow; Chinchilla says ~20 tokens per parameter is compute-optimal.</li>
+    <li><strong>Parameters</strong> = model size (memory, cost); <strong>tokens</strong> = billing unit (~4 chars); <strong>context window</strong> = max input + output tokens per request.</li>
+    <li><strong>Sampling:</strong> temperature 0–0.2 for extraction / SQL / tool calls; 0.7–1.0 for creative text. Tune temperature <em>or</em> top-p, not both.</li>
+    <li>Always set <strong>max_tokens</strong> and check <code>finish_reason</code>; <code>length</code> means truncated (broken JSON).</li>
+    <li><strong>Reasoning models</strong> spend extra "thinking" tokens at inference (test-time compute): better on hard logic and code, slower and pricier.</li>
+    <li><strong>Open-weight</strong> (Llama, Qwen, Mistral, DeepSeek) = control and privacy; <strong>closed</strong> (GPT, Claude, Gemini) = frontier quality, zero ops.</li>
+    <li><strong>Hallucination</strong> = fluent but false. Fix with grounding (RAG), tools for facts, citations, abstention and validation — never zero.</li>
+    <li><strong>Knowledge cutoff:</strong> the model knows nothing after its training data ends; inject current facts via prompt, RAG or tools.</li>
+    <li>Choose models with <strong>your own eval set</strong>: the smallest model that meets the quality bar, behind a gateway so switching is config.</li>
+    <li>Cost = calls × (input tokens × input price + output tokens × output price). Output tokens are slower and cost 3–5× more.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="what-is-an-llm">
+  <h2>What an LLM is: a next-token predictor</h2>
+  <p><b>One line:</b> An LLM is a very large transformer trained to guess the next token of text. Repeat that guess in a loop and you get sentences, code and answers.</p>
+  <p>Think of your IDE autocomplete — then imagine it has read most of the public internet, books and GitHub. Predicting the next token well <em>forces</em> it to learn grammar, facts, code structure and reasoning patterns.</p>
+
+  <figure class="diagram">
+    <img src="/images/ai/llm-generation-loop.svg" alt="Generation loop: prompt text, tokenizer, transformer, logits, sampler picks Paris, append the token, then a Done check; if not done the longer sequence goes back to the transformer, if done the text is detokenized and returned">
+    <figcaption><strong>Predict one token, append it, repeat.</strong> Follow the arrows clockwise: every lap is one forward pass and adds one token, until an end token, a stop sequence or <code>max_tokens</code> ends the loop.</figcaption>
+  </figure>
+
+  <h3>How it works</h3>
+  <ul>
+    <li>Text is split into <strong>tokens</strong> (sub-word pieces). "Spring Boot" ≈ 2–3 tokens. See <a href="/ai/nlp-and-transformers/">NLP and Transformers</a>.</li>
+    <li>The transformer outputs a <strong>logit</strong> (raw score) for every token in its vocabulary (32k–200k+). Softmax turns scores into probabilities.</li>
+    <li>A <strong>sampler</strong> picks one token, appends it, and the loop runs again until a stop condition.</li>
+    <li>Input tokens are processed <em>in parallel</em> (prefill); output tokens are produced <em>one by one</em> (decode). That is why output is slower and pricier.</li>
+  </ul>
+
+  <h3>Base vs instruct (chat) model</h3>
+  <ul>
+    <li><strong>Base model:</strong> only continues text. Ask "Write a haiku about Kafka" and it may continue with "Write a haiku about RabbitMQ…".</li>
+    <li><strong>Instruct / chat model:</strong> further trained to follow instructions and use a <strong>chat template</strong> with role markers (system, user, assistant).</li>
+    <li>Almost every API model is an instruct model. If you self-host, using a base model with a chat prompt is a classic bug: output rambles and never stops.</li>
+  </ul>
+
+  <div class="note-box"><b>Note:</b> The model has no database lookup. "Knowledge" is compressed into weights. It is optimised to be <em>plausible</em>, not <em>true</em> — those overlap most of the time, which is why LLMs are useful, and diverge sometimes, which is why they hallucinate.</div>
+
+  <div class="tip-box"><b>Staff-level angle:</b> Treat the LLM as an <em>unreliable, probabilistic upstream service</em>. You would never trust a flaky dependency without timeouts, validation and fallbacks — design the same around the model: schema validation, retrieval for facts, evals as regression tests, and human review where the stakes are high.</div>
+</div>
+
+<hr>
+
+<div id="training-pipeline">
+  <h2>The training pipeline</h2>
+  <p><b>One line:</b> First the model reads everything (pretraining), then it is taught to act like an assistant (SFT), then it is taught what humans prefer (RLHF / DPO), and newer models are also trained to reason (RL with checkable answers).</p>
+
+  <figure class="diagram">
+    <img src="/images/ai/llm-training-pipeline.svg" alt="Four training stages top to bottom: pretraining gives a base model, SFT or instruction tuning gives an instruct model, alignment with RLHF or DPO gives an aligned chat model, and reasoning RL on checkable answers gives a reasoning model">
+    <figcaption><strong>Read everything, learn the format, learn taste, learn to think.</strong> Each stage (left) starts from the previous model and produces the model on the right.</figcaption>
+  </figure>
+
+  <table>
+    <thead><tr><th>Stage</th><th>Data</th><th>What it teaches</th><th>Backend analogy</th></tr></thead>
+    <tbody>
+      <tr><td>Pretraining</td><td>Trillions of tokens of web, code, books</td><td>Language, facts, code, reasoning patterns</td><td>Initial full data load into a warehouse: huge, rare, everything builds on it</td></tr>
+      <tr><td>SFT / instruction tuning</td><td>(instruction, ideal answer) conversations</td><td>Format, tone, following requests</td><td>Onboarding: "when a customer asks X, reply like Y"</td></tr>
+      <tr><td>RLHF</td><td>Human picks better of 2 answers → reward model → PPO</td><td>Human taste: helpful, polite, refuses harmful asks</td><td>Code review at scale: reviewers only say "A is better than B"</td></tr>
+      <tr><td>DPO</td><td>(prompt, chosen, rejected) triples, no reward model</td><td>Same goal as RLHF, simpler and stable</td><td>Computing the score inline instead of running a scoring microservice</td></tr>
+      <tr><td>RL on verifiable rewards</td><td>Maths answers, code with tests</td><td>Long self-checking chains of thought</td><td>Reward = your CI pipeline going green</td></tr>
+    </tbody>
+  </table>
+
+  <ul class="key-points">
+    <li><strong>You almost never pretrain.</strong> Rough compute: 6 × params × tokens FLOPs. A 7B model on 2T tokens ≈ 8.4e22 FLOPs — that is a lab job.</li>
+    <li><strong>SFT quality beats quantity.</strong> The LIMA paper got good instruction following from ~1,000 carefully chosen examples: knowledge comes from pretraining, SFT mostly teaches format.</li>
+    <li><strong>RLHF side effects</strong> you will see in production: sycophancy (agreeing with the user), verbosity, over-refusal, and reward hacking.</li>
+    <li><strong>DPO</strong> is the default for open-weight preference tuning because it is cheap and stable. Variants: KTO, ORPO, SimPO. See <a href="/ai/fine-tuning/">Fine-tuning</a>.</li>
+    <li><strong>RLAIF / Constitutional AI:</strong> an AI judge, guided by written principles, produces the preference labels. Same idea as LLM-as-judge in your evals.</li>
+  </ul>
+
+  <div class="tip-box"><b>Staff-level angle:</b> The "verifiable reward" idea is useful in your own work. Prefer evals you can execute (SQL returns the right rows, tests pass, JSON validates) over subjective grading. Cheap, objective checks are what let a team ship model upgrades in days instead of weeks.</div>
+</div>
+
+<hr>
+
+<div id="scaling-and-size">
+  <h2>Scaling laws, parameters, tokens and context window</h2>
+  <p><b>Scaling laws in one line:</b> loss drops as a smooth power law when you add parameters, data and compute — so labs train small models, draw the curve, and predict the big one before paying for it. <em>Chinchilla</em> adds: balance size and data, about <strong>20 training tokens per parameter</strong>.</p>
+  <div class="note-box"><b>Note:</b> Modern small models (7B–30B) are trained on trillions of tokens — far past "Chinchilla-optimal" — on purpose. Training cost is paid once; inference cost is paid on every request, so a smaller model trained longer is cheaper to serve.</div>
+
+  <h3>Three numbers people mix up</h3>
+  <table>
+    <thead><tr><th>Term</th><th>What it is</th><th>Why you care</th><th>Rule of thumb</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Parameters</strong></td><td>Learned weights; the "size" of the model</td><td>GPU memory, latency, self-hosting cost</td><td>7B in 16-bit ≈ 14 GB just for weights (2 bytes/param); 4-bit ≈ 4 GB</td></tr>
+      <tr><td><strong>Tokens</strong></td><td>Sub-word pieces; the unit of input, output and billing</td><td>Cost and latency scale with tokens</td><td>1 token ≈ 4 chars ≈ 0.75 English words; code and JSON use more</td></tr>
+      <tr><td><strong>Context window</strong></td><td>Max tokens (input + output) in one request</td><td>How much history / docs fit; prompt + max_tokens must fit</td><td>8k to 1M+ depending on model; check current docs</td></tr>
+    </tbody>
+  </table>
+
+  <figure class="diagram">
+    <img src="/images/ai/llm-context-window.svg" alt="One horizontal bar for the context window split into system, tools, history, retrieved docs, question and reserved output; everything except the reserved output is input tokens, processed in parallel and cacheable, while output tokens are generated one by one at 3 to 5 times the price">
+    <figcaption><strong>Everything shares one budget.</strong> Prompt parts and the reserved answer space must fit in the same window. Input is processed in parallel; output is produced one token at a time and costs more.</figcaption>
+  </figure>
+
+  <ul>
+    <li>The model is <strong>stateless</strong>. For chat, your backend resends the whole history every turn.</li>
+    <li>A 20-turn chat at 300 tokens per turn sends ~63,000 input tokens in total (300 × (1+2+…+20)). Chat cost grows <strong>quadratically</strong> if you resend everything.</li>
+    <li>A big window is not equal attention: facts in the middle of long prompts are used less well ("lost in the middle"). See <a href="/ai/prompt-engineering/">Prompt and Context Engineering</a>.</li>
+  </ul>
+
+  <div class="warn-box"><b>Common mistake:</b> Assuming a smaller model "almost" handles your task. Capability can drop sharply below some size (the "emergent abilities" effect, partly a metric artefact). Test on your eval set; do not extrapolate.</div>
+</div>
+
+<hr>
+
+<div id="sampling">
+  <h2>Sampling: temperature, top-p, top-k, greedy</h2>
+  <p><b>One line:</b> At each step the model gives a probability for every token; sampling settings decide how adventurous the pick is.</p>
+  <p>Analogy: a weighted-random load balancer. Temperature changes how strongly you favour the best server; top-k / top-p remove servers too unhealthy to ever pick.</p>
+
+  <pre><code class="language-text">Next-token probabilities:  A 0.50   B 0.25   C 0.15   D 0.06   E 0.04
+
+greedy (temp 0)  -&gt; always A
+top-k = 2        -&gt; keep A, B          -&gt; renormalise A 0.67, B 0.33, sample
+top-p = 0.9      -&gt; A+B+C = 0.90       -&gt; keep A, B, C, sample
+temp 0.5         -&gt; sharper: A dominates even more
+temp 1.5         -&gt; flatter: D and E get picked more often</code></pre>
+  <figure class="diagram">
+    <img src="/images/ai/llm-sampling.svg" alt="Four bar charts of next-token probabilities A 0.50, B 0.25, C 0.15, D 0.06, E 0.04: greedy picks A; top-k 2 keeps A and B renormalised to 0.67 and 0.33; top-p 0.9 keeps A, B and C; temperature 0.5 makes A taller and 1.5 flattens the bars">
+    <figcaption><strong>Top-k and top-p cut bars off; temperature reshapes them.</strong> Grey dashed bars can never be picked. Low temperature makes the tallest bar taller; high temperature evens the bars out.</figcaption>
+  </figure>
+
+  <table>
+    <thead><tr><th>Setting</th><th>How it works</th><th>Use when</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Greedy / temperature 0</strong></td><td>Always pick the top token</td><td>Classification, extraction, SQL, tool calls, JSON</td></tr>
+      <tr><td><strong>Low temperature (0.1–0.3)</strong></td><td>Divide logits by T &lt; 1 → sharper distribution</td><td>Factual Q&amp;A, RAG answers, summaries</td></tr>
+      <tr><td><strong>Higher temperature (0.7–1.0)</strong></td><td>T near 1 keeps natural variety</td><td>Drafting emails, brainstorming, marketing copy</td></tr>
+      <tr><td><strong>Top-p (nucleus, e.g. 0.9)</strong></td><td>Keep the smallest set of tokens whose probabilities sum to p</td><td>General chat; adapts to model confidence</td></tr>
+      <tr><td><strong>Top-k (e.g. 40)</strong></td><td>Keep only the k most likely tokens</td><td>Open-source engines; simple cap on weird tokens</td></tr>
+      <tr><td><strong>Min-p</strong></td><td>Keep tokens ≥ min_p × top probability</td><td>Popular in vLLM / llama.cpp for creative text</td></tr>
+    </tbody>
+  </table>
+
+  <ul class="key-points">
+    <li>Tune temperature <strong>or</strong> top-p, not both aggressively.</li>
+    <li><strong>Temperature 0 is not fully deterministic</strong> on hosted APIs: GPU batching and floating-point order can flip a token, and the rest diverges. Pin a dated model version and test with evals, not exact string asserts.</li>
+    <li>Frequency / presence / repetition <strong>penalties</strong> reduce loops, but strong values break code and JSON (which must repeat <code>"</code>, <code>{</code>, names).</li>
+    <li>Reasoning models may ignore or restrict sampling parameters. Check provider docs.</li>
+  </ul>
+
+  <h3>Max tokens and stop sequences</h3>
+  <ul>
+    <li><strong>max_tokens</strong> caps output length: it caps cost and latency of runaway answers. Set it on every call.</li>
+    <li><strong>Stop sequences</strong> end generation when a string appears (e.g. <code>"\n"</code> for a one-line label, <code>"&lt;/answer&gt;"</code> for tagged output).</li>
+    <li>Check <code>finish_reason</code>: <code>stop</code> = clean end, <code>length</code> = cut off, <code>tool_calls</code> = model wants a tool. <code>length</code> on JSON means it will not parse — treat it as an error.</li>
+    <li>Reasoning models count hidden thinking tokens against the output limit. Leave headroom or the answer gets truncated.</li>
+  </ul>
+
+  <div class="tip-box"><b>Staff-level angle:</b> Sampling settings are part of the "prompt version". Store model ID, temperature, max_tokens and prompt version together and log them with every call. When quality shifts, the first question in the incident review is "what changed in that tuple?"</div>
+</div>
+
+<hr>
+
+<div id="reasoning-models">
+  <h2>Reasoning models and test-time compute</h2>
+  <p><b>One line:</b> A reasoning model "thinks" — writes a long hidden chain of thought — before answering, trading time and tokens for accuracy on hard problems.</p>
+  <p>Analogy: a normal model answers like an engineer in a hallway; a reasoning model is the same engineer given 20 minutes at a whiteboard.</p>
+
+  <figure class="diagram">
+    <img src="/images/ai/llm-reasoning-tokens.svg" alt="Two token timelines: a standard model goes from prompt to a 50-token answer in about 1 to 2 seconds; a reasoning model writes 500 to 20,000 thinking tokens before the answer, taking 10 seconds to minutes, and the thinking is billed usually as output">
+    <figcaption><strong>Reasoning = paying for a long draft before the answer.</strong> The striped thinking block is where the extra time and cost go, even when you never see it.</figcaption>
+  </figure>
+
+  <ul>
+    <li>Trained with RL on <strong>verifiable rewards</strong> (maths, code tests), so they shine on maths, code changes, multi-step planning and analysis.</li>
+    <li><strong>Test-time compute:</strong> more thinking → better accuracy on many tasks. APIs expose a knob such as reasoning effort (low / medium / high) or a thinking token budget.</li>
+    <li>Other ways to spend test-time compute: self-consistency (sample N, majority vote) and best-of-N with a verifier.</li>
+    <li>Example: "Two crons run every 7 and 12 minutes from 00:00 — when do they meet?" A standard model sometimes guesses; a reasoning model computes LCM = 84 → 01:24 reliably, at ~15× the output tokens.</li>
+  </ul>
+
+  <table>
+    <thead><tr><th>Use a reasoning model</th><th>Use a standard model</th></tr></thead>
+    <tbody>
+      <tr><td>Complex code edits, debugging, planning for agents</td><td>Classification, extraction, routing</td></tr>
+      <tr><td>Financial / maths calculations, hard analysis</td><td>Short chat replies, autocomplete</td></tr>
+      <tr><td>Offline reports where minutes are fine</td><td>Anything with a sub-second latency budget</td></tr>
+    </tbody>
+  </table>
+
+  <div class="warn-box"><b>Common mistake:</b> Treating visible reasoning summaries as an audit log. The trace may not reflect the real process. Log inputs, outputs, tool calls and decisions instead.</div>
+  <div class="tip-box"><b>Staff-level angle:</b> Reasoning cost and latency have <em>high variance</em> — one request thinks 300 tokens, the next 8,000. Set effort per use case, a hard timeout and a per-request token cap, stream progress to the user, and route: cheap model by default, reasoning model only for requests a classifier marks as hard. Often "medium" effort gets most of the gain.</div>
+</div>
+
+<hr>
+
+<div id="multimodal">
+  <h2>Multimodal models</h2>
+  <p><b>One line:</b> Multimodal LLMs take images, audio or video as well as text by turning each one into tokens the same transformer can read.</p>
+  <figure class="diagram">
+    <img src="/images/ai/llm-multimodal.svg" alt="Image, audio and text each go through their own encoder (vision encoder with patches, audio encoder, tokenizer) into one shared token stream of mixed coloured tokens, which one LLM reads to produce text or speech">
+    <figcaption><strong>Everything becomes tokens.</strong> Each modality has its own encoder, but the LLM sees one mixed stream. The coloured chips show image, audio and text tokens side by side.</figcaption>
+  </figure>
+  <ul>
+    <li><strong>Vision:</strong> the image is cut into patches and encoded. One image can cost hundreds to 1,000+ tokens depending on resolution.</li>
+    <li><strong>Audio:</strong> either speech-to-text then a text LLM (simple, cheap), or native speech-to-speech (keeps tone, lower latency for voice agents).</li>
+    <li><strong>Example:</strong> send a scanned invoice image with "Extract vendor, invoice_number, total, currency as JSON" — replaces an OCR + regex pipeline for many layouts.</li>
+  </ul>
+  <div class="note-box"><b>Production note:</b> Downscale images to the smallest readable size (tokens = money). Validate extracted numbers: line items add up to the total, dates parse. Vision models do misread digits. Voice agents need replies within ~1 second or users notice the pause.</div>
+</div>
+
+<hr>
+
+<div id="open-vs-closed">
+  <h2>Open-weight vs closed models</h2>
+  <p><b>One line:</b> Closed models are rented through a vendor API; open-weight models publish their weights so you can host and fine-tune them yourself (subject to license).</p>
+  <p>Analogy: closed = managed SaaS database; open-weight = open-source database you run on your own servers.</p>
+  <table>
+    <thead><tr><th>Aspect</th><th>Open-weight (Llama, Qwen, Mistral, DeepSeek, Gemma)</th><th>Closed (GPT, Claude, Gemini)</th></tr></thead>
+    <tbody>
+      <tr><td>Quality</td><td>Strong and closing the gap; great for narrow tasks after fine-tuning</td><td>Usually the frontier on hard reasoning, coding, long context</td></tr>
+      <tr><td>Data privacy</td><td>Data never leaves your VPC / data centre</td><td>Sent to vendor (enterprise terms, regional endpoints help)</td></tr>
+      <tr><td>Customisation</td><td>Full fine-tuning, LoRA, quantization, custom decoding</td><td>Limited fine-tuning APIs, if any</td></tr>
+      <tr><td>Ops burden</td><td>You own GPUs, scaling, upgrades, safety tuning</td><td>Zero ops; rate limits and vendor outages instead</td></tr>
+      <tr><td>Cost shape</td><td>Fixed GPU cost; wins at high, steady volume</td><td>Pay per token; wins at low or spiky volume</td></tr>
+      <tr><td>Lock-in / control</td><td>Pin a version forever; no surprise deprecation</td><td>Vendor roadmap, deprecations, behaviour changes</td></tr>
+      <tr><td>License</td><td>Varies: Apache 2.0 / MIT vs custom licenses with use limits</td><td>Terms of service</td></tr>
+    </tbody>
+  </table>
+  <ul class="key-points">
+    <li><strong>"Open weight" ≠ "open source".</strong> Check the license of the exact version before shipping.</li>
+    <li><strong>Middle path:</strong> open-weight models served by cloud providers (Bedrock, Vertex, Azure, Databricks, Together, Fireworks) — open model, managed ops.</li>
+    <li><strong>Small language models</strong> (under ~10B) fine-tuned on one narrow task can match a frontier model on that task at a fraction of the cost. Great as routers, classifiers and guardrails.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> The common enterprise answer is "both": an open-weight model in-region for high-volume or sensitive classification, and a closed frontier model via an approved endpoint for complex drafting. Put an LLM gateway in front so the choice is configuration. Self-hosting is a team commitment (GPU capacity, on-call, upgrades) — see <a href="/ai/inference-and-serving/">Inference and Serving</a>.</div>
+</div>
+
+<hr>
+
+<div id="hallucination">
+  <h2>Hallucination and knowledge cutoff</h2>
+  <p><b>One line:</b> A hallucination is confident, fluent output that is false or not supported by the given sources — like a cache that, on a miss, returns a plausible made-up value instead of an error.</p>
+
+  <h3>Why it happens</h3>
+  <ul>
+    <li><strong>Objective:</strong> trained to be plausible, with no built-in "I don't know" signal.</li>
+    <li><strong>Weak memory for rare facts:</strong> a niche library's API gets blended with similar ones. Example: an invented but realistic Spring Boot property name.</li>
+    <li><strong>Incentives:</strong> benchmarks that score only accuracy reward guessing over abstaining.</li>
+    <li><strong>Compounding:</strong> one wrong early token derails the rest; higher temperature makes this likelier.</li>
+    <li><strong>Prompt pressure:</strong> a false premise ("Why did Java 9 remove generics?") pushes the model to justify it.</li>
+    <li><strong>Knowledge cutoff:</strong> anything after the training data ends is unknown.</li>
+  </ul>
+
+  <h3>Mitigations (defence in depth)</h3>
+  <table>
+    <thead><tr><th>Mitigation</th><th>How</th></tr></thead>
+    <tbody>
+      <tr><td>Grounding</td><td><a href="/ai/rag/">RAG</a>: "answer only from the context; if not found, say so"</td></tr>
+      <tr><td>Tools for facts</td><td>Prices, dates, account data come from APIs, never from model memory</td></tr>
+      <tr><td>Citations</td><td>Require source IDs; check the cited passage exists and supports the claim</td></tr>
+      <tr><td>Allow abstention</td><td>Say "I don't know" is acceptable; reward it in evals; add an <code>UNKNOWN</code> enum</td></tr>
+      <tr><td>Validation</td><td>Schema-check output, verify IDs against the DB, run SQL read-only</td></tr>
+      <tr><td>Low temperature</td><td>0–0.2 for factual tasks</td></tr>
+      <tr><td>Verification pass</td><td>A second model or step checks claims against sources (groundedness)</td></tr>
+      <tr><td>Human in the loop</td><td>For legal, medical, financial or irreversible outputs</td></tr>
+    </tbody>
+  </table>
+  <p><b>Example:</b> a support bot says the refund window is "30 days" from memory (truth: 14). With RAG over the policy plus a faithfulness check it answers "14 days [policy-v3 §2]".</p>
+
+  <h3>Knowledge cutoff</h3>
+  <ul>
+    <li>Like a read replica that stopped replicating on a date: queries work, newer data is missing.</li>
+    <li>Knowledge near the cutoff is thin (the internet had not written much yet), and models often do not know their own cutoff.</li>
+    <li>Coding assistants generate deprecated APIs for libraries released after the cutoff — retrieve current docs instead.</li>
+    <li>Inject today's date (near the end of the prompt, to keep caching), retrieved docs and tool results.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> No mitigation gets hallucination to zero. Measure groundedness on sampled production traffic (<a href="/ai/evaluation-and-observability/">Evaluation and Observability</a>), tell stakeholders the residual rate in plain numbers, and design UX that shows sources so users can verify. Summarising a provided document hallucinates far less than open-ended recall — choose task framings that keep the model close to sources.</div>
+</div>
+
+<hr>
+
+<div id="choosing-a-model">
+  <h2>Choosing a model</h2>
+  <p><b>One line:</b> Pick by testing 3–5 candidates on <em>your</em> eval set, then take the smallest, cheapest model that meets the quality bar and fits your latency, privacy and context needs.</p>
+  <table>
+    <thead><tr><th>Factor</th><th>Question to ask</th><th>Pushes you toward</th></tr></thead>
+    <tbody>
+      <tr><td>Quality</td><td>Does it pass our golden set (accuracy, groundedness, valid JSON)?</td><td>Hard reasoning → frontier / reasoning model; narrow task → small or fine-tuned model</td></tr>
+      <tr><td>Latency</td><td>What is the p95 budget? Streaming or batch?</td><td>&lt; 1 s → small model, no reasoning; minutes OK → reasoning model</td></tr>
+      <tr><td>Cost</td><td>Calls per day × tokens per call × price?</td><td>High volume → small model, caching, batch API, self-host</td></tr>
+      <tr><td>Context</td><td>How many tokens per request (docs, history)?</td><td>Long docs → long-context model or RAG</td></tr>
+      <tr><td>Privacy / residency</td><td>Can this data leave our network or region?</td><td>Strict → open-weight self-hosted or in-region endpoint</td></tr>
+      <tr><td>Modality / features</td><td>Images, audio, tool calling, strict JSON schema?</td><td>Models that support the feature natively</td></tr>
+    </tbody>
+  </table>
+
+  <table>
+    <thead><tr><th>Use case</th><th>Needs</th><th>Likely choice</th></tr></thead>
+    <tbody>
+      <tr><td>Ticket classifier, 1M/day</td><td>95% on 8 labels, &lt; 1 s</td><td>Small model or fine-tuned SLM</td></tr>
+      <tr><td>Contract analysis, 200/day</td><td>Deep reasoning, long docs, minutes OK</td><td>Frontier or reasoning model</td></tr>
+      <tr><td>Internal HR bot with PII</td><td>Data stays on-prem</td><td>Open-weight model in your VPC + RAG</td></tr>
+      <tr><td>Coding agent</td><td>Multi-step edits, tool use</td><td>Top coding model, reasoning on for hard steps</td></tr>
+    </tbody>
+  </table>
+
+  <div class="warn-box"><b>Common mistake:</b> Choosing by leaderboard. Public benchmarks (MMLU, GPQA, HumanEval, SWE-bench, LMArena) suffer from contamination, saturation and setup differences. Two models 2 points apart on MMLU can be 15 points apart on your ticket-routing eval. Benchmarks shortlist; your eval decides.</div>
+  <div class="tip-box"><b>Staff-level angle:</b> The best model changes every few months. The durable asset is not the model choice — it is the eval set, the gateway abstraction and the cost dashboard that let you re-decide in a day. Re-run evals on every new vendor release and on every pinned-version deprecation notice.</div>
+</div>
+
+<hr>
+
+<div id="token-cost">
+  <h2>Token cost and latency math</h2>
+  <p><b>One line:</b> Cost per call = input tokens × input price + output tokens × output price; latency ≈ time to first token + output tokens ÷ tokens per second.</p>
+  <pre><code class="language-text">Illustrative prices: $1 per 1M input tokens, $4 per 1M output tokens
+
+Ticket summariser: 2,000 input + 200 output tokens per call
+  cost/call  = 2,000 x $1/1M + 200 x $4/1M = $0.0020 + $0.0008 = $0.0028
+  500k calls/month = $1,400/month
+
+Levers:
+  summary 200 -&gt; 400 output tokens       +$400/month
+  prompt 2,000 -&gt; 1,200 input tokens     -$400/month
+  60% of input cached at 90% discount    about -$540/month
+
+Latency: TTFT 0.6 s, decode 50 tokens/s
+  400 output tokens -&gt; 0.6 + 400/50 = 8.6 s
+  100 output tokens -&gt; 0.6 + 100/50 = 2.6 s</code></pre>
+  <ul>
+    <li><strong>Output tokens</strong> are both the slowest and the priciest part — asking for concise, structured output is the cheapest optimisation.</li>
+    <li><strong>Prompt caching</strong> reuses the computed prefix: stable content first, variable content last. Cached tokens are cheaper and cut TTFT.</li>
+    <li><strong>Batch APIs</strong> (results within hours) are often discounted for offline jobs.</li>
+    <li>Reasoning models bill thinking tokens too — a "50-token answer" may cost 2,000 output tokens.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> Build a cost model per feature before launch and review it like a cloud bill. Track tokens per call by component (system, tools, docs, history, output) — not just request count. Never cut cost without running the eval: a 5% accuracy drop can cost more in human handling than the tokens saved. See <a href="/ai/llmops/">LLMOps</a>.</div>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+  <div class="qa-tip"><b>Interview tip:</b> Use the five-part shape: one-line answer → mechanism in 2–3 points → concrete example with a number → trade-off → "In production we…".</div>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is a <b>large language model</b>, in one minute?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> A transformer trained to predict the next token, scaled to billions of parameters and trillions of training tokens, then tuned to follow instructions.</p>
+    <ul><li>Text → tokens → transformer → probability for every vocabulary token → sample one → append → repeat.</li><li>Prediction at scale forces it to learn grammar, facts, code and reasoning patterns.</li><li>It is optimised for plausible text, not truth — hence hallucination.</li></ul>
+    <p><b>Follow-up:</b> Why is output slower than input? Input is processed in one parallel pass; each output token needs its own forward pass. <b>What they look for:</b> the autoregressive loop and its cost implications.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">What is the difference between a <b>base model</b> and an <b>instruct model</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> A base model only continues text; an instruct model has been fine-tuned (SFT + preference tuning) to follow instructions in a chat format.</p>
+    <ul><li>Base: "Write a haiku about Kafka" may continue with more list items.</li><li>Instruct: trained on (instruction, answer) pairs with a chat template marking roles.</li><li>Use base only for further fine-tuning or pure completion.</li></ul>
+    <p><b>Follow-up:</b> Symptom of using a base model by mistake? Rambling output that never stops. <b>What they look for:</b> knowing what SFT changes.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">Explain <b>parameters vs tokens vs context window</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Parameters are the model's learned weights (size), tokens are the text units it reads and bills by, and the context window is the max tokens per request.</p>
+    <ul><li>7B params in 16-bit ≈ 14 GB of GPU memory for weights.</li><li>1 token ≈ 4 characters ≈ 0.75 words in English.</li><li>Prompt tokens + max output tokens must fit in the window.</li></ul>
+    <p><b>Follow-up:</b> Does a 1M-token window mean you should send 1M tokens? No — cost, latency and "lost in the middle" all get worse. <b>What they look for:</b> clean definitions with numbers.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">What does <b>temperature</b> do and what values do you use?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Temperature scales the logits before sampling: low values make the top token dominate, high values flatten the distribution.</p>
+    <ul><li>0–0.2: extraction, classification, SQL, tool calls.</li><li>0.7–1.0: drafting, brainstorming.</li><li>Tune temperature or top-p, not both.</li></ul>
+    <p><b>Follow-up:</b> Is temperature 0 deterministic? Not on hosted APIs — batching and floating-point order cause drift. <b>What they look for:</b> task-based defaults and the determinism caveat.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">What is <b>top-p</b> (nucleus) sampling, and how is it different from <b>top-k</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Top-k keeps a fixed number of top tokens; top-p keeps the smallest set whose probabilities add up to p, so it adapts to confidence.</p>
+    <ul><li>Probabilities A .50, B .25, C .15: top-k=2 keeps A, B; top-p=0.9 keeps A, B, C.</li><li>Confident model → top-p keeps few tokens; uncertain → many.</li></ul>
+    <p><b>Follow-up:</b> What is min-p? Keep tokens at least min_p × the top probability. <b>What they look for:</b> the adaptive nature of top-p.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">What is a <b>hallucination</b> and why do LLMs hallucinate?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Fluent, confident output that is false or unsupported — the model fills gaps with plausible text because it was trained to be plausible, not to say "I don't know".</p>
+    <ul><li>Causes: weak memory for rare facts, knowledge cutoff, guessing rewarded by evals, compounding errors, false-premise prompts.</li><li>Example: a realistic but non-existent config property.</li><li>Mitigate: RAG, tools, citations, abstention, validation.</li></ul>
+    <p><b>Follow-up:</b> Can you get it to zero? No; measure and design UX around residual risk. <b>What they look for:</b> causes, not just a definition.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">What is the <b>knowledge cutoff</b> and how do you work around it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> The date after which the model has no training data; you supply anything newer through the prompt, retrieval or tools.</p>
+    <ul><li>Knowledge near the cutoff is thin; models often do not know their own cutoff.</li><li>Inject today's date, current docs (RAG) and live data (tool calls).</li></ul>
+    <p><b>Follow-up:</b> Where do you put the date in the prompt? Near the end, so the stable prefix stays cacheable. <b>What they look for:</b> practical fixes plus caching awareness.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">Walk through the <b>LLM training pipeline</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Pretraining on trillions of tokens → SFT on curated instruction examples → preference alignment (RLHF or DPO) → optionally RL on verifiable rewards for reasoning.</p>
+    <ul><li>Pretraining builds knowledge; SFT teaches format and following instructions; alignment teaches human preference; reasoning RL teaches thinking before answering.</li><li>LIMA: ~1,000 great SFT examples can be enough for format.</li><li>Teams adapt existing models (prompting, RAG, fine-tuning) — they do not pretrain.</li></ul>
+    <p><b>Follow-up:</b> Which stage causes sycophancy? Preference tuning, because raters reward agreeable answers. <b>What they look for:</b> purpose of each stage, not just names.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text"><b>RLHF vs DPO</b>: what is the difference?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Both learn from "A is better than B" pairs; RLHF trains a separate reward model and runs RL (PPO), while DPO optimises the LLM directly with a simple loss against a frozen reference.</p>
+    <ul><li>RLHF: more moving parts, risk of reward hacking, needs a KL penalty to stay close to the SFT model.</li><li>DPO: cheaper, stable, ordinary training loop; popular for open-weight tuning.</li><li>Frontier labs mix both; exact recipes are rarely public.</li></ul>
+    <p><b>Follow-up:</b> What is RLAIF? AI-generated preference labels guided by written principles. <b>What they look for:</b> trade-off between complexity and stability.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">What do <b>scaling laws</b> and <b>Chinchilla</b> tell us?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Loss falls as a predictable power law with more parameters, data and compute; Chinchilla showed ~20 tokens per parameter is compute-optimal.</p>
+    <ul><li>Labs fit curves on small runs to predict big runs.</li><li>Chinchilla 70B on 1.4T tokens beat Gopher 280B at similar compute.</li><li>Today small models are deliberately over-trained because inference cost dominates.</li></ul>
+    <p><b>Follow-up:</b> Do scaling laws predict your task accuracy? No — they predict loss. <b>What they look for:</b> the inference-cost reason for small over-trained models.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">Why should you always set <b>max_tokens</b> and check <b>finish_reason</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> max_tokens caps runaway cost and latency; finish_reason tells you whether the answer is complete.</p>
+    <ul><li><code>length</code> on JSON output means truncated, unparseable JSON — retry with a higher limit or shorter input.</li><li>Reasoning tokens count against the limit on many APIs.</li><li>Stop sequences end cleanly at a delimiter.</li></ul>
+    <p><b>Follow-up:</b> How would you alert on this? Metric of finish_reason by prompt version; spike in <code>length</code> = regression. <b>What they look for:</b> defensive engineering.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text">What are <b>reasoning models</b> and what is <b>test-time compute</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Models trained (via RL on checkable answers) to generate long thinking traces before answering; test-time compute means spending more inference tokens to get better answers.</p>
+    <ul><li>Knob: reasoning effort or thinking budget.</li><li>Great for code, maths, planning; wasteful for classification or chat.</li><li>Cost: thinking tokens billed; latency from seconds to minutes.</li></ul>
+    <p><b>Follow-up:</b> Should you prompt them with "think step by step"? Usually not — give goals and constraints. <b>What they look for:</b> when not to use them.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">13</span><span class="qa-q-text">Compare <b>open-weight and closed</b> models.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Open-weight gives control, privacy and deep customisation at the cost of running it yourself; closed gives frontier quality and zero ops at the cost of data leaving and vendor dependence.</p>
+    <ul><li>Open: Llama, Qwen, Mistral, DeepSeek, Gemma. Closed: GPT, Claude, Gemini.</li><li>Self-hosting wins at high steady volume or strict residency; APIs win at low or spiky volume.</li><li>Check licenses — open weight is not always open source.</li></ul>
+    <p><b>Follow-up:</b> Middle ground? Open models on managed cloud endpoints. <b>What they look for:</b> total cost of ownership, not just per-token price.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">14</span><span class="qa-q-text">Calculate the monthly <b>token cost</b> of a feature.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> calls × (input tokens × input price + output tokens × output price).</p>
+    <ul><li>2,000 in + 200 out at $1 / $4 per million = $0.0028 per call; 500k calls = $1,400/month.</li><li>Levers: shorter prompts, shorter outputs, caching, smaller model, batch API.</li><li>Remember reasoning tokens and retries.</li></ul>
+    <p><b>Follow-up:</b> Which lever first? Output length and caching — cheapest to change, no quality risk if evaluated. <b>What they look for:</b> fluency with the formula.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">15</span><span class="qa-q-text">How do <b>multimodal</b> models handle images?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> A vision encoder splits the image into patches, embeds them and projects them into the LLM's token space, so the transformer reads them like tokens.</p>
+    <ul><li>One image ≈ hundreds to 1,000+ tokens depending on resolution.</li><li>Use case: invoice extraction to JSON replacing OCR + regex.</li><li>Validate numbers; downscale images to save tokens.</li></ul>
+    <p><b>Follow-up:</b> Voice agent design? Streaming STT + LLM + TTS or native speech-to-speech; keep under ~1 s. <b>What they look for:</b> cost awareness and validation.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">16</span><span class="qa-q-text">Your support bot <b>invents refund policies</b>. How do you fix it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Ground it, constrain it, verify it, and let it abstain.</p>
+    <ul><li>RAG over the current policy docs with "answer only from context; otherwise say you don't know".</li><li>Require citations; a groundedness check rejects unsupported claims.</li><li>Temperature 0–0.2; route refund decisions to a tool or a human, not free text.</li><li>Add the failing cases to the eval set and track a faithfulness metric on sampled traffic.</li></ul>
+    <p><b>Follow-up:</b> What if retrieval returns nothing relevant? Abstain and hand off. <b>What they look for:</b> layered mitigation and measurement.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">17</span><span class="qa-q-text">Same prompt, temperature 0, but <b>outputs differ between runs</b>. Why, and what do you do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Hosted inference is not bit-exact: batching with other users and floating-point summation order can flip one token, and the rest diverges.</p>
+    <ul><li>MoE routing and silent model updates behind an alias add variance.</li><li>Pin a dated model version; log model, params and prompt version.</li><li>Test with evals and tolerance, not exact string assertions; store outputs you must reproduce (audits).</li></ul>
+    <p><b>Follow-up:</b> Does a seed fix it? Best effort only. <b>What they look for:</b> understanding of GPU numerics and test design.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">18</span><span class="qa-q-text">Product wants the <b>best model</b> for a 1M-calls/day ticket classifier. How do you choose?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Build a golden set, test 3–5 models of different sizes, and pick the smallest that meets the accuracy bar within latency and cost.</p>
+    <ul><li>Measure accuracy, p95 latency, cost per 1,000 calls, invalid-output rate.</li><li>At 1M/day, $0.001 per call difference = $30k/month — size matters.</li><li>Consider a fine-tuned small model if prompting plateaus.</li><li>Put a gateway in front so switching is config.</li></ul>
+    <p><b>Follow-up:</b> What about leaderboards? Use them to shortlist only. <b>What they look for:</b> eval-driven, cost-aware choice.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">19</span><span class="qa-q-text">Latency jumped from 2 s to 25 s after switching to a "smarter" model. Diagnose.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Likely a reasoning model spending thousands of thinking tokens, plus longer outputs.</p>
+    <ul><li>Check usage: reasoning tokens, output tokens, TTFT vs decode time.</li><li>Fixes: lower reasoning effort, cap tokens, route only hard requests to it, stream progress.</li><li>Re-run the eval at each effort level — often medium keeps most of the gain.</li></ul>
+    <p><b>Follow-up:</b> How to decide which requests are "hard"? A cheap classifier or confidence-based escalation. <b>What they look for:</b> routing and measurement.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">20</span><span class="qa-q-text">A long chat feature's <b>cost grows faster than usage</b>. Why?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> The model is stateless, so each turn resends the full history — total tokens grow quadratically with turns.</p>
+    <ul><li>20 turns × 300 tokens ≈ 63,000 input tokens per conversation.</li><li>Fix: sliding window + running summary + memory store; cache the stable prefix.</li><li>Track tokens per turn, not just requests.</li></ul>
+    <p><b>Follow-up:</b> Risk of summarising? Lost details — keep raw history in the DB. <b>What they look for:</b> the quadratic insight.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">21</span><span class="qa-q-text">Your coding assistant suggests <b>deprecated APIs</b>. What is happening and how do you fix it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Knowledge cutoff — the library's new version is after the model's training data.</p>
+    <ul><li>Retrieve current library docs and the repo's lockfile versions into context.</li><li>Add a lint / compile step that rejects deprecated calls and feeds errors back.</li><li>Prefer tools (search docs, run tests) over memory.</li></ul>
+    <p><b>Follow-up:</b> Would fine-tuning on new docs help? Less than retrieval; docs change too often. <b>What they look for:</b> retrieval and verification over retraining.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">22</span><span class="qa-q-text">A regulated bank asks whether to <b>self-host an open model</b>. What do you recommend?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Split by data sensitivity and volume: self-host open-weight for sensitive, high-volume tasks; use an approved in-region closed endpoint for complex low-volume work.</p>
+    <ul><li>Self-hosting brings GPU cost, on-call, upgrades and safety tuning.</li><li>Check licenses and the vendor's data-retention and residency terms.</li><li>Same eval set across both options; gateway to route.</li></ul>
+    <p><b>Follow-up:</b> Break-even? When steady volume keeps GPUs busy enough to beat per-token pricing. <b>What they look for:</b> TCO and compliance thinking.</p>
+  </div></details>
+
+  <h3>Staff / design &amp; leadership</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">23</span><span class="qa-q-text">How do you design a <b>model-agnostic</b> LLM platform for many teams?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> A gateway with one API, per-team keys and budgets, routing, fallbacks, logging and an eval harness, so models are swappable config.</p>
+    <ul><li>Gateway: auth, rate limits, retries with backoff, fallback to a second provider on 429/5xx.</li><li>Log model, prompt version, tokens, latency per call; cost dashboards per team.</li><li>Shared eval harness; re-certify on every model release.</li></ul>
+    <p><b>Follow-up:</b> Biggest risk? Teams depending on model-specific quirks — prompts are not fully portable, so each team owns evals. <b>What they look for:</b> platform thinking. See <a href="/ai/ai-system-design/">AI System Design</a>.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">24</span><span class="qa-q-text">A vendor announces a <b>model deprecation</b> in 60 days. What is your plan?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Treat it as a release: inventory usages, run evals on candidates, adapt prompts, shadow, canary, cut over.</p>
+    <ul><li>Inventory via gateway logs (who calls the model, which prompts).</li><li>Run golden sets; fix prompt differences per feature.</li><li>Shadow traffic, then 10% canary with business metrics; keep rollback.</li></ul>
+    <p><b>Follow-up:</b> How long should it take? Days with evals and tracing; weeks of guessing without. <b>What they look for:</b> process and ownership.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">25</span><span class="qa-q-text">Leadership asks: "Why not always use the <b>biggest model</b>?" How do you answer?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Bigger is slower and costlier, and for many tasks a smaller model scores the same on our evals.</p>
+    <ul><li>Example: small model 93.0% vs large 93.5% on triage at a fraction of the cost and latency.</li><li>Use routing: big or reasoning models only where evals show they help.</li><li>Frame in business terms: dollars per 1,000 requests and p95 latency.</li></ul>
+    <p><b>Follow-up:</b> How do you prove quality did not drop? Eval set plus online A/B. <b>What they look for:</b> data-driven stakeholder communication.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">26</span><span class="qa-q-text">How do you communicate <b>hallucination risk</b> to non-technical stakeholders?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Give a measured rate, the mitigations in place, and what the user sees when it fails.</p>
+    <ul><li>"On 500 sampled answers, 2% had an unsupported claim; all show sources; refund and legal answers go to humans."</li><li>Show the trend over releases and the plan to reduce it.</li><li>Agree on which use cases are not acceptable for automation.</li></ul>
+    <p><b>Follow-up:</b> Who decides acceptable risk? Product and risk owners, with data from engineering. <b>What they look for:</b> honesty, numbers, ownership. Related: <a href="/ai/security-and-guardrails/">Security and Guardrails</a>.</p>
+  </div></details>
+</div>

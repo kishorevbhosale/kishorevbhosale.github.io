@@ -2,6 +2,29 @@
 // Every article URL listed here must exist under src/content/.
 export default [
   {
+    id: 'ai',
+    title: 'AI Engineering',
+    short: 'AI',
+    icon: 'brain',
+    hue: 320,
+    tagline: 'LLMs, RAG, agents, MCP, evals and production GenAI — fresher to staff level.',
+    description:
+      'AI engineer interview preparation from fundamentals to staff level — ML and deep learning basics, transformers, LLMs, prompt and context engineering, embeddings and vector databases, RAG, fine-tuning, AI agents, multi-agent patterns, MCP, inference and serving, evals, guardrails, LLMOps and AI system design.',
+    groups: [
+      { title: 'Start here', items: ['/ai/roadmap/'] },
+      { title: 'Foundations', items: ['/ai/ml-foundations/', '/ai/neural-networks/', '/ai/nlp-and-transformers/'] },
+      { title: 'Large language models', items: ['/ai/large-language-models/', '/ai/prompt-engineering/'] },
+      { title: 'RAG & fine-tuning', items: ['/ai/embeddings-and-vector-databases/', '/ai/rag/', '/ai/fine-tuning/'] },
+      { title: 'Agents & MCP', items: ['/ai/ai-agents/', '/ai/agentic-patterns/', '/ai/model-context-protocol/'] },
+      {
+        title: 'Production',
+        items: ['/ai/inference-and-serving/', '/ai/evaluation-and-observability/', '/ai/security-and-guardrails/', '/ai/llmops/'],
+      },
+      { title: 'Staff level & interviews', items: ['/ai/ai-system-design/', '/ai/tech-lead-playbook/', '/ai/interview-questions/', '/ai/cheat-sheet/'] },
+      { title: 'Hands-on', items: ['/ai/hands-on-labs/'] },
+    ],
+  },
+  {
     id: 'dsa',
     title: 'Data Structures & Algorithms',
     short: 'DSA',
@@ -263,6 +286,31 @@ export default [
     ],
   },
   {
+    id: 'kafka',
+    title: 'Apache Kafka',
+    short: 'Kafka',
+    icon: 'waypoints',
+    hue: 270,
+    tagline: 'Async messaging, Kafka internals, reliability, streaming and event-driven AI — fresher to staff level.',
+    description:
+      'Apache Kafka interview preparation from fresher to staff level — async messaging, brokers, topics, partitions, replication, producers, consumer groups, delivery semantics, retries and DLQ, Schema Registry, Kafka Connect and CDC, Kafka Streams, Spring Kafka, tuning, operations, event-driven AI and system design.',
+    groups: [
+      { title: 'Start here', items: ['/kafka/roadmap/', '/kafka/messaging-fundamentals/'] },
+      { title: 'Core architecture', items: ['/kafka/architecture/', '/kafka/replication-and-durability/'] },
+      {
+        title: 'Producers & consumers',
+        items: ['/kafka/producers/', '/kafka/consumers-and-consumer-groups/', '/kafka/delivery-semantics/', '/kafka/error-handling-and-retries/'],
+      },
+      {
+        title: 'Ecosystem',
+        items: ['/kafka/schema-registry/', '/kafka/kafka-connect-and-cdc/', '/kafka/stream-processing/', '/kafka/spring-kafka/'],
+      },
+      { title: 'Production', items: ['/kafka/performance-and-scaling/', '/kafka/operations-and-troubleshooting/'] },
+      { title: 'AI & staff level', items: ['/kafka/kafka-for-ai/', '/kafka/system-design-scenarios/'] },
+      { title: 'Interview prep', items: ['/kafka/interview-questions/', '/kafka/cheat-sheet/'] },
+    ],
+  },
+  {
     id: 'system-design',
     title: 'System Design',
     short: 'System Design',
@@ -388,11 +436,30 @@ export default [
     short: 'DevOps',
     icon: 'container',
     hue: 205,
-    tagline: 'CI/CD, Git and Docker essentials for backend engineers.',
-    description: 'DevOps essentials for backend engineers — CI/CD pipelines, Git command reference, Docker concepts, Docker CLI and Docker Compose.',
+    tagline: 'Git, CI/CD, Docker, Kubernetes, AWS/GCP pipelines, Terraform and SRE — fresher to staff level.',
+    description:
+      'DevOps interview preparation from fresher to staff level — DevOps culture and DORA metrics, Git workflows, CI/CD and deployment strategies, CI/CD on AWS and GCP, Docker, Kubernetes from architecture to production troubleshooting, Helm and GitOps, Terraform, observability and SRE.',
     groups: [
-      { title: 'Practices', items: ['/devops/introduction/', '/devops/ci-cd-pipeline/', '/devops/git-commands/'] },
-      { title: 'Containers', items: ['/devops/docker-overview/', '/devops/vms-vs-containers/', '/devops/docker-commands/', '/devops/docker-compose/'] },
+      { title: 'Start here', items: ['/devops/roadmap/', '/devops/introduction/'] },
+      { title: 'Git & CI/CD', items: ['/devops/git-commands/', '/devops/ci-cd-pipeline/', '/devops/cloud-ci-cd/'] },
+      { title: 'Containers', items: ['/devops/vms-vs-containers/', '/devops/docker-overview/', '/devops/docker-commands/', '/devops/docker-compose/'] },
+      {
+        title: 'Kubernetes',
+        items: [
+          '/devops/kubernetes-architecture/',
+          '/devops/kubernetes-workloads/',
+          '/devops/kubernetes-networking/',
+          '/devops/kubernetes-config-and-storage/',
+          '/devops/kubernetes-scheduling-and-autoscaling/',
+          '/devops/kubernetes-security/',
+          '/devops/helm-and-gitops/',
+          '/devops/kubectl-commands/',
+          '/devops/kubernetes-troubleshooting/',
+          '/devops/kubernetes-in-production/',
+        ],
+      },
+      { title: 'Infrastructure & reliability', items: ['/devops/terraform-iac/', '/devops/observability-and-sre/'] },
+      { title: 'Interviews', items: ['/devops/interview-questions/'] },
     ],
   },
   {

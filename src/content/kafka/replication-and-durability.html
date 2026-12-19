@@ -1,0 +1,162 @@
+---
+title: "Kafka Replication & Durability – ISR, acks, min.insync.replicas"
+description: "How Kafka avoids data loss: leaders and followers, in-sync replicas (ISR), producer acks, min.insync.replicas, high watermark, leader election, unclean election and rack awareness — with interview questions."
+heading: "Replication & Durability"
+nav: "Replication & Durability"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>Replication factor (RF)</b> = number of copies of each partition. Production default: <b>3</b>.</li>
+    <li>One replica is the <b>leader</b> (all reads and writes by default); the others are <b>followers</b> that pull (fetch) from the leader.</li>
+    <li><b>ISR (in-sync replicas)</b> = replicas that are caught up with the leader (within <code>replica.lag.time.max.ms</code>, 30 s).</li>
+    <li><b>acks</b> (producer): <code>0</code> = don't wait, <code>1</code> = leader only, <code>all</code> = every ISR member. Default since Kafka 3.0: <code>all</code>.</li>
+    <li><b>min.insync.replicas</b> (topic/broker): the minimum ISR size for an <code>acks=all</code> write to succeed. Use <b>2</b> with RF 3.</li>
+    <li>Golden config: <b>RF=3, min.insync.replicas=2, acks=all</b>. This survives one broker failure with no loss and no downtime.</li>
+    <li><b>High watermark</b> = last offset copied to all ISR members. Consumers only see data below it.</li>
+    <li><code>unclean.leader.election.enable=false</code> (default): never elect an out-of-sync replica. This prefers consistency over availability.</li>
+    <li>Spread replicas across availability zones with <code>broker.rack</code> (rack awareness).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="isr">
+  <h2>Leader, followers and ISR</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/rep-isr.svg" alt="Producer writes to the leader on broker 1; broker 2 follower is in sync; broker 3 follower is lagging and removed from the ISR; consumer reads from the leader up to the high watermark">
+    <figcaption><strong>Followers pull from the leader.</strong> A follower that falls too far behind leaves the ISR, and it rejoins automatically once it catches up.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> The leader is the teacher writing notes on the board; followers are students copying them. Students who keep up are "in sync". If the teacher leaves, only a student with complete notes may take over. Otherwise the class would learn wrong notes.</p>
+  <ul>
+    <li>Why does a replica drop out of the ISR? A slow disk, network issues, long GC pauses, or a broker that is down.</li>
+    <li>Metric to watch: <b>UnderReplicatedPartitions</b> &gt; 0 means some partition's ISR is smaller than its replica set.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="acks">
+  <h2>Producer acks and min.insync.replicas</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/rep-acks.svg" alt="Table comparing acks 0, 1 and all by what the producer waits for, latency, data loss risk and use">
+    <figcaption><strong>acks=all alone is not enough.</strong> If the ISR shrinks to just the leader, "all" means one copy. min.insync.replicas=2 closes that gap.</figcaption>
+  </figure>
+  <table>
+    <thead><tr><th>RF / min.insync</th><th>Brokers down</th><th>acks=all writes</th><th>Data safety</th></tr></thead>
+    <tbody>
+      <tr><td>3 / 2</td><td>1</td><td>Succeed</td><td>2 copies, safe</td></tr>
+      <tr><td>3 / 2</td><td>2</td><td>Fail with <code>NotEnoughReplicas</code></td><td>No unsafe writes accepted</td></tr>
+      <tr><td>3 / 1</td><td>2</td><td>Succeed on 1 copy</td><td>Loss if that broker dies</td></tr>
+      <tr><td>3 / 3</td><td>1</td><td>Fail</td><td>Safe but not available; avoid</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-properties"># producer
+acks=all
+enable.idempotence=true
+
+# topic (or broker default)
+replication.factor=3
+min.insync.replicas=2
+unclean.leader.election.enable=false</code></pre>
+  <div class="warn-box"><b>Pitfall:</b> Setting <code>min.insync.replicas</code> equal to RF (3/3) means any single broker restart blocks all writes. Rolling upgrades then cause outages.</div>
+</div>
+
+<hr>
+
+<div id="high-watermark">
+  <h2>High watermark and log end offset</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/rep-hw.svg" alt="Leader and first follower have offsets 0 to 9, second follower 0 to 6; the high watermark is 7; consumers read 0 to 6 only">
+    <figcaption><strong>Consumers never read uncommitted data.</strong> That is why a leader failover does not show consumers records that later disappear.</figcaption>
+  </figure>
+  <p>Know this at a high level: <b>LEO</b> is where each replica will write next; the <b>high watermark</b> is the smallest LEO in the ISR. A record is "committed" once it is below the high watermark. On failover, the new leader's log defines the truth, and other replicas truncate anything above it. Leader epochs make this truncation safe.</p>
+</div>
+
+<hr>
+
+<div id="failover">
+  <h2>What happens when a broker dies</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/rep-failover.svg" alt="Four steps: leader dies, controller elects a new leader from the ISR, clients refresh metadata and retry, old leader returns as follower">
+    <figcaption><strong>Failover usually takes seconds.</strong> Producers with retries and idempotence continue without duplicates.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Controlled shutdown</b> (rolling restart): the broker moves leadership away first, so there is almost no impact.</li>
+    <li><b>Preferred leader:</b> after recovery, leadership moves back to the first replica in the list (<code>auto.leader.rebalance.enable</code>) to keep the load balanced.</li>
+    <li><b>Unclean election:</b> if all ISR members are dead, you choose between waiting (partition offline) and electing a stale replica (data loss). The default is to wait. Some teams enable it for metrics topics only.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="rack-awareness">
+  <h2>Rack awareness and multi-AZ</h2>
+  <ul>
+    <li>Set <code>broker.rack=us-east-1a</code> etc. Kafka places the replicas of each partition in different AZs, so one AZ outage loses at most one copy.</li>
+    <li><b>Follower fetching</b> (<code>client.rack</code> + <code>replica.selector.class</code>): consumers read from a replica in their own AZ, which cuts cross-AZ network cost (a big bill item on AWS).</li>
+    <li>A stretched cluster across regions is usually too slow; use <a href="/kafka/operations-and-troubleshooting/#multi-region">MirrorMaker 2</a> between regions instead.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is the <b>replication factor</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the number of copies of each partition across brokers; 3 is the production standard.</p>
+    <ul><li>RF 3 tolerates losing 2 copies without losing data (but writes need min.insync).</li><li>RF cannot exceed the broker count.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">What is a <b>leader</b> and a <b>follower</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the leader handles all writes (and reads by default) for a partition; followers copy from the leader and stand by to take over.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What is <b>ISR</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the set of replicas fully caught up with the leader; only they count for <code>acks=all</code> and only they can become leader (by default).</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">Explain <b>acks=0, 1, all</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> how many replicas must confirm before the producer considers a write successful: none, the leader, or all in-sync replicas.</p>
+    <ul><li>acks=1 loses data if the leader crashes before followers copy the record.</li><li>acks=all + min.insync.replicas=2 is the safe setting and the default <code>acks</code> since 3.0.</li></ul>
+    <p><b>Follow-up:</b> Does acks=all hurt throughput much? (A few ms of latency; throughput stays high with batching.)</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Why do we need <b>min.insync.replicas</b> if acks=all exists?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> because "all" means all <i>current</i> ISR members, which could be just the leader; min.insync sets a floor.</p>
+    <ul><li>With RF 3, min.insync 2: writes fail with <code>NotEnoughReplicasException</code> rather than being stored on one disk.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">What is the <b>high watermark</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the offset up to which all ISR members have the data; consumers can only read below it.</p>
+    <ul><li>It prevents consumers from seeing records that could be lost in a failover.</li></ul>
+  </div></details>
+
+  <h3>Senior / Staff</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">Can Kafka lose data with acks=all? When?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> yes, if min.insync.replicas=1 and the only in-sync broker dies, if unclean election is enabled, or if the producer ignores send errors.</p>
+    <ul><li>Also: all replicas in one AZ that fails, disks without fsync during a correlated power loss (rare), or retention deleting data before slow consumers read it.</li><li>Client-side loss is the most common: fire-and-forget <code>send()</code> with no callback.</li></ul>
+    <p><b>What they look for:</b> end-to-end thinking, not just broker config.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">Unclean leader election: what is it and would you enable it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> it lets an out-of-sync replica become leader when no ISR member is alive, which trades data loss for availability.</p>
+    <ul><li>Keep it off for business data. It may be acceptable for metrics or logs where availability matters more.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">UnderReplicatedPartitions alert fires. What do you check?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> find which broker is common to the affected partitions, then check that broker's health.</p>
+    <ul><li>Is it down or restarting? Disk full or slow (I/O wait)? Network saturation? Long GC pauses?</li><li>Was a big partition reassignment running? Throttle it.</li><li>Risk: another failure now could block writes (below min.insync) or lose data.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">How do you cut cross-AZ data transfer cost on AWS?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> consumers fetch from a follower in the same AZ (follower fetching with <code>client.rack</code>), plus compression and right-sized retention.</p>
+    <ul><li>Replication across AZs is unavoidable for durability; consumer traffic is the part you can localise.</li></ul>
+  </div></details>
+</div>

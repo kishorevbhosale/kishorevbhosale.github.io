@@ -1,0 +1,226 @@
+---
+title: "Kubernetes ConfigMaps, Secrets & Storage – PV, PVC, StorageClass, External Secrets"
+description: "Kubernetes configuration and storage explained simply: ConfigMaps, Secrets and why base64 is not encryption, External Secrets Operator and Vault, volumes, PersistentVolumes, PersistentVolumeClaims, StorageClasses, access modes, CSI drivers, backups with Velero, and interview questions."
+heading: "Kubernetes Config, Secrets and Storage"
+nav: "K8s Config & Storage"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>ConfigMap</b> = non-secret configuration (URLs, feature flags, config files). <b>Secret</b> = sensitive data (passwords, tokens, TLS keys).</li>
+    <li>Use them as <b>environment variables</b> (read once at start) or <b>mounted files</b> (updated in place after about a minute, except with <code>subPath</code>).</li>
+    <li>Secrets are only <b>base64-encoded, not encrypted</b>. Protect them with etcd encryption at rest (KMS), tight RBAC, and preferably an external manager (AWS Secrets Manager, GCP Secret Manager, Vault) synced by the <b>External Secrets Operator</b> or the Secrets Store CSI driver.</li>
+    <li>Never commit plain Secrets to Git. For GitOps, use External Secrets, <b>Sealed Secrets</b> or <b>SOPS</b>.</li>
+    <li>Storage chain: <b>StorageClass</b> (type of disk) → <b>PVC</b> (an app's request: "10 Gi, ReadWriteOnce") → <b>PV</b> (the actual disk, created automatically by a CSI driver).</li>
+    <li>Access modes: <b>RWO</b> (one node, block disks like EBS/PD), <b>RWX</b> (many nodes, file storage like EFS/Filestore), <b>ROX</b>, <b>RWOP</b>.</li>
+    <li>Reclaim policy: <b>Delete</b> (default for dynamic: disk deleted with the PVC) or <b>Retain</b> (keep the disk). Use Retain for important data.</li>
+    <li><code>volumeBindingMode: WaitForFirstConsumer</code> creates the disk in the same zone as the pod. EBS and PD disks are zonal.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="configmaps">
+  <h2>ConfigMaps</h2>
+  <p><b>One line:</b> keep configuration out of the image, so the same image runs in dev, staging and production with different settings (the 12-factor rule).</p>
+  <pre><code class="language-yaml">apiVersion: v1
+kind: ConfigMap
+metadata: { name: orders-config, namespace: prod }
+data:
+  SPRING_PROFILES_ACTIVE: prod
+  PAYMENT_URL: http://payments.prod.svc.cluster.local
+  application.yaml: |                 # a whole file as one key
+    server:
+      shutdown: graceful
+    logging.level.root: INFO</code></pre>
+  <pre><code class="language-yaml"># In the pod spec
+containers:
+  - name: orders
+    envFrom:
+      - configMapRef: { name: orders-config }        # every key becomes an env var
+    env:
+      - name: PAYMENT_URL                            # or pick one key
+        valueFrom: { configMapKeyRef: { name: orders-config, key: PAYMENT_URL } }
+    volumeMounts:
+      - { name: config, mountPath: /config, readOnly: true }
+volumes:
+  - name: config
+    configMap:
+      name: orders-config
+      items: [{ key: application.yaml, path: application.yaml }]</code></pre>
+  <table>
+    <thead><tr><th></th><th>As environment variables</th><th>As mounted files</th></tr></thead>
+    <tbody>
+      <tr><td>When the ConfigMap changes</td><td>Pod sees nothing until restarted</td><td>File updates in about 60 seconds (not with <code>subPath</code>); the app must re-read it</td></tr>
+      <tr><td>Good for</td><td>Simple key-value settings</td><td>Whole config files, larger values</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Day-to-day trick:</b> to roll pods automatically when config changes, put a hash of the ConfigMap into a pod annotation (Helm: <code>checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}</code>), or use Kustomize's <code>configMapGenerator</code>, which adds a hash suffix to the name. Manually: <code>kubectl rollout restart deploy/orders</code>.</div>
+</div>
+
+<hr>
+
+<div id="secrets">
+  <h2>Secrets</h2>
+  <pre><code class="language-bash">kubectl create secret generic orders-secrets \
+  --from-literal=DB_PASSWORD='S3cr3t!' --from-file=api-key.txt -n prod
+kubectl create secret tls api-tls --cert=tls.crt --key=tls.key
+kubectl create secret docker-registry regcred --docker-server=... --docker-username=... --docker-password=...
+
+kubectl get secret orders-secrets -o jsonpath='{.data.DB_PASSWORD}' | base64 -d   # anyone with 'get' can read it!</code></pre>
+  <div class="warn-box"><b>Base64 is not encryption.</b> Anyone who can read the Secret object, or the etcd database or its backups, can decode it in one command. Real protection comes from: <b>(1)</b> encryption at rest in etcd with a KMS key (on by default or one setting away in EKS/GKE); <b>(2)</b> RBAC that gives <code>get/list secrets</code> to almost nobody; <b>(3)</b> an external secret manager as the source of truth.</div>
+  <h3>Secret types</h3>
+  <p><code>Opaque</code> (generic), <code>kubernetes.io/tls</code>, <code>kubernetes.io/dockerconfigjson</code> (image pull secrets), <code>kubernetes.io/service-account-token</code>.</p>
+</div>
+
+<hr>
+
+<div id="external-secrets">
+  <h2>External secret managers (how real companies do it)</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">External Secrets Operator</div>
+    <pre>   ┌──────────────────────────┐        ┌───────────────────────────┐        ┌──────────────┐
+   │ AWS Secrets Manager /    │◄─read──│ External Secrets Operator │─write─►│ K8s Secret   │──► pod env
+   │ GCP Secret Manager /     │ (IRSA /│ watches ExternalSecret    │        │ orders-db    │    or file
+   │ HashiCorp Vault          │  WI)   │ objects, refreshes hourly │        └──────────────┘
+   └──────────────────────────┘        └───────────────────────────┘
+   Source of truth, rotation, audit        Git contains only the ExternalSecret (no secret values)</pre>
+  </div>
+  <pre><code class="language-yaml">apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: { name: orders-db, namespace: prod }
+spec:
+  refreshInterval: 1h
+  secretStoreRef: { name: aws-secrets-manager, kind: ClusterSecretStore }
+  target: { name: orders-db }                  # K8s Secret it creates
+  data:
+    - secretKey: DB_PASSWORD
+      remoteRef: { key: prod/orders/db, property: password }</code></pre>
+  <table>
+    <thead><tr><th>Option</th><th>How it works</th><th>Pick when</th></tr></thead>
+    <tbody>
+      <tr><td><b>External Secrets Operator</b></td><td>Syncs cloud/Vault secrets into K8s Secrets</td><td>The common default; works with GitOps</td></tr>
+      <tr><td><b>Secrets Store CSI driver</b></td><td>Mounts secrets as files directly from the provider (optional sync to a Secret)</td><td>You want to avoid K8s Secret objects</td></tr>
+      <tr><td><b>Vault Agent / injector</b></td><td>Sidecar fetches and renews secrets, including dynamic DB credentials</td><td>Vault shops, short-lived credentials</td></tr>
+      <tr><td><b>Sealed Secrets</b></td><td>Encrypt with the cluster's public key; safe to commit; controller decrypts</td><td>Small setups without a cloud secret manager</td></tr>
+      <tr><td><b>SOPS</b></td><td>Encrypt values in YAML with KMS/age; Argo CD or Flux decrypts</td><td>GitOps with encrypted files in the repo</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="volumes">
+  <h2>Volumes</h2>
+  <p>A container's filesystem disappears when it restarts. Volumes provide storage that outlives a container (and, for persistent volumes, the pod).</p>
+  <table>
+    <thead><tr><th>Volume</th><th>Lifetime</th><th>Use for</th></tr></thead>
+    <tbody>
+      <tr><td><b>emptyDir</b></td><td>As long as the pod (deleted with it)</td><td>Scratch space, sharing files between containers in a pod, caches</td></tr>
+      <tr><td><b>configMap / secret / projected</b></td><td>Pod</td><td>Config files, certificates, service account tokens</td></tr>
+      <tr><td><b>hostPath</b></td><td>Node</td><td>Node agents only (log collectors). A security risk for normal apps.</td></tr>
+      <tr><td><b>persistentVolumeClaim</b></td><td>Independent of pods</td><td>Databases, uploads, anything that must survive</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="persistent-storage">
+  <h2>PersistentVolumes, PVCs and StorageClasses</h2>
+  <div class="diagram-box">
+    <div class="diagram-label">Dynamic provisioning</div>
+    <pre>   DEVELOPER writes                 KUBERNETES does                        CLOUD
+   ┌──────────────────┐   binds   ┌──────────────────────┐  CSI driver  ┌────────────────────┐
+   │ PVC "data"       │◄─────────►│ PV pvc-3f2a (10Gi)   │◄────────────►│ EBS gp3 / GCP PD   │
+   │ 10Gi, RWO,       │           │ created automatically│  creates     │ disk in zone 1a    │
+   │ class: gp3       │           └──────────────────────┘              └────────────────────┘
+   └────────┬─────────┘                     ▲
+            │ used by                       │ how to create it:
+   ┌────────▼─────────┐           ┌─────────┴────────────┐
+   │ Pod mounts /data │           │ StorageClass "gp3"   │  (platform team defines it once)
+   └──────────────────┘           └──────────────────────┘</pre>
+  </div>
+  <p><b>Analogy:</b> the StorageClass is the menu, the PVC is your order, and the PV is the dish that arrives.</p>
+  <pre><code class="language-yaml">apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: { name: gp3 }
+provisioner: ebs.csi.aws.com            # GKE: pd.csi.storage.gke.io
+parameters: { type: gp3, encrypted: "true" }
+reclaimPolicy: Retain                   # keep the disk if the PVC is deleted
+allowVolumeExpansion: true
+volumeBindingMode: WaitForFirstConsumer # create the disk where the pod lands
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: data, namespace: prod }
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: gp3
+  resources: { requests: { storage: 10Gi } }</code></pre>
+  <table>
+    <thead><tr><th>Access mode</th><th>Meaning</th><th>Backed by</th></tr></thead>
+    <tbody>
+      <tr><td><b>ReadWriteOnce (RWO)</b></td><td>Mounted read-write by one node</td><td>EBS, GCP Persistent Disk, Azure Disk</td></tr>
+      <tr><td><b>ReadWriteOncePod (RWOP)</b></td><td>Exactly one pod</td><td>CSI block disks</td></tr>
+      <tr><td><b>ReadOnlyMany (ROX)</b></td><td>Read-only by many nodes</td><td>File systems, some block disks</td></tr>
+      <tr><td><b>ReadWriteMany (RWX)</b></td><td>Read-write by many nodes at once</td><td>EFS, GCP Filestore, NFS, CephFS</td></tr>
+    </tbody>
+  </table>
+  <ul class="key-points">
+    <li><b>Zones matter:</b> an EBS or PD disk lives in one zone. If its pod is rescheduled to another zone, it cannot attach: the pod stays Pending with a "volume node affinity conflict".</li>
+    <li><b>Expand</b> a PVC by editing <code>spec.resources.requests.storage</code> (if the class allows it). You cannot shrink it.</li>
+    <li><b>Snapshots</b> via <code>VolumeSnapshot</code> objects; <b>cluster backups</b> (objects + volumes) via <b>Velero</b>.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text"><b>ConfigMap vs Secret</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> both inject configuration into pods; ConfigMaps hold non-sensitive data, Secrets hold sensitive data and get slightly better handling (separate RBAC, tmpfs mounts, optional encryption at rest). Both are plain in the API unless you add encryption.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Are Kubernetes <b>Secrets encrypted</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> not by default in the object itself; they are base64-encoded. You need etcd encryption at rest (KMS), strict RBAC, and ideally an external secret manager.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What are <b>PV, PVC and StorageClass</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a PV is a piece of storage in the cluster, a PVC is a pod's request for storage, and a StorageClass describes how to create PVs dynamically (disk type, provisioner, reclaim policy).</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">You updated a ConfigMap but the app <b>still uses the old value</b>. Why?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> environment variables are read only at container start; mounted files update after a delay (and never with <code>subPath</code>), and the app must re-read them. Restart the rollout, or automate it with a config checksum annotation.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text"><b>RWO vs RWX</b>? Give a real example of each.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> RWO mounts on one node at a time (a Postgres disk on EBS); RWX mounts read-write on many nodes (shared uploads on EFS or Filestore used by several web pods).</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">What is the <b>reclaim policy</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> what happens to the PV and its disk when the PVC is deleted: Delete removes the disk, Retain keeps it for manual recovery. Use Retain (plus backups) for important data.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">A StatefulSet pod is <b>Pending</b> after a node failure, with "volume node affinity conflict".</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> its EBS/PD disk is in a zone where no node has capacity. Make sure every zone has nodes (node groups per zone, Karpenter/cluster autoscaler aware of zones), use <code>WaitForFirstConsumer</code>, and for HA rely on app-level replication across zones rather than moving disks.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">How do you manage secrets in a <b>GitOps</b> setup?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Git holds only references (ExternalSecret objects) or encrypted values (Sealed Secrets, SOPS); the real values live in Secrets Manager / Secret Manager / Vault, and the operator syncs them using pod identity (IRSA, Workload Identity).</p>
+  </div></details>
+
+  <h3>Staff</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Design <b>secret management and rotation</b> for 50 services.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> one external source of truth with per-service paths and IAM policies, synced by External Secrets via pod identity, automatic rotation (managed DB credentials or Vault dynamic secrets), apps that reload without redeploys, KMS encryption at rest, audit logs, and no human read access in production.</p>
+    <ul><li>Measure: secrets older than the rotation policy, number of humans with read access.</li></ul>
+  </div></details>
+</div>

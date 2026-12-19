@@ -9,9 +9,11 @@ redirectFrom:
 <h2>What is a messaging queue?</h2>
                     <p>A <strong>messaging queue</strong> is a form of <strong>asynchronous communication</strong> mechanism used in distributed systems, where messages are sent between different services or components in a system. The queue acts as a temporary storage buffer for these messages, ensuring they are delivered even if the receiver is not immediately available.</p>
 
-                    <img src="/images/mq.PNG" alt="lb" class="img-narrow">
+                    <figure class="diagram">
+                      <img src="/images/system-design/scale-message-queue.svg" alt="Producers such as web servers publish messages m1 to m4 into a message queue; consumers such as workers read them at their own pace">
+                      <figcaption><strong>Producer → queue → consumer.</strong> The producer does not wait. If consumers are slow or down, messages wait safely; add consumers when the queue grows.</figcaption>
+                    </figure>
 
-                    
                     <hr>
                     <h2>Key Features and Components of a Messaging Queue :</h2>
                     <ul>
@@ -75,6 +77,10 @@ redirectFrom:
                             </ul>
                         </li>
                     </ul>
+                    <figure class="diagram">
+                      <img src="/images/system-design/mq-dead-letter.svg" alt="A consumer that fails puts the message back for up to three retries; after that the message moves to a dead-letter queue where an engineer is alerted, inspects, fixes and replays it">
+                      <figcaption><strong>Retries plus a dead-letter queue.</strong> A “poison” message is retried a few times, then parked in the DLQ so it stops blocking the main queue and nothing is silently lost.</figcaption>
+                    </figure>
                    <hr>     
             <h2>Why Queues are Important: A Detailed Example Using Pizza Service</h2>
                     <p>Let’s imagine a pizza delivery service that receives orders from customers via a website or mobile app. Now, think of all the tasks involved:</p>
@@ -101,10 +107,18 @@ redirectFrom:
                             <li><strong>Order Submission (Queue Entry):</strong> When a customer places an order, it is not immediately passed to the kitchen. Instead, it is placed into a queue (think of this as a waiting line), where the order waits to be processed.</li>
                             <li><strong>Kitchen Processing (Pull from Queue):</strong> The chef pulls the next available order from the queue whenever they are ready to start a new pizza. If the kitchen is busy, new orders can continue entering the queue without being lost or delayed.</li>
                             <li><strong>Delivery Assignment (Queue System):</strong> After the pizza is made, the delivery request goes into another delivery queue. Drivers pull jobs from this queue whenever they are available, ensuring a smooth flow of tasks and no idle time for drivers or wasted time waiting for pizza.</li>
-                        </ul>            
+                        </ul>
+                        <figure class="diagram">
+                          <img src="/images/system-design/mq-pizza.svg" alt="Customers place orders into an order queue; chefs pull the next order when free; finished pizzas go into a delivery queue; drivers pick them up when available">
+                          <figcaption><strong>The pizza shop with two queues.</strong> Each team works at its own speed. During a rush the queues get longer instead of the kitchen falling over.</figcaption>
+                        </figure>
 
             <hr>
             <h2>Comparing Publish-Subscribe Messaging and Message Queuing</h2>
+            <figure class="diagram">
+              <img src="/images/system-design/mq-p2p-vs-pubsub.svg" alt="Point-to-point: a producer puts messages A, B, C in a queue and each goes to exactly one of three workers. Publish-subscribe: a publisher sends to a topic and email, inventory and analytics each receive every message">
+              <figcaption><strong>Queue vs topic.</strong> Queue: each message goes to exactly one worker (share the work). Topic: every subscriber gets its own copy (share the news).</figcaption>
+            </figure>
             <h2>1. Message Queuing</h2>
             <p>Message Queuing is a method where messages are placed into a queue and then processed in a sequential order. Here's how it works:</p>
         
@@ -113,7 +127,7 @@ redirectFrom:
                 <li><strong>Message Queue:</strong> A queue acts as a buffer that holds messages until they can be processed. In our pizza service example, when a customer places an order, the order details are sent to a message queue.</li>
                 <li><strong>Action:</strong> The system or application pulls messages from the queue and processes them one by one. For instance, the kitchen staff retrieves the next order from the queue and starts preparing the pizza.</li>
                 <li><strong>Asynchronous:</strong> The sender (e.g., the order system) and receiver (e.g., the kitchen) operate independently. The sender doesn't need to wait for the receiver to process the message; it simply places the message in the queue.</li>
-                <li><strong>Exactly Once Delivery:</strong> Many message queuing systems guarantee that each message will be processed exactly once, which prevents duplicate order processing. This ensures reliability in handling customer orders.</li>
+                <li><strong>Delivery Guarantee:</strong> Most queues (RabbitMQ, SQS standard) deliver <b>at least once</b>, so a message can occasionally arrive twice. Make consumers <b>idempotent</b> (e.g. ignore an order ID you have already processed). Some systems (SQS FIFO, Kafka transactions) offer exactly-once within limits.</li>
                 <li><strong>Message Can Arrive Out of Order:</strong> In some queuing systems, messages may arrive out of the order they were sent. However, most queues ensure that messages are processed in the order they were placed in the queue.</li>
             </ul>
             <h3>Example</h3>
@@ -129,7 +143,7 @@ redirectFrom:
                 <li><strong>Publisher/Subscriber:</strong> Publishers send messages to a topic, and subscribers receive messages from that topic. In our pizza service example, a payment service might publish a message indicating that a payment has been processed.</li>
                 <li><strong>Notification:</strong> Subscribers are notified when new messages are available. For instance, once a payment is successfully processed, the payment service publishes a message that notifies the order system and delivery service.</li>
                 <li><strong>At Least One Delivery:</strong> Pub/Sub systems ensure that each message is delivered at least once to the subscribers. This guarantees that critical information, like payment confirmations, reaches all intended recipients.</li>
-                <li><strong>Messages Are Always in Order:</strong> Most Pub/Sub systems ensure that messages are delivered in the order they were published. This is crucial for maintaining the correct sequence of events, such as processing payments before dispatching orders.</li>
+                <li><strong>Ordering:</strong> Order is usually guaranteed only within a partition or ordering key (e.g. Kafka partition, Pub/Sub ordering key). Use the order ID as the key so all events for one order stay in sequence.</li>
             </ul>
         
             <h3>Example</h3>
@@ -137,6 +151,15 @@ redirectFrom:
             <p>When a payment is processed, the payment service publishes a message to a topic like "OrderStatus." The order system and delivery service, both subscribed to this topic, receive the message and update their records accordingly. This approach ensures that all parts of the system are synchronized and aware of the payment status.</p>
             </div>
             
+            <div class="tip-box">
+              <p><strong>Remember for the interview</strong></p>
+              <ul>
+                <li>Use a <b>queue</b> when work should be done once by any worker (send email, resize image, process order).</li>
+                <li>Use a <b>topic</b> when many services must react to the same event (order placed → payment, inventory, email).</li>
+                <li>Assume <b>at-least-once</b> delivery and design idempotent consumers; add retries with backoff and a DLQ.</li>
+              </ul>
+            </div>
+
             <h2>When to Use and When Not to Use Message Queues</h2>
             
                 <h2>When to Use Message Queues</h2>

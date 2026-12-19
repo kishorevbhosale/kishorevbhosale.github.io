@@ -1,0 +1,481 @@
+---
+title: "Fine-Tuning LLMs: LoRA, QLoRA, SFT, DPO and When to Use It"
+description: "Fine-tuning for AI engineer interviews: prompt vs RAG vs fine-tune, LoRA and QLoRA, SFT data prep, DPO, distillation, GPU memory math, multi-LoRA serving."
+heading: "Fine-Tuning and Model Adaptation"
+nav: "Fine-Tuning"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li>Climb the <strong>adaptation ladder</strong> in order: prompt → few-shot → RAG → fine-tune → pretrain. Stop at the first rung that passes your eval.</li>
+    <li><strong>RAG adds knowledge, fine-tuning changes behaviour</strong> (format, tone, task skill, shorter prompts). Never fine-tune to teach facts that change.</li>
+    <li><strong>Full fine-tuning</strong> updates every weight (7B ≈ 112 GB of training memory). <strong>PEFT</strong> freezes the base and trains a tiny add-on.</li>
+    <li><strong>LoRA</strong> adds two small matrices (A, B) beside each frozen weight matrix; about 0.1–1% of the parameters train, and the adapter is tens of MB.</li>
+    <li><strong>QLoRA</strong> = 4-bit frozen base + LoRA adapters in 16-bit. A 7B model fine-tunes on one 16–24 GB GPU.</li>
+    <li>Data beats tricks: <strong>500–5,000 clean, consistent examples</strong> usually beat 50,000 noisy ones. Dedupe, scrub PII, freeze a held-out test set.</li>
+    <li><strong>SFT</strong> teaches "here is the right answer". <strong>DPO</strong> teaches "this answer is better than that one" from preference pairs, with no reward model.</li>
+    <li><strong>Distillation</strong>: a big teacher labels real inputs and a small student is fine-tuned on them. This is often the best ROI of fine-tuning.</li>
+    <li><strong>Catastrophic forgetting</strong>: narrow training erodes general skills. Fix it with LoRA, low LR, 1–3 epochs, and mixing in general data.</li>
+    <li>Always compare against the <strong>best prompt baseline</strong> on the same frozen test set, plus general, safety and latency checks.</li>
+    <li><strong>Multi-LoRA serving</strong>: one base model on the GPU and many swappable adapters, chosen per request. Rollback is a config flip.</li>
+    <li>GPU time is cheap. <strong>Data, evaluation and maintenance</strong> are the real cost.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="adaptation-ladder">
+  <h2>The adaptation ladder</h2>
+  <p><b>One line:</b> adapt a model with the cheapest method that meets your quality bar, and only climb higher when evaluation proves you must.</p>
+  <figure class="diagram">
+    <img src="/images/ai/ft-ladder.svg" alt="Five rising steps: prompt, few-shot, RAG, fine-tune and pretrain, each showing time to change, data needed and what it fixes best, with cost and stickiness rising to the right">
+    <figcaption><strong>Climb only as high as you must.</strong> Each step up costs more time and data and is harder to undo. Start at the bottom-left and move right only when evaluation shows the cheaper step is not enough.</figcaption>
+  </figure>
+  <ul class="key-points">
+    <li><b>Backend analogy:</b> tune the query (prompt), add an index or cache (RAG), change the schema (fine-tune), rewrite the database engine (pretrain).</li>
+    <li>Rungs combine. A very common production setup is a <b>fine-tuned small model that also uses RAG</b> for facts.</li>
+    <li><b>Continued pretraining</b> (billions of raw domain tokens) is for a new language or a very different vocabulary. Most companies never need it.</li>
+  </ul>
+
+  <h3>Prompt vs RAG vs fine-tune: the decision table</h3>
+  <p>Ask one question first: <b>is the gap knowledge or behaviour?</b> Missing facts call for RAG. Wrong format, tone or skill calls for prompting first, then fine-tuning.</p>
+  <table>
+    <thead><tr><th>Need</th><th>Best tool</th><th>Why</th></tr></thead>
+    <tbody>
+      <tr><td>Answer from 20,000 internal policies that change weekly</td><td>RAG</td><td>Knowledge. Update the index, not the weights. You also get citations and access control.</td></tr>
+      <tr><td>Always return our 14-field JSON in our tone</td><td>Prompt + structured output, then fine-tune if still unreliable</td><td>Behaviour and format.</td></tr>
+      <tr><td>Classify 5M tickets/day under 200 ms, cheaply</td><td>Fine-tune a small model</td><td>Cost and latency. Replaces a big model with a long prompt.</td></tr>
+      <tr><td>Domain jargon the retriever keeps missing</td><td>Fine-tune the <i>embedding</i> model or reranker</td><td>Retrieval quality, not generation.</td></tr>
+      <tr><td>Model must understand a low-resource language</td><td>Continued pretraining</td><td>Needs huge raw corpora. Rare.</td></tr>
+      <tr><td>Quick prototype, requirements still moving</td><td>Prompting</td><td>Changes in minutes and costs nothing to undo.</td></tr>
+    </tbody>
+  </table>
+  <div class="note-box"><b>Note:</b> fine-tuning is like training an employee's habits. RAG is giving them the wiki. You do not retrain staff every time a policy changes; you update the wiki.</div>
+  <div class="tip-box"><b>Staff-level angle:</b> the strongest argument for fine-tuning is usually <b>economics at volume</b>, not quality. A large model with a 2,500-token few-shot prompt at 3M calls/day sends 7.5B input tokens a day. A fine-tuned small model with a 150-token prompt sends 0.45B, at a lower per-token price. Write the decision down with evidence: "few-shot baseline 86%, fine-tuned 94%, cost per 1k calls down 70%".</div>
+</div>
+
+<hr>
+
+<div id="full-vs-peft">
+  <h2>Full fine-tuning vs PEFT</h2>
+  <p><b>Full fine-tuning</b> updates every weight. <b>PEFT</b> (parameter-efficient fine-tuning) freezes the base model and trains a small number of extra parameters.</p>
+  <table>
+    <thead><tr><th></th><th>Full fine-tuning</th><th>PEFT (LoRA / QLoRA)</th></tr></thead>
+    <tbody>
+      <tr><td>What trains</td><td>All weights</td><td>About 0.1–1% (adapter only)</td></tr>
+      <tr><td>Training memory, 7B</td><td>~112 GB + activations (several 80 GB GPUs)</td><td>~15 GB (LoRA) / ~5 GB (QLoRA) + activations</td></tr>
+      <tr><td>Artefact size</td><td>Full copy, ~14 GB</td><td>Adapter, ~30–200 MB</td></tr>
+      <tr><td>Forgetting risk</td><td>Highest</td><td>Lower ("learns less, forgets less")</td></tr>
+      <tr><td>Best for</td><td>Big shifts, lots of data, labs</td><td>Narrow tasks, format, style. The default for most teams.</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><b>Backend analogy:</b> full fine-tuning is forking a large library and editing it. PEFT is writing a small plugin that hooks into it while the library stays untouched.</li>
+    <li>Other PEFT flavours you may hear about: <b>adapters</b> (small bottleneck layers inside each block), <b>prompt/prefix tuning</b> (learned "virtual tokens"), <b>DoRA</b> (a LoRA variant). LoRA has largely won because of quality, tooling and mergeability.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> PEFT matches full fine-tuning on most narrow tasks. Reach for full fine-tuning only when the eval shows LoRA has hit a ceiling and you have the data and the GPU budget to justify it.</div>
+</div>
+
+<hr>
+
+<div id="lora">
+  <h2>LoRA: the intuition</h2>
+  <p><b>One line:</b> keep the big weight matrix <code>W</code> frozen and learn a small "diff" beside it, made of two thin matrices <code>B × A</code>.</p>
+  <figure class="diagram">
+    <img src="/images/ai/ft-lora.svg" alt="The input goes through the big frozen 4096 by 4096 matrix W and, in parallel, through a thin trainable path: A shrinks it to r numbers and B, which starts at zero, expands it back; the side path is scaled by alpha over r and added to W x">
+    <figcaption><strong>Big frozen block, tiny trainable side path.</strong> Only the green A and B matrices learn. Their shapes are thin, so with r = 16 they hold 131k numbers instead of 16.8M, and at step 0 (B = 0) the model is exactly the base.</figcaption>
+  </figure>
+  <h3>How it works</h3>
+  <ul>
+    <li><b>Why it works:</b> the change needed to adapt a model to one task is "simple" (low rank), so a thin diff captures it. Think of storing a small patch instead of a full new copy of a huge table.</li>
+    <li><b>B starts at zero</b>, so on step 0 the model behaves exactly like the base. Training only moves the side path.</li>
+    <li><b>Rank r</b> is the capacity of the diff (typically 8–64). Higher rank learns more, uses more memory, and can overfit.</li>
+    <li><b>Alpha</b> scales the diff (effective scale = alpha / r). Common choice: alpha = 2r. Treat it like a learning-rate multiplier.</li>
+    <li><b>Target modules:</b> modern practice puts LoRA on all linear layers (attention q/k/v/o plus the MLP), not just q and v.</li>
+  </ul>
+  <h3>Example: a 7B model</h3>
+  <p>LoRA r = 16 on q, k, v, o across 32 layers: 131k × 4 × 32 ≈ <b>17M trainable parameters (~0.25%)</b>, an adapter of about 34 MB, against 14 GB for the full model.</p>
+  <pre><code class="language-python">from peft import LoraConfig, get_peft_model
+
+config = LoraConfig(
+    r=16, lora_alpha=32, lora_dropout=0.05,
+    target_modules="all-linear",      # attention + MLP projections
+    task_type="CAUSAL_LM",
+)
+model = get_peft_model(base_model, config)
+model.print_trainable_parameters()   # e.g. trainable: 40M || all: 7.6B || 0.53%</code></pre>
+  <div class="note-box"><b>Note:</b> good starting defaults are r = 16, alpha = 32, dropout 0.05, all linear layers, and a learning rate of 1e-4 to 2e-4. That LR is higher than for full fine-tuning because only the adapter moves.</div>
+  <div class="note-box"><b>Production note:</b> merge <code>W + (alpha/r)·B·A</code> into the base before serving and there is <b>zero extra latency</b>. Keep adapters separate if you want to swap many of them per request (see serving below).</div>
+
+  <h3>QLoRA: 4-bit base + LoRA</h3>
+  <p><b>One line:</b> compress the frozen base model to 4-bit and train LoRA adapters on top in 16-bit, so big models fit on one GPU.</p>
+  <ul>
+    <li>Base weights are stored in <b>NF4</b>, a 4-bit format suited to how weights are distributed. They are decompressed to bf16 on the fly for each computation.</li>
+    <li>Gradients flow only into the LoRA adapters. <b>Paged optimizers</b> spill to CPU memory during spikes instead of crashing with out-of-memory errors.</li>
+    <li><b>Analogy:</b> a huge read-only table kept compressed on disk, while your small writable diff stays uncompressed.</li>
+    <li><b>Numbers:</b> a 7B model fits on a 16–24 GB GPU; a 70B model fits on one 48–80 GB GPU.</li>
+    <li><b>Trade-off:</b> it uses less memory but trains more slowly (decompression overhead), and quality is usually very close to 16-bit LoRA.</li>
+  </ul>
+  <div class="warn-box"><b>Common mistake:</b> evaluating the 4-bit training setup and then shipping a merged 16-bit (or re-quantized) model without re-running the eval. Results can shift. Always <b>evaluate the exact artefact you deploy</b>.</div>
+</div>
+
+<hr>
+
+<div id="memory-math">
+  <h2>GPU memory and cost math</h2>
+  <p><b>One line:</b> training memory = weights + gradients + optimizer states + activations. Inference memory = weights + KV cache.</p>
+  <ul>
+    <li><b>Bytes per parameter:</b> fp32 = 4, bf16 = 2, int8 = 1, 4-bit = 0.5.</li>
+    <li><b>Full fine-tune with mixed-precision AdamW ≈ 16 bytes per parameter:</b> 2 (weights) + 2 (gradients) + 4 (fp32 master copy) + 8 (two Adam states).</li>
+    <li><b>Activations</b> grow with batch × sequence length and often dominate for long sequences. <b>Gradient checkpointing</b> trades about 20–30% more compute for much less memory.</li>
+  </ul>
+  <table>
+    <thead><tr><th>Setup</th><th>7B model</th><th>70B model</th></tr></thead>
+    <tbody>
+      <tr><td>Inference, bf16</td><td>14 GB (+ KV cache)</td><td>140 GB (2 × 80 GB GPUs)</td></tr>
+      <tr><td>Inference, 4-bit</td><td>~4 GB</td><td>~35 GB</td></tr>
+      <tr><td>Full fine-tune (×16 bytes)</td><td>~112 GB → multi-GPU, FSDP/ZeRO</td><td>~1.1 TB → GPU cluster</td></tr>
+      <tr><td>LoRA, bf16 base</td><td>~14.3 GB → one 24–40 GB GPU</td><td>~140 GB → multi-GPU</td></tr>
+      <tr><td>QLoRA, 4-bit base</td><td>~4 GB → one 16–24 GB GPU</td><td>~35–40 GB → one 48–80 GB GPU</td></tr>
+    </tbody>
+  </table>
+  <figure class="diagram">
+    <img src="/images/ai/ft-memory.svg" alt="Bar chart for a 7B model: full fine-tune needs about 112 GB, more than one 80 GB GPU; LoRA needs about 14.3 GB; QLoRA needs about 4 GB">
+    <figcaption><strong>Freeze the base and the memory bill collapses.</strong> Full fine-tuning stores gradients and optimizer states for every weight; LoRA and QLoRA only do that for the tiny adapter.</figcaption>
+  </figure>
+  <p>Add activations on top, plus 10–20% headroom for CUDA context and fragmentation.</p>
+  <h3>Out of memory? Try these in order</h3>
+  <ul class="key-points">
+    <li>Cut max sequence length to your data's p99 token length, not the model's maximum context.</li>
+    <li>Use a smaller micro-batch and more gradient accumulation (effective batch = micro-batch × accumulation × GPUs).</li>
+    <li>Turn on gradient checkpointing.</li>
+    <li>Switch from LoRA to QLoRA.</li>
+  </ul>
+  <h3>Cost estimate in four lines</h3>
+  <pre><code class="language-text">Training tokens = 5,000 examples x 400 tokens x 2 epochs = 4M tokens
+Measured throughput (short trial run)              = 3,500 tokens/s
+One run  = 4M / 3,500 ≈ 19 min;  5 tuning runs     ≈ 1.6 GPU-hours
+Labelling: 3,000 examples x 1 min review           = 50 person-hours   &lt;-- the real cost</code></pre>
+  <div class="tip-box"><b>Staff-level angle:</b> GPU cost for a PEFT project is usually tens of dollars. The budget goes to <b>labelling, evals, MLOps, and retraining</b> every time the base model is deprecated. Put the retraining cadence (quarterly, or on base-model change) into the estimate up front.</div>
+</div>
+
+<hr>
+
+<div id="data-prep">
+  <h2>SFT data preparation</h2>
+  <p><b>One line:</b> the dataset <i>is</i> the spec. A few thousand clean, consistent examples matter more than any hyperparameter.</p>
+  <figure class="diagram is-narrow">
+    <img src="/images/ai/ft-data.svg" alt="Raw logs, tickets and teacher outputs flow through clean, dedupe, PII scrub and expert review, then are split by customer or time into train 80%, validation 10% and a frozen test set of 10%">
+    <figcaption><strong>Clean data in, trustworthy scores out.</strong> Each step removes a kind of noise. The final split keeps one customer's data in one bucket, and the test bucket is never touched while tuning.</figcaption>
+  </figure>
+  <h3>Format: match the chat template exactly</h3>
+  <pre><code class="language-json">{"messages": [
+  {"role": "system", "content": "Extract invoice fields as JSON."},
+  {"role": "user", "content": "Invoice INV-2291 from Acme GmbH, total EUR 1,240.50, due 2026-12-15."},
+  {"role": "assistant", "content": "{\"invoice_number\":\"INV-2291\",\"vendor\":\"Acme GmbH\",\"total\":1240.50,\"currency\":\"EUR\"}"}
+]}</code></pre>
+  <ul>
+    <li>Store data as JSONL in chat format. Render it with the model's own chat template (<code>apply_chat_template</code>) for <b>both training and inference</b>.</li>
+    <li>Compute the loss on <b>assistant tokens only</b>. The model should learn to answer, not to repeat the prompt.</li>
+    <li>Start from the <b>instruct</b> version of the model unless you have a lot of data. A base model also has to learn the chat format.</li>
+  </ul>
+  <div class="warn-box"><b>Common mistake:</b> a chat template mismatch. The wrong special tokens or a missing end-of-turn token produces a model that rambles forever or breaks format. It works the same way as two services disagreeing on wire framing.</div>
+  <h3>Quality over quantity</h3>
+  <table>
+    <thead><tr><th>Goal</th><th>Rule-of-thumb size</th></tr></thead>
+    <tbody>
+      <tr><td>Format / style / tone</td><td>A few hundred to ~1,000</td></tr>
+      <tr><td>Narrow classification or extraction</td><td>~1,000–5,000 (up to 10k)</td></tr>
+      <tr><td>Broad behaviour change, distilling a complex skill</td><td>Tens of thousands or more</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><b>Consistency:</b> the same kind of input must always get the same style of output. Contradictory labels teach noise.</li>
+    <li><b>Coverage:</b> include edge cases, rare classes, short and long inputs.</li>
+    <li><b>Example:</b> 40,000 auto-labelled tickets (12% label noise) gave 85%. 3,000 expert-reviewed tickets gave 91%.</li>
+    <li><b>Scale test:</b> train on 25%, 50% and 100% of the data. If accuracy is still climbing, collect more. If it is flat, fix quality instead.</li>
+  </ul>
+  <h3>Dedupe, PII and held-out eval</h3>
+  <ul>
+    <li><b>Dedupe</b> exact (hash of normalised text) and near duplicates (MinHash, or embedding similarity &gt; 0.95). Duplicates across splits inflate your scores.</li>
+    <li><b>Scrub PII</b> (Presidio, regex, NER) and replace it with placeholders like <code>&lt;EMAIL&gt;</code>. Models can memorise and regurgitate training data.</li>
+    <li><b>Split by entity or time</b> (all of one customer's tickets in the same split; train on older data, test on newer) to mimic production.</li>
+    <li><b>Freeze the test set.</b> Never use it to make tuning decisions. Evaluate only on real data, even if you train on some synthetic data.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> budget roughly 70% of the project for data. Keep a <b>data card</b> (sources, date range, filters, PII method, labelling guidelines, legal approval) and version it. Without lineage you cannot reproduce a model or honour a deletion request.</div>
+</div>
+
+<hr>
+
+<div id="training-methods">
+  <h2>SFT, preference tuning and RL</h2>
+  <table>
+    <thead><tr><th>Method</th><th>One line</th><th>Data</th><th>Use when</th></tr></thead>
+    <tbody>
+      <tr><td><b>SFT</b></td><td>"Here is the input, here is the right answer."</td><td>(input, output) pairs</td><td>Always the first step. Often the only one.</td></tr>
+      <tr><td><b>RLHF</b></td><td>Train a reward model from human rankings, then optimise the LLM against it with RL (PPO).</td><td>Ranked outputs</td><td>Labs aligning chat models. Complex and unstable.</td></tr>
+      <tr><td><b>DPO</b></td><td>Learn directly from "chosen beats rejected" pairs. No reward model, no RL loop.</td><td>(prompt, chosen, rejected)</td><td>SFT gets the format right but quality or tone varies.</td></tr>
+      <tr><td>KTO / ORPO</td><td>KTO uses thumbs-up/down labels. ORPO merges SFT and preference learning into one stage.</td><td>Good/bad labels</td><td>You have feedback buttons, not pairs.</td></tr>
+      <tr><td>RL fine-tuning (GRPO)</td><td>Sample answers, score them with a verifier, reinforce the winners.</td><td>A grader or tests</td><td>Verifiable tasks (SQL results match, unit tests pass).</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-json">{"prompt": "Summarise incident INC-881 for executives.",
+ "chosen": "Impact: EU checkout down 23 min. Cause: expired TLS cert. Fix: auto-renewal + alert.",
+ "rejected": "So basically there was an issue with some certificates and things went down for a while..."}</code></pre>
+  <ul>
+    <li><b>Analogy:</b> SFT is a worked example. DPO is code review ("this version is better than that one"). RL is "here is the CI pipeline; make it pass".</li>
+    <li><b>SFT defaults:</b> 1–3 epochs. Pick the checkpoint with the best validation <i>task metric</i>, not the lowest loss.</li>
+    <li><b>Watch for</b> over-optimisation (DPO models turning terse or odd) and reward hacking (RL finding loopholes in the grader).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="distillation">
+  <h2>Distillation: big teacher → small student</h2>
+  <p><b>One line:</b> a large model labels thousands of real inputs, and a small model is fine-tuned to imitate it on that one task.</p>
+  <p>Think of a senior engineer writing worked answers for one kind of ticket, and a junior learning to copy that style until they can handle the queue alone.</p>
+  <figure class="diagram">
+    <img src="/images/ai/ft-distill.svg" alt="Real inputs go to a big teacher model; its outputs are filtered with rules and spot checks; the small student is fine-tuned on 20k filtered pairs; low-confidence student cases fall back to the teacher">
+    <figcaption><strong>The big model teaches once; the small model serves every request.</strong> The student keeps most of the teacher's accuracy (92% vs 94%) at a fraction of the latency and cost.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Sequence-level</b> (most common, works with API models): collect teacher outputs, filter them, then run SFT on the student.</li>
+    <li><b>Logit-level:</b> the student matches the teacher's full probability distribution. This needs teacher logits, so it only works with open models.</li>
+    <li><b>Example:</b> the teacher scores 94% on invoices at ~2.5 s per call. A 3B student trained on 20k filtered teacher labels scores 92% at ~200 ms, at a small fraction of the cost.</li>
+    <li><b>Route:</b> the student handles everything. Low-confidence or validation-failed cases fall back to the teacher.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> "prototype with a frontier model, then distil for scale" is one of the highest-ROI patterns in applied AI. Two caveats: the student <b>inherits the teacher's errors</b>, so filter with validation rules, and <b>check the provider's terms</b> on training with their outputs.</div>
+</div>
+
+<hr>
+
+<div id="forgetting-and-eval">
+  <h2>Catastrophic forgetting and evaluation</h2>
+  <h3>Catastrophic forgetting</h3>
+  <p><b>One line:</b> training hard on one narrow task overwrites weights that held other skills.</p>
+  <ul>
+    <li><b>Symptom:</b> a JSON-extraction model answers "hi" with JSON, and its safety refusals weaken.</li>
+    <li><b>Causes:</b> high learning rate, many epochs, full fine-tuning, narrow data.</li>
+    <li><b>Fixes:</b> LoRA, low LR, 1–3 epochs with early stopping, <b>mix in 5–20% general instruction data</b>, and keep a task-specific system prompt so the new behaviour is conditional.</li>
+    <li><b>Analogy:</b> over-optimising a service for one endpoint and slowing down every other endpoint.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> if the model only serves one narrow task behind an API, some forgetting is acceptable. If users chat with it freely, it is not.</div>
+  <h3>Evaluating a fine-tuned model against baselines</h3>
+  <p>Run every candidate on the <b>same frozen, held-out real data</b>. Agree the ship criteria <i>before</i> training, for example "≥ 92% overall and no class below 85%".</p>
+  <table>
+    <thead><tr><th>Model</th><th>Accuracy</th><th>JSON valid</th><th>p95 latency</th><th>Cost / 1k (relative)</th></tr></thead>
+    <tbody>
+      <tr><td>Small base, 5-shot prompt</td><td>84%</td><td>97%</td><td>300 ms</td><td>1.0×</td></tr>
+      <tr><td>Small base + QLoRA</td><td>93%</td><td>100%</td><td>250 ms</td><td>0.6×</td></tr>
+      <tr><td>Frontier model, 5-shot</td><td>94%</td><td>99.8%</td><td>2.1 s</td><td>15×</td></tr>
+    </tbody>
+  </table>
+  <ul class="key-points">
+    <li><b>Task metrics:</b> per-class F1, per-field exact match, format validity.</li>
+    <li><b>Regression checks:</b> a small general-skills set, a safety/refusal set, and a memorisation test (prompt with partial training records).</li>
+    <li><b>Operational:</b> p95 latency, throughput, cost per 1,000 requests.</li>
+    <li><b>Rollout:</b> shadow traffic, then a 10% canary, then full rollout. Keep the previous version warm.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="serving">
+  <h2>Serving fine-tuned models</h2>
+  <table>
+    <thead><tr><th>Option</th><th>How</th><th>Best for</th></tr></thead>
+    <tbody>
+      <tr><td>Merge adapter</td><td><code>merge_and_unload()</code> bakes B·A into W, giving one standalone model</td><td>One model, high traffic, zero adapter overhead</td></tr>
+      <tr><td>Multi-LoRA</td><td>One base on the GPU, many adapters swapped per request</td><td>Many tasks or tenants sharing GPUs</td></tr>
+      <tr><td>Hosted fine-tune</td><td>Upload JSONL, get a model ID back</td><td>No GPU ops, fast start. Weights usually stay locked in.</td></tr>
+    </tbody>
+  </table>
+  <figure class="diagram">
+    <img src="/images/ai/ft-multilora.svg" alt="Requests for model triage, extract and acme go through vLLM to one GPU that holds a single 14 GB base model plus three small adapters of about 30 MB each">
+    <figcaption><strong>One big shared base, many tiny plug-ins.</strong> The request's model name picks the adapter; the 14 GB base is loaded only once, so adding a fine-tune costs ~30 MB, not another GPU.</figcaption>
+  </figure>
+  <pre><code class="language-bash">vllm serve Qwen/Qwen2.5-7B-Instruct \
+  --enable-lora \
+  --lora-modules triage=./adapters/triage-v3 extract=./adapters/extract-v5 \
+  --max-loras 4 --max-lora-rank 16
+# clients call the OpenAI-compatible API with "model": "triage"</code></pre>
+  <ul>
+    <li><b>Analogy:</b> multi-tenant SaaS. One shared app server loads per-tenant config on each request.</li>
+    <li>Requests for different adapters can share a batch. Higher-rank adapters cost a little more throughput.</li>
+    <li><b>Rollback:</b> the gateway maps <code>triage</code> to <code>adapter-v3</code>. Switching back to v2 is a config change that takes effect in seconds.</li>
+  </ul>
+  <div class="tip-box"><b>Staff-level angle:</b> treat adapters as release artefacts. Give them versioned names (never overwrite), record lineage (dataset hash, base model revision, config, eval report, approver) in a registry, and put them behind an eval gate in CI. Hundreds of per-customer adapters on one base is far cheaper than hundreds of GPUs. See <a href="/ai/inference-and-serving/">Inference and Serving</a> and <a href="/ai/llmops/">LLMOps</a>.</div>
+</div>
+
+<hr>
+
+<div id="when-not">
+  <h2>When NOT to fine-tune</h2>
+  <ul>
+    <li><b>The gap is knowledge.</b> Facts that change (prices, policies) belong in <a href="/ai/rag/">RAG</a>. A fine-tuned model memorises facts unreliably, cannot cite them, and goes stale.</li>
+    <li><b>You have not beaten the prompt baseline.</b> Try a strong prompt with few-shot examples and structured output first (<a href="/ai/prompt-engineering/">Prompt Engineering</a>).</li>
+    <li><b>You have no clean data</b> and no realistic way to get 500+ good examples.</li>
+    <li><b>Requirements change weekly.</b> Each change means relabelling and retraining.</li>
+    <li><b>Volume is low.</b> The token savings never pay back the engineering and maintenance cost.</li>
+    <li><b>Nobody owns it.</b> Base models get deprecated, and someone must re-train, re-evaluate and handle data-deletion requests.</li>
+  </ul>
+  <div class="warn-box"><b>Common mistake:</b> "the model doesn't know our product, let's fine-tune." That is a retrieval problem. Fine-tune for <i>how</i> the model answers, and retrieve <i>what</i> it should know.</div>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+  <div class="qa-tip"><b>Interview tip:</b> answer in five beats: one-line answer, mechanism, concrete example with a number, trade-off, production note. For fine-tuning questions, always say what baseline you compared against.</div>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is <b>fine-tuning</b> and how does it differ from prompting?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> fine-tuning updates the model's weights on your examples. Prompting only changes the input on each call.</p>
+    <ul><li>Prompting changes in minutes and needs no training. A fine-tune bakes behaviour in, so prompts can be shorter.</li><li>Example: a 2,500-token few-shot prompt replaced by a 150-token prompt to a fine-tuned small model.</li><li>Trade-off: fine-tuning needs data, evals and maintenance, and it is harder to undo.</li></ul>
+    <p><b>Follow-up:</b> when would you still prefer prompting? <b>What they look for:</b> "prompt first, fine-tune with evidence".</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Explain the <b>adaptation ladder</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> prompt → few-shot → RAG → fine-tune → pretrain, in increasing cost. Stop at the first rung that passes your eval.</p>
+    <ul><li>Each rung costs more, takes longer to change, and is harder to undo.</li><li>Rungs combine: a fine-tuned small model plus RAG is common.</li><li>Pretraining is rarely justified outside large labs.</li></ul>
+    <p><b>What they look for:</b> cost-aware, evidence-driven escalation.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">When do you choose <b>RAG vs fine-tuning</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> RAG for knowledge, fine-tuning for behaviour.</p>
+    <ul><li>RAG: facts that change, citations, per-user access control, large corpora.</li><li>Fine-tuning: consistent format and tone, narrow task skill, lower latency and cost at volume.</li><li>Example: "answer from 20k policies" → RAG. "Always output our 14-field JSON" → prompt, then fine-tune.</li></ul>
+    <p><b>Follow-up:</b> can you combine them? <b>What they look for:</b> yes, and knowing which problem each one solves.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">What is <b>PEFT</b> and why is it the default?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> parameter-efficient fine-tuning freezes the base model and trains a tiny add-on, usually LoRA.</p>
+    <ul><li>About 0.1–1% of parameters train, so memory and storage drop sharply.</li><li>Example: a 7B model needs ~112 GB to fully fine-tune but ~5 GB with QLoRA, plus activations.</li><li>Trade-off: slightly less capacity for very large shifts.</li></ul>
+    <p><b>Production note:</b> tiny adapters let one base model serve many tasks.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Explain <b>LoRA</b> intuitively.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> freeze W and learn a low-rank diff B·A beside it, so the output is Wx + (alpha/r)·BAx.</p>
+    <ul><li>A projects down to rank r and B projects back up. B starts at zero, so training begins exactly at the base model.</li><li>Example: a 4096×4096 matrix has 16.8M params, while r = 16 needs only 131k (0.8%).</li><li>The adapter can be merged into W for zero extra latency.</li></ul>
+    <p><b>What they look for:</b> frozen base, small trainable side path, "low rank is enough because task changes are simple".</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">What is <b>QLoRA</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> LoRA adapters trained on top of a frozen base model quantized to 4-bit (NF4).</p>
+    <ul><li>Weights are decompressed to bf16 on the fly, and only the adapters get gradients. Paged optimizers absorb memory spikes.</li><li>Example: a 7B model on a 16–24 GB GPU, or a 70B model on one 48–80 GB GPU.</li><li>Trade-off: slower training, and quality is usually close to 16-bit LoRA.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">What is <b>catastrophic forgetting</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> narrow fine-tuning overwrites general skills.</p>
+    <ul><li>Example: an extraction model starts answering "hi" with JSON.</li><li>Fixes: LoRA, low LR, 1–3 epochs, 5–20% general data mixed in, a task-specific system prompt.</li><li>Detect it with a general-skills and safety regression set.</li></ul>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">How many examples do you need for <b>SFT</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> usually 500–5,000 clean, consistent examples for a narrow task. Quality beats quantity.</p>
+    <ul><li>Style/format: a few hundred to ~1k. Classification/extraction: ~1–5k. Broad skills: tens of thousands.</li><li>Example: 3k expert-reviewed tickets (91%) beat 40k auto-labelled ones (85%).</li><li>Scale test: train on 25/50/100% of the data and see whether the curve has plateaued.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Walk through <b>preparing a fine-tuning dataset</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> collect, clean, dedupe, scrub PII, review labels, split by entity or time, freeze the test set.</p>
+    <ul><li>Format as chat JSONL and render it with the model's own template. Compute loss on assistant tokens only.</li><li>Example: 12,400 raw tickets → 9,900 after dedupe and filtering → 80/10/10 split by customer ID.</li><li>Keep a data card and legal approval for using customer data.</li></ul>
+    <p><b>What they look for:</b> leakage awareness and PII handling.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">Your fine-tuned model <b>never stops generating</b>. Why?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> almost always a chat-template mismatch, most often a missing end-of-turn/EOS token in the training data.</p>
+    <ul><li>Check that training and inference both use <code>apply_chat_template</code> with the same system prompt.</li><li>Check the tokenizer and library versions after an upgrade.</li><li>Add a smoke-test eval to CI that checks outputs terminate and stay in format.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">Explain <b>RLHF vs DPO</b> in one line each.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> RLHF trains a reward model from human rankings and then optimises the LLM against it with RL. DPO learns directly from chosen-vs-rejected pairs, with no reward model and no RL loop.</p>
+    <ul><li>DPO is simpler, more stable and cheaper. It needs (prompt, chosen, rejected) triples.</li><li>Use it after SFT when the format is right but quality or tone varies.</li><li>Watch for over-optimisation (terse or odd answers).</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text">Estimate <b>GPU memory</b> to fine-tune a 7B model.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> full fine-tuning is ~112 GB, LoRA ~15 GB and QLoRA ~4–5 GB, each plus activations.</p>
+    <ul><li>Full: 16 bytes/param (2 weights + 2 gradients + 4 master copy + 8 Adam states).</li><li>LoRA: 14 GB bf16 base + ~17M × 16 bytes for the adapter.</li><li>QLoRA: 7B × 0.5 bytes = 3.5 GB base.</li><li>Leave 10–20% headroom, then confirm with a trial run's peak memory.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">13</span><span class="qa-q-text">What do <b>rank r and alpha</b> control in LoRA?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> r is the adapter's capacity. alpha/r scales the size of its update.</p>
+    <ul><li>Start with r = 16, alpha = 32, all linear layers, LR 1e-4 to 2e-4.</li><li>Raise r if the model underfits a complex task. Lower it if it overfits.</li><li>Tune against the validation task metric, not the loss.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">14</span><span class="qa-q-text">What is <b>distillation</b> and when would you use it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a big teacher labels real inputs and a small student is fine-tuned to imitate it.</p>
+    <ul><li>Example: the teacher scores 94% at 2.5 s; a 3B student scores 92% at 200 ms at a fraction of the cost.</li><li>Filter teacher outputs with validation rules, because the student inherits the teacher's errors.</li><li>Check the provider's terms on training with their outputs.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">15</span><span class="qa-q-text">How do you <b>evaluate</b> a fine-tuned model?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> compare it with the best non-fine-tuned baseline on the same frozen, real test set, plus regression checks.</p>
+    <ul><li>Baselines: base zero-shot, base with best few-shot, frontier model with best prompt.</li><li>Metrics: per-class F1 or per-field exact match, format validity, general and safety sets, p95 latency, cost per 1k.</li><li>Agree ship criteria before training. Shadow, then canary.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">16</span><span class="qa-q-text">Merge the adapter or serve it separately?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> merge for one high-traffic model. Keep adapters separate for multi-LoRA serving of many variants.</p>
+    <ul><li>Merging gives zero adapter overhead and one artefact, but you lose the ability to swap.</li><li>Multi-LoRA keeps one base on the GPU and picks an adapter per request. Rollback takes seconds.</li><li>Re-evaluate the merged or quantized artefact before shipping.</li></ul>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">17</span><span class="qa-q-text">Product asks to fine-tune so the bot "knows our product catalogue". What do you say?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> push back. That is a knowledge problem, so use RAG over the catalogue.</p>
+    <ul><li>Catalogue data changes. A fine-tune would need retraining on every change and would still hallucinate SKUs.</li><li>RAG gives freshness, citations and per-region filtering.</li><li>Fine-tune later if the <i>style</i> of answers (tone, format) is the problem.</li></ul>
+    <p><b>What they look for:</b> correct diagnosis and stakeholder communication.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">18</span><span class="qa-q-text">Fine-tuned accuracy is 97% offline but 80% in production. Debug it.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> suspect leakage or distribution shift first.</p>
+    <ul><li>Look for duplicates or the same customers across splits. Re-split by entity or time.</li><li>Check whether the test data was synthetic or cleaned while production inputs are messy.</li><li>Check for a template or system-prompt mismatch between training and serving.</li><li>Fix: rebuild the test set from sampled production traffic and add those failures to training.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">19</span><span class="qa-q-text">After fine-tuning, the model's safety refusals got weaker. What happened and what do you do?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> catastrophic forgetting of safety behaviour, which is a known fine-tuning risk.</p>
+    <ul><li>Mix in safety and refusal examples plus general instruction data. Lower LR and epochs.</li><li>Add a red-team/refusal eval set as a release gate.</li><li>Keep guardrails outside the model too (<a href="/ai/security-and-guardrails/">Security and Guardrails</a>).</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">20</span><span class="qa-q-text">You classify 5M tickets/day with a frontier model and a 3k-token prompt. Costs are too high. Plan?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> distil into a fine-tuned small model, with fallback to the frontier model on low confidence.</p>
+    <ul><li>Label 20k+ real tickets with the frontier model and filter them with rules and human spot checks.</li><li>QLoRA a 3–8B model. Compare per-class F1 with the frontier model on a frozen test set.</li><li>Expected: input tokens drop roughly 20× and latency falls from seconds to a few hundred ms.</li><li>Route roughly 5% of uncertain cases to the frontier model, and monitor per-class drift weekly.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">21</span><span class="qa-q-text">You only have 200 labelled examples. Fine-tune anyway?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> try few-shot prompting first. 200 can work for style, but it is thin for classification.</p>
+    <ul><li>Use the 200 as a test set and few-shot pool first, so you have a baseline.</li><li>Grow the data: active labelling of production samples, plus teacher-generated synthetic data that is reviewed and anchored to real inputs.</li><li>Evaluate only on real data.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">22</span><span class="qa-q-text">RAG retrieval misses domain jargon. Which model do you fine-tune?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> the embedding model or reranker, not the generator.</p>
+    <ul><li>Train on (query, relevant passage) pairs with hard negatives, using a contrastive loss.</li><li>Measure recall@k and MRR against the base embedder on real queries.</li><li>Plan a full re-embed and a dual-index cutover, because old and new vectors are not compatible (<a href="/ai/embeddings-and-vector-databases/">Embeddings and Vector Databases</a>).</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">23</span><span class="qa-q-text">The base model you fine-tuned is being deprecated in 3 months. What now?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> re-run the pipeline on a new base. That only works if data, config and evals are versioned.</p>
+    <ul><li>Retrain the adapter on the new base with the same dataset version. Compare on the frozen test set and general/safety sets.</li><li>Shadow, then canary, then switch the gateway route.</li><li>Lesson: retraining cadence belongs in the original cost estimate.</li></ul>
+  </div></details>
+
+  <h3>Staff / design &amp; leadership</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">24</span><span class="qa-q-text">Design a platform to serve <b>300 per-customer fine-tunes</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> one or a few shared base models with multi-LoRA serving, plus an adapter registry and gateway routing.</p>
+    <ul><li>vLLM/LoRAX with a hot adapter cache on GPU and cold adapters on CPU or disk. Each adapter is ~30 MB.</li><li>The registry stores lineage, eval report and approver. The gateway maps tenant → adapter version.</li><li>Per-tenant eval gate in CI, quotas, and instant rollback via config.</li><li>Trade-off: a small throughput cost compared with merged models, and noisy-neighbour risk.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">25</span><span class="qa-q-text">How do you decide whether a fine-tuning project is worth funding?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> build an ROI case against the best prompt + RAG baseline.</p>
+    <ul><li>Benefit: quality uplift on the frozen eval, plus token, latency and GPU savings at the real call volume.</li><li>Cost: labelling, eval building, MLOps, retraining cadence, ownership. GPU time is the smallest line.</li><li>Kill criteria: no meaningful lift over the baseline after one data iteration.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">26</span><span class="qa-q-text">What <b>governance</b> do fine-tuned models need?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> treat them like schema migrations: versioned, reviewed, reversible, audited.</p>
+    <ul><li>Data rights and consent, base-model licence, provider terms on outputs.</li><li>Lineage: dataset hash, base revision, config, metrics, approver. Never overwrite artefacts.</li><li>PII scrubbing and memorisation tests. Ability to retrain without a deleted user's data.</li><li>Eval gate → shadow → canary → full rollout, with the previous version kept warm.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">27</span><span class="qa-q-text">Hosted fine-tuning API or self-hosted open model?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> hosted for speed and no GPU ops. Self-hosted for data control, portability and multi-LoRA economics.</p>
+    <ul><li>Hosted: upload JSONL, get a model ID. Limited base models and knobs, data leaves your VPC, and weights are usually locked in.</li><li>Self-hosted: open weights plus PEFT/TRL/Unsloth/Axolotl, pinned versions, run tracking.</li><li>Like managed Kafka vs running your own brokers. Choose based on compliance and scale.</li></ul>
+  </div></details>
+</div>

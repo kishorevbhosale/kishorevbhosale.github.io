@@ -49,18 +49,11 @@ nav: "Unity Catalog"
     (subject to grants and catalog bindings) in all the others. Workspaces in a different region use that
     region's metastore and see remote data through Delta Sharing.
   </p>
-  <pre><code class="language-text">Metastore (region)
-├── Storage credentials ── External locations (s3://..., abfss://...)
-├── Connections (Lakehouse Federation: postgres, snowflake, ...)
-├── Shares / Recipients / Providers (Delta Sharing)
-└── Catalog  (e.g. prod_sales)          ← managed storage location (optional)
-    └── Schema (e.g. silver)            ← managed storage location (optional)
-        ├── Table (managed | external | foreign)
-        ├── View / Materialized view / Metric view
-        ├── Streaming table
-        ├── Volume (managed | external)
-        ├── Function (SQL / Python UDF, also used as agent tools)
-        └── Registered model (MLflow, with versions and aliases)</code></pre>
+  <figure class="diagram">
+    <img src="/images/databricks/uc-hierarchy.svg" alt="Unity Catalog hierarchy: a regional metastore contains catalogs, catalogs contain schemas, and schemas contain tables, views, volumes, functions and models; storage credentials, external locations, shares and connections sit at metastore level">
+    <figcaption><strong>Three-level names: catalog.schema.object.</strong> One metastore per region holds catalogs; schemas sit inside catalogs; tables, views, volumes, functions and models sit inside schemas.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> Think of a library: the metastore is the building, a catalog is a floor, a schema is a shelf, and tables are the books. To read a book you need permission to enter the floor, reach the shelf, and open the book.</p>
   <pre><code class="language-sql">CREATE CATALOG IF NOT EXISTS prod_sales MANAGED LOCATION 's3://acme-prod-sales/uc';
 CREATE SCHEMA  IF NOT EXISTS prod_sales.silver COMMENT 'Cleaned, conformed sales data';
 USE CATALOG prod_sales; USE SCHEMA silver;
@@ -121,6 +114,10 @@ SELECT * FROM read_files('/Volumes/prod_sales/bronze/landing/orders/', format =>
     <li>Use volumes for landing files, checkpoints, libraries, ML artifacts, images and PDFs for RAG.</li>
     <li>Cloud storage is accessed through <strong>credential vending</strong>: UC issues short-lived, scoped credentials to the compute only for paths the user is allowed to use.</li>
   </ul>
+  <figure class="diagram">
+    <img src="/images/databricks/uc-storage-access.svg" alt="Sequence: a user query reaches compute, compute asks Unity Catalog to check privileges, Unity Catalog returns a short-lived token scoped to the table path, and compute reads the files from cloud storage">
+    <figcaption><strong>Users never hold cloud keys.</strong> Unity Catalog checks the grants, then hands compute a short-lived token that only works for that one table’s files.</figcaption>
+  </figure>
 </div>
 
 <hr>
@@ -160,6 +157,10 @@ REVOKE SELECT ON SCHEMA prod_sales.gold FROM `analysts`;</code></pre>
     <li>Views run with the <strong>owner's</strong> rights on underlying tables, so you can grant a view without granting the base table.</li>
     <li>Workspace-catalog binding restricts which workspaces can see a catalog (e.g. prod catalog only in prod workspace).</li>
   </ul>
+  <figure class="diagram">
+    <img src="/images/databricks/uc-privilege-chain.svg" alt="To read a table you need USE CATALOG, USE SCHEMA and SELECT; missing any one gives PERMISSION_DENIED; SELECT granted on a schema is inherited by current and future tables">
+    <figcaption><strong>Every link in the chain is required.</strong> The most common access bug is a SELECT grant without USE CATALOG or USE SCHEMA on the parents.</figcaption>
+  </figure>
 </div>
 
 <hr>
@@ -186,6 +187,10 @@ ALTER TABLE prod_sales.silver.customers ALTER COLUMN phone SET TAGS ('pii' = 'ph
     <li><strong>ABAC</strong> scales governance: tag data once (manually or via data classification), define policies on tags at catalog/schema level, and new tables are protected automatically.</li>
     <li>Fine-grained controls require UC-compatible compute (standard access mode, serverless, SQL warehouses; dedicated compute delegates filtering to serverless).</li>
   </ul>
+  <figure class="diagram">
+    <img src="/images/databricks/uc-row-col-security.svg" alt="One customers table with a row filter on region and a column mask on phone: an EU analyst sees only EU rows with masked phones, while a PII reader sees all rows with full phones">
+    <figcaption><strong>Same table, different answers per user.</strong> Row filters hide rows and column masks hide values, based on who is asking. There is no need for copies or per-team views.</figcaption>
+  </figure>
 </div>
 
 <hr>
@@ -253,6 +258,10 @@ SELECT * FROM orders_pg.public.orders WHERE created_at > current_date() - 1;</co
       <tr><td>Typical use</td><td>Partner data products, cross-region access, data monetization</td><td>Ad-hoc access, PoCs, migration, joining small operational data</td></tr>
     </tbody>
   </table>
+  <figure class="diagram">
+    <img src="/images/databricks/uc-sharing-vs-federation.svg" alt="Delta Sharing sends your live tables out to partners without copying; Lakehouse Federation lets you query an external database from Databricks without copying">
+    <figcaption><strong>Sharing = data goes out. Federation = queries go out.</strong> Both avoid copies. Sharing exposes your Delta tables to others; Federation lets you read someone else’s database in place.</figcaption>
+  </figure>
 </div>
 
 <hr>

@@ -1,0 +1,148 @@
+---
+title: "Kafka Stream Processing – Kafka Streams, Flink, ksqlDB"
+description: "Stream processing with Kafka explained: stateless vs stateful operations, KStream vs KTable, state stores and changelogs, windowing, event time and late data, joins, exactly-once in Kafka Streams, and when to use Kafka Streams vs Flink vs ksqlDB — with interview questions."
+heading: "Stream Processing: Kafka Streams & Flink"
+nav: "Stream Processing"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><b>Stream processing</b> = continuously computing results on events as they arrive (filter, enrich, aggregate, join) instead of nightly batches.</li>
+    <li><b>Stateless</b> ops: <code>filter</code>, <code>map</code>. <b>Stateful</b> ops: <code>count</code>, <code>aggregate</code>, <code>join</code>, windows. They need a state store.</li>
+    <li><b>KStream</b> = every event (facts). <b>KTable</b> = latest value per key (state). <b>GlobalKTable</b> = a full copy on every instance (small reference data).</li>
+    <li>Kafka Streams state lives in local <b>RocksDB</b>, backed by a compacted <b>changelog topic</b> for recovery.</li>
+    <li><b>Windows:</b> tumbling, hopping, sliding and session. Use <b>event time</b>, with a <b>grace period</b> for late events.</li>
+    <li><b>Joins</b> need co-partitioning: same key, same partition count. Otherwise Streams repartitions through an internal topic.</li>
+    <li>Exactly-once: <code>processing.guarantee=exactly_once_v2</code>.</li>
+    <li><b>Kafka Streams</b> = a Java library inside your app. <b>Flink</b> = a separate cluster for large, complex, multi-source jobs. <b>ksqlDB</b> = SQL over streams.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="duality">
+  <h2>Streams and tables</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/str-duality.svg" alt="A KStream of location events aggregates into a KTable of the latest city per user; each table update is an event in a changelog stream">
+    <figcaption><strong>A table is a stream squashed by key; a stream is a table's change history.</strong> This duality is the core idea of Kafka Streams.</figcaption>
+  </figure>
+  <p><b>In simple words:</b> Your bank statement is a stream (every transaction). Your current balance is a table (latest value). You can always recompute the balance from the statement.</p>
+</div>
+
+<hr>
+
+<div id="topology">
+  <h2>A Kafka Streams app</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/str-topology.svg" alt="Topology: orders topic, filter paid, group by key, count per one-minute window with a RocksDB state store backed by a changelog topic, written to an output topic">
+    <figcaption><strong>Just a Java library.</strong> Scale by running more instances; Kafka assigns partitions (tasks) among them like a consumer group.</figcaption>
+  </figure>
+  <pre><code class="language-java">StreamsBuilder b = new StreamsBuilder();
+
+KStream&lt;String, Order&gt; orders = b.stream("orders", Consumed.with(Serdes.String(), orderSerde));
+KTable&lt;String, Customer&gt; customers = b.table("customers", Consumed.with(Serdes.String(), customerSerde));
+
+orders
+    .filter((id, o) -&gt; o.status() == Status.PAID)
+    .selectKey((id, o) -&gt; o.customerId())                                 // re-key → repartition topic
+    .join(customers, (o, c) -&gt; new EnrichedOrder(o, c.tier()))              // stream-table join
+    .groupByKey()
+    .windowedBy(TimeWindows.ofSizeAndGrace(Duration.ofMinutes(1), Duration.ofSeconds(30)))
+    .count(Materialized.as("paid-per-customer-per-min"))                   // RocksDB store + changelog
+    .toStream()
+    .to("paid-per-min", Produced.with(windowedSerde, Serdes.Long()));
+
+Properties p = new Properties();
+p.put(StreamsConfig.APPLICATION_ID_CONFIG, "paid-orders-agg");             // = consumer group + topic prefix
+p.put(StreamsConfig.PROCESSING_GUARANTEE_CONFIG, StreamsConfig.EXACTLY_ONCE_V2);
+new KafkaStreams(b.build(), p).start();</code></pre>
+  <ul>
+    <li><b>Tasks:</b> one per input partition. The partition count caps the app's parallelism.</li>
+    <li><b>Standby replicas</b> (<code>num.standby.replicas=1</code>) keep a warm copy of state on another instance for fast failover.</li>
+    <li><b>Interactive queries:</b> you can read a state store directly via an API, which is handy for "current count" endpoints.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="windows">
+  <h2>Windows, event time and late data</h2>
+  <figure class="diagram">
+    <img src="/images/kafka/str-windows.svg" alt="Tumbling windows do not overlap, hopping windows overlap, session windows group bursts of activity separated by inactivity gaps">
+    <figcaption><strong>Choose the window by the business question.</strong> "Per minute" → tumbling. "Last 10 min, every 5" → hopping. "Per visit" → session.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Event time</b> (when it happened) vs <b>processing time</b> (when we saw it). Mobile events can arrive minutes late, so always aggregate on event time.</li>
+    <li><b>Grace period:</b> how long a window accepts late records after it ends. Later records are dropped (count them in a metric).</li>
+    <li><b>Suppress</b> (<code>suppress(untilWindowCloses)</code>): emit only the final result per window instead of every update.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="joins">
+  <h2>Joins</h2>
+  <table>
+    <thead><tr><th>Join</th><th>Example</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td>Stream–Table</td><td>Enrich an order with the customer tier</td><td>Lookup against the latest table value; most common</td></tr>
+      <tr><td>Stream–GlobalKTable</td><td>Enrich with a country lookup</td><td>No co-partitioning needed; the table is copied to every instance</td></tr>
+      <tr><td>Stream–Stream</td><td>Match a payment to an order within 10 min</td><td>Windowed; both sides buffered in state</td></tr>
+      <tr><td>Table–Table</td><td>Join customer profile with account</td><td>Result updates when either side changes</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="choose">
+  <h2>Kafka Streams vs Flink vs ksqlDB vs Spark</h2>
+  <table>
+    <thead><tr><th>Tool</th><th>Shape</th><th>Best for</th></tr></thead>
+    <tbody>
+      <tr><td><b>Kafka Streams</b></td><td>Java library in your microservice</td><td>Kafka-in/Kafka-out logic owned by a service team; no extra cluster</td></tr>
+      <tr><td><b>Apache Flink</b></td><td>Separate distributed engine (also Flink SQL)</td><td>Large state, complex event time, many sources/sinks, platform teams; a common choice for real-time AI features</td></tr>
+      <tr><td><b>ksqlDB</b></td><td>SQL server over Kafka</td><td>Simple transforms and materialized views by SQL users</td></tr>
+      <tr><td><b>Spark Structured Streaming</b></td><td>Micro-batches on Spark / Databricks</td><td>Lakehouse pipelines where latency of seconds to minutes is fine (<a href="/databricks/structured-streaming/">Databricks streaming</a>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">KStream vs KTable?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> a KStream is an append-only sequence of events; a KTable is a changelog interpreted as the latest value per key.</p>
+    <ul><li>Counting clicks → KStream. Current user profile → KTable.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">Where does Kafka Streams keep state, and what happens on a crash?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> in local RocksDB stores, each backed up to a compacted changelog topic; a new instance restores the store from the changelog (faster with standby replicas).</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What is <b>co-partitioning</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> both join inputs use the same key and partition count, so matching keys sit in the same partition number and can be joined locally.</p>
+    <ul><li>If not, Streams writes a repartition topic (extra I/O).</li></ul>
+  </div></details>
+
+  <h3>Senior / Staff</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">How do you handle late-arriving events in windowed aggregations?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> aggregate on event time, set a grace period that matches observed lateness (e.g. p99), emit final results with suppress, and measure dropped late records.</p>
+    <ul><li>For very late data, send it to a side topic and correct aggregates with batch reconciliation.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Kafka Streams or Flink for a real-time feature platform for ML?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Flink, for a shared platform with large state, many sources, SQL for data scientists and sinks to online/offline stores; Kafka Streams for a single service's logic.</p>
+    <ul><li>Consider team skills and operations: Flink needs a cluster (or a managed service); Streams deploys like any app.</li></ul>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">A Streams app takes 40 minutes to recover after a deploy. Why?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> large state is restored from changelog topics on instances that lost their local RocksDB (e.g. ephemeral pods).</p>
+    <ul><li>Fix: persistent volumes (StatefulSet) so state survives restarts, standby replicas, static membership, and smaller state (TTL, windowing).</li></ul>
+  </div></details>
+</div>

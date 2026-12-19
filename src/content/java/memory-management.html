@@ -32,7 +32,10 @@ redirectFrom:
 <div id="jvm-memory-areas">
   <h2>JVM runtime memory areas</h2>
   <p>A JVM process uses far more than the heap. Interviewers ask this to check you know <strong>why a JVM with <code>-Xmx2g</code> can use 3 GB of RAM</strong>, and which area each <code>OutOfMemoryError</code> comes from.</p>
-  <img src="/images/jvm_memory.PNG" alt="JVM memory structure: method area, heap, per-thread stacks with frames, PC registers and native method stacks">
+  <figure class="diagram">
+    <img src="/images/java/jvm-memory-areas.svg" alt="Shared by all threads: the heap with Eden, survivor spaces and old generation, and the method area in Metaspace. One per thread: a JVM stack of frames, a PC register and a native stack. Also off-heap: code cache, direct buffers and GC data structures">
+    <figcaption><strong>Heap + Metaspace are shared; stacks are per thread.</strong> Off-heap areas are why a <code>-Xmx2g</code> JVM can use 3 GB of RAM.</figcaption>
+  </figure>
   <table>
     <thead>
       <tr><th>Area</th><th>What lives there</th><th>Scope</th><th>Sized by</th><th>Error when exhausted</th></tr>
@@ -56,6 +59,10 @@ redirectFrom:
 <div id="heap-generations">
   <h2>Heap generations and the life of an object</h2>
   <p>Generational collectors (Serial, Parallel, G1, generational ZGC and Shenandoah) split the heap because of the <strong>weak generational hypothesis</strong>: most objects die young, and the few that survive tend to live long. Collecting only the young generation is cheap because its cost depends on the number of <strong>live</strong> objects, not on its size.</p>
+  <figure class="diagram">
+    <img src="/images/java/heap-generations.svg" alt="New objects start in Eden; objects that survive a minor GC move to a survivor space and their age increases each time; once the age passes the threshold they are promoted to the old generation, which is cleaned by slower major GCs">
+    <figcaption><strong>Eden → Survivor → Old.</strong> Most objects die young, so minor GCs copy only a few survivors and stay fast.</figcaption>
+  </figure>
 
   <h3>The regions</h3>
   <ul>
@@ -94,7 +101,10 @@ redirectFrom:
 <div id="permgen-metaspace">
   <h2>PermGen vs Metaspace (Java 8)</h2>
   <p>PermGen (Permanent Generation) was a fixed-size HotSpot memory pool, contiguous with the heap and collected together with the old generation. It stored class metadata. Java 8 replaced it with <strong>Metaspace</strong>, which stores class metadata in <strong>native memory</strong> and grows as needed.</p>
-  <img src="/images/jvm_memory_2.PNG" alt="Java 7 heap with PermGen versus Java 8 heap with Metaspace in native memory">
+  <figure class="diagram">
+    <img src="/images/java/permgen-vs-metaspace.svg" alt="Java 7: the heap holds young, old and a fixed-size PermGen. Java 8 and later: PermGen is gone and class metadata lives in Metaspace in native memory, which grows as needed and can be capped with MaxMetaspaceSize">
+    <figcaption><strong>PermGen (fixed, in the heap) → Metaspace (native memory, grows).</strong> No more "OutOfMemoryError: PermGen space".</figcaption>
+  </figure>
   <table>
     <thead>
       <tr><th>Aspect</th><th>PermGen (Java 7 and earlier)</th><th>Metaspace (Java 8+)</th></tr>
@@ -210,6 +220,10 @@ OpenJDK 64-Bit Server VM Temurin-25.0.1+8 (build 25.0.1+8-LTS, mixed mode, shari
 <div id="reference-types">
   <h2>Reference types and <code>ReferenceQueue</code></h2>
   <p>The <code>java.lang.ref</code> classes let code hold an object without fully preventing its collection. The GC treats each kind differently.</p>
+  <figure class="diagram">
+    <img src="/images/java/reference-types.svg" alt="Strong references are never collected while reachable; soft references are cleared only when memory runs low (caches); weak references are cleared at the next GC (WeakHashMap); phantom references are enqueued after the object is collected (Cleaner)">
+    <figcaption><strong>Strong → Soft → Weak → Phantom:</strong> the weaker the reference, the sooner the object is collected.</figcaption>
+  </figure>
   <table>
     <thead>
       <tr><th>Reference</th><th>Cleared by GC when</th><th><code>get()</code></th><th>Typical use</th></tr>
@@ -256,6 +270,10 @@ class NativeBuffer implements AutoCloseable {
   <p>The garbage collector reclaims memory occupied by objects the program can no longer reach. Java does not use reference counting: it traces the object graph, so cycles of unreachable objects are collected without extra work.</p>
 
   <h3>Finding live objects: tracing from GC roots</h3>
+  <figure class="diagram">
+    <img src="/images/java/gc-roots.svg" alt="GC roots (local variables, static fields, active threads, JNI references) point to objects A to D, which are reachable and kept; objects E and F reference each other but no root reaches them, so they are collected">
+    <figcaption><strong>Reachable from a root = alive.</strong> Unreachable cycles are still collected, because Java traces references instead of counting them.</figcaption>
+  </figure>
   <ul>
     <li><strong>GC roots:</strong> references in thread stack frames and registers, static fields of loaded classes, JNI global references, objects used as monitors, and JVM-internal references.</li>
     <li><strong>Marking:</strong> starting from the roots, the GC visits every reachable object (tri-color marking: white = not seen, gray = seen but children not scanned, black = done). Whatever stays white is garbage.</li>
@@ -263,6 +281,10 @@ class NativeBuffer implements AutoCloseable {
   </ul>
 
   <h3>Reclaiming memory: three basic strategies</h3>
+  <figure class="diagram">
+    <img src="/images/java/gc-algorithms.svg" alt="Mark finds live objects; sweep frees dead ones but leaves gaps (fragmentation); compact slides live objects together; copy moves survivors from from-space to to-space and wipes the old space, as in the young generation">
+    <figcaption><strong>Mark first, then sweep, compact or copy.</strong> Sweep leaves holes; compact and copy give contiguous free space.</figcaption>
+  </figure>
   <table>
     <thead>
       <tr><th>Strategy</th><th>How</th><th>Pros / cons</th><th>Used for</th></tr>
@@ -317,6 +339,10 @@ class NativeBuffer implements AutoCloseable {
   <h2>G1 internals: regions, IHOP, mixed GCs and the pause target</h2>
 
   <h3>Regions</h3>
+  <figure class="diagram">
+    <img src="/images/java/g1-regions.svg" alt="The G1 heap is a grid of equal regions, each labelled Eden, Survivor, Old, Humongous or Free; a mixed GC collects all young regions plus the old regions with the most garbage">
+    <figcaption><strong>G1 = many small regions, not two big halves.</strong> It cleans the most-garbage regions first ("Garbage First").</figcaption>
+  </figure>
   <ul>
     <li>The heap is divided into about 2,048 equal <strong>regions</strong> of 1–32 MB (a power of two chosen from the heap size; override with <code>-XX:G1HeapRegionSize</code>).</li>
     <li>Each region is dynamically Eden, Survivor, Old, Humongous or free. Generations are logical sets of regions, not contiguous areas, so G1 can resize the young generation at every GC to meet the pause target.</li>

@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Module 05 – Prompt &amp; Context Engineering – Interview Notes</title>
+<style>
+  @page { size: A4; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font: 10.5pt/1.4 -apple-system, "Segoe UI", Arial, sans-serif; color: #111; max-width: 190mm; margin: 0 auto; padding: 10mm; }
+  h1 { font-size: 18pt; margin: 0 0 2px; border-bottom: 3px solid #1d4ed8; padding-bottom: 4px; }
+  .sub { color: #555; font-size: 9pt; margin-bottom: 10px; }
+  h2 { font-size: 12.5pt; background: #1d4ed8; color: #fff; padding: 3px 8px; margin: 14px 0 6px; border-radius: 3px; break-after: avoid; }
+  .q { border: 1px solid #cbd5e1; border-left: 4px solid #1d4ed8; border-radius: 3px; padding: 4px 8px; margin: 6px 0; break-inside: avoid; }
+  .q h3 { font-size: 10.5pt; margin: 0 0 2px; color: #1e3a8a; }
+  .q h3 span { font-size: 8pt; color: #fff; background: #64748b; padding: 0 5px; border-radius: 8px; margin-left: 4px; font-weight: normal; }
+  ul { margin: 2px 0 2px 16px; padding: 0; }
+  li { margin: 1px 0; }
+  .fu { font-size: 9.5pt; color: #7c2d12; background: #fff7ed; padding: 2px 6px; border-radius: 3px; margin-top: 3px; }
+  code { background: #f1f5f9; padding: 0 3px; border-radius: 2px; font-size: 9.5pt; }
+  table { border-collapse: collapse; width: 100%; font-size: 9.5pt; margin: 4px 0; }
+  th, td { border: 1px solid #94a3b8; padding: 2px 6px; text-align: left; vertical-align: top; }
+  th { background: #e2e8f0; }
+  .cheat { page-break-before: always; }
+  .cols { columns: 2; column-gap: 14px; }
+  .cols li { break-inside: avoid; }
+  .box { border: 2px dashed #1d4ed8; padding: 6px 10px; border-radius: 4px; }
+  @media print { body { padding: 0; } h2 { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
+</style>
+</head>
+<body>
+
+<h1>Module 05: Prompt &amp; Context Engineering — Interview Notes</h1>
+<div class="sub">26 Q&amp;As grouped by topic · each answer = key points + one follow-up · cheat sheet on last page</div>
+
+<h2>A. Prompt anatomy &amp; techniques</h2>
+
+<div class="q"><h3>Q1. Main components of a good prompt <span>Basic</span></h3>
+<ul>
+  <li><b>Role, task, context, constraints, output format, examples.</b></li>
+  <li>E.g. "Senior SRE (role); summarise incident (task) from <code>&lt;logs&gt;</code> (context); only logs, ≤120 words (constraints); Impact / Timeline / Root cause / Next action (format)."</li>
+  <li>Add few-shot for custom formats or subtle label boundaries.</li>
+  <li>Most failures = missing constraints / ambiguous task, not the model.</li>
+</ul>
+<div class="fu">Follow-up: Model ignores a rule? Check conflicting rules, give the reason, move rule near end, add example, verify with evals.</div></div>
+
+<div class="q"><h3>Q2. Zero-shot vs few-shot <span>Basic</span></h3>
+<table>
+<tr><th></th><th>Zero-shot</th><th>Few-shot</th></tr>
+<tr><td>What</td><td>Instructions only</td><td>3–8 examples in prompt</td></tr>
+<tr><td>Use when</td><td>Common tasks models do well</td><td>Custom format, domain labels, tone, edge cases</td></tr>
+<tr><td>Cost</td><td>Cheapest</td><td>Extra input tokens per call (partly offset by caching)</td></tr>
+</table>
+<ul><li>Pick diverse, balanced examples from hard boundaries; beware recency &amp; label-distribution bias. <b>Dynamic few-shot:</b> retrieve most similar labelled examples per request.</li></ul>
+<div class="fu">Follow-up: When fine-tune instead? Prompt large, volume high, evals plateau.</div></div>
+
+<div class="q"><h3>Q3. Chain-of-thought (CoT) <span>Basic</span></h3>
+<ul>
+  <li>Ask model to reason step by step first: few-shot CoT (examples with reasoning) or zero-shot ("think step by step").</li>
+  <li>Helps maths, logic, multi-hop, SQL with joins. Costs output tokens + latency; little gain on lookups/classification.</li>
+  <li>Separate reasoning from answer (tags / JSON fields) for parsing.</li>
+  <li>Reasoning models do it internally → explicit CoT adds less.</li>
+</ul>
+<div class="fu">Follow-up: Is CoT a faithful explanation? Not necessarily (post-hoc rationalisation) – not an audit trail.</div></div>
+
+<div class="q"><h3>Q4. Delimiters / XML tags <span>Basic</span></h3>
+<ul>
+  <li>Separate instructions from data; allow naming parts ("text inside <code>&lt;ticket&gt;</code>"); easy parsing (<code>&lt;answer&gt;</code>).</li>
+  <li>Reduce – not eliminate – injection risk; strip closing tags from user input.</li>
+</ul>
+<div class="fu">Follow-up: Like parameterised SQL? Similar intent, no hard guarantee – model still sees all tokens.</div></div>
+
+<div class="q"><h3>Q16. Self-consistency – when worth the cost <span>Advanced</span></h3>
+<ul>
+  <li>Sample N reasoning paths (temp &gt; 0), extract answers, <b>majority vote</b>. Agreement rate = confidence signal.</li>
+  <li>Best for reasoning tasks with short comparable answers. Cost = N× tokens (parallel calls cut latency).</li>
+  <li>Worth it: high-value, low-volume (root-cause labels, finance calcs). Not: high-volume chat.</li>
+  <li>Variant: best-of-N with verifier/judge.</li>
+</ul>
+<div class="fu">Follow-up: Use agreement rate? Below threshold → human or stronger model.</div></div>
+
+<div class="q"><h3>Q17. DSPy &amp; automatic prompt optimisation <span>Advanced</span></h3>
+<ul>
+  <li>Declare <b>signatures</b> (I/O) + <b>modules</b> (Predict, ChainOfThought); optimiser (BootstrapFewShot, MIPROv2) searches instructions/demos to maximise your metric.</li>
+  <li>Use with labelled data + clear metric, multi-step pipelines, frequent model switches. Useless without data/metrics.</li>
+  <li>Analogy: query optimiser – declarative program, optimised execution. Still review + held-out test.</li>
+</ul>
+<div class="fu">Follow-up: Risk? Overfit to train set, opaque prompts → held-out evals + review.</div></div>
+
+<h2>B. System prompts &amp; security</h2>
+
+<div class="q"><h3>Q5. System prompt – what goes in it <span>Basic</span></h3>
+<ul>
+  <li>Highest-priority developer message: role, policies, tone, output rules, tool-usage guidance.</li>
+  <li><b>Not:</b> user input, retrieved docs, per-request data (→ user/tool messages, later).</li>
+  <li>Keep stable (caching); audit for contradictory/dead rules. Hierarchy = trained behaviour, not enforcement.</li>
+</ul>
+<div class="fu">Follow-up: Can users extract it? Often yes – never put secrets in it.</div></div>
+
+<div class="q"><h3>Q21. Why prompt injection can't be fixed by prompting alone <span>Advanced</span></h3>
+<ul>
+  <li>Instructions + data = one token stream; no hard boundary (unlike parameterised SQL).</li>
+  <li><b>Indirect injection:</b> instructions hidden in docs, web pages, emails, tool results.</li>
+  <li>Delimiters, "treat as data", hierarchy reduce risk but are bypassable.</li>
+  <li><b>Real defences (outside prompt):</b> least-privilege tools, authz in code, human approval for risky actions, output filtering, quarantined tool-less model for untrusted text.</li>
+</ul>
+<div class="fu">Follow-up: Limit blast radius? Email summariser has no send-email tool; sending = separate user-confirmed action.</div></div>
+
+<h2>C. Structured outputs</h2>
+
+<div class="q"><h3>Q6. Structured output &amp; options <span>Basic</span></h3>
+<table>
+<tr><th>Level (weak → strong)</th><th>Guarantee</th></tr>
+<tr><td>Prompt-only</td><td>None</td></tr>
+<tr><td>JSON mode</td><td>Valid JSON only</td></tr>
+<tr><td>JSON schema / strict outputs</td><td>Constrained decoding to schema</td></tr>
+<tr><td>Tool / function calling</td><td>Parameter schema</td></tr>
+</table>
+<ul><li>Always validate (Pydantic, Bean Validation); retry or fall back on failure.</li></ul>
+<div class="fu">Follow-up: Constrained decoding? Each step masks tokens that would violate schema/grammar → always parses.</div></div>
+
+<div class="q"><h3>Q8. Reliable JSON in production <span>Intermediate</span></h3>
+<ul>
+  <li>Strict structured outputs / tool calling; fallback JSON mode + validation. Temp 0; enums for closed sets; generate schema from Pydantic model / Java record.</li>
+  <li>Check <code>finish_reason</code>: <code>length</code> = truncated JSON.</li>
+  <li>Validate shape + business rules → retry once with the error → default or human queue.</li>
+  <li>Track parse-failure rate per prompt version &amp; model.</li>
+</ul>
+<div class="fu">Follow-up: Strict = correct? No, only well-formed; label can still be wrong.</div></div>
+
+<div class="q"><h3>Q9. <code>reason</code> before or after <code>answer</code>? <span>Intermediate</span></h3>
+<ul>
+  <li>Tokens generate in order → earlier fields influence later ones.</li>
+  <li><b>Before:</b> mini-CoT, can improve hard cases. <b>After:</b> mere justification, may rationalise.</li>
+  <li>Trade-off: extra output tokens; measure both orders on eval.</li>
+</ul>
+<div class="fu">Follow-up: Reasoning models? Reason internally already; keep field short for logs.</div></div>
+
+<div class="q"><h3>Q19. Constrained decoding &amp; pitfalls <span>Advanced</span></h3>
+<ul>
+  <li>Engine computes tokens keeping output valid under schema/grammar; masks the rest before sampling → guaranteed parseable.</li>
+  <li><b>Pitfalls:</b> forces valid-but-wrong value; over-restrictive schema hurts quality; field order matters; unsupported schema features; long enums / deep nesting hit limits.</li>
+  <li>Open source: grammar decoding in vLLM; Outlines, XGrammar.</li>
+</ul>
+<div class="fu">Follow-up: Allow "unknown"? Add explicit <code>UNKNOWN</code> enum or nullable field so model needn't guess.</div></div>
+
+<h2>D. Context engineering</h2>
+
+<div class="q"><h3>Q7. Context vs prompt engineering <span>Basic</span></h3>
+<ul>
+  <li><b>Prompt eng.</b> = writing instructions. <b>Context eng.</b> = deciding everything in the window per call (instructions, tools, examples, docs, memory, history, tool results), its order and size.</li>
+  <li>In agents/RAG, selection often matters more than wording.</li>
+  <li>E.g. trimming tool results + summarising old turns: accuracy up, tokens −40%.</li>
+</ul>
+<div class="fu">Follow-up: Context budget? Fixed (system, tools, examples) + variable (docs, history, tool results) + reserved output tokens.</div></div>
+
+<div class="q"><h3>Q10. "Lost in the middle" <span>Intermediate</span></h3>
+<ul>
+  <li>Liu et al. 2023: models use start/end of long context better than middle. Newer models better, effect persists – test your own.</li>
+  <li><b>Design:</b> fewer reranked chunks; relevant first / nearest question; long docs first, question last; repeat key instructions at end.</li>
+  <li>Measure with needle-in-haystack on your docs.</li>
+</ul>
+<div class="fu">Follow-up: Why not fill the window? Cost, latency, distraction grow; quality can fall.</div></div>
+
+<div class="q"><h3>Q11. Managing long conversation history <span>Intermediate</span></h3>
+<ul>
+  <li>Model stateless; resending all → cost grows ~quadratically with turns.</li>
+  <li>Sliding window (last N) + running summary (facts, decisions, open items) + memory store for durable user facts; compact big tool results.</li>
+  <li>Trigger by token count; cheap summariser; verify IDs/numbers survive. Keep raw history in DB.</li>
+</ul>
+<div class="fu">Follow-up: Test summary quality? Eval of conversations with questions needing early-turn facts.</div></div>
+
+<div class="q"><h3>Q13. Long context vs RAG <span>Intermediate</span></h3>
+<table>
+<tr><th></th><th>Long context</th><th>RAG</th></tr>
+<tr><td>Corpus</td><td>Small, bounded</td><td>Large, changing</td></tr>
+<tr><td>Fits</td><td>Holistic reasoning, moderate volume, simple system</td><td>Per-doc access control, high volume, cost-sensitive, citations</td></tr>
+<tr><td>E.g.</td><td>One 40k contract, 50 queries/day</td><td>200k articles, 50k queries/day</td></tr>
+</table>
+<ul><li><b>Hybrid:</b> retrieve sections, include whole sections/docs. Caching helps repeated docs.</li></ul>
+<div class="fu">Follow-up: Long context kills RAG? No – cost, latency, access control, corpus size still favour retrieval.</div></div>
+
+<div class="q"><h3>Q20. Context for coding assistant on large repo <span>Advanced</span></h3>
+<ul>
+  <li>Repo ≫ window → retrieve: open file, imports/call-graph neighbours, symbol definitions, recent diffs, tests, conventions.</li>
+  <li><b>Budget order:</b> rules/conventions (cached) → ranked code → task last. Compress distant code to signatures/summaries.</li>
+  <li>Give search tools (grep, symbol lookup) → agentic retrieval on demand.</li>
+  <li>Eval on real tasks with tests (SWE-bench-like).</li>
+</ul>
+<div class="fu">Follow-up: Embed whole repo? Helps, but imports/symbols/exact search often more precise for code.</div></div>
+
+<h2>E. Cost &amp; caching</h2>
+
+<div class="q"><h3>Q12. Ordering prompt for cache hits <span>Intermediate</span></h3>
+<ul>
+  <li>Needs <b>exact prefix match</b>. Order: system → tools → static few-shot → shared long docs → per-user data → question.</li>
+  <li>Byte-identical stable parts: deterministic JSON, fixed tool order, no timestamps/request IDs at top.</li>
+  <li>Explicit cache markers where required; mind min length + TTL. Monitor cached-token ratio, alert on drops.</li>
+</ul>
+<div class="fu">Follow-up: Dynamic few-shot breaks cache? Static first, dynamic examples after – stable part still cached.</div></div>
+
+<div class="q"><h3>Q24. Agent cost per conversation doubled, quality flat <span>Scenario</span></h3>
+<ul>
+  <li>Break down tokens per call by component: system, tools, examples, docs, history, tool results, output.</li>
+  <li><b>Culprits:</b> more tools (defs sent every call); full API payloads; uncompacted history; dynamic field at top breaking cache; more retries; longer outputs after prompt change.</li>
+  <li><b>Fixes:</b> tool retrieval, project tool results, compaction, restore stable prefix, length limits, route simple turns to small model.</li>
+  <li><b>Guardrail:</b> per-component token metrics + cost check in prompt PR template.</li>
+</ul>
+<div class="fu">Follow-up: Prove no quality loss? Eval before/after + A/B on resolution rate.</div></div>
+
+<h2>F. Prompt ops &amp; evaluation</h2>
+
+<div class="q"><h3>Q14. Versioning &amp; deploying prompts <span>Intermediate</span></h3>
+<ul>
+  <li>Templates in repo/registry with ID, version, tested model + params.</li>
+  <li>PR runs eval suite; block merge on regressions.</li>
+  <li>Feature-flag rollout (canary/A-B); log prompt version per call; instant rollback.</li>
+  <li>Model upgrade = prompt change → re-run evals.</li>
+</ul>
+<div class="fu">Follow-up: PMs edit without deploys? Registry with versioning, approvals, eval gates, audit logs.</div></div>
+
+<div class="q"><h3>Q15. Building an eval set <span>Intermediate</span></h3>
+<ul>
+  <li>50–300 real inputs: common, edge, past failures; human labels (2 labelers on hard ones).</li>
+  <li>Metrics: accuracy/F1, execution match (SQL), rubric LLM-judge (text) + format validity, latency, cost.</li>
+  <li>Held-out test split; refresh with prod failures. Compare per-example diffs; noise: on 50 examples 1 error = 2 pts.</li>
+</ul>
+<div class="fu">Follow-up: Avoid overfitting to eval? Held-out set, periodic refresh, online A/B.</div></div>
+
+<div class="q"><h3>Q18. Prompt portability &amp; model migration <span>Advanced</span></h3>
+<ul>
+  <li>Models differ: format preference, system-prompt strength, literalness, structured-output support, reasoning, chat templates.</li>
+  <li><b>Plan:</b> (1) golden set on new model w/ old prompt → (2) failure categories → (3) adapt prompt (format, examples as turns, fewer shouty rules) → (4) re-run → shadow → canary.</li>
+  <li>Provider-specific variants behind one interface if needed.</li>
+</ul>
+<div class="fu">Follow-up: How long? Days with evals + tracing; weeks of guessing without.</div></div>
+
+<div class="q"><h3>Q26. "Why eval set? Just test manually?" <span>Scenario</span></h3>
+<ul>
+  <li>Manual checks miss regressions (fix one, break others; outputs probabilistic). Eval set = regression suite for AI behaviour.</li>
+  <li><b>Setup:</b> 100–300 labelled real examples/feature → auto metrics → eval in CI on prompt PRs → dashboard by prompt/model version → weekly refresh from failures.</li>
+  <li><b>Pitch:</b> "Switch to a model 60% cheaper in a day – we can prove quality held."</li>
+</ul>
+<div class="fu">Follow-up: Who labels? Domain experts first (guidelines, double-label hard cases); then LLM-assisted + human review.</div></div>
+
+<h2>G. Scenarios &amp; system design</h2>
+
+<div class="q"><h3>Q22. Classifier 93% in test, "often wrong" in prod <span>Scenario</span></h3>
+<ul>
+  <li><b>Measure first:</b> label 200 recent prod tickets → real accuracy + confusion matrix.</li>
+  <li><b>Causes:</b> distribution shift (new products, languages, longer tickets); unrepresentative golden set; different model/prompt version live; truncation; label definitions changed in business but not prompt.</li>
+  <li><b>Fix:</b> add cases to golden set, update definitions, dynamic few-shot from recent labels, low-confidence → human, nightly eval on fresh samples, label-drift monitoring.</li>
+</ul>
+<div class="fu">Follow-up: Confidence signal? Label-token logprobs, self-consistency agreement, or verifier; calibrate threshold on labelled data.</div></div>
+
+<div class="q"><h3>Q23. Text-to-SQL runs but gives wrong numbers <span>Scenario</span></h3>
+<table>
+<tr><th>Layer</th><th>Action</th></tr>
+<tr><td>Context</td><td>Only relevant tables + column descriptions, business definitions ("active customer = …"), verified example queries (dynamic few-shot)</td></tr>
+<tr><td>Prompt</td><td>Dialect, time conventions, "return null if unanswerable", output <code>sql</code> / <code>tables_used</code> / <code>assumptions</code></td></tr>
+<tr><td>Validation</td><td>SQL parser, SELECT-only, table allowlist, LIMIT, read-only role, timeout</td></tr>
+<tr><td>Transparency</td><td>Show SQL + assumptions to user</td></tr>
+<tr><td>Eval</td><td>Execution-match on golden questions; add every reported error</td></tr>
+<tr><td>Escalate</td><td>Semantic layer / metrics store for core KPIs</td></tr>
+</table>
+<div class="fu">Follow-up: Pick tables in 2,000-table warehouse? Embed table/column descriptions + usage stats, then model confirms.</div></div>
+
+<div class="q"><h3>Q25. Summarise 500-page regulatory PDFs <span>Scenario</span></h3>
+<ul>
+  <li><b>Map-reduce:</b> split by headings → summarise each with template (obligations, deadlines, penalties, cross-refs) + page citations → combine into final summary.</li>
+  <li><b>Prompt:</b> compliance-audience role, "only from text, cite pages", fixed schema, "unknown" allowed.</li>
+  <li><b>Quality:</b> per-section faithfulness judge (claim vs cited page); human review of high-risk obligations.</li>
+  <li><b>Cost:</b> cheap model for map, stronger for reduce; cache shared instructions. <b>UX:</b> clickable page citations.</li>
+</ul>
+<div class="fu">Follow-up: When long context better? Doc fits and cross-section reasoning needed; combine by feeding reduce step full relevant sections.</div></div>
+
+<!-- ============ CHEAT SHEET ============ -->
+<div class="cheat">
+<h2>Cheat sheet</h2>
+<div class="box cols">
+<ul>
+  <li><b>Prompt anatomy:</b> role, task, context, constraints, output format, examples. Be specific; give reasons for rules.</li>
+  <li><b>Few-shot:</b> 3–8 diverse, balanced, boundary examples; dynamic few-shot via similarity retrieval.</li>
+  <li><b>CoT</b> helps multi-step; adds tokens; less needed with reasoning models; not a faithful audit log.</li>
+  <li><b>Self-consistency</b> = N samples + majority vote; agreement = confidence. Step-back = principle first; ReAct = reason→act→observe (Module 09).</li>
+  <li><b>System prompt</b> = stable rules; user/tool messages = untrusted data; hierarchy trained, not enforced; no secrets.</li>
+  <li><b>XML tags</b> as delimiters; strip closing tags from user input.</li>
+  <li><b>Structured output:</b> prompt-only &lt; JSON mode &lt; strict schema / tool calling. Strict = valid shape, not correct values; allow <code>UNKNOWN</code>.</li>
+  <li><b>Reliability chain:</b> temp 0 → check <code>finish_reason</code> → validate → retry once with error → fallback/human.</li>
+  <li><code>reason</code> before <code>answer</code> if it should influence the answer.</li>
+  <li><b>Context budget:</b> system + tools + examples + docs + memory + history + tool results + reserved output.</li>
+  <li><b>Lost in the middle:</b> key info at start/end; fewer reranked chunks; question last.</li>
+  <li><b>History:</b> sliding window + summary + memory store; raw history in DB; verify IDs survive.</li>
+  <li><b>Long context</b> = small bounded corpus; <b>RAG</b> = large, changing, access-controlled, high volume.</li>
+  <li><b>Caching:</b> stable byte-identical prefix first; dynamic content last; monitor cached-token ratio.</li>
+  <li><b>Cost debug:</b> tokens per component (tools, tool results, history, cache break, retries).</li>
+  <li><b>Prompts as code:</b> versioned, reviewed, eval-gated in CI, flag-rolled out, version logged per call.</li>
+  <li><b>Evals:</b> 50–300 real labelled cases, held-out split; 50 examples → 1 error = 2 pts.</li>
+  <li><b>Not portable:</b> re-run evals on every model change (golden set → adapt → shadow → canary).</li>
+  <li><b>Injection:</b> prompt is not a security boundary → least privilege, authz in code, human approval, isolation.</li>
+  <li><b>Prod ≪ test accuracy:</b> measure real sample → distribution shift, version mismatch, truncation, stale labels.</li>
+  <li><b>Text-to-SQL:</b> schema semantics + validation (SELECT-only, allowlist, read-only role) + execution-match evals.</li>
+  <li><b>Long docs:</b> map-reduce + citations + faithfulness check; cheap map, strong reduce.</li>
+</ul>
+</div>
+
+<h2>Quick technique chooser</h2>
+<table>
+<tr><th>Need</th><th>Pick</th></tr>
+<tr><td>Custom format / subtle labels</td><td>Few-shot (dynamic if large label space)</td></tr>
+<tr><td>Multi-step reasoning</td><td>CoT (or reasoning model)</td></tr>
+<tr><td>High-stakes, low-volume answer</td><td>Self-consistency + agreement threshold</td></tr>
+<tr><td>Machine-readable output</td><td>Strict schema / tool calling + validation</td></tr>
+<tr><td>Large corpus / access control</td><td>RAG</td></tr>
+<tr><td>Auto-tuning with data + metric</td><td>DSPy-style optimiser</td></tr>
+</table>
+</div>
+
+</body>
+</html>

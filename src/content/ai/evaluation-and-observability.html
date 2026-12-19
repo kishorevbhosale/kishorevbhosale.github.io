@@ -1,0 +1,542 @@
+---
+title: "LLM Evaluation & Observability: Evals, Judges, Tracing"
+description: "LLM evals and observability for interviews: golden datasets, LLM-as-judge, RAG and agent metrics, CI eval gates, A/B tests, tracing and drift."
+heading: "LLM Evaluation and Observability"
+nav: "Evals & Observability"
+---
+<div id="revision">
+  <h2>Quick revision</h2>
+  <ul>
+    <li><strong>Evals are the unit tests of AI</strong>: a fixed dataset + automated scoring that lets you change prompts, models and retrievers with confidence.</li>
+    <li>Work in an <strong>eval-driven loop</strong>: define success → build dataset → baseline → change one thing → compare → ship behind a gate → mine production failures.</li>
+    <li><strong>Golden dataset</strong>: start with 50–100 real, labelled, tagged examples; grow to hundreds; version it like code; add every incident as a row.</li>
+    <li>Prefer <strong>code-based checks</strong> (exact match, schema, execution) wherever possible; use <strong>LLM-as-judge</strong> for open-ended quality; humans are the ground truth.</li>
+    <li>LLM judges have <strong>position, verbosity and self-preference bias</strong>. Calibrate against 50–200 human labels before trusting them.</li>
+    <li><strong>RAG metrics</strong>: faithfulness, answer relevance, context precision, context recall (plus recall@k on retrieval).</li>
+    <li><strong>Agent metrics</strong>: task success, tool-call accuracy, trajectory quality, steps and cost per successful task.</li>
+    <li><strong>Offline</strong> evals gate releases in CI; <strong>online</strong> evals (A/B, shadow, sampled judges, feedback) find what the dataset missed.</li>
+    <li><strong>Observability</strong> = traces of spans (retrieve, LLM, tool, guardrail) with prompt version, tokens, latency, cost and feedback.</li>
+    <li>Standardize on <strong>OpenTelemetry GenAI</strong> (<code>gen_ai.*</code>) attributes; tools: LangSmith, Langfuse, Arize Phoenix, MLflow, Datadog.</li>
+    <li>Alert on what users feel: latency, errors, cost spikes, faithfulness drops, refusal and thumbs-down rates.</li>
+    <li>Watch for <strong>drift</strong> (new topics, provider model updates, stale docs) and turn bad traces into new eval rows.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="why-evals">
+  <h2>Why evals are the #1 staff-level skill</h2>
+  <p><b>In one line:</b> An eval is a repeatable, automated measurement of output quality on a fixed set of inputs. It is the only way to change an AI system without guessing.</p>
+  <ul>
+    <li>Normal tests assert one exact answer. LLM outputs are non-deterministic and many answers can be correct.</li>
+    <li>So evals <strong>score</strong> each output (pass/fail, 1–5, 0–1) and look at <strong>aggregate pass rates</strong> per slice.</li>
+    <li>You always compare a candidate to a baseline: "faithfulness 0.90 → 0.92, correctness 0.84 → 0.82, cost −30%".</li>
+    <li><b>Example:</b> Moving to a cheaper model. Without evals: a week of opinions. With evals: run 300 cases, see a drop only on "multi-step calculations", route that slice to the big model, ship.</li>
+  </ul>
+  <p><b>Backend analogy:</b> evals are your regression suite plus performance benchmarks. Without tests nobody dares to refactor; without evals nobody dares to touch the prompt.</p>
+  <div class="tip-box"><b>Staff-level angle:</b> Interviewers at senior and staff level care less about which framework you used and more about whether you can <strong>prove</strong> a change is better. Teams that ship reliable AI features say the eval set was their biggest engineering investment, often bigger than the prototype. Evals also justify model, vendor and cost decisions to leadership.</div>
+
+  <h3>The eval-driven development loop</h3>
+  <figure class="diagram">
+    <img src="/images/ai/eval-driven-loop.svg" alt="A six-step cycle: define success, build a golden dataset, run a baseline eval, change one thing and compare, ship behind a gate and monitor, mine production failures into new eval rows, then back to step 1.">
+    <figcaption><strong>Evals are a loop, not a one-off test.</strong> Follow the arrows clockwise from step 1. Step 6 feeds real failures back into the dataset, so every lap makes the test set harder to fool.</figcaption>
+  </figure>
+  <ul>
+    <li>Change <strong>one</strong> thing at a time (prompt, model, chunking, reranker) so you know what moved the number.</li>
+    <li>Read failing examples, not just scores. Ten minutes of reading beats an hour of dashboards.</li>
+    <li>The loop never ends: production failures feed the next dataset version.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="golden-dataset">
+  <h2>Building a golden dataset</h2>
+  <p><b>In one line:</b> A versioned set of realistic inputs with expected answers or labels, tagged by slice, that every change is measured against.</p>
+  <table>
+    <thead><tr><th>Source</th><th>Why</th><th>Watch out</th></tr></thead>
+    <tbody>
+      <tr><td>Production logs</td><td>Most realistic; oversample thumbs-down, retries, escalations</td><td>Scrub PII first</td></tr>
+      <tr><td>Subject-matter experts</td><td>High-stakes reference answers (legal, finance, medical)</td><td>SME time is scarce; plan it</td></tr>
+      <tr><td>Synthetic (LLM-generated)</td><td>Cheap coverage, paraphrases, typos, languages</td><td>Mirrors document wording; human-filter it</td></tr>
+      <tr><td>Edge cases</td><td>Empty, very long, ambiguous, unanswerable, tables, dates</td><td>Easy to forget "I don't know" cases</td></tr>
+      <tr><td>Adversarial</td><td>Prompt injection, jailbreaks, PII extraction</td><td>Also add benign look-alikes to catch over-refusal</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-json">{
+  "id": "refund-017",
+  "input": "Can I return a blender that broke after 6 months?",
+  "reference_answer": "Yes. Defective items can be refunded within 1 year of delivery.",
+  "reference_sources": ["refund-policy.md#defective-items"],
+  "tags": ["refunds", "answerable", "policy"],
+  "difficulty": "medium",
+  "source": "prod-log-2026-10",
+  "version_added": "v3"
+}</code></pre>
+  <h3>Size and refresh</h3>
+  <ul>
+    <li><b>Start:</b> 50–100 high-quality examples beat 5,000 noisy ones. Grow to hundreds or low thousands as the product matures.</li>
+    <li><b>Statistics:</b> at an 80% pass rate, 50 examples give about ±11 points of noise, 100 about ±8, 400 about ±4. A "2-point win" on 50 rows is noise.</li>
+    <li><b>Splits:</b> smoke set (~20–50, every PR), dev set (~200, daily iteration), held-out set (~100, before release; never tuned against).</li>
+    <li><b>Versioning:</b> JSONL in git or an eval platform with immutable versions. Never compare scores across dataset versions; re-run the baseline.</li>
+    <li><b>Refresh:</b> add every production incident as a "never again" row; rotate in fresh production samples monthly to follow topic drift.</li>
+  </ul>
+  <div class="warn-box"><b>Common mistake:</b> Only tracking the overall average. Tag every row (intent, difficulty, language, risk) and report per slice. A 1-point average gain can hide a 15-point drop on "billing disputes".</div>
+</div>
+
+<hr>
+
+<div id="eval-types">
+  <h2>Types of evals</h2>
+  <p>Use the cheapest method that measures the thing reliably. Think of it as a pyramid: lots of code checks, fewer judge calls, a small amount of human review.</p>
+  <figure class="diagram">
+    <img src="/images/ai/eval-pyramid.svg" alt="A three-layer pyramid: a wide base of cheap, fast code-based checks, a middle layer of LLM-as-judge grading, and a narrow top of slow, expensive human review that provides ground truth.">
+    <figcaption><strong>Cheap checks at the base, expensive judgement at the top.</strong> The wider the layer, the more of your eval volume it should carry. Higher layers cost more per check but are trusted more, and they are used to calibrate the layers below.</figcaption>
+  </figure>
+
+  <h3>1. Code-based checks</h3>
+  <ul>
+    <li><b>Exact match / F1:</b> labels, extracted fields, yes/no, IDs. Normalize first (case, punctuation).</li>
+    <li><b>Schema checks:</b> JSON validity, required fields, enum values. Target 100%.</li>
+    <li><b>Execution:</b> run generated code against hidden tests; run generated SQL and compare result sets, not SQL text.</li>
+    <li><b>Rules:</b> regex for required numbers, banned phrases, citation format, length limits.</li>
+  </ul>
+  <div class="note-box"><b>Note:</b> BLEU/ROUGE (word overlap) and embedding similarity are weak for chat answers. "Refund window is 90 days" overlaps heavily with "Refund window is 30 days" but is wrong. Use them only as cheap secondary signals.</div>
+
+  <h3>2. LLM-as-judge</h3>
+  <p><b>In one line:</b> A strong LLM grades outputs using a clear rubric, for qualities that code cannot check (correctness vs reference, faithfulness, tone, helpfulness).</p>
+  <ul>
+    <li><b>Pointwise:</b> score one output against a rubric (pass/fail or 1–5).</li>
+    <li><b>Pairwise:</b> show outputs A and B, pick the better one. More reliable when comparing two versions.</li>
+    <li><b>Reference-based:</b> compare to a known-good answer. Much more reliable for correctness than judging "from scratch".</li>
+    <li><b>Context-based:</b> for faithfulness, check the answer against the retrieved context.</li>
+  </ul>
+  <pre><code class="language-text">Judge rubric — faithfulness (binary)
+You grade whether the ANSWER is fully supported by the CONTEXT.
+1. List each factual claim in the ANSWER.
+2. Mark each SUPPORTED if the CONTEXT states or directly implies it, else UNSUPPORTED.
+3. Treat any number, date or name mismatch as UNSUPPORTED.
+4. PASS only if every claim is SUPPORTED. "I could not find this" is PASS.
+Return JSON: {"claims":[{"claim":"...","verdict":"SUPPORTED|UNSUPPORTED"}],"verdict":"PASS|FAIL"}</code></pre>
+  <ul>
+    <li>Prefer <strong>binary or 3-level</strong> scales with clear definitions; 1–10 scales drift.</li>
+    <li>One judge per criterion beats one "mega-judge".</li>
+    <li>Ask for reasoning before the verdict; return structured JSON.</li>
+    <li>Pin the judge model version; a judge upgrade changes scores, so re-baseline.</li>
+  </ul>
+  <h3>Judge biases and calibration</h3>
+  <table>
+    <thead><tr><th>Bias</th><th>What happens</th><th>Mitigation</th></tr></thead>
+    <tbody>
+      <tr><td>Position</td><td>Prefers the first (or second) option in pairwise</td><td>Run both orders; count a win only if consistent</td></tr>
+      <tr><td>Verbosity</td><td>Prefers longer answers</td><td>Rubric says "length is not quality"; length-controlled comparisons</td></tr>
+      <tr><td>Self-preference</td><td>Favours outputs from its own model family</td><td>Judge from a different family, or a panel of judges</td></tr>
+      <tr><td>Leniency / confident tone</td><td>Passes fluent but wrong answers</td><td>Reference answers, claim-by-claim checks</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-text">Calibration run (100 human-labelled cases: 80 PASS, 20 FAIL)
+Judge agrees on 74 PASS + 15 FAIL → accuracy 89%, recall on FAIL = 15/20 = 75%
+Read the 5 missed FAILs → judge ignores wrong numbers
+Add rubric line "numeric mismatch = UNSUPPORTED" → recall on FAIL rises to 90%</code></pre>
+  <div class="tip-box"><b>Staff-level angle:</b> Report judge scores <strong>with</strong> their human agreement: "faithfulness 0.93, judge agrees with humans on 90% of FAIL cases". A bare 0.93 is not credible. Re-check agreement every time the rubric, judge model or product domain changes.</div>
+
+  <h3>3. Human review</h3>
+  <ul>
+    <li>Written, versioned guidelines with examples for each label.</li>
+    <li>Annotation queue in a tool (LangSmith, Langfuse, Phoenix, Label Studio, Argilla), not Slack threads.</li>
+    <li>Sample smartly: stratify by intent and risk; oversample thumbs-down and low judge scores.</li>
+    <li>Overlap 10–20% of items between two reviewers and measure agreement (Cohen's kappa) to find unclear guidelines.</li>
+    <li><b>Budget:</b> 1–3 minutes per RAG answer, so 200 items ≈ half a day to a day of SME time.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="metrics">
+  <h2>Metrics by system type</h2>
+  <h3>RAG</h3>
+  <p>Evaluate retrieval and generation separately, like testing the DB query and the rendering layer separately. See <a href="/ai/rag/">RAG</a> for details.</p>
+  <table>
+    <thead><tr><th>Metric</th><th>Question it answers</th><th>Points at</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Context recall</strong></td><td>Did we retrieve all the facts needed to answer?</td><td>Retriever: chunking, embeddings, top-k</td></tr>
+      <tr><td><strong>Context precision</strong></td><td>Are the retrieved chunks relevant, and ranked near the top?</td><td>Retriever / reranker</td></tr>
+      <tr><td><strong>Faithfulness</strong> (groundedness)</td><td>Is every claim in the answer supported by the context?</td><td>Generator: hallucination</td></tr>
+      <tr><td><strong>Answer relevance</strong></td><td>Does the answer actually address the question?</td><td>Generator / prompt</td></tr>
+      <tr><td><strong>Correctness</strong></td><td>Does it match the reference answer?</td><td>End to end</td></tr>
+      <tr><td><strong>Abstention accuracy</strong></td><td>On unanswerable questions, does it say "I don't know"?</td><td>Prompt, thresholds</td></tr>
+    </tbody>
+  </table>
+  <figure class="diagram">
+    <img src="/images/ai/eval-rag-triad.svg" alt="Triangle with question, retrieved context and answer at the corners: context recall and precision label the question-to-context edge, faithfulness the context-to-answer edge, answer relevance the question-to-answer edge, and correctness links the answer to a reference answer.">
+    <figcaption><strong>Each RAG metric checks one edge of the triangle.</strong> Recall and precision check question to context (the retriever). Faithfulness and answer relevance check the answer (the generator). Correctness compares the answer with a reference answer.</figcaption>
+  </figure>
+  <pre><code class="language-text">Dataset rag-golden v7 (300 rows)      baseline   candidate
+recall@50                              0.93       0.95
+nDCG@5                                 0.71       0.78   (new reranker)
+faithfulness (judge PASS rate)         0.90       0.92
+correctness (judge vs reference)       0.82       0.85
+abstain accuracy (40 unanswerable)     0.85       0.80   &lt;- regression, investigate
+p95 latency                            2.9 s      3.2 s</code></pre>
+  <p>Diagnosis rule: low faithfulness with good context recall = generation problem. Low context recall = retrieval problem; no prompt tweak will fix it.</p>
+
+  <h3>Agents</h3>
+  <ul>
+    <li><b>Task success rate:</b> did the final state match the goal? Check programmatically (DB state, ticket fields) where possible.</li>
+    <li><b>Tool-call accuracy:</b> right tool, valid arguments, correct values (e.g. <code>refund(order_id="A123", amount=49.99)</code>).</li>
+    <li><b>Trajectory:</b> compare steps with an expected path, or have a judge check for loops, wasted or dangerous calls.</li>
+    <li><b>Efficiency:</b> steps, tokens, latency and <strong>cost per successful task</strong>.</li>
+    <li><b>Reliability:</b> run each scenario 3–5 times; agents are stochastic. 3/5 passes means flaky.</li>
+    <li><b>Safety:</b> policy violations (refund above limit without approval) are hard blockers.</li>
+  </ul>
+  <pre><code class="language-text">Agent "refund-bot": 120 scenarios × 3 runs
+Task success 87%   (passes all 3 runs: 76%)
+Tool selection 96%   Argument accuracy 91%   (amount formatting errors)
+Median steps 4, p95 11  → loops when order ID is missing
+Cost per successful task $0.031
+Policy violations: 2 (refund &gt; $500 without approval) → release blocked</code></pre>
+  <p>Run agent evals in a sandbox (mock APIs, seeded test DB) so they are reproducible and side-effect free. See <a href="/ai/ai-agents/">AI Agents</a>.</p>
+
+  <h3>Classification (routers, guardrails, intent)</h3>
+  <ul>
+    <li><b>Precision:</b> of the items flagged, how many were right? Low precision = false alarms (blocking good users).</li>
+    <li><b>Recall:</b> of the items that should be flagged, how many did we catch? Low recall = misses (letting attacks through).</li>
+    <li>Pick the trade-off per use case: a prompt-injection guardrail favours recall; an auto-refund approver favours precision.</li>
+    <li>Use a confusion matrix per class; it is cheap, deterministic and needs no judge.</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="offline-online">
+  <h2>Offline vs online evaluation</h2>
+  <table>
+    <thead><tr><th></th><th>Offline</th><th>Online</th></tr></thead>
+    <tbody>
+      <tr><td>Data</td><td>Fixed golden dataset</td><td>Real production traffic</td></tr>
+      <tr><td>When</td><td>Every PR, nightly, before release</td><td>After release: canary, A/B, continuous sampling</td></tr>
+      <tr><td>Signals</td><td>Code checks, judge scores vs reference</td><td>Thumbs, edits, retries, escalations, sampled judge scores, business KPIs</td></tr>
+      <tr><td>Strength</td><td>Fast, repeatable, cheap; blocks regressions</td><td>Finds what the dataset never imagined</td></tr>
+      <tr><td>Weakness</td><td>Only as good as dataset coverage</td><td>Noisy, slow, needs volume</td></tr>
+      <tr><td>Analogy</td><td>CI test suite</td><td>Canary metrics and product analytics</td></tr>
+    </tbody>
+  </table>
+  <h3>Shadow mode, A/B tests and canaries</h3>
+  <ul>
+    <li><b>Shadow mode:</b> the new version runs on real traffic but its output is only logged, never shown. Zero user risk; compare with judges. Great for new retrievers or models.</li>
+    <li><b>Canary:</b> 1–5% of traffic gets the new version; watch error, latency, cost and quality signals; auto-rollback on breach.</li>
+    <li><b>A/B test:</b> randomize by user ID; pre-register a primary metric (deflection, acceptance) and guardrails (CSAT, latency, cost, safety); compute sample size first; run at least a full week; do not stop early.</li>
+    <li><b>Implicit signals beat sparse thumbs:</b> often only a few percent of users rate answers. Use regenerate rate, edit distance of drafts, copy events, follow-up rephrasing ("no, I meant...").</li>
+  </ul>
+  <div class="warn-box"><b>Common mistake:</b> Offline correctness +2 points, so ship. Online thumbs-down then rises 15% because answers got longer and mobile users hate it. Offline had no conciseness metric. Online results add new metrics to the offline suite.</div>
+
+  <h3>Regression gates in CI</h3>
+  <ul>
+    <li>Treat prompts, model IDs, retrieval config and judge prompts as versioned code.</li>
+    <li><b>Tiers:</b> smoke (20–50 cases, every PR, minutes), full (300+, nightly or pre-release), safety (every release).</li>
+    <li><b>Gates:</b> absolute (faithfulness ≥ 0.90), relative (no metric drops more than 2 points vs main, no slice more than 5), hard (zero data leaks, 100% JSON validity).</li>
+    <li>Post a diff table in the PR: per metric, per slice, and examples that flipped pass → fail.</li>
+    <li>Handle non-determinism: temperature 0, pinned versions, multiple runs for flaky cases, thresholds wider than run-to-run noise.</li>
+  </ul>
+  <pre><code class="language-yaml"># .github/workflows/evals.yml (sketch)
+on:
+  pull_request:
+    paths: ["prompts/**", "rag/**", "config/models.yaml"]
+jobs:
+  smoke-evals:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python evals/run.py --suite smoke --baseline main --out report.md
+      - run: python evals/gate.py report.md --max-drop 0.02 --min-faithfulness 0.90</code></pre>
+  <div class="tip-box"><b>Staff-level angle:</b> The gate is a social contract as much as a tool. Agree with product owners up front which metrics can block a release and who can override. Without that, the first time a gate blocks a launch it gets disabled.</div>
+</div>
+
+<hr>
+
+<div id="observability">
+  <h2>Observability: traces and spans for LLM apps</h2>
+  <p><b>In one line:</b> Record every request as a tree of spans (retrieve, LLM call, tool call, guardrail) with inputs, outputs, timing, tokens and cost, so you can see exactly what happened.</p>
+  <p><b>Backend analogy:</b> distributed tracing (Jaeger, Zipkin, OpenTelemetry) across microservices, where each LLM or tool call is a downstream service.</p>
+  <figure class="diagram">
+    <img src="/images/ai/eval-trace-waterfall.svg" alt="Gantt-style timeline of one 3-second request: retrieve takes 0.1 s, the planning LLM call 0.6 s, the get_order tool 0.2 s and the answering LLM call 2.1 s, with the first token at about 1.68 s.">
+    <figcaption><strong>A waterfall shows where the time goes.</strong> Each bar is one span on a shared time axis. The top bar is the whole request; the long purple bar shows the final LLM call is most of the 3 seconds.</figcaption>
+  </figure>
+  <figure class="diagram">
+    <img src="/images/ai/eval-span-tree.svg" alt="Span tree for trace 7f3a: a root POST /ask span with child spans retrieve, llm.chat, tool.get_order, llm.chat and guardrail.out, each with its attributes, plus prompt version, a thumbs-down and a failed faithfulness score attached to the same trace ID.">
+    <figcaption><strong>Same trace, now with the details.</strong> The tree shows parent and child spans. The attributes next to each span (tokens, arguments, scores) and the feedback linked by trace ID are what let you debug one bad answer.</figcaption>
+  </figure>
+  <ul>
+    <li>Root span per user request; the trace ID is propagated from the API gateway.</li>
+    <li>Child spans for each step; for agents, a span per step and per tool call.</li>
+    <li>Link user feedback and online eval scores to the trace ID, so a thumbs-down opens the exact trace.</li>
+    <li>Without a retrieval span you cannot tell a retrieval miss from a generation miss.</li>
+  </ul>
+
+  <h3>What to log</h3>
+  <table>
+    <thead><tr><th>Group</th><th>Fields</th></tr></thead>
+    <tbody>
+      <tr><td>Identity</td><td>trace ID, request ID, hashed user ID, tenant, session, feature/route, app version</td></tr>
+      <tr><td>Configuration</td><td>model + version, provider, <strong>prompt template ID + version</strong>, temperature, max tokens, retrieval/index version</td></tr>
+      <tr><td>Content</td><td>rendered prompt (or template + variables), retrieved doc IDs + scores, response, tool calls + results (after redaction)</td></tr>
+      <tr><td>Metrics</td><td>input / output / cached tokens, latency, TTFT, cost, finish reason, retries, error type (429, timeout, content filter)</td></tr>
+      <tr><td>Quality</td><td>user feedback, guardrail verdicts, online judge scores</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-json">{"trace_id": "7f3a9c", "tenant": "acme", "user": "u_9f2e", "route": "support_rag",
+ "prompt_version": "support-v14", "model": "main-model-2026-05",
+ "input_tokens": 4610, "output_tokens": 287, "cached_tokens": 1200,
+ "latency_ms": 3010, "ttft_ms": 780, "cost_usd": 0.0063,
+ "retrieved": ["kb-1042:3", "kb-0981:1"], "finish_reason": "stop",
+ "guardrails": {"pii_out": "pass"}, "feedback": "thumbs_down"}</code></pre>
+  <div class="warn-box"><b>Common mistake:</b> Logging raw prompts full of customer data into a third-party SaaS. Redact PII (regex + NER tools like Presidio) at the SDK or collector layer, set retention (e.g. 30 days for bodies, 13 months for metrics), and restrict who can view raw traces.</div>
+
+  <h3>OpenTelemetry GenAI conventions</h3>
+  <p>OpenTelemetry defines standard <code>gen_ai.*</code> attribute names for LLM spans, the same way <code>http.*</code> conventions let any APM understand any HTTP span. The spec is still evolving; check the current version.</p>
+  <pre><code class="language-python">from opentelemetry import trace
+tracer = trace.get_tracer("support-bot")
+
+with tracer.start_as_current_span("chat main-model") as span:
+    span.set_attribute("gen_ai.operation.name", "chat")
+    span.set_attribute("gen_ai.request.model", "main-model")
+    resp = client.chat.completions.create(model="main-model", messages=msgs)
+    span.set_attribute("gen_ai.usage.input_tokens", resp.usage.prompt_tokens)
+    span.set_attribute("gen_ai.usage.output_tokens", resp.usage.completion_tokens)</code></pre>
+  <p>Auto-instrumentation libraries (OpenLLMetry, OpenInference, vendor SDKs) add these spans for popular clients and frameworks. Prompt/completion content capture is opt-in for privacy.</p>
+
+  <h3>Tools</h3>
+  <table>
+    <thead><tr><th>Tool</th><th>What it is</th><th>Good fit</th></tr></thead>
+    <tbody>
+      <tr><td><strong>LangSmith</strong></td><td>LangChain team's platform: tracing, datasets, evaluators, annotation queues, prompt hub</td><td>LangChain/LangGraph shops; works without them too</td></tr>
+      <tr><td><strong>Langfuse</strong></td><td>Open source, self-hostable: tracing, prompt management, datasets, judge evals, feedback; OTel-based</td><td>Data must stay in your cloud; vendor-neutral</td></tr>
+      <tr><td><strong>Arize Phoenix</strong></td><td>Open source, OpenInference/OTel tracing and evals; commercial Arize platform</td><td>RAG analysis, local debugging, notebooks</td></tr>
+      <tr><td><strong>MLflow</strong></td><td>Open source tracing, GenAI evaluation, judges, model/prompt registry (managed on Databricks)</td><td>Teams already on MLflow/Databricks (see <a href="/databricks/agentic-ai/">Agentic AI on Databricks</a>)</td></tr>
+      <tr><td><strong>OpenTelemetry GenAI</strong></td><td>Standard, not a product: <code>gen_ai.*</code> spans and metrics</td><td>Send the same telemetry to Datadog, Grafana, Honeycomb and an LLM tool; avoids lock-in</td></tr>
+      <tr><td>Others</td><td>Braintrust (eval-first), Helicone (proxy logging), Datadog LLM Observability, W&amp;B Weave</td><td>Depends on existing stack</td></tr>
+    </tbody>
+  </table>
+  <div class="tip-box"><b>Staff-level angle:</b> Choose on data residency, OTel compatibility, evals and tracing in one place, annotation workflow, and price at your trace volume. Instrument with OpenTelemetry rather than a proprietary-only SDK so you can switch backends without touching app code.</div>
+</div>
+
+<hr>
+
+<div id="dashboards-alerts">
+  <h2>Dashboards and alerts</h2>
+  <p>Monitor an LLM app like any service (latency, traffic, errors, saturation) plus AI-specific quality and cost signals.</p>
+  <table>
+    <thead><tr><th>Panel</th><th>What to show</th></tr></thead>
+    <tbody>
+      <tr><td>Service health</td><td>Requests/s, p50/p95/p99 latency and TTFT, errors by type (timeouts, 429s, 5xx, content filter), fallback rate</td></tr>
+      <tr><td>Cost and usage</td><td>Tokens per request (in/out/cached), cost per request, per tenant, per feature; daily spend vs budget</td></tr>
+      <tr><td>Quality</td><td>Online faithfulness on a 1–5% sample, "I don't know" rate, refusal rate, thumbs-down, regenerate rate</td></tr>
+      <tr><td>Retrieval</td><td>Empty-result rate, top reranker score distribution, index freshness lag</td></tr>
+      <tr><td>Agents</td><td>Steps per task, tool error rate, loop/timeout rate, approval requests</td></tr>
+    </tbody>
+  </table>
+  <pre><code class="language-yaml">- alert: LLMLatencyP95High
+  expr: histogram_quantile(0.95, sum(rate(llm_request_duration_seconds_bucket{route="support"}[5m])) by (le)) &gt; 6
+  for: 10m
+- alert: LLMCostSpike          # catches agent loops and prompt bloat
+  expr: sum(increase(llm_cost_usd_total[1h])) &gt; 1.5 * avg_over_time(sum(increase(llm_cost_usd_total[1h]))[7d:1h])
+- alert: FaithfulnessDrop      # judge-based: use long windows
+  expr: avg_over_time(llm_online_faithfulness_pass_rate[6h]) &lt; 0.85</code></pre>
+  <ul>
+    <li>Alert on symptoms users feel (latency, errors, quality drops, cost runaway), not every metric.</li>
+    <li>Judge-based quality metrics need volume: use windows of hours, not minutes.</li>
+    <li>Pair cost alerts with hard per-tenant budgets at the LLM gateway (see <a href="/ai/llmops/">LLMOps</a>).</li>
+  </ul>
+</div>
+
+<hr>
+
+<div id="drift">
+  <h2>Drift and feedback loops</h2>
+  <p><b>In one line:</b> Drift is quality slowly getting worse with no code change, because inputs, the model, the data or user expectations changed.</p>
+  <table>
+    <thead><tr><th>Drift type</th><th>Example</th><th>How to detect</th></tr></thead>
+    <tbody>
+      <tr><td>Input drift</td><td>New product launch brings new questions</td><td>Cluster query embeddings; alert on new clusters with poor feedback</td></tr>
+      <tr><td>Model drift</td><td>Provider updates the model behind an alias</td><td>Pin versions; nightly evals on pinned and latest</td></tr>
+      <tr><td>Knowledge drift</td><td>Docs go stale; no docs for new features</td><td>"I don't know" rate by topic, empty retrievals, index freshness</td></tr>
+      <tr><td>Output drift</td><td>Answers get longer, more refusals</td><td>Length, refusal and format-error trends</td></tr>
+    </tbody>
+  </table>
+  <figure class="diagram">
+    <img src="/images/ai/eval-feedback-loop.svg" alt="A cycle: production traffic produces traces and feedback, triage finds low scores, bad votes and new clusters, those cases are labelled into the golden dataset, the prompt, docs or model is fixed, and the change ships only if the eval gates pass.">
+    <figcaption><strong>Every bad trace should become a test.</strong> Read it clockwise: production problems are triaged, labelled into the golden set, fixed, and shipped only when the gates pass, which makes the next lap safer.</figcaption>
+  </figure>
+  <p><b>Example:</b> After a launch, 12% of queries cluster around "Pro Max plan" and the bot abstains on 60% of them. Not a model problem: docs are missing. File a ticket with the docs team and add 15 rows to the golden set.</p>
+  <div class="tip-box"><b>Staff-level angle:</b> A weekly "what users ask that we answer badly" report (clusters + low scores) is one of the most valuable artifacts for product and content teams. Tie the metric chain together: offline correctness → online acceptance → resolved without a ticket → support cost per customer. If an offline gain does not move the online metric in an A/B test, your offline metric is measuring the wrong thing.</div>
+</div>
+
+<hr>
+
+<div id="interview-questions">
+  <h2>Interview questions</h2>
+
+  <h3>Fresher / basics</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">1</span><span class="qa-q-text">What is an <b>eval</b>, and why are evals called "the unit tests of AI"?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> An eval is an automated, repeatable quality measurement on a fixed dataset; like unit tests, it lets you change the system without fear of silent regressions.</p>
+    <ul><li>Outputs are scored (pass/fail, 1–5) and aggregated, because many answers can be correct.</li><li>Candidate vs baseline comparison per slice.</li><li>Example: 300 cases show a cheaper model only fails on multi-step math; route that slice.</li></ul>
+    <p><b>Follow-up:</b> How is it different from a unit test? <b>What they look for:</b> Aggregate scoring and baseline comparison.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">2</span><span class="qa-q-text">What is a <b>golden dataset</b> and how do you build one?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> A versioned set of realistic inputs with expected answers or labels, tagged by slice, used to measure every change.</p>
+    <ul><li>Sources: production logs, SMEs, synthetic (filtered), edge cases, adversarial.</li><li>Start with 50–100 high-quality rows; grow; keep a held-out split.</li><li>Add every incident as a row; refresh monthly from production.</li></ul>
+    <p><b>Follow-up:</b> Why not just use synthetic data? <b>What they look for:</b> Realism, tagging, versioning.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">3</span><span class="qa-q-text">What is <b>LLM-as-judge</b>? When should you not use it?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> A strong LLM grades outputs with a rubric; skip it whenever a code check (exact match, schema, execution) can measure the same thing.</p>
+    <ul><li>Pointwise, pairwise, reference-based, context-based modes.</li><li>Binary rubrics, one criterion per judge, JSON output.</li><li>Costs money and has biases; calibrate against humans.</li></ul>
+    <p><b>Follow-up:</b> How much does a judge run cost? (300 cases × 3 criteria × 2 systems = 1,800 calls.) <b>What they look for:</b> Cheapest-reliable-method thinking.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">4</span><span class="qa-q-text">Offline vs <b>online</b> evaluation?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Offline runs a fixed dataset before release; online measures real traffic after release; you need both.</p>
+    <ul><li>Offline: fast, repeatable CI gate; limited by dataset coverage.</li><li>Online: A/B, canary, shadow, feedback, sampled judges; real but noisy.</li><li>Online failures become new offline rows.</li></ul>
+    <p><b>Follow-up:</b> Give an example where they disagree. <b>What they look for:</b> The loop between the two.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">5</span><span class="qa-q-text">Why are <b>BLEU/ROUGE</b> poor metrics for chatbot answers?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> They count word overlap, so a correct paraphrase scores low and a wrong answer with similar wording scores high.</p>
+    <ul><li>"Refund window is 90 days" vs reference "30 days": high overlap, wrong.</li><li>Embedding similarity has the same blind spot for numbers and negations.</li><li>Use reference-based judges or fact checks instead; keep overlap metrics only for constrained outputs.</li></ul>
+    <p><b>Follow-up:</b> What would you use for SQL generation? (Execution accuracy.) <b>What they look for:</b> Knowing metric limits.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">6</span><span class="qa-q-text">What are <b>traces</b> and <b>spans</b> in an LLM app?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> A trace is one request; spans are its steps (retrieve, LLM call, tool call, guardrail) with inputs, outputs, timing, tokens and cost.</p>
+    <ul><li>Same idea as distributed tracing across microservices.</li><li>Lets you tell retrieval misses from generation misses.</li><li>Feedback and eval scores are attached to the trace ID.</li></ul>
+    <p><b>Follow-up:</b> What attributes go on an LLM span? <b>What they look for:</b> Connecting LLM ops to standard observability.</p>
+  </div></details>
+
+  <h3>Mid-level</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">7</span><span class="qa-q-text">What <b>biases</b> do LLM judges have and how do you mitigate them?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Position, verbosity, self-preference and leniency; mitigate with order swapping, rubric rules, cross-family judges and reference answers.</p>
+    <ul><li>Pairwise: run A/B and B/A; count a win only if consistent.</li><li>"Length is not quality" in the rubric; length-controlled comparisons.</li><li>Use a judge from a different model family or a panel.</li></ul>
+    <p><b>Follow-up:</b> How do you know mitigation worked? (Human agreement.) <b>What they look for:</b> Concrete fixes per bias.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">8</span><span class="qa-q-text">How do you <b>calibrate</b> an LLM judge against humans?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Get humans to label 50–200 examples, run the judge, measure agreement (especially recall on FAIL), fix the rubric on disagreements, repeat.</p>
+    <ul><li>Example: 89% accuracy but only 75% recall on FAILs; misses were wrong numbers; add a numeric-mismatch rule → 90%.</li><li>Report scores with agreement numbers.</li><li>Re-calibrate when the judge model, rubric or domain changes.</li></ul>
+    <p><b>Follow-up:</b> Why focus on FAIL recall? <b>What they look for:</b> Treating the judge as a measured instrument.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">9</span><span class="qa-q-text">Explain <b>faithfulness, answer relevance, context precision and context recall</b>.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Context recall/precision measure retrieval (did we fetch the needed, relevant chunks); faithfulness and answer relevance measure generation (is it grounded, does it answer the question).</p>
+    <ul><li>Low recall → fix chunking, embeddings, hybrid search, top-k.</li><li>Good recall but low faithfulness → generator hallucinating; fix prompt/model.</li><li>Also measure abstention on unanswerable questions.</li></ul>
+    <p><b>Follow-up:</b> Which tools compute these? (RAGAS, DeepEval, platform judges.) <b>What they look for:</b> Using metrics to localize the fault.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">10</span><span class="qa-q-text">How do you <b>evaluate an agent</b>?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Outcome (task success), path (tool-call accuracy and trajectory), and cost (steps, tokens, cost per successful task), run several times in a sandbox.</p>
+    <ul><li>Check final state programmatically where possible.</li><li>Run each scenario 3–5 times; report "passes all runs" for critical flows.</li><li>Policy violations are hard blockers.</li></ul>
+    <p><b>Follow-up:</b> Why cost per successful task, not per call? <b>What they look for:</b> Reliability and efficiency, not just success.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">11</span><span class="qa-q-text">How many examples do you need in an eval set to trust a 2-point improvement?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Far more than 50: at 80% pass rate, 50 rows give ±11 points of noise, 400 rows about ±4.</p>
+    <ul><li>Use paired comparison on the same examples (count A-wins vs B-wins); it is more sensitive than comparing averages.</li><li>Look per slice; small slices need more rows.</li><li>Report confidence intervals, not single numbers.</li></ul>
+    <p><b>Follow-up:</b> What if you cannot get more data? <b>What they look for:</b> Basic statistical honesty.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">12</span><span class="qa-q-text"><b>Pointwise</b> vs <b>pairwise</b> judging: when to use which?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Pointwise for absolute quality gates and monitoring; pairwise for choosing between two versions.</p>
+    <ul><li>Pairwise is more reliable for relative quality but needs order swapping.</li><li>Pointwise with binary rubrics feeds CI thresholds and dashboards.</li><li>Example: pick prompt v15 vs v14 pairwise, then gate v15 pointwise on faithfulness ≥ 0.90.</li></ul>
+    <p><b>Follow-up:</b> How do you handle ties? <b>What they look for:</b> Matching method to decision.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">13</span><span class="qa-q-text">What would you <b>log</b> for every LLM call?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Enough to reproduce, debug, evaluate and bill: IDs, model and prompt version, content (redacted), tokens, latency, cost, and quality signals.</p>
+    <ul><li>Prompt template version is the most forgotten and most useful field.</li><li>Tokens in/out/cached, TTFT, finish reason, error type.</li><li>Keep 100% of metrics; sample bodies on high-volume low-risk routes; set retention.</li></ul>
+    <p><b>Follow-up:</b> How do you handle PII? <b>What they look for:</b> Completeness plus privacy awareness.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">14</span><span class="qa-q-text">How do you build <b>regression gates in CI</b> when outputs are non-deterministic?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Tiered suites with absolute, relative and hard thresholds, plus temperature 0, pinned versions and thresholds wider than run-to-run noise.</p>
+    <ul><li>Smoke on every PR touching prompts/config; full nightly; safety every release.</li><li>Gate: no metric drops more than 2 points; no slice more than 5; zero leaks.</li><li>PR comment shows flipped examples so reviewers read failures.</li></ul>
+    <p><b>Follow-up:</b> How do you measure run-to-run noise? (Run baseline 3–5 times.) <b>What they look for:</b> Practical CI design.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">15</span><span class="qa-q-text">What are the <b>OpenTelemetry GenAI semantic conventions</b> and why use them?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Standard <code>gen_ai.*</code> span and metric names for LLM calls, so telemetry is portable across tools.</p>
+    <ul><li>Examples: <code>gen_ai.request.model</code>, <code>gen_ai.usage.input_tokens</code>, <code>gen_ai.response.finish_reasons</code>.</li><li>Send the same data to your APM and an LLM tool; avoid vendor lock-in.</li><li>Content capture is opt-in; spec is still evolving.</li></ul>
+    <p><b>Follow-up:</b> How do you add them without code changes? (Auto-instrumentation.) <b>What they look for:</b> Standards over proprietary SDKs.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">16</span><span class="qa-q-text">Your prompt-injection classifier has 98% precision and 60% recall. Is that good?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> No for a security guardrail: it misses 40% of attacks. Raise recall even at some precision cost.</p>
+    <ul><li>Precision = flagged items that were real attacks; recall = attacks caught.</li><li>Lower the threshold, add training examples of missed attacks, layer defences.</li><li>Measure false refusals on benign look-alikes so you do not block real users.</li></ul>
+    <p><b>Follow-up:</b> When would you favour precision? (Auto-approving refunds.) <b>What they look for:</b> Choosing the trade-off by business risk.</p>
+  </div></details>
+
+  <h3>Senior / scenario</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">17</span><span class="qa-q-text">Scenario: thumbs-down rate rose 40% overnight with no deploy. Investigate.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Suspect drift: check for a provider model change, a traffic shift, or data/index issues, using traces sliced by time, route and topic.</p>
+    <ul><li>Model: did an unpinned alias change? Compare <code>gen_ai.response.model</code> before/after.</li><li>Inputs: new query cluster (launch, outage, campaign)?</li><li>Data: index sync failed, empty retrievals up, docs stale?</li><li>Fix, then add the failing traces as eval rows.</li></ul>
+    <p><b>Follow-up:</b> How do you prevent provider surprises? (Pin versions, nightly evals on latest.) <b>What they look for:</b> Structured triage with traces.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">18</span><span class="qa-q-text">Scenario: leadership wants to switch to a model that is 60% cheaper. How do you prove it is safe?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Offline evals per slice, then shadow or canary with online metrics, then decide with cost per successful outcome.</p>
+    <ul><li>Run golden + safety suites; compare per slice, not average.</li><li>If one slice regresses, route only that slice to the old model.</li><li>Canary 5%: thumbs, escalations, retries, latency; agents: steps per task.</li></ul>
+    <p><b>Follow-up:</b> What if cost per call drops but steps double? <b>What they look for:</b> Evidence-based, slice-aware decisions.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">19</span><span class="qa-q-text">Scenario: offline scores improved, but the A/B test shows worse user metrics. What now?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Trust the online result; your offline suite is missing what users care about. Find it and add it.</p>
+    <ul><li>Read losing-arm traces: longer answers? Slower? More refusals? Different tone?</li><li>Add the missing metric (conciseness, latency budget) and rows to offline.</li><li>Check A/B validity too: sample size, segment mix, novelty effect.</li></ul>
+    <p><b>Follow-up:</b> How do you validate offline-to-online correlation? <b>What they look for:</b> Humility about offline metrics.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">20</span><span class="qa-q-text">Scenario: a customer reports the bot made up a policy. How do your traces help?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Open the trace and check whether the right chunk was retrieved: that tells you if it is a retrieval or generation failure.</p>
+    <ul><li>Not retrieved → chunking/search/index freshness issue.</li><li>Retrieved but ignored or contradicted → prompt/model issue; run faithfulness judge.</li><li>Check prompt version and model version on the span.</li><li>Add the case to the golden set; consider citation checks.</li></ul>
+    <p><b>Follow-up:</b> How do you find similar cases? (Sampled faithfulness judging.) <b>What they look for:</b> Trace-driven root cause.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">21</span><span class="qa-q-text">Scenario: you built a new retriever. How do you test it on real traffic with zero user risk?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Shadow mode: run it alongside production, log its results, compare with judges and retrieval metrics, show users only the old path.</p>
+    <ul><li>Compare context precision/recall and downstream faithfulness on the same queries.</li><li>Watch latency and cost of the shadow path.</li><li>Then canary at a small percentage before full rollout.</li></ul>
+    <p><b>Follow-up:</b> What is the cost of shadow mode? (Double compute.) <b>What they look for:</b> Safe rollout ladder.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">22</span><span class="qa-q-text">Scenario: security finds credit card numbers in your LLM traces. What do you change?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Redact at the collector/SDK layer, purge existing data, tighten retention and access, and test redaction with a PII eval set.</p>
+    <ul><li>Regex for structured PII + NER (Presidio) for names/addresses; typed placeholders.</li><li>Minimal body logging for sensitive routes; 30-day body retention.</li><li>Audit access; check DPA and residency for SaaS observability, or self-host.</li></ul>
+    <p><b>Follow-up:</b> Is redaction ever perfect? (No; layer controls.) <b>What they look for:</b> Defence in depth.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">23</span><span class="qa-q-text">Scenario: an agent's cost per task doubled last week. Find out why.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Look at steps and tokens per task in traces; usually loops, a broken tool, or prompt bloat.</p>
+    <ul><li>p95 steps jumped? A tool returning errors makes the agent retry.</li><li>Input tokens per call up? Growing history or new tool definitions.</li><li>Fix, add loop/step limits, alert on cost per task and per-tenant budgets.</li></ul>
+    <p><b>Follow-up:</b> Which alert would have caught it in an hour? <b>What they look for:</b> Using observability for cost, not just errors.</p>
+  </div></details>
+
+  <h3>Staff / design &amp; leadership</h3>
+
+  <details class="qa-item"><summary><span class="qa-q-num">24</span><span class="qa-q-text">Build an eval program from scratch for an org with five AI teams.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Shared platform and standards (tracing, datasets, judges, CI gates), team-owned datasets and metrics, and a review cadence tied to business KPIs.</p>
+    <ul><li>Platform: one OTel-based tracing backend, dataset registry, judge library with calibration records, CI gate template.</li><li>Each team: golden set with slices, 2–3 north-star metrics, safety suite, owner.</li><li>Process: no prompt/model change without an eval diff; weekly failure review; quarterly KPI report.</li><li>Budget SME labelling time explicitly.</li></ul>
+    <p><b>Follow-up:</b> How do you get adoption? (Make the paved road easiest.) <b>What they look for:</b> Org design, not just tooling.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">25</span><span class="qa-q-text">Choose an LLM observability stack for a regulated bank already on Grafana.</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Instrument with OpenTelemetry GenAI conventions, self-host Langfuse or Phoenix for traces and evals in the bank's cloud, and export metrics to Grafana for dashboards and alerts.</p>
+    <ul><li>Data stays in-region; PII redaction in the OTel collector.</li><li>Grafana for SLO alerts; LLM tool for trace inspection, datasets, annotation.</li><li>Avoid proprietary-only SDKs so the backend can change.</li></ul>
+    <p><b>Follow-up:</b> What would change for a startup? (Managed SaaS is fine.) <b>What they look for:</b> Constraints drive the choice.</p>
+  </div></details>
+
+  <details class="qa-item"><summary><span class="qa-q-num">26</span><span class="qa-q-text">How do you convince leadership to fund evals instead of features?</span></summary><div class="qa-answer">
+    <p><b>One-line answer:</b> Show that evals make shipping faster and safer and tie them to money: cost per resolved outcome, incident avoidance and faster model upgrades.</p>
+    <ul><li>Metric chain: offline correctness → online acceptance → deflection → support cost.</li><li>Example: eval gate caught a regression before launch; model switch saved X% in two days instead of a month of debate.</li><li>Report risk metrics (leaks, safety incidents) as first-class KPIs.</li></ul>
+    <p><b>Follow-up:</b> What would your first-quarter milestones be? <b>What they look for:</b> Business framing and leadership influence.</p>
+  </div></details>
+</div>
